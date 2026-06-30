@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
+import 'package:picakeep/network/res.dart';
 
 class JmCommentsPageV2 extends StatefulWidget {
   const JmCommentsPageV2({
@@ -19,6 +20,7 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
   final List<JmComment> _comments = [];
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _inputFocusNode = FocusNode();
 
   int _page = 1;
   int _totalPages = 1;
@@ -26,6 +28,9 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
   bool _loadingMore = false;
   bool _sendingComment = false;
   String? _error;
+
+  /// 回复目标：非 null 时输入框进入"回复 @xxx"模式。
+  JmComment? _replyTarget;
 
   @override
   void initState() {
@@ -38,6 +43,7 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
   void dispose() {
     _controller.dispose();
     _scrollController.dispose();
+    _inputFocusNode.dispose();
     super.dispose();
   }
 
@@ -50,6 +56,19 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
     }
   }
 
+  /// 进入回复模式：设定目标评论，清空输入框，自动聚焦。
+  void _setReplyTarget(JmComment comment) {
+    setState(() => _replyTarget = comment);
+    _controller.clear();
+    _inputFocusNode.requestFocus();
+  }
+
+  /// 退出回复模式，清空输入框。
+  void _clearReplyTarget() {
+    setState(() => _replyTarget = null);
+    _controller.clear();
+  }
+
   Future<void> _loadComments() async {
     final res = await JmNetwork().getComments(widget.comicId, _page);
     if (!mounted) return;
@@ -59,7 +78,6 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
         _error = res.errorMessageWithoutNull;
       } else {
         _comments.addAll(res.data);
-        // subData 是总页数
         if (res.subData != null && res.subData is int) {
           _totalPages = res.subData as int;
         }
@@ -91,7 +109,14 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
     }
 
     setState(() => _sendingComment = true);
-    final res = await JmNetwork().comment(widget.comicId, content);
+
+    final target = _replyTarget;
+    final Res<String> res;
+    if (target != null) {
+      res = await JmNetwork().replyComment(widget.comicId, content, target.id);
+    } else {
+      res = await JmNetwork().comment(widget.comicId, content);
+    }
     if (!mounted) return;
     setState(() => _sendingComment = false);
 
@@ -101,8 +126,9 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
       );
     } else {
       _controller.clear();
+      if (target != null) setState(() => _replyTarget = null);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('评论成功')),
+        SnackBar(content: Text(target != null ? '回复成功' : '评论成功')),
       );
       // 延迟 5 秒后刷新评论列表（等待服务器处理）
       await Future.delayed(const Duration(seconds: 5));
@@ -176,10 +202,19 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
                                   ),
                                 );
                               }
-                              return _CommentCard(comment: _comments[index]);
+                              return _CommentCard(
+                                comment: _comments[index],
+                                onReply: _setReplyTarget,
+                              );
                             },
                           ),
           ),
+          // 回复模式提示条（仅回复模式时显示）
+          if (_replyTarget != null)
+            _ReplyBar(
+              username: _replyTarget!.username,
+              onCancel: _clearReplyTarget,
+            ),
           // 发送框
           Container(
             decoration: BoxDecoration(
@@ -203,9 +238,13 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
                 Expanded(
                   child: TextField(
                     controller: _controller,
+                    focusNode: _inputFocusNode,
                     enabled: !_sendingComment,
                     decoration: InputDecoration(
-                      hintText: '发表评论...',
+                      // 回复模式时 hint 提示"回复 @xxx"
+                      hintText: _replyTarget != null
+                          ? '回复 @${_replyTarget!.username}...'
+                          : '发表评论...',
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(24),
                       ),
@@ -239,11 +278,55 @@ class _JmCommentsPageV2State extends State<JmCommentsPageV2> {
   }
 }
 
+/// 回复模式提示条：显示"回复 @用户名"+ 取消按钮。
+class _ReplyBar extends StatelessWidget {
+  const _ReplyBar({required this.username, required this.onCancel});
+
+  final String username;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      color: cs.surfaceContainerHighest,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        children: [
+          Icon(Icons.reply, size: 16, color: cs.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '回复 @$username',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: cs.onSurfaceVariant),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          GestureDetector(
+            onTap: onCancel,
+            child: Icon(Icons.close, size: 18, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CommentCard extends StatelessWidget {
-  const _CommentCard({required this.comment, this.isReply = false});
+  const _CommentCard({
+    required this.comment,
+    this.isReply = false,
+    this.onReply,
+  });
 
   final JmComment comment;
   final bool isReply;
+
+  /// 回复回调，仅顶层评论传入（`isReply == false`）；回复的回复不支持嵌套回复。
+  final void Function(JmComment)? onReply;
 
   @override
   Widget build(BuildContext context) {
@@ -252,67 +335,90 @@ class _CommentCard extends StatelessWidget {
     final initial =
         comment.username.isNotEmpty ? comment.username[0].toUpperCase() : '?';
 
-    return Padding(
-      padding: EdgeInsets.only(left: isReply ? 32 : 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // 头像：优先显示真实头像，fallback 为字母占位
-              comment.avatar.isNotEmpty
-                  ? CircleAvatar(
-                      radius: isReply ? 13 : 16,
-                      backgroundImage: NetworkImage(
-                        comment.avatar,
-                        headers: getJmImgHeaders(),
+    return GestureDetector(
+      // 长按顶层评论也可触发回复
+      onLongPress: onReply != null ? () => onReply!(comment) : null,
+      child: Padding(
+        padding: EdgeInsets.only(left: isReply ? 32 : 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // 头像：优先显示真实头像，fallback 为字母占位
+                comment.avatar.isNotEmpty
+                    ? CircleAvatar(
+                        radius: isReply ? 13 : 16,
+                        backgroundImage: NetworkImage(
+                          comment.avatar,
+                          headers: getJmImgHeaders(),
+                        ),
+                        onBackgroundImageError: (_, __) {},
+                        child: Container(),
+                      )
+                    : CircleAvatar(
+                        radius: isReply ? 13 : 16,
+                        backgroundColor: colorScheme.primaryContainer,
+                        child: Text(
+                          initial,
+                          style: textTheme.labelMedium?.copyWith(
+                              color: colorScheme.onPrimaryContainer),
+                        ),
                       ),
-                      onBackgroundImageError: (_, __) {},
-                      child: Container(), // 加载失败时显示空容器
-                    )
-                  : CircleAvatar(
-                      radius: isReply ? 13 : 16,
-                      backgroundColor: colorScheme.primaryContainer,
-                      child: Text(
-                        initial,
-                        style: textTheme.labelMedium
-                            ?.copyWith(color: colorScheme.onPrimaryContainer),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              comment.username,
+                              style: textTheme.bodyMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          // 顶层评论右侧显示回复图标（点击触发回复）
+                          if (onReply != null)
+                            GestureDetector(
+                              onTap: () => onReply!(comment),
+                              child: Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Icon(
+                                  Icons.reply,
+                                  size: 18,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                    ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      comment.username,
-                      style: textTheme.bodyMedium
-                          ?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                    if (comment.timeAgo.isNotEmpty)
-                      Text(
-                        comment.timeAgo,
-                        style: textTheme.bodySmall
-                            ?.copyWith(color: colorScheme.onSurfaceVariant),
-                      ),
-                  ],
+                      if (comment.timeAgo.isNotEmpty)
+                        Text(
+                          comment.timeAgo,
+                          style: textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(comment.content, style: textTheme.bodyMedium),
+            // 已有回复列表（回复的回复不传 onReply，不支持无限嵌套）
+            if (comment.replies.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              for (final reply in comment.replies)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: _CommentCard(comment: reply, isReply: true),
+                ),
             ],
-          ),
-          const SizedBox(height: 6),
-          Text(comment.content, style: textTheme.bodyMedium),
-          // 回复
-          if (comment.replies.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            for (final reply in comment.replies)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: _CommentCard(comment: reply, isReply: true),
-              ),
           ],
-        ],
+        ),
       ),
     );
   }
