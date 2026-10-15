@@ -11,6 +11,9 @@ import 'package:flutter/material.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/tools/tags_translation.dart';
+import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
@@ -55,6 +58,9 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   @override
   void initState() {
     super.initState();
+    QueryCollections.changes.addListener(_applyBlocking);
+    tagTranslationChanges.addListener(_applyBlocking);
+    ComicSource.availabilityChanges.addListener(_onAvailabilityChanged);
     WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_handleScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) => _start());
@@ -67,7 +73,19 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     _scrollController.dispose();
     _controller?.releaseSession();
     _controller?.dispose();
+    QueryCollections.changes.removeListener(_applyBlocking);
+    tagTranslationChanges.removeListener(_applyBlocking);
+    ComicSource.availabilityChanges.removeListener(_onAvailabilityChanged);
     super.dispose();
+  }
+
+  void _applyBlocking() {
+    _controller?.applyBlockingResolver(buildExploreBlockingResolver());
+    if (mounted) setState(() {});
+  }
+
+  void _onAvailabilityChanged() {
+    unawaited(_verifyContext());
   }
 
   @override
@@ -163,7 +181,12 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     final controller = _controller;
     if (controller == null) return;
     final state = controller.state;
-    if (state.loading || state.loadingMore || !state.hasMore) return;
+    if (state.loading ||
+        state.loadingMore ||
+        !state.hasMore ||
+        state.items.every((item) => item.isBlocked)) {
+      return;
+    }
     if (state.moreError != null) return; // 不连续重试同一失败页
     final pos = _scrollController.position;
     // 下拉刷新时不同时触发续页；短列表由页尾按钮继续加载。
@@ -306,9 +329,13 @@ class _ExploreResultPageState extends State<ExploreResultPage>
           return _buildFooter(context, controller, state);
         }
         final item = items[index];
+        if (item.blockedBy == blockingTranslationPending) {
+          return const TagBlockingPendingPlaceholder();
+        }
         if (item.isBlocked && readHideBlockedComics()) {
           return const SizedBox.shrink();
         }
+        if (item.isBlocked) return const BlockedComicPlaceholder();
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
           child: OnlineComicListItem(
@@ -350,6 +377,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
         return PixivDetailBatch(
           visible().map((item) => onlinePixivDetailEntry(source, item)),
           hasMore: controller.state.hasMore,
+          allowEmptyContinuation: controller.state.hasMore,
         );
       },
     );

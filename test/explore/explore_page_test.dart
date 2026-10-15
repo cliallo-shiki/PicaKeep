@@ -76,6 +76,8 @@ class _FakeComic extends BaseComic {
   List<String> get tags => const <String>[];
   @override
   String get description => '';
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 class _BuildProbeComic extends _FakeComic {

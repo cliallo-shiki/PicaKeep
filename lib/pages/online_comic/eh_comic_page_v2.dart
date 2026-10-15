@@ -2,13 +2,21 @@
 // loadData() 内使用 App.globalContext 弹 Content Warning 对话框，
 // 这是全局引用（不依赖 widget 生命周期），suppression 是合理的。
 import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:dio/dio.dart' show CancelToken;
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'local_favorite_actions.dart';
 import 'platform_favorite_panel.dart';
+import 'download_feedback.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/comic_preview.dart';
+import 'package:picakeep/components/bounded_comic_preview.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
@@ -146,6 +154,13 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
 
   @override
   Future<void> onRead(BuildContext context, Gallery data, {int ep = 1}) async {
+    await readPreviewPage(context, data, 1);
+  }
+
+  Future<void> readPreviewPage(
+      BuildContext context, Gallery data, int pageNumber) async {
+    final pages = int.tryParse(data.maxPage);
+    if (pageNumber < 1 || (pages != null && pageNumber > pages)) return;
     final authors = resolveEhAuthorsFromFlatTags(
       data.tags.entries.expand((entry) => entry.value.map(
             (value) => '${entry.key}:$value',
@@ -163,11 +178,68 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
       AppPageRoute(
         builder: (_) => ComicReadingPage(
           EhReadingData(data),
-          1,
-          ep, // ep=1，EhReadingData.loadEpNetwork 忽略此参数（无章节）
+          pageNumber,
+          1, // Explicit one-based comic page; galleries have no chapters.
         ),
       ),
     );
+  }
+
+  String _previewScope(Gallery data) {
+    final headers = EhNetwork().galleryHeaders(data.link);
+    // Metadata legitimately updates nw/sp preferences in the cookie jar.
+    // Their configured values already appear below; they are not an account.
+    final cookies = (headers['Cookie'] ?? '')
+        .split(';')
+        .map((value) => value.trim())
+        .where((value) =>
+            value.isNotEmpty &&
+            !value.startsWith('nw=') &&
+            !value.startsWith('sp='))
+        .toList()
+      ..sort();
+    return sha256
+        .convert(utf8.encode(jsonEncode([
+          data.link,
+          cookies,
+          headers['Referer'],
+          headers['User-Agent'],
+          appdata.settings[75],
+          appdata.settings[20],
+        ])))
+        .toString();
+  }
+
+  @override
+  Widget? buildSectionAfterDescription(BuildContext context, Gallery data) {
+    final scope = _previewScope(data);
+    return BoundedComicPreview(
+        key: ValueKey(scope),
+        document: data.previews ?? const ComicPreviewDocument([]),
+        scope: scope,
+        currentScope: () => _previewScope(data),
+        onRead: (page) => readPreviewPage(context, data, page),
+        headers: (uri) {
+          final headers = EhNetwork().galleryHeaders(data.link);
+          if (uri.host != 'e-hentai.org' &&
+              uri.host != 'exhentai.org' &&
+              !uri.host.endsWith('.exhentai.org') &&
+              !uri.host.endsWith('.e-hentai.org')) {
+            headers.remove('Cookie');
+          }
+          return headers;
+        },
+        loadDocumentWithAbort: (uri, abort) async {
+          if (_previewScope(data) != scope) throw StateError('来源已改变');
+          final cancel = CancelToken();
+          unawaited(
+              abort.aborted.then((_) => cancel.cancel('Preview left detail')));
+          final response = await EhNetwork().requestWithUri(uri.toString(),
+              setNW: appdata.settings[47] == '1', cancelToken: cancel);
+          if (response.error) throw StateError('预览加载失败');
+          return parseEhPreviews(
+              response.data.body, Uri.parse(response.data.finalUri));
+        });
   }
 
   // ── 收藏（平台 + 本地双层）────────────────────────────────────────────────
@@ -194,7 +266,8 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
 
     final platformFav = data.favorite;
     final localItem = FavoriteItem(
-      target: data.link, name: data.title,
+      target: data.link,
+      name: data.title,
       coverPath: extractCover(data) ?? data.coverPath,
       author: resolveEhAuthorsFromFlatTags(data.tags.entries.expand(
         (entry) => entry.value.map((value) => '${entry.key}:$value'),
@@ -204,12 +277,15 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
     );
     if (!context.mounted) return;
     final isLogin = EhNetwork().isLogin;
+    final accountSnapshot = EhNetwork().galleryIdentitySnapshot(data.link);
     final result = await showPlatformFavoritePanel(
       context,
       sourceTitle: 'E-Hentai',
       localItem: localItem,
       isFavorite: platformFav,
       canFavorite: isLogin,
+      additionalIdentityIsCurrent: () =>
+          EhNetwork().galleryIdentitySnapshot(data.link) == accountSnapshot,
       folders: [
         for (var i = 0; i < EhNetwork().folderNames.length; i++)
           FavoriteFolderOption(
@@ -246,27 +322,17 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
     );
 
     if (!context.mounted || result == null) return;
-    switch (result.action) {
-      case PlatformFavoriteAction.platformSubmitted:
-        final nowFavorite = result.favoriteTarget ?? true;
-        if (nowFavorite) {
-          refreshFavorite(true);
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('已添加到平台收藏夹')));
-        } else {
-          refreshFavorite(isLocallyFavorited(localItem));
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('已取消平台收藏')));
-        }
-      case PlatformFavoriteAction.localSubmitted:
-        final localResult = result.localResult;
-        if (localResult != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(localFavoriteSingleMessage(localResult))),
-          );
-        }
-        refreshFavorite(platformFav || isLocallyFavorited(localItem));
+    final platformNow = result.platformSubmitted
+        ? (result.platformTarget ?? true)
+        : platformFav;
+    if (result.platformSubmitted) {
+      showOperationFeedback(context, platformNow ? '已加入网络收藏' : '已取消网络收藏');
     }
+    final localResult = result.localResult;
+    if (localResult != null) {
+      showLocalFavoriteResultFeedback(context, localResult);
+    }
+    refreshFavorite(platformNow || isLocallyFavorited(localItem));
   }
 
   // ── 评论按钮（非 null → 基类显示评论图标）───────────────────────────────
@@ -294,14 +360,13 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
     Future<void> startDownload(int type) async {
       final taskId = getGalleryId(data.link);
       if (OnlineDownloadManager.instance.isDownloading(taskId)) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已在下载中')));
+        showOperationFeedback(context, '已在下载队列中',
+            kind: OperationFeedbackKind.download,
+            status: OperationFeedbackStatus.existing);
         return;
       }
-      await OnlineDownloadManager.instance.enqueueEhentai(data, type);
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已加入下载队列')));
+      await enqueueDownloadWithFeedback(context,
+          () => OnlineDownloadManager.instance.enqueueEhentai(data, type));
     }
 
     await showDialog<void>(

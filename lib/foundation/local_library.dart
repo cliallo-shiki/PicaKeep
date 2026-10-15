@@ -11,7 +11,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/privileged_storage_access.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
+import 'package:picakeep/foundation/image_loader/reader_resolved_original.dart';
 
 import '../base.dart';
 import 'app.dart';

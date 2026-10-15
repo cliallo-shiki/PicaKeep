@@ -47,7 +47,12 @@ class DownloadNotificationRoutes {
       _navigationRetry?.cancel();
       _navigationRetry = null;
       final name = 'picakeep.download.$target';
-      if (_lastRoute?.isCurrent == true && _lastRoute?.settings.name == name) {
+      // 若上次 push 的同名路由仍在栈里（isActive：在栈里但不一定在顶），
+      // 直接把它拉到栈顶，避免重叠两个下载页。
+      if (_lastRoute != null &&
+          _lastRoute!.settings.name == name &&
+          _lastRoute!.isActive) {
+        navigator.popUntil((r) => identical(r, _lastRoute));
         return;
       }
       final route = AppPageRoute<void>(

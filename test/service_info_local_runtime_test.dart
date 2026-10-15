@@ -172,11 +172,30 @@ void main() {
     bool enabled(String label) =>
         button(label).evaluate().isNotEmpty &&
         tester.widget<FilledButton>(button(label)).onPressed != null;
+    bool hasReceipt(String label) =>
+        find.widgetWithText(SnackBar, label).evaluate().isNotEmpty;
+    addTearDown(() async {
+      // Assertions must not bypass native worker/socket cleanup. These real
+      // futures need both IO time and widget clock progress, including on fail.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await awaitHttp(LocalServerRuntime.instance.stop);
+      await until(() =>
+          PicakeepImageEngine.workerDiagnostics['activeJobs'] == 0 &&
+          PicakeepImageEngine.workerDiagnostics['queuedJobs'] == 0);
+      expect(PicakeepImageEngine.workerDiagnostics['activeJobs'], 0);
+      expect(PicakeepImageEngine.workerDiagnostics['queuedJobs'], 0);
+      await awaitHttp(PicakeepImageEngine.shutdownIdleWorkers);
+      expect(PicakeepImageEngine.workerDiagnostics['workersAlive'], 0);
+      expect(tester.takeException(), isNull);
+    });
     await until(() => enabled('启动服务'));
     expect(LocalServerRuntime.instance.isRunning, isFalse);
     await tester.ensureVisible(button('启动服务'));
     await tester.tap(button('启动服务'));
-    await until(() => LocalServerRuntime.instance.isRunning && enabled('停止服务'));
+    await until(() =>
+        LocalServerRuntime.instance.isRunning &&
+        enabled('停止服务') &&
+        hasReceipt('服务已启动'));
     final firstStatus = await awaitHttp(requestStatus);
     expect(firstStatus['comicCount'], 1);
     final running =
@@ -188,19 +207,36 @@ void main() {
 
     await tester.ensureVisible(button('重启服务'));
     await tester.tap(button('重启服务'));
-    await until(() => LocalServerRuntime.instance.isRunning && enabled('停止服务'));
+    // The old instance/button can survive the first restart frame. The actual
+    // UI receipt follows the completed action and snapshot reload; read the
+    // persisted configuration only then, never during its truncate/write.
+    await until(() =>
+        LocalServerRuntime.instance.isRunning &&
+        enabled('停止服务') &&
+        hasReceipt('服务已重启'));
+    final restarted =
+        (await tester.runAsync(LocalServerRuntime.instance.readSnapshot))!;
+    expect(running.startedAt, isNotNull);
+    expect(restarted.isRunning, isTrue);
+    expect(restarted.startedAt, isNotNull);
+    expect(restarted.startedAt, isNot(running.startedAt));
     final secondStatus = await awaitHttp(requestStatus);
     expect(secondStatus['comicCount'], firstStatus['comicCount']);
 
     await tester.ensureVisible(button('停止服务'));
     await tester.tap(button('停止服务'));
-    await until(
-        () => !LocalServerRuntime.instance.isRunning && enabled('启动服务'));
+    await until(() =>
+        !LocalServerRuntime.instance.isRunning &&
+        enabled('启动服务') &&
+        hasReceipt('服务已停止'));
     final stoppedRefusesConnection = await awaitHttp(() async {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 1);
       try {
-        await client.getUrl(status);
+        final response = await (await client.getUrl(status))
+            .close()
+            .timeout(const Duration(seconds: 2));
+        await response.drain<void>();
         return false;
       } on SocketException {
         return true;
@@ -213,14 +249,8 @@ void main() {
     expect((after.size, after.modified), (before.size, before.modified));
     expect(await tester.runAsync(original.readAsBytes), originalBytes);
     expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(seconds: 2));
-    expect(PicakeepImageEngine.workerDiagnostics['activeJobs'], 0);
-    expect(PicakeepImageEngine.workerDiagnostics['queuedJobs'], 0);
-    final shutdown = PicakeepImageEngine.shutdownIdleWorkers();
-    await until(
-        () => PicakeepImageEngine.workerDiagnostics['workersAlive'] == 0);
-    await shutdown;
+    // Flutter checks foundation debug invariants before addTearDown callbacks.
+    // Keep the callback for early failures, and restore on the success path now.
     debugDefaultTargetPlatformOverride = null;
   });
 }

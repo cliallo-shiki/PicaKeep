@@ -348,14 +348,149 @@ void main() {
       expect(find.text('网络'), findsNothing, reason: '提交后面板应关闭');
     });
 
-    testWidgets('不动任何东西直接点「完成」→ 不写库、静默关闭', (tester) async {
+    testWidgets('不动任何东西 → 统一提交按钮禁用，不写库、面板不关', (tester) async {
       await openLocalTabWithFavorite(tester, folder: 'AI图但涩');
 
-      await tester.tap(find.text('完成'));
+      // 两侧都无变更 → 常驻提交按钮是禁用态（不再发空请求）。
+      final button = tester.widget<FilledButton>(find.byType(FilledButton));
+      expect(button.onPressed, isNull, reason: '两侧都无变更时提交按钮必须禁用');
+      await tester.tap(find.byType(FilledButton), warnIfMissed: false);
       await tester.pumpAndSettle();
 
       expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isTrue,
           reason: '无差异时不应误删');
+      expect(find.text('网络'), findsOneWidget,
+          reason: '禁用态点击无副作用，面板留在原地（不再静默关闭）');
+    });
+  });
+
+  group('P08 一次提交同时落地网络与本地', () {
+    /// 打开面板 → 网络页勾夹 → 切本地页 → 勾本地夹。
+    Future<void> prepareBothSides(
+      WidgetTester tester, {
+      required Future<PlatformFavoriteSubmitResult> Function({
+        String? folderId,
+        required bool favorite,
+      }) onSubmit,
+      bool isFavorite = false,
+    }) async {
+      manager.createFolder('AI图但涩');
+      await openPanel(tester,
+          isFavorite: isFavorite, onSubmit: onSubmit);
+      await tester.tap(find.byKey(const ValueKey('folder-7')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('本地'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(CheckboxListTile).first);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('两侧各勾一个夹 → 点一次提交 → 两侧各收到一次写调用，返回值同时含两侧结果',
+        (tester) async {
+      var platformCalls = 0;
+      String? gotFolderId;
+      await prepareBothSides(tester, onSubmit: ({folderId, required favorite}) async {
+        platformCalls++;
+        gotFolderId = folderId;
+        return const PlatformFavoriteSubmitResult.ok();
+      });
+
+      // 切到本地页后按钮仍在且可用（不再随页签二选一）。
+      final button = tester.widget<FilledButton>(find.byType(FilledButton));
+      expect(button.onPressed, isNotNull);
+      expect(find.text('完成'), findsOneWidget,
+          reason: '两侧都有变更时用中性文案，不能只写「收藏」（可能同时含取消）');
+
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+
+      expect(platformCalls, 1, reason: '网络侧应恰好写一次');
+      expect(gotFolderId, '7');
+      expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isTrue,
+          reason: '本地侧应真进该夹');
+      expect(find.text('网络'), findsNothing, reason: '两侧都成功后面板关闭');
+    });
+
+    testWidgets('只动网络侧、本地不动 → 只写网络，本地零调用', (tester) async {
+      var platformCalls = 0;
+      manager.createFolder('AI图但涩');
+      await openPanel(tester, onSubmit: ({folderId, required favorite}) async {
+        platformCalls++;
+        return const PlatformFavoriteSubmitResult.ok();
+      });
+
+      await tester.tap(find.byKey(const ValueKey('folder-7')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('收藏'));
+      await tester.pumpAndSettle();
+
+      expect(platformCalls, 1);
+      expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isFalse,
+          reason: '本地没动过，绝不能顺手写本地');
+      expect(find.text('网络'), findsNothing);
+    });
+
+    testWidgets('网络成功 + 本地失败 → 面板不关；再次提交只重跑本地（网络调用次数仍为 1）',
+        (tester) async {
+      var platformCalls = 0;
+      await prepareBothSides(tester, onSubmit: ({folderId, required favorite}) async {
+        platformCalls++;
+        return const PlatformFavoriteSubmitResult.ok();
+      });
+
+      // 制造本地失败：把待写入的夹从库里删掉，写库时找不到表必然失败。
+      manager.deleteFolder('AI图但涩');
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+
+      expect(platformCalls, 1);
+      expect(find.text('网络'), findsOneWidget, reason: '本地失败时面板必须留下');
+      expect(find.textContaining('本地收藏失败'), findsWidgets,
+          reason: '失败文案要能归属到本地侧');
+
+      // 恢复环境后重试：只应重跑本地，不得重复写网络。
+      manager.createFolder('AI图但涩');
+      await tester.tap(find.byType(FilledButton));
+      await tester.pumpAndSettle();
+
+      expect(platformCalls, 1, reason: '重试不得重复写已成功的网络侧');
+      expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isTrue);
+      expect(find.text('网络'), findsNothing, reason: '本地补齐后面板关闭');
+    });
+
+    testWidgets('已收藏时网络取消 + 本地取消 → 一次提交两侧都落地，图标依据返回值重算',
+        (tester) async {
+      manager.createFolder('AI图但涩');
+      await manager.addComicsToFolders(['AI图但涩'], [localItem]);
+      var platformCalls = 0;
+      bool? gotFavorite;
+      await openPanel(
+        tester,
+        isFavorite: true,
+        onSubmit: ({folderId, required favorite}) async {
+          platformCalls++;
+          gotFavorite = favorite;
+          return const PlatformFavoriteSubmitResult.ok();
+        },
+      );
+      // 网络侧：先勾选该夹，再点一次取消勾选 = 表达"取消网络收藏"。
+      await tester.tap(find.byKey(const ValueKey('folder-')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('folder-')));
+      await tester.pumpAndSettle();
+      // 本地侧：取消勾选已在的夹。
+      await tester.tap(find.text('本地'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(CheckboxListTile).first);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(FilledButton));
+      await tester.pumpAndSettle();
+
+      expect(platformCalls, 1);
+      expect(gotFavorite, isFalse, reason: '网络侧应传取消');
+      expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isFalse,
+          reason: '本地侧应真移除');
       expect(find.text('网络'), findsNothing);
     });
   });

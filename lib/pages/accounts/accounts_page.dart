@@ -1,3 +1,4 @@
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -252,6 +253,7 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
       if (mounted) {
         setState(() => _opening = false);
         if (_revision == revision) _requestInfo();
+        await ComicSourceCheckIn.instance.synchronize(sourceKey: widget.source.key);
       }
     }
   }
@@ -264,6 +266,8 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
       await _operations!.execute<void>(
           widget.source.key, () async => await logout(),
           operation: 'logout');
+      ComicSource.notifyAvailabilityChanged(widget.source.key);
+      await ComicSourceCheckIn.instance.synchronize(sourceKey: widget.source.key);
     } catch (error) {
       if (mounted) _showMessage('退出失败：@error'.tlParams({'error': '$error'}));
     }
@@ -281,6 +285,8 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
         }
         if (res.dataOrNull != true) throw StateError('登录未完成，请重试'.tl);
       }, operation: 'relogin');
+      ComicSource.notifyAvailabilityChanged(widget.source.key);
+      await ComicSourceCheckIn.instance.synchronize(sourceKey: widget.source.key);
       if (mounted) _showMessage('重新登录成功'.tl);
     } catch (error) {
       if (mounted) _showMessage('$error');

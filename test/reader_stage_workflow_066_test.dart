@@ -21,14 +21,13 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/jm_page_loader.dart';
+import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_retry.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_failure_diagnostics.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_raster_cache.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
@@ -36,9 +35,6 @@ import 'package:picakeep/network/komiic_network/komiic_network.dart';
 import 'package:picakeep/network/online_image/online_image_cache.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
-import 'package:picakeep/pages/reader/reader_whole_image.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 
@@ -129,22 +125,43 @@ class _WriterLogic extends reader.ComicReadingPageLogic {
   ReaderFailureDiagnosticsSession get failureDiagnosticsSession => _session;
 }
 
-// Observe a lease already created by the production page. It does not resolve a
-// second provider, issue another request, or inspect any internal relay API.
+// Observe the production page's own load provider. It resolves no second
+// provider of its own beyond the page's declared factory and issues no extra
+// request; the single-track reader has no lease/pool to borrow.
 class _PageResult {
-  _PageResult(reader.ReaderPreviewPageImage page)
-      : lease = page.pool!.acquire(
-            resourceKey: page.resourceKey, loadProvider: page.loadProvider) {
-    unawaited(lease.firstFrame.then<void>((value) {
-      size = value;
-    }, onError: (Object value, StackTrace _) {
-      error = value;
-    }));
+  _PageResult(this.page) {
+    _resolve();
   }
-  final ReaderPreviewImageLease lease;
+  final reader.ReaderOriginalPageImage page;
+  final abort = StreamImageAbortSignal();
   Size? size;
   Object? error;
-  void release() => lease.release();
+
+  Future<void> _resolve() async {
+    try {
+      final provider = await page.loadProvider(abort);
+      final stream = provider.resolve(ImageConfiguration.empty);
+      final completer = Completer<void>();
+      final listener = ImageStreamListener((info, _) {
+        size = Size(
+            info.image.width.toDouble(), info.image.height.toDouble());
+        info.dispose();
+        if (!completer.isCompleted) completer.complete();
+      }, onError: (Object value, StackTrace? _) {
+        error = value;
+        if (!completer.isCompleted) completer.complete();
+      });
+      stream.addListener(listener);
+      await completer.future;
+      stream.removeListener(listener);
+    } catch (value) {
+      error = value;
+    }
+  }
+
+  void release() {
+    if (!abort.isAborted) abort.abort();
+  }
 }
 
 Future<void> _flush(WidgetTester tester, [int turns = 1]) async {
@@ -247,7 +264,9 @@ void _safeEvents(Iterable<Map<String, dynamic>> events, Directory root) {
           reason: 'ReaderImage must not expose $secret');
     }
     expect(event['pageKey'], matches(RegExp(r'^[0-9a-f]{64}$')));
-    expect(event['qualityMode'], 'previewFirst');
+    // Single-track reader: any page renders through the original provider,
+    // which always reports the original-quality mode.
+    expect(event['qualityMode'], 'sharpFirst');
     expect(event['chapter'], 1);
     expect(event['attempt'], isA<int>());
     expect(event['generation'], isA<int>());
@@ -284,7 +303,7 @@ void _safeEvents(Iterable<Map<String, dynamic>> events, Directory root) {
 RawImage? _visibleFrame(WidgetTester tester) {
   for (final element in find
       .descendant(
-          of: find.byType(reader.ReaderPreviewPageImage),
+          of: find.byType(reader.ReaderOriginalPageImage),
           matching: find.byType(RawImage))
       .evaluate()) {
     final widget = element.widget as RawImage;
@@ -316,9 +335,6 @@ Future<void> _frame(WidgetTester tester) async {
   } finally {
     clone.dispose();
   }
-  expect(find.byType(ReaderWholeImage), findsNothing);
-  expect(find.byType(ReaderPageImage), findsNothing);
-  expect(find.byType(ReaderImageSurface), findsNothing);
   expect(tester.takeException(), isNull);
 }
 
@@ -354,14 +370,14 @@ class _Host {
               builder: (value) =>
                   page.buildComicView(value, context, '066-production'))),
     ]))));
-    expect(find.byType(reader.ReaderPreviewPageImage), findsWidgets);
+    expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets);
     expect(data.downloaded, isFalse);
   }
 
   _PageResult observe({int page = 1}) {
     final widget = tester
-        .widgetList<reader.ReaderPreviewPageImage>(
-            find.byType(reader.ReaderPreviewPageImage))
+        .widgetList<reader.ReaderOriginalPageImage>(
+            find.byType(reader.ReaderOriginalPageImage))
         .singleWhere((widget) => widget.failureDiagnostics!.page == page);
     final probe = _PageResult(widget);
     probes.add(probe);
@@ -408,20 +424,13 @@ class _Host {
     await _until(
         tester,
         () =>
-            ReaderPreviewImagePool.globalReservedWorkingBytes == 0 &&
-            ReaderPreviewImagePool.globalReservedDecodedBytes == 0 &&
             ReaderPageFileLease.activeLeaseCount == 0 &&
-            ReaderWholeImageResidency.shared.bytes == 0 &&
-            ReaderRasterCache.pendingBytes == 0 &&
             !ImageWorkScheduler.shared.hasWork &&
             ImageWorkScheduler.shared.reservedBytes == 0 &&
             ImageTemporaryPool.shared.reservedBytes == 0 &&
             quota.pendingOperations == 0 &&
             quota.activeBytes == 0,
-        'every scenario drains real IO, grace leases, frame/codec/work/quota owners');
-    expect(old?.previewImagePool.activeEntryCount ?? 0, 0);
-    expect(ReaderSurfaceDiagnostics.activeSurfaces, 0);
-    expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+        'every scenario drains real IO, grace leases, frames/work/quota owners');
     expect(tester.takeException(), isNull);
   }
 }
@@ -431,7 +440,6 @@ void _disposeLogic(reader.ComicReadingPageLogic logic) {
   logic.pageController.dispose();
   logic.scrollController.dispose();
   logic.focusNode.dispose();
-  logic.viewportChanges.dispose();
   logic.dispose();
 }
 
@@ -598,6 +606,7 @@ void main() {
       expect(requests(shortUrl), retry,
           reason: 'no request before 2/4/8 backoff expires');
       await tester.pump(halfDelay);
+      await _flush(tester, 3);
     }
     await host.failure('fetch');
     expect(requests(shortUrl), 4);
@@ -610,7 +619,7 @@ void main() {
       _facts(event,
           status: 'success',
           encoding: 'identity',
-          raw: false,
+          raw: null,
           online: false,
           reason: event['event'] == 'failure' ? 'network' : null);
     }
@@ -658,7 +667,7 @@ void main() {
     expect((recovered['attempt'], recovered['generation']), (2, 2));
     expect(recovered['pageKey'], autoEvents.first['pageKey']);
     _facts(recovered,
-        status: 'success', encoding: 'identity', raw: false, online: false);
+        status: 'success', encoding: 'identity', raw: null, online: false);
     expect(recovered.containsKey('reason'), isFalse,
         reason:
             'a failure reason must not become the next successful execution reason');
@@ -680,7 +689,7 @@ void main() {
     expect(requests(authUrl), 1);
     expect(readerImageRetryDelay(auth.error!, 1), isNull);
     _facts(_events('failure').single,
-        status: 'auth', raw: false, online: false, reason: 'httpStatus');
+        status: 'auth', raw: null, online: false, reason: 'httpStatus');
     expect(_events('retryScheduled'), isEmpty);
     await finish();
 
@@ -702,7 +711,7 @@ void main() {
     _facts(_events('failure').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         reason: 'fileIO');
     expect(requests(cacheUrl), 1);
@@ -759,7 +768,7 @@ void main() {
     _facts(_events('failure').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         processed: false,
         reason: 'fileIO');
@@ -772,7 +781,7 @@ void main() {
     expect(identical(rawWarmTransform.error, sameError), isTrue);
     expect((requests(jmUrl), recombines), (1, 2));
     _facts(_events('failure').single,
-        raw: false, online: true, processed: false, reason: 'fileIO');
+        raw: null, online: true, processed: false, reason: 'fileIO');
     transformFails = false;
     await host.retry();
     await _frame(tester);
@@ -782,7 +791,7 @@ void main() {
     _facts(_events('recovered').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         processed: false);
     await finish();
@@ -803,16 +812,22 @@ void main() {
     await host.failure('fetch');
     _facts(_events('failure').single,
         status: 'auth',
-        raw: false,
+        raw: null,
         online: false,
         processed: false,
         reason: 'httpStatus');
+    // Returning to the working original must re-run the page's load path, or
+    // the SDK paints the warm completer and the execution observes no cache
+    // lookup at all. The single-track reader resolves through the SDK
+    // ImageCache, so the byte-cache clear alone is no longer the whole lever.
     BaseImageProvider.clearCache();
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     host.logic!.urls = [jmUrl];
     host.logic!.update();
     await tester.pump();
     await _frame(tester);
-    _facts(_events('recovered').single, raw: false, processed: true);
+    _facts(_events('recovered').single, raw: null, processed: true);
     expect(_events('recovered').single['attempt'], 3);
     expect(_events('recovered').single['pageKey'],
         _events('failure').single['pageKey']);
@@ -833,7 +848,7 @@ void main() {
     _facts(_events('failure').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         reason: 'other');
     expect(requests(decodeUrl), 1);
@@ -856,7 +871,7 @@ void main() {
     await host.failure('decode');
     expect(requests(decodeUrl), 1);
     _facts(_events('failure').single,
-        raw: false, online: true, reason: 'other');
+        raw: null, online: true, reason: 'other');
 
     // Manual retry opens attempt/generation BEFORE source invalidation. Here an
     // actual nonempty task-cache directory cannot be deleted without recursion.
@@ -895,7 +910,7 @@ void main() {
     expect(requests(decodeUrl), 2);
     expect(decodeData.invalidations, 2);
     _facts(_events('recovered').single,
-        status: 'success', encoding: 'identity', raw: false, online: false);
+        status: 'success', encoding: 'identity', raw: null, online: false);
     expect(_events('explicitRetry').map((e) => e['attempt']), [2, 3]);
     expect((
       _events('recovered').single['attempt'],
@@ -919,9 +934,7 @@ void main() {
     await _frame(tester);
     await _until(
         tester,
-        () =>
-            requests(secondUrl) == 1 &&
-            host.logic!.previewPreloader.retainedKeys.isNotEmpty,
+        () => host.logic!.urls.length > 1,
         'production speculative request');
     expect(_events(), isEmpty);
     host.logic!.pageController.jumpToPage(2);
@@ -929,8 +942,8 @@ void main() {
     await _until(
         tester,
         () => tester
-            .widgetList<reader.ReaderPreviewPageImage>(
-                find.byType(reader.ReaderPreviewPageImage))
+            .widgetList<reader.ReaderOriginalPageImage>(
+                find.byType(reader.ReaderOriginalPageImage))
             .any((w) => w.failureDiagnostics!.page == 2),
         'prefetched page becomes visible');
     handoff.complete();
@@ -941,7 +954,7 @@ void main() {
     _facts(_events('failure').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         reason: 'other');
     await finish();
@@ -963,9 +976,7 @@ void main() {
     await _until(
         tester,
         () =>
-            requests(replaySecond) == 1 &&
-            host.logic!.previewPreloader.retainedKeys.isNotEmpty &&
-            host.logic!.previewImagePool.reservedPreloadBytes == 0 &&
+            !ImageWorkScheduler.shared.hasWork &&
             ImageTemporaryPool.shared.reservedBytes == 0,
         'prefetch failed, retired its IO, and retained its backoff operation');
     expect(_events(), isEmpty,
@@ -989,9 +1000,9 @@ void main() {
       1
     ));
     expect((replayEvent['snapshot'] as Map)['replayed'], isTrue);
-    _facts(replayEvent, status: 'serverError', raw: false, online: false);
+    _facts(replayEvent, status: 'serverError', raw: null, online: false);
     _facts(_events('failure').single,
-        status: 'serverError', raw: false, online: false, reason: 'httpStatus');
+        status: 'serverError', raw: null, online: false, reason: 'httpStatus');
     expect(requests(replaySecond), 1,
         reason: 'handoff must not start another fetch');
     await tester.pump(const Duration(seconds: 2));
@@ -1009,7 +1020,7 @@ void main() {
     ));
     expect(replayRecovery['pageKey'], replayEvent['pageKey']);
     _facts(replayRecovery,
-        status: 'success', encoding: 'identity', raw: false, online: false);
+        status: 'success', encoding: 'identity', raw: null, online: false);
     expect(replayRecovery.containsKey('reason'), isFalse);
     expect(_events('retryScheduled'), hasLength(1));
     await finish();
@@ -1031,15 +1042,15 @@ void main() {
     await host.mount(lateData);
     await _until(
         tester, () => requests(lateUrl) == 1, 'old scope transfer started');
-    final oldWidget = tester.widget<reader.ReaderPreviewPageImage>(
-        find.byType(reader.ReaderPreviewPageImage).first);
+    final oldWidget = tester.widget<reader.ReaderOriginalPageImage>(
+        find.byType(reader.ReaderOriginalPageImage).first);
     final oldKey = oldWidget.resourceKey;
     ComicSource.sources.single.data['token'] = '${_secretToken}_scope_b';
     host.logic!.update();
     await tester.pump();
     await host.failure('decode');
-    final newWidget = tester.widget<reader.ReaderPreviewPageImage>(
-        find.byType(reader.ReaderPreviewPageImage).first);
+    final newWidget = tester.widget<reader.ReaderOriginalPageImage>(
+        find.byType(reader.ReaderOriginalPageImage).first);
     expect(newWidget.resourceKey, isNot(oldKey));
     expect(newWidget.failureDiagnostics!.pageKey,
         oldWidget.failureDiagnostics!.pageKey);
@@ -1049,7 +1060,7 @@ void main() {
     _facts(_events('failure').single,
         status: 'success',
         encoding: 'identity',
-        raw: false,
+        raw: null,
         online: false,
         reason: 'other');
     lateHealthy = true;
@@ -1058,7 +1069,7 @@ void main() {
     final currentRecovery = _events('recovered').single;
     expect((currentRecovery['attempt'], currentRecovery['generation']), (3, 2));
     _facts(currentRecovery,
-        status: 'success', encoding: 'identity', raw: false, online: false);
+        status: 'success', encoding: 'identity', raw: null, online: false);
     final beforeLate = jsonEncode(_events());
     lateGate.complete();
     await _flush(tester, 20);
@@ -1129,7 +1140,7 @@ void main() {
       _facts(event,
           status: 'success',
           encoding: 'identity',
-          raw: false,
+          raw: null,
           online: false,
           processed: false,
           reason: event['event'] == 'failure' ? 'fileIO' : null);

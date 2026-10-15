@@ -62,6 +62,35 @@ class KomiicComicBrief extends BaseComic {
 
   @override
   bool get enableTagsTranslation => true;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    'kind': 'komiic',
+    'id': id,
+    'title': title,
+    'cover': cover,
+    'author': author,
+    'tags': tags,
+    'status': status,
+    'year': year,
+    'updateTime': updateTime,
+    'views': views,
+    'favoriteCount': favoriteCount,
+  };
+
+  factory KomiicComicBrief.fromJson(Map<String, dynamic> json) =>
+      KomiicComicBrief(
+    id: json['id'] as String,
+    title: json['title'] as String? ?? '',
+    cover: json['cover'] as String? ?? '',
+    author: json['author'] as String? ?? '',
+    tags: List<String>.from(json['tags'] as List? ?? const []),
+    status: json['status'] as String? ?? '',
+    year: json['year'] as String? ?? '',
+    updateTime: json['updateTime'] as String? ?? '',
+    views: json['views'] as int? ?? 0,
+    favoriteCount: json['favoriteCount'] as int? ?? 0,
+  );
 }
 
 /// Komiic 漫画详情：`comicByIds` 的单条对象 + 外部拼装的章节与推荐。

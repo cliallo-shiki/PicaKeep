@@ -1,91 +1,67 @@
-import 'dart:async';
-import 'dart:io';
-import 'dart:ui' as ui;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/components/scrollable_list/src/item_positions_listener.dart';
 import 'package:picakeep/components/scrollable_list/src/scrollable_positioned_list.dart';
-import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_raster_backend.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_viewport.dart';
-import 'package:picakeep/foundation/reader_image_quality.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
+import 'package:image/image.dart' as img;
+import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 
 // 053: a continuous page rebuilt above the viewport used to lay out at a
-// 1.4 placeholder first and shrink a frame later. The forward sliver keeps
+// placeholder height first and shrink a frame later. The forward sliver keeps
 // that page's offset, so every visible page moved up and upward drags
 // snapped back. A session size hint lays it out at its real height at once.
+//
+// Single-track reader: the surviving ReaderOriginalPageImage owns the hint
+// contract (sizeHint in, onSourceSize out) over an ordinary SDK provider. The
+// preview/whole dispatcher that used to sit above it is gone, so this file
+// asserts the geometry on the surviving widget itself.
+//
+// The placeholder ratio belongs to that surviving renderer, not to the deleted
+// edit-mode page: ReaderOriginalPageImage sizes an unresolved continuous page
+// at 1.45w (the ratio the preview renderer already used), where the retired
+// ReaderPageImage used 1.4w. The assertions below therefore pin 1.45, and the
+// point of the test — a remembered page must not start shorter than its real
+// height — is unchanged.
 
-class _Backend extends ReaderRasterBackend {
-  const _Backend();
-  static const metadata = ReaderRasterMetadata(
-      size: Size(400, 600),
-      animated: false,
-      format: 'fixture',
-      workingBytes: 1);
-  @override
-  bool get requiresFileBacking => false;
-  @override
-  Future<ReaderRasterMetadata> probe(File file) async => metadata;
-  @override
-  Future<ui.Image> decode(File file, ReaderTileDemand demand,
-      {required String backingPath,
-      required int memoryBudgetBytes,
-      required bool Function() isCancelled,
-      Future<void>? cancelled}) async {
-    if (isCancelled()) throw const ImageWorkCancelled();
-    final picture = ui.PictureRecorder();
-    Canvas(picture).drawColor(Colors.blue, BlendMode.src);
-    final recording = picture.endRecording();
-    try {
-      return recording.toImageSync(demand.outputWidth, demand.outputHeight);
-    } finally {
-      recording.dispose();
-    }
-  }
+/// A decodable PNG of exactly [width]x[height]: the SDK reports that source
+/// size through onSourceSize.
+Uint8List _png(int width, int height) {
+  final image = img.Image(width: width, height: height)
+    ..clear(img.ColorRgb8(20, 100, 180));
+  return Uint8List.fromList(img.encodePng(image));
 }
 
-class _Source extends FileReaderPageSource implements RasterReaderPageSource {
-  _Source()
-      : super(
-            identity: const ReaderPageIdentity(
-                sourceKey: 'fixture',
-                workId: 'hint',
-                downloadId: 'hint',
-                episode: 1,
-                page: 0,
-                sourceVersion: '1'),
-            file: File('unused-hint'));
-  @override
-  ReaderRasterBackend get rasterBackend => const _Backend();
-  @override
-  File get rasterLocator => File('unused-hint');
-  @override
-  Future<ReaderRasterMetadata> openRasterMetadata() async => _Backend.metadata;
-}
+const _width = 300.0;
 
-Widget _page(Future<ReaderPageSource> Function() load,
+Widget _page(ImageProvider Function() load,
         {Size? hint, ValueChanged<Size>? onSize}) =>
     MaterialApp(
         home: Align(
             alignment: Alignment.topLeft,
-            child: ReaderPageImage(
-                loadSource: load,
+            child: reader.ReaderOriginalPageImage(
                 resourceKey: 'hint',
-                viewportKey: GlobalKey(),
-                transformChanges: ChangeNotifier(),
-                mode: ReaderDisplayMode.sharpFirst,
-                continuousWidth: 300,
+                continuousWidth: _width,
                 sizeHint: hint,
-                onSourceSize: onSize)));
+                onSourceSize: onSize,
+                loadProvider: (_) async => load())));
 
-double _height(WidgetTester tester) =>
-    tester.getSize(find.byType(ReaderPageImage)).height;
+double _height(WidgetTester tester) => tester
+    .getSize(find.byType(reader.ReaderOriginalPageImage))
+    .height;
 
-/// Mimics a continuous reader page: unknown pages start at 1.4w and settle a
-/// frame later; with [useHints] a rebuilt page starts at its remembered size.
+/// Drives real SDK codec work (MemoryImage) without a fake clock deadlock.
+Future<void> _settleRealIo(WidgetTester tester, {int rounds = 40}) async {
+  for (var i = 0; i < rounds; i++) {
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)));
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+}
+/// Mimics a continuous reader page: unknown pages start at a placeholder height
+/// and settle a frame later; with [useHints] a rebuilt page starts at its
+/// remembered size. The placeholder ratio only has to match the renderer under
+/// test (1.45w), since this fake never decodes anything.
 class _FakePage extends StatefulWidget {
   const _FakePage(this.index, this.hints, this.useHints, {super.key});
   final int index;
@@ -118,28 +94,35 @@ class _FakePageState extends State<_FakePage> {
 void main() {
   testWidgets('size hint lays a continuous page out at its real height',
       (tester) async {
-    final never = Completer<ReaderPageSource>();
-    await tester.pumpWidget(_page(() => never.future));
-    expect(_height(tester), closeTo(300 * 1.4, 0.01),
-        reason: 'an unknown page keeps the 1.4 placeholder');
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    await tester.pumpWidget(_page(() => MemoryImage(_png(1, 1))));
+    await tester.pump();
+    expect(_height(tester), closeTo(_width * 1.45, 0.01),
+        reason: 'an unknown page keeps the 1.45 placeholder');
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(
-        _page(() => never.future, hint: const Size(400, 300)));
-    expect(_height(tester), closeTo(225, 0.01),
+        _page(() => MemoryImage(_png(1, 1)), hint: const Size(400, 300)));
+    await tester.pump();
+    expect(_height(tester), closeTo(_width * 300 / 400, 0.01),
         reason: 'a remembered page is laid out at its real height first');
   });
 
   testWidgets('resolved source size is reported for later rebuilds',
       (tester) async {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     final reported = <Size>[];
-    await tester.pumpWidget(_page(() async => _Source(), onSize: reported.add));
-    for (var i = 0; i < 8 && reported.isEmpty; i++) {
-      await tester.pump();
-    }
-    expect(reported, [const Size(400, 600)]);
-    await tester.pump();
-    expect(_height(tester), closeTo(450, 0.01));
+    await tester.pumpWidget(
+        _page(() => MemoryImage(_png(400, 600)), onSize: reported.add));
+    await _settleRealIo(tester, rounds: 8);
+    expect(reported, isNotEmpty,
+        reason: 'the SDK decoded frame reports its true source size');
+    expect(reported.last, const Size(400, 600));
+    await _settleRealIo(tester, rounds: 4);
+    expect(_height(tester), closeTo(_width * 600 / 400, 0.01),
+        reason: 'a reported source size lays the page out at its real height');
   });
 
   Future<List<double>> dragUp(WidgetTester tester, bool useHints) async {

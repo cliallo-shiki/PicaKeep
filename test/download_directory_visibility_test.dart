@@ -18,6 +18,7 @@ import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/local_trash_store.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_artifact.dart';
+import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -56,6 +57,10 @@ void main() {
     workspace = await Directory.systemTemp.createTemp('picakeep_pk02_');
     PathProviderPlatform.instance = _Paths(workspace);
     await App.init(dataPathOverride: p.join(workspace.path, 'data'));
+    ImageDiskQuota.overrideForTesting = ImageDiskQuota(
+        roots: () => [workspace.path],
+        idleLimitBytes: () => 1 << 30,
+        space: (_) async => const ImageDiskSpace(8 << 30, 'fixture'));
   });
 
   setUp(() async {
@@ -78,6 +83,7 @@ void main() {
       ..addAll(savedSettings);
     setManagedDataSourceMode(savedMode);
     PathProviderPlatform.instance = savedPaths;
+    ImageDiskQuota.overrideForTesting = null;
     await workspace.delete(recursive: true);
   });
 
@@ -555,7 +561,8 @@ void main() {
     }) async {
       final staging =
           await Directory(p.join(root.path, '$baseName.staging')).create();
-      await File(p.join(staging.path, 'cover.png')).writeAsBytes(png(coverWidth));
+      await File(p.join(staging.path, 'cover.png'))
+          .writeAsBytes(png(coverWidth));
       for (var i = 1; i <= pages; i++) {
         await File(p.join(staging.path, '$i.png')).writeAsBytes(png(100 + i));
       }

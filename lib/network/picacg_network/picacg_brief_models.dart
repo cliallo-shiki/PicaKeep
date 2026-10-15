@@ -101,6 +101,29 @@ class PicacgComicItemBrief extends BaseComic {
 
   @override
   String get subTitle => author;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    'kind': 'picacg',
+    'id': id,
+    'title': title,
+    'author': author,
+    'likes': likes,
+    'path': path,
+    'tags': tags,
+    if (pages != null) 'pages': pages,
+  };
+
+  factory PicacgComicItemBrief.fromJson(Map<String, dynamic> json) =>
+      PicacgComicItemBrief(
+    id: json['id'] as String,
+    title: json['title'] as String,
+    author: json['author'] as String? ?? '',
+    likes: json['likes'] as int? ?? 0,
+    path: json['path'] as String,
+    tags: List<String>.from(json['tags'] as List? ?? const []),
+    pages: json['pages'] as int?,
+  );
 }
 
 /// Picacg 分类目录项。

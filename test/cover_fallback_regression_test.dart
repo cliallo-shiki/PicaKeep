@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/cover_thumbnail_cache.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
+import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -19,6 +20,11 @@ void main() {
     workspace = await parent.createTemp('cover-fallback-');
     App.dataPath = p.join(workspace.path, 'data');
     App.cachePath = p.join(workspace.path, 'cache');
+    // This fallback test does not load the native disk-space plugin.
+    ImageDiskQuota.overrideForTesting = ImageDiskQuota(
+        roots: () => [workspace.path],
+        idleLimitBytes: () => 1 << 30,
+        space: (_) async => const ImageDiskSpace(8 << 30, 'fixture'));
     CoverThumbnailCache.nativeAvailableForTesting = false;
     CoverThumbnailCache.maintenanceForTesting = (_) async {};
   });
@@ -27,6 +33,7 @@ void main() {
     await CoverThumbnailCache.waitForMaintenanceForTesting();
     CoverThumbnailCache.nativeAvailableForTesting = null;
     CoverThumbnailCache.maintenanceForTesting = null;
+    ImageDiskQuota.overrideForTesting = null;
     await workspace.delete(recursive: true);
   });
 

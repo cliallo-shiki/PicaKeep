@@ -8,6 +8,7 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_observation.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
+import 'package:picakeep/foundation/online_cover_pin_store.dart';
 
 class OnlineImageCacheEntry {
   const OnlineImageCacheEntry({
@@ -326,6 +327,7 @@ class OnlineImageCache {
         break;
       }
       if (_leases.containsKey(item.file.path)) continue;
+      if (OnlineCoverPinStore.instance.isPinned(item.file.path)) continue;
       try {
         await item.file.delete();
         total -= item.size;

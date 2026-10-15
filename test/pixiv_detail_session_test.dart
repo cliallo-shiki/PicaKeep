@@ -10,6 +10,52 @@ PixivDetailEntry entry(String id) => PixivDetailEntry(
     );
 
 void main() {
+  test('new raw batch entirely blocked keeps manual next and never auto drains',
+      () async {
+    var reads = 0;
+    final session = PixivDetailSession(
+        scope: PixivDetailScope.related,
+        entries: [entry('1')],
+        hasMore: true,
+        loadMore: () async {
+          reads++;
+          return PixivDetailBatch([
+            PixivDetailEntry(
+                key: 'blocked',
+                comicId: '2',
+                builder: (_) => const SizedBox(),
+                isBlocked: () => true)
+          ], hasMore: true, continuationPosition: 18);
+        });
+    addTearDown(session.dispose);
+    await session.requestMore();
+    expect(reads, 1);
+    expect(session.entries.length, 1);
+    expect(session.manualContinuationRequired, isTrue);
+    expect(session.hasMore, isTrue);
+  });
+  test(
+      'filtered session retains raw candidates and excludes blocked scope only',
+      () {
+    var blocked = true;
+    final candidate = PixivDetailEntry(
+        key: 'blocked',
+        comicId: '2',
+        isBlocked: () => blocked,
+        builder: (_) => const SizedBox());
+    final search = PixivDetailSession(
+        scope: PixivDetailScope.search, entries: [entry('1'), candidate]);
+    final saved = PixivDetailSession(
+        scope: PixivDetailScope.localFavorites, entries: [candidate]);
+    addTearDown(search.dispose);
+    addTearDown(saved.dispose);
+    expect(search.entries.length, 1);
+    expect(saved.entries.length, 1);
+    blocked = false;
+    search.reapplyVisibility();
+    expect(search.entries.length, 2);
+    expect(search.indexOf('blocked'), 1);
+  });
   testWidgets('entry activity defaults to true outside a pager',
       (tester) async {
     await tester.pumpWidget(MaterialApp(
@@ -99,14 +145,16 @@ void main() {
     addTearDown(session.dispose);
     await session.requestMore();
     expect(session.hasMore, isTrue);
-    expect(session.error, isNull);
+    expect(session.manualContinuationRequired, isTrue);
+    expect(session.error, contains('点击继续'));
     position = 18;
     await session.requestMore();
     expect(session.hasMore, isFalse);
     expect(session.error, contains('没有收到新的作品'));
   });
 
-  test('search empty batches cannot bypass stop with a continuation number',
+  test(
+      'search empty batches retain explicit advancing cursor with manual continuation',
       () async {
     final session = PixivDetailSession(
       scope: PixivDetailScope.search,
@@ -116,6 +164,9 @@ void main() {
           const PixivDetailBatch([], hasMore: true, continuationPosition: 18),
     );
     addTearDown(session.dispose);
+    await session.requestMore();
+    expect(session.hasMore, isTrue);
+    expect(session.manualContinuationRequired, isTrue);
     await session.requestMore();
     expect(session.hasMore, isFalse);
   });

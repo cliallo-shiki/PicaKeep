@@ -3,17 +3,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/network/app_dio.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/eh_network/eh_site.dart';
+import 'eh_search_request.dart';
 import 'package:picakeep/network/eh_network/get_gallery_id.dart';
 import 'package:picakeep/network/eh_network/js.dart';
 import 'package:picakeep/network/res.dart';
@@ -34,23 +38,30 @@ class EhNetwork {
 
   static EhNetwork? _cache;
 
+  @visibleForTesting
+  Dio Function(BaseOptions)? dioFactoryOverride;
+
   EhNetwork._create() {
     folderNames = List.generate(10, (index) => 'Favorite $index');
     getCookies(true);
   }
 
+  bool get sourceEnabled =>
+      ComicSourceSettings.fromSettings(appdata.settings).isEnabled('ehentai');
+
   /// 收藏夹名（运行期由收藏夹页解析回填；08 接入源后可改为持久化）。
   late List<String> folderNames;
 
   /// 站点根 URL：settings[20]=='0' 普通站，否则里站（公共契约）。
-  String get ehBaseUrl => appdata.settings[20] == '0'
-      ? 'https://e-hentai.org'
-      : 'https://exhentai.org';
+  ///
+  /// 判定收敛到 `eh_site.dart` 的单一来源，避免与搜索入口
+  /// （`comic_source/built_in/ehentai.dart`）各自写一份三元表达式后口径漂移。
+  String get ehBaseUrl =>
+      ehSelectedSiteOrigin(publicSite: ehPublicSiteSelected(appdata.settings[20]));
 
   /// api.php 地址（随站点切换）。
-  String get ehApiUrl => appdata.settings[20] == '0'
-      ? 'https://api.e-hentai.org/api.php'
-      : 'https://exhentai.org/api.php';
+  String get ehApiUrl =>
+      ehSelectedSiteApi(publicSite: ehPublicSiteSelected(appdata.settings[20]));
 
   /// ehentai 全链路统一 User-Agent：取 Webview 登录时抓到并回填的真实 UA
   /// （appdata.implicitData[3]，默认值即 const webUA）。
@@ -79,6 +90,24 @@ class EhNetwork {
       'User-Agent': ehUA,
       'Referer': origin,
     };
+  }
+
+  /// Stable account identity for UI operations.  Preference cookies such as
+  /// `nw`/`sp` are deliberately excluded because requests may update them
+  /// while keeping the authenticated account unchanged.
+  String galleryIdentitySnapshot(String link) {
+    final origin = ehSiteOrigin(link, fallback: ehBaseUrl);
+    final values = cookieJar
+        .loadForRequest(Uri.parse(origin))
+        .where((cookie) => const {
+              'ipb_member_id',
+              'ipb_pass_hash',
+              'igneous',
+            }.contains(cookie.name))
+        .map((cookie) => '${cookie.name}=${cookie.value}')
+        .toList()
+      ..sort();
+    return sha256.convert(utf8.encode(jsonEncode([origin, values]))).toString();
   }
 
   // 账号详情页面显示用（04 登录后回填）。
@@ -147,6 +176,8 @@ class EhNetwork {
   static const Duration _htmlCacheTtl = Duration(minutes: 5);
   static const int _htmlCacheMaxSize = 64;
 
+  void clearResponseCache() => _htmlCache.clear();
+
   void _putHtmlCache(String url, String body, String finalUri) {
     if (_htmlCache.length >= _htmlCacheMaxSize &&
         !_htmlCache.containsKey(url)) {
@@ -185,7 +216,7 @@ class EhNetwork {
   Future<Res<String>> request(
     String url, {
     Map<String, String>? headers,
-    bool setNW = true,
+    bool? setNW,
     bool useCache = false,
   }) async {
     final wrapped = await requestWithUri(url,
@@ -205,9 +236,18 @@ class EhNetwork {
   Future<Res<EhHtmlResponse>> requestWithUri(
     String url, {
     Map<String, String>? headers,
-    bool setNW = true,
+    bool? setNW,
     bool useCache = false,
+    CancelToken? cancelToken,
+    /// 本次请求**期望**拿到一个列表页。开启时会做"非预期页面"前置识别
+    /// （论坛跳转 / remoteapi.php / ?poni=no / 空或过短正文 / 3xx-4xx），
+    /// 命中即按登录态或网络错误返回，不把详情页/跳转页交给解析器。
+    ///
+    /// 默认关闭：详情页、showKey、api 等请求的正常正文形态与列表页不同，
+    /// 统一开这层识别会误伤。
+    bool requireListPage = false,
   }) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
     if (useCache) {
       final cached = _htmlCache[url];
       if (cached != null &&
@@ -218,18 +258,20 @@ class EhNetwork {
         ));
       }
     }
-    await getCookies(setNW, url);
+    await getCookies(setNW ?? appdata.settings[47] == '1', url);
     // 共享下载 dio：复用连接池/keep-alive，避免每页 HTML 都重新 TLS 握手。
     // 注意不能往共享实例上 add(CookieManagerSql)——共享 dio 被多源下载复用，
     // 挂拦截器既会随每次调用无界累积，也会把其它源响应的 set-cookie 写进 EH
     // 库（违反「禁用共享 cookieJar」契约）。故这里把拦截器的两步（请求前注入
     // cookie header、响应后落库 set-cookie）就地内联，语义与原先一致。
-    final dio = sharedDownloadDio(options: sharedDownloadBaseOptions());
+    final dio = dioFactoryOverride?.call(sharedDownloadBaseOptions()) ??
+        sharedDownloadDio(options: sharedDownloadBaseOptions());
     final requestUri = Uri.parse(url);
     final cookieHeader = cookieJar.loadForRequestCookieHeader(requestUri);
     try {
       var res = await dio.get<String>(
         url,
+        cancelToken: cancelToken,
         options: Options(
           sendTimeout: const Duration(seconds: 8),
           receiveTimeout: const Duration(seconds: 8),
@@ -266,6 +308,30 @@ class EhNetwork {
       }
       final finalUri =
           res.realUri.toString().isEmpty ? url : res.realUri.toString();
+
+      // 前置识别非预期页面：拿到的不是列表页时**当场**定性，别让解析器去猜。
+      // 历史缺陷：这类页面（详情页 / 论坛跳转页）会被交给列表解析器，命中
+      // "有容器却零数据行"的宽判定后报"页面结构已变化"——把登录态问题说成改版。
+      if (requireListPage) {
+        final kind = classifyEhListPage(
+          finalUri: finalUri,
+          body: data,
+          statusCode: res.statusCode,
+        );
+        if (kind != EhListPageKind.normal) {
+          final loginish = kind == EhListPageKind.loginRequired;
+          return Res(
+            null,
+            errorMessage: loginish
+                ? '未登录或登录已失效，请重新登录后再试（里站需要有效 Cookie）'
+                : '站点返回了非列表页（通常是登录态失效或站点跳转），请重新登录后再试',
+            errorCode:
+                loginish ? ResErrorCode.loginRequired : ResErrorCode.network,
+            statusCode: res.statusCode,
+          );
+        }
+      }
+
       if (useCache) {
         _putHtmlCache(url, data, finalUri);
       }
@@ -306,6 +372,7 @@ class EhNetwork {
     Map<String, String>? headers,
     String? galleryLink,
   }) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
     final apiUrl = ehSiteApi(galleryLink, fallback: ehBaseUrl);
     final cookies = await getCookies(false, apiUrl);
     var dio = logDio(BaseOptions());
@@ -344,7 +411,8 @@ class EhNetwork {
     dynamic data, {
     Map<String, String>? headers,
   }) async {
-    await getCookies(true, url);
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
+    await getCookies(appdata.settings[47] == '1', url);
     var options = BaseOptions(
       connectTimeout: const Duration(seconds: 8),
       sendTimeout: const Duration(seconds: 8),
@@ -354,7 +422,8 @@ class EhNetwork {
       responseType: ResponseType.plain,
       headers: {'user-agent': ehUA, ...?headers},
     );
-    var dio = logDio(options)..interceptors.add(CookieManagerSql(cookieJar));
+    var dio = (dioFactoryOverride?.call(options) ?? logDio(options))
+      ..interceptors.add(CookieManagerSql(cookieJar));
     try {
       var res = await dio.post<String>(url, data: data);
       return Res(res.data ?? '');
@@ -480,8 +549,11 @@ class EhNetwork {
     bool favoritePage = false,
     bool leaderboard = false,
   }) async {
-    var res = await requestWithUri(url);
+    // 列表请求开启"非预期页面"前置识别与登录态判定。
+    var res = await requestWithUri(url, requireListPage: true);
     if (res.error) {
+      // 请求层已定性（loginRequired / network / accessDenied），原样上抛：
+      // 这里**不**再统一改写成 parse，否则登录态问题又会被说成"结构变了"。
       return Res(null,
           errorMessage: res.errorMessage,
           errorCode: res.errorCode,
@@ -504,7 +576,10 @@ class EhNetwork {
           'Data Analysis',
           'EH 列表解析失败：rows=${parsed.rawRowCount} '
               'failed=${parsed.failedRowCount} '
-              'containerFound=${parsed.containerFound} url=$url',
+              'containerFound=${parsed.containerFound} '
+              'containerRows=${parsed.containerRowCount} '
+              'finalUri=${res.data.finalUri} '
+              'bodyLength=${res.data.body.length} url=$url',
         );
         return const Res.error(
           '画廊列表解析失败（页面结构可能已变化）',
@@ -599,9 +674,12 @@ class EhNetwork {
   }
 
   /// 从画廊详情页链接获取完整 [Gallery]（最重的解析块，逐解析项保留 try/catch）。
-  Future<Res<Gallery>> getGalleryInfo(String link, [bool setNW = true]) async {
+  Future<Res<Gallery>> getGalleryInfo(String link, [bool? setNW]) async {
     try {
-      var res = await request(link, setNW: setNW);
+      final response = await requestWithUri(link, setNW: setNW);
+      if (response.error) return Res.fromErrorRes(response);
+      var res = Res(response.data.body);
+      final responseUri = Uri.parse(response.data.finalUri);
       if (res.error) {
         return Res(null, errorMessage: res.errorMessage);
       }
@@ -679,66 +757,6 @@ class EhNetwork {
       var width = 200;
       var ext = 'webp';
 
-      // Small Thumbnails on Page 0 (if exist)
-      var smallThumbnails =
-          document.querySelectorAll('div#gdt.gt100 > a > div');
-      if (smallThumbnails.isNotEmpty) {
-        // Merged
-        var div = smallThumbnails[0].children.isEmpty
-            ? smallThumbnails[0]
-            : smallThumbnails[0].children[0];
-        var style = div.attributes['style'];
-        width = 100;
-        pageSize = ext == 'webp' ? 40 : 20;
-        var r = style!.split('background:transparent url(')[1];
-        var totalPages = document
-            .querySelectorAll('table.ptt > tbody > tr > td > a')
-            .where((element) => element.text.isNum)
-            .last
-            .text;
-        var url = r.split(')')[0];
-        ext = url.substring(url.lastIndexOf('.') + 1);
-        auth['thumbnailKey'] = '$url $totalPages';
-      }
-
-      // Large Thumbnails on Page 0 (if exist)
-      var largeThumbnails =
-          document.querySelectorAll('div#gdt.gt200 > a > div');
-      if (largeThumbnails.isNotEmpty) {
-        pageSize = 20;
-        var div = largeThumbnails[0].children.isEmpty
-            ? largeThumbnails[0]
-            : largeThumbnails[0].children[0];
-        var style = div.attributes['style'];
-        width = 200;
-        var r = style!.split('background:transparent url(')[1];
-        if (r.contains('px')) {
-          // Merged
-          var totalPages = document
-              .querySelectorAll('table.ptt > tbody > tr > td > a')
-              .where((element) => element.text.isNum)
-              .last
-              .text;
-          var url = r.split(')')[0];
-          ext = url.substring(url.lastIndexOf('.') + 1);
-          auth['thumbnailKey'] = '$url $totalPages';
-        } else {
-          // Stand-alone (legacy)
-          var totalPages = document
-              .querySelectorAll('table.ptt > tbody > tr > td > a')
-              .where((element) => element.text.isNum)
-              .last
-              .text;
-          auth['thumbnailKey'] = 'large thumbnail: $totalPages';
-          thumbnailUrls.addAll(largeThumbnails.map((div) {
-            div = div.children.isEmpty ? div : div.children[0];
-            return div.attributes['style']!
-                .split('background:transparent url(')[1]
-                .split(')')[0];
-          }));
-        }
-      }
-
       var archiveDownload = document
           .querySelectorAll('a')
           .firstWhereOrNull((element) => element.text == 'Archive Download')
@@ -768,7 +786,7 @@ class EhNetwork {
         ext,
         width,
         subTitle,
-      ));
+      )..previews = parseEhPreviews(res.data, responseUri));
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, 'Data Analysis', '$e\n$s');
       return Res(null, errorMessage: e.toString());
@@ -877,6 +895,67 @@ class EhNetwork {
     }
   }
 
+  @visibleForTesting
+  Future<Res<String>> Function(String url)? profileRequestOverride;
+  @visibleForTesting
+  Future<void> Function(String url)? originalImageVerifierOverride;
+
+  Future<Res<Map<String, String>>> getProfiles() async {
+    final url = '$ehBaseUrl/uconfig.php';
+    final res = profileRequestOverride != null
+        ? await profileRequestOverride!(url)
+        : await request(url, setNW: appdata.settings[47] == '1');
+    if (res.error) return Res.fromErrorRes(res);
+    final options =
+        parse(res.data).querySelectorAll('select[name=profile_set] > option');
+    if (options.isEmpty) return const Res.error('没有找到网页配置，请确认登录状态');
+    return Res({
+      for (final option in options)
+        if (option.attributes['value'] != null)
+          option.attributes['value']!: option.text
+    });
+  }
+
+  /// Prefer the complete original URL from the server. Permission/quota errors
+  /// fall back to the resampled version and are diagnosed explicitly.
+  @visibleForTesting
+  Future<String> resolvePreferredOriginalImage(
+      String html, String base, String resampled) async {
+    if (appdata.settings[29] != '1') return resampled;
+    final links = parseFragment(html).querySelectorAll('a');
+    final original = links
+        .where((a) =>
+            a.text.toLowerCase().contains('original') ||
+            (a.attributes['href']?.contains('fullimg.php') ?? false))
+        .firstOrNull;
+    final href = original?.attributes['href'];
+    if (href == null || href.isEmpty) {
+      LogManager.addLog(LogLevel.info, 'EH Original', '原图链接不可用，使用站点缩放图');
+      return resampled;
+    }
+    final parsed = Uri.parse(base).resolve(href);
+    if (parsed.scheme != 'https' ||
+        parsed.userInfo.isNotEmpty ||
+        !['e-hentai.org', 'exhentai.org'].contains(parsed.host)) {
+      return resampled;
+    }
+    final url = parsed.toString();
+    try {
+      if (originalImageVerifierOverride != null) {
+        await originalImageVerifierOverride!(url);
+      } else {
+        await _verifyImageReachable(
+            sharedDownloadDio(options: sharedDownloadBaseOptions()), url,
+            headers: galleryHeaders(base));
+      }
+      return url;
+    } catch (_) {
+      LogManager.addLog(
+          LogLevel.warning, 'EH Original', '原图权限、配额或链接检查失败，使用站点缩放图');
+      return resampled;
+    }
+  }
+
   /// 带 nl 参数换 CDN 节点重试取图片直链（供 05 图片解密状态机使用）。
   Future<(String image, String? nl)> getImageLinkWithNL(
       String gid, String imgKey, int p, String nl,
@@ -893,7 +972,11 @@ class EhNetwork {
           ?.attributes['onclick']
           ?.split('\'')
           .firstWhereOrNull((element) => element.contains('-'));
-      return (image ?? (throw 'Failed to get image.'), newNl);
+      return (
+        await resolvePreferredOriginalImage(
+            res.data, origin, image ?? (throw 'Failed to get image.')),
+        newNl
+      );
     }
   }
 
@@ -960,6 +1043,13 @@ class EhNetwork {
     if (gallery.auth!['mpvKey'] != null) {
       // MPV 画廊：imagedispatch。
       var (image, nl) = await _getMpvImageFromApi(gallery, gid, page);
+      if (appdata.settings[29] == '1') {
+        final html = await request(readerLink);
+        if (!html.error) {
+          image =
+              await resolvePreferredOriginalImage(html.data, readerLink, image);
+        }
+      }
       if (!preflightVerify) {
         return (image, nl);
       }
@@ -1001,6 +1091,7 @@ class EhNetwork {
         var image = apiJson['i3'] as String;
         image = image.substring(
             image.indexOf('src="') + 5, image.indexOf('" style'));
+        image = await resolvePreferredOriginalImage(i6, readerLink, image);
         return (image, nl);
       }
 
@@ -1018,7 +1109,11 @@ class EhNetwork {
             ?.attributes['onclick']
             ?.split('\'')
             .firstWhereOrNull((element) => element.contains('-'));
-        return (image ?? '', nl);
+        return (
+          await resolvePreferredOriginalImage(
+              res.data, readerLink, image ?? ''),
+          nl
+        );
       }
 
       String image;
@@ -1220,40 +1315,6 @@ class EhNetwork {
     }
   }
 
-  List<String> _splitKeyword(String keyword) {
-    var res = <String>[];
-    var buffer = StringBuffer();
-    var qs = Queue<String>();
-    for (int i = 0; i < keyword.length; i++) {
-      var char = keyword[i];
-      if (char == '"' || char == "'") {
-        if (qs.isEmpty) {
-          qs.add(char);
-        } else {
-          if (qs.first == char) {
-            qs.removeFirst();
-          } else {
-            qs.add(char);
-          }
-        }
-      }
-      if (char == ' ') {
-        if (qs.isEmpty) {
-          res.add(buffer.toString());
-          buffer.clear();
-        } else {
-          buffer.write(char);
-        }
-      } else {
-        buffer.write(char);
-      }
-    }
-    if (buffer.isNotEmpty) {
-      res.add(buffer.toString());
-    }
-    return res;
-  }
-
   /// 搜索 e-hentai / exhentai。
   ///
   /// [addToHistory] 默认 `true` 保持旧行为；探索 / 标签浏览必须传 `false`，
@@ -1272,45 +1333,13 @@ class EhNetwork {
       appdata.searchHistory.add(keyword);
       appdata.writeHistory();
     }
-    keyword = keyword.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (keyword.contains(' | ')) {
-      var keywords = _splitKeyword(keyword);
-      var newKeywords = <String>[];
-      for (var k in keywords) {
-        if (!k.contains(' | ')) {
-          newKeywords.add(k);
-        } else {
-          var lr = k.split(':');
-          if (lr.length != 2 &&
-              !((lr[1].startsWith('"') && lr[1].endsWith('"')) ||
-                  (lr[1].startsWith("'") && lr[1].endsWith("'")))) {
-            newKeywords.add(k);
-          } else {
-            var key = lr[0];
-            var value = lr[1].substring(1, lr[1].length - 1);
-            value = '${value.split(' | ').first}\$';
-            newKeywords.add('$key:"$value"');
-          }
-        }
-      }
-      keyword = newKeywords.join(' ');
-    }
-    var requestUrl = '$ehBaseUrl/?f_search=$keyword';
-    if (fCats != null) {
-      requestUrl += '&f_cats=$fCats';
-    }
-    if (startPages != null) {
-      requestUrl += '&f_spf=$startPages';
-    }
-    if (endPages != null) {
-      requestUrl += '&f_spt=$endPages';
-    }
-    if (minStars != null) {
-      requestUrl += '&f_srdd=$minStars';
-    }
-    if (expunged != null && expunged == 1) {
-      requestUrl += '&f_sh=on';
-    }
+    final requestUrl = buildEhSearchUri(ehBaseUrl, keyword,
+            fCats: fCats,
+            startPages: startPages,
+            endPages: endPages,
+            minStars: minStars,
+            expunged: expunged)
+        .toString();
     return getGalleries(requestUrl);
   }
 

@@ -1,22 +1,34 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/built_in/ehentai.dart';
+import 'package:picakeep/comic_source/built_in/jm.dart';
+import 'package:picakeep/network/jm_network/jm_models.dart';
+import 'package:picakeep/network/eh_network/eh_brief_models.dart';
+import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
+import 'package:picakeep/pages/online_search/online_search_page.dart';
+import 'package:picakeep/pages/online_search/online_search_logic.dart';
+import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/nhentai_network/models.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart'; // ignore: depend_on_referenced_packages
+import 'package:picakeep/pages/explore/explore_common.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  测试替身:路径、图片 HTTP、假源、假漫画
@@ -135,6 +147,9 @@ class _FakeComic extends BaseComic {
 
   @override
   String get description => 'desc-$id';
+
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 typedef _Req = ({String source, String keyword, int page, String option});
@@ -224,6 +239,15 @@ const List<SearchOption> _betaOptions = <SearchOption>[
   SearchOption(label: 'B2', value: 'b2'),
 ];
 
+class _FailSettingsStore extends InMemorySharedPreferencesStore {
+  _FailSettingsStore() : super.empty();
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async =>
+      key.endsWith('settings')
+          ? false
+          : await super.setValue(valueType, key, value);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  测试环境
 // ─────────────────────────────────────────────────────────────────────────────
@@ -244,10 +268,19 @@ void main() {
   });
 
   tearDownAll(() async {
+    await LogFileService.instance.dispose();
     HttpOverrides.global = originalHttpOverrides;
     PathProviderPlatform.instance = originalPaths;
     if (await workspace.exists()) {
-      await workspace.delete(recursive: true);
+      for (var attempt = 0; attempt < 4; attempt++) {
+        try {
+          await workspace.delete(recursive: true);
+          break;
+        } on FileSystemException {
+          if (attempt == 3) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
     }
   });
 
@@ -256,6 +289,10 @@ void main() {
     setTagTranslationsForTesting(<String, Map<String, String>>{}, ready: true);
     originalSources = List<ComicSource>.of(ComicSource.sources);
     appdata.searchHistory.clear();
+    appdata.blockingKeyword.clear();
+    appdata.settings[25] = '0';
+    appdata.settings[64] = '0';
+    appdata.settings[83] = '0';
   });
 
   tearDown(() {
@@ -1474,5 +1511,499 @@ void main() {
       expect(beta.requests, hasLength(1));
       expect(alpha.requests, hasLength(1));
     });
+  });
+  group('Round 19 search sessions and preparation', () {
+    test(
+        'real EH declaration encodes composite filters and isolates two cursors',
+        () async {
+      final requests = <Uri>[];
+      ehSearchRequestForTesting = (address) async {
+        final uri = Uri.parse(address);
+        requests.add(uri);
+        final word = uri.queryParameters['f_search'] ?? '';
+        final isNext = uri.queryParameters.containsKey('next');
+        final gid = isNext ? '2' : '1';
+        final html =
+            '<table class="itg gltc"><tr class="gtr0"><td><div class="cn">Manga</div></td><td><div id="posted_1">2020-01-01 00:00</div></td><td><a href="/g/$gid/abcd/"><div class="glink">sample</div></a></td><td>sample uploader</td></tr></table>'
+            '${isNext ? '' : '<a id="dnext" href="/?f_search=${Uri.encodeComponent(word)}&amp;next=2">next</a>'}';
+        final parsed = parseEhGalleryList(html, responseUri: address);
+        return Res(Galleries()
+          ..galleries = parsed.galleries
+          ..next = parsed.next);
+      };
+      addTearDown(() => ehSearchRequestForTesting = null);
+      final data = ehentai.searchPageData!;
+      final a = data.openSession(const SearchQuery(
+          sourceKey: 'ehentai',
+          inputKeyword: 'sample & + 中文',
+          ehFilters: EhSearchFilters(
+              categoryMask: 6,
+              startPages: 0,
+              endPages: 30,
+              minStars: 0,
+              expunged: true)));
+      final b = data.openSession(
+          const SearchQuery(sourceKey: 'ehentai', inputKeyword: 'other'));
+      expect((await a(1)).error, isFalse);
+      expect((await b(1)).error, isFalse);
+      expect((await a(2)).error, isFalse);
+      expect(requests.last.queryParameters['f_search'], 'sample & + 中文');
+      expect(requests.first.queryParameters['f_cats'], '1017');
+      expect(requests.first.queryParameters['f_spf'], '0');
+      expect(requests.first.queryParameters['f_srdd'], '0');
+      expect(requests.first.queryParameters['f_sh'], 'on');
+      expect(appdata.searchHistory, isEmpty);
+      final count = requests.length;
+      await a(1);
+      expect(requests.length, count);
+      await a(1, refresh: true);
+      expect(requests.length, count + 1);
+    });
+    testWidgets(
+        'pagination cached previous page and ordinary detail pop issue zero requests',
+        (tester) async {
+      final handle = _Handle('alpha')
+        ..responder =
+            (_, page, __) async => ok([_FakeComic('$page')], subData: 3);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+      appdata.settings[25] = '1';
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      expect(find.text('comic-1'), findsOneWidget);
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-2'), findsOneWidget);
+      expect(handle.requests.length, 2);
+      await tester.tap(find.byTooltip('上一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-1'), findsOneWidget);
+      expect(handle.requests.length, 2);
+      await tester.tap(find.text('comic-1'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-1'), findsOneWidget);
+      Navigator.of(tester.element(find.text('detail-1'))).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('comic-1'), findsOneWidget);
+      expect(handle.requests.length, 2);
+    });
+    testWidgets('fully hidden page retains real next and manual continue',
+        (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok([
+              _FakeComic('$page',
+                  title: page == 1 ? 'blocked sample' : 'visible sample')
+            ], subData: 2);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+      appdata.settings[83] = '1';
+      appdata.blockingKeyword.add('blocked');
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      expect(find.text('本页结果已被屏蔽'), findsOneWidget);
+      expect(handle.requests.length, 1);
+      await tester.tap(find.text('继续加载'));
+      await tester.pumpAndSettle();
+      expect(find.text('visible sample'), findsOneWidget);
+      expect(handle.requests.length, 2);
+      appdata.blockingKeyword.clear();
+      QueryCollections.changes.value++;
+      await tester.pumpAndSettle();
+      expect(find.text('blocked sample'), findsOneWidget);
+      expect(handle.requests.length, 2);
+    });
+    testWidgets(
+        'preparation uses native FAB, source drafts and confirmed history deletion',
+        (tester) async {
+      final handle = _Handle('alpha');
+      final alpha = _buildSource(
+          key: 'alpha', name: 'Alpha', handle: handle, options: _twoOptions);
+      final beta = _buildSource(
+          key: 'beta',
+          name: 'Beta',
+          handle: _Handle('beta'),
+          options: _betaOptions,
+          defaultOption: 'b1');
+      useSources([alpha, beta]);
+      appdata.searchHistory.addAll(List.generate(10, (i) => 'sample $i'));
+      tester.view.physicalSize = const Size(800, 1400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(const MaterialApp(home: OnlineSearchPage()));
+      await tester.pumpAndSettle();
+      expect(find.byType(FloatingActionButton), findsOneWidget);
+      expect(find.text('在线搜索'), findsNothing);
+      expect(find.text('查看更多'), findsOneWidget);
+      await tester.tap(find.text('A2'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Beta'));
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(find.byType(AnimatedSize), findsWidgets);
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.tap(find.text('Alpha'));
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'A2'))
+              .selected,
+          isTrue);
+      await tester.longPress(find.text('sample 9'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除此条历史'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(appdata.searchHistory, contains('sample 9'));
+      await tester.longPress(find.text('sample 9'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除此条历史'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+      expect(appdata.searchHistory, isNot(contains('sample 9')));
+      final persisted =
+          (await SharedPreferences.getInstance()).getStringList('search')!;
+      expect(persisted, appdata.searchHistory);
+    });
+    testWidgets(
+        'history serial writes retain newest 40 and never write favoriteTags',
+        (tester) async {
+      final logic = OnlineSearchLogic();
+      appdata.favoriteTags = {'alpha:raw:query'};
+      await tester.runAsync(() => Future.wait(
+          List.generate(45, (i) => logic.addSearchHistory('sample $i'))));
+      expect(appdata.searchHistory.length, 40);
+      expect(appdata.searchHistory.first, 'sample 5');
+      await tester.runAsync(() async {
+        await logic.removeSearchHistory('sample 10');
+        await logic.clearSearchHistory();
+      });
+      expect(appdata.favoriteTags, {'alpha:raw:query'});
+    });
+  });
+  testWidgets(
+      'Round 19 pagination LRU evicts old raw page but protects current detail return',
+      (tester) async {
+    final handle = _Handle('alpha')
+      ..responder =
+          (_, page, __) async => ok([_FakeComic('$page')], subData: 12);
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources([source]);
+    appdata.settings[25] = '1';
+    await pumpPage(tester, source);
+    await tester.pumpAndSettle();
+    for (var page = 2; page <= 10; page++) {
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+    }
+    expect(handle.requests.length, 10);
+    await tester.tap(find.text('comic-10'));
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('detail-10'))).pop();
+    await tester.pumpAndSettle();
+    expect(handle.requests.length, 10);
+    expect(find.text('comic-10'), findsOneWidget);
+    for (var page = 9; page >= 3; page--) {
+      await tester.tap(find.byTooltip('上一页'));
+      await tester.pumpAndSettle();
+    }
+    expect(handle.requests.length, 10);
+    await tester.tap(find.byTooltip('上一页'));
+    await tester.pumpAndSettle();
+    expect(handle.requests.last.page, 2);
+    expect(handle.requests.length, 11);
+  });
+  testWidgets(
+      'Round 19 account token invalidation discards late response and shows unavailable',
+      (tester) async {
+    final handle = _Handle('alpha');
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources([source]);
+    await pumpPage(tester, source);
+    source.data.remove('token');
+    handle.complete(0, ok([_FakeComic('late')]));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('comic-late'), findsNothing);
+    expect(find.text('该源已停用或登录状态已改变'), findsOneWidget);
+  });
+  testWidgets(
+      'Round 19 mode switch keeps visible work and does not fetch cached pages',
+      (tester) async {
+    final handle = _Handle('alpha')
+      ..responder = (_, page, __) async =>
+          ok(List.generate(8, (i) => _FakeComic('$page-$i')), subData: 3);
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources([source]);
+    await pumpPage(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续加载'));
+    await tester.pumpAndSettle();
+    final list = tester.widget<ListView>(find.byType(ListView));
+    list.controller!.jumpTo(8 * 164 + 20);
+    await tester.pump();
+    final requests = handle.requests.length;
+    await tester.runAsync(() async {
+      tester
+          .widget<IconButton>(find.byWidgetPredicate(
+              (w) => w is IconButton && w.tooltip == '切换分页浏览'))
+          .onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(appdata.settings[25], '1');
+    expect(find.text('comic-2-0'), findsOneWidget);
+    expect(handle.requests.length, requests);
+    await tester.runAsync(() async {
+      tester
+          .widget<IconButton>(find.byWidgetPredicate(
+              (w) => w is IconButton && w.tooltip == '切换连续浏览'))
+          .onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(appdata.settings[25], '0');
+    expect(find.text('comic-2-0'), findsOneWidget);
+    expect(handle.requests.length, requests);
+  });
+
+  testWidgets(
+      'Round 19 EH metadata at small width and large text preserves raw tags',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final source = ComicSource.named(key: 'ehentai', name: 'EH');
+    final brief = EhGalleryBrief(
+        'sample title',
+        'Manga',
+        '2020-01-01',
+        'sample uploader',
+        'https://fixture.invalid/cover.png',
+        .5,
+        'https://e-hentai.org/g/1/abcd/', [
+      'artist:sample artist',
+      'language:english',
+      'language:japanese',
+      'female:full color'
+    ]);
+    final raw = List<String>.from(brief.tags);
+    final oldMode = appdata.settings[44];
+    appdata.settings[44] = '0';
+    addTearDown(() => appdata.settings[44] = oldMode);
+    setTagTranslationsForTesting({
+      'female': {'full color': '全彩'}
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: Builder(
+            builder: (context) => MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: const TextScaler.linear(2)),
+                child: Localizations.override(
+                    context: context,
+                    locale: const Locale('zh'),
+                    child: Scaffold(
+                        body: OnlineComicListItem(
+                            source: source, comic: brief)))))));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('上传者: sample uploader'), findsOneWidget);
+    expect(find.textContaining('作者: sample artist'), findsOneWidget);
+    expect(find.textContaining('评分 0.5 / 5'), findsOneWidget);
+    expect(find.textContaining('语言 english, japanese'), findsOneWidget);
+    expect(brief.tags, raw);
+    expect(tester.takeException(), isNull);
+  });
+  test('Round 19 EH cursor index expires old pages without sequential refetch',
+      () async {
+    final requests = <int>[];
+    ehSearchRequestForTesting = (address) async {
+      final uri = Uri.parse(address);
+      final page = int.tryParse(uri.queryParameters['next'] ?? '') ?? 1;
+      requests.add(page);
+      return Res(Galleries()
+        ..galleries = [
+          EhGalleryBrief('sample $page', 'Manga', '', '', '', 0,
+              'https://e-hentai.org/g/$page/abcd/', [])
+        ]
+        ..next = 'https://e-hentai.org/?next=${page + 1}');
+    };
+    addTearDown(() => ehSearchRequestForTesting = null);
+    final session = ehentai.searchPageData!.openSession(
+        const SearchQuery(sourceKey: 'ehentai', inputKeyword: 'sample'));
+    for (var p = 1; p <= 70; p++) {
+      expect((await session(p)).error, isFalse);
+    }
+    final before = requests.length;
+    expect((await session(70)).error, isFalse);
+    expect(requests.length, before);
+    expect((await session(2)).error, isTrue);
+    expect(requests.length, before);
+    expect((await session(65)).error, isFalse);
+    expect(requests.length, before);
+  });
+  testWidgets('Round 19 mode save failure rolls back mode and raw page state',
+      (tester) async {
+    final source = _buildSource(
+        key: 'alpha',
+        name: 'Alpha',
+        handle: _Handle('alpha')
+          ..responder = (_, p, __) async => ok([_FakeComic('$p')], subData: 2));
+    useSources([source]);
+    await pumpPage(tester, source);
+    await tester.pumpAndSettle();
+    SharedPreferencesStorePlatform.instance = _FailSettingsStore();
+    await tester.runAsync(() async {
+      tester
+          .widget<IconButton>(find.byWidgetPredicate(
+              (w) => w is IconButton && w.tooltip == '切换分页浏览'))
+          .onPressed!();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(appdata.settings[25], '0');
+    expect(find.text('comic-1'), findsOneWidget);
+    expect(find.text('浏览模式保存失败，已恢复原模式'), findsOneWidget);
+  });
+  test(
+      'Round 19 named namespaces preserve legacy translated blockers and pending gate excludes other sources',
+      () {
+    final eh = EhGalleryBrief('sample', 'Manga', '', '', '', 0,
+        'https://e-hentai.org/g/1/abcd/', ['female:full color']);
+    setTagTranslationsForTesting({
+      'female': {'full color': '女译'},
+      'male': {'full color': '男译'}
+    });
+    expect(findBlockingKeyword(eh, keywords: ['女译']), '女译');
+    expect(findBlockingKeyword(eh, keywords: ['男译']), isNull);
+    resetTagTranslationsForTesting();
+    appdata.blockingKeyword.add('女译');
+    expect(needsBlockingTranslation(eh), isTrue);
+    expect(buildExploreBlockingResolver()!(eh), blockingTranslationPending);
+    expect(
+        needsBlockingTranslation(_FakeComic('generic', tags: ['full color'])),
+        isFalse);
+  });
+  testWidgets(
+      'Round 19 failed blocking translation stays image-free and retries local asset only',
+      (tester) async {
+    resetTagTranslationsForTesting();
+    appdata.blockingKeyword.add('女译');
+    var assetReads = 0;
+    var assetRecovered = false;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMessageHandler('flutter/assets', (message) async {
+      final path = utf8.decode(message!.buffer.asUint8List());
+      if (path != 'assets/tags.json') return null;
+      assetReads++;
+      if (!assetRecovered) {
+        throw PlatformException(code: 'fixture-asset-failed');
+      }
+      return ByteData.sublistView(Uint8List.fromList(utf8.encode(jsonEncode({
+        'female': {'full color': '女译'}
+      }))));
+    });
+    addTearDown(() => messenger.setMockMessageHandler('flutter/assets', null));
+    final brief = EhGalleryBrief('sample', 'Manga', '', '', '', 0,
+        'https://e-hentai.org/g/1/abcd/', ['female:full color']);
+    final handle = _Handle('alpha')
+      ..responder = (_, __, ___) async => ok([brief], subData: 1);
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources([source]);
+    await pumpPage(tester, source);
+    await tester.pumpAndSettle();
+    expect(tagTranslationLoadState, TagTranslationLoadState.failed);
+    expect(find.byType(TagBlockingPendingPlaceholder), findsOneWidget);
+    expect(find.text('标签屏蔽规则加载失败'), findsOneWidget);
+    expect(find.text('sample'), findsNothing);
+    expect(find.byType(Image), findsNothing);
+    expect(handle.requests, hasLength(1));
+    final failedReads = assetReads;
+    await tester.pump(const Duration(seconds: 1));
+    expect(assetReads, failedReads,
+        reason: 'failure must wait for explicit retry');
+    assetRecovered = true;
+    await tester.tap(find.text('重试规则'));
+    await tester.pumpAndSettle();
+    expect(tagTranslationLoadState, TagTranslationLoadState.ready);
+    expect(assetReads, failedReads + 1);
+    expect(handle.requests, hasLength(1));
+    expect(find.byType(BlockedComicPlaceholder), findsOneWidget);
+    expect(find.text('sample'), findsNothing);
+    expect(find.byType(Image), findsNothing);
+    expect(brief.tags, ['female:full color']);
+    expect(tester.takeException(), isNull);
+  });
+  test(
+      'Round 19 actual JM session freezes first total despite short-tail estimate',
+      () async {
+    jmSearchRequestForTesting = (keyword, option, page) async {
+      expect(keyword, 'sample');
+      expect(option, 'mv_m');
+      return Res(
+          List.generate(
+              page == 1 ? 20 : 5,
+              (i) => JmComicBrief(
+                  id: '$page-$i',
+                  title: 'sample',
+                  author: '',
+                  tags: [],
+                  coverUrl: '')),
+          subData: page == 1 ? 2 : 5);
+    };
+    addTearDown(() => jmSearchRequestForTesting = null);
+    final session = jm.searchPageData!.openSession(const SearchQuery(
+        sourceKey: 'jm', inputKeyword: 'sample', option: 'mv_m'));
+    expect((await session(1)).subData, 2);
+    expect((await session(2)).subData, 2);
+  });
+  testWidgets(
+      'Round 19 remote empty page with real next only continues on manual action',
+      (tester) async {
+    final requests = <int>[];
+    final source = ComicSource.named(
+        key: 'fixture',
+        name: 'Fixture',
+        requiresLogin: false,
+        searchPageData: SearchPageData(
+            stopsOnEmptyPage: false,
+            loadPage: (k, p, o) async {
+              requests.add(p);
+              return Res(p == 1 ? <BaseComic>[] : [_FakeComic('2')],
+                  subData: p == 2 ? 2 : null);
+            }));
+    useSources([source]);
+    await pumpPage(tester, source);
+    await tester.pumpAndSettle();
+    expect(requests, [1]);
+    expect(find.text('继续加载'), findsOneWidget);
+    await tester.tap(find.text('继续加载'));
+    await tester.pumpAndSettle();
+    expect(requests, [1, 2]);
+    expect(find.text('comic-2'), findsOneWidget);
+  });
+  testWidgets(
+      'Round 19 replacing installed source abandons old transport response',
+      (tester) async {
+    final oldHandle = _Handle('fixture');
+    final first =
+        _buildSource(key: 'fixture', name: 'Fixture', handle: oldHandle);
+    useSources([first]);
+    await pumpPage(tester, first);
+    final newHandle = _Handle('fixture');
+    final replacement =
+        _buildSource(key: 'fixture', name: 'Fixture v2', handle: newHandle);
+    useSources([replacement]);
+    ComicSource.notifyAvailabilityChanged('fixture');
+    await tester.pump();
+    expect(newHandle.requests, hasLength(1));
+    oldHandle.complete(0, ok([_FakeComic('old')]));
+    newHandle.complete(0, ok([_FakeComic('new')]));
+    await tester.pumpAndSettle();
+    expect(find.text('comic-old'), findsNothing);
+    expect(find.text('comic-new'), findsOneWidget);
   });
 }

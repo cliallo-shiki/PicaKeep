@@ -1,6 +1,7 @@
 // ignore_for_file: no_leading_underscores_for_local_identifiers
 
 import 'dart:io';
+import 'declarative_identity.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:picakeep/foundation/local_data_source.dart';
@@ -65,6 +66,8 @@ void _addCustomHistoryCandidates(Set<String> candidates, String target,
 
 List<String> _buildHistoryDownloadIdCandidates(String target, int type) {
   final candidates = <String>{};
+  final declared=parseDeclarativeReference(target);
+  if(declared!=null)candidates.add(declarativeLocalId(declared.installationId,declared.comicId));
   _addCandidate(candidates, target);
 
   switch (type) {
@@ -663,6 +666,35 @@ class HistoryManager {
         delete from history
         where target == ?;
       """, [id]);
+    }
+    _notifyHistoryChanged();
+  }
+
+  /// Removes several history rows in one pass.
+  ///
+  /// Mirrors [remove]'s shape on purpose: the delete is issued against **every**
+  /// handle in [databases] (the primary DB plus the secondary one opened when
+  /// `roots.length > 1`, see [init]). Deleting only from the primary would leave
+  /// the secondary copy behind, so the row would reappear as soon as the source
+  /// mode starts exposing that handle again.
+  ///
+  /// [_notifyHistoryChanged] fires once for the whole batch; callers own their
+  /// own list refresh (the history page does not listen to `me_page`).
+  void removeMany(Iterable<String> targets) {
+    final normalized = <String>{
+      for (final target in targets)
+        if (target.trim().isNotEmpty) target.trim(),
+    };
+    if (normalized.isEmpty) {
+      return;
+    }
+    for (final db in databases) {
+      for (final target in normalized) {
+        db.execute("""
+          delete from history
+          where target == ?;
+        """, [target]);
+      }
     }
     _notifyHistoryChanged();
   }

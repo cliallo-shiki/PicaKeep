@@ -1,6 +1,15 @@
-import 'dart:convert';
+// Single-track reader: the large-image-policy entry stays visible but inert.
+// Plan 002 removed the safeWhole/strictOriginal selector dialog and its
+// preview/sharp/whole renderers, so `_choose` and the RadioListTiles are gone
+// and the row renders disabled under a '等待优化' pending label. This file
+// replaces the former dialog workflow with the contracts the surviving reader
+// actually guarantees:
+//  1. the entry is present, disabled and labelled pending in both hosts;
+//  2. tapping it opens no dialog, fires no onChanged and writes nothing;
+//  3. the stored tier survives reopen/restart untouched, and the reader's
+//     index/order never move because of a tap on the row.
+
 import 'dart:io';
-import 'dart:ui' show CheckedState;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,9 +22,11 @@ import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 import 'package:picakeep/pages/settings/settings_page.dart' as settings;
 import 'package:shared_preferences/shared_preferences.dart';
 
-const _policyTitle = ReaderLargeImagePolicySetting.title;
-const _scope = ReaderLargeImagePolicySetting.scope;
+const _policyTitle = '清晰优先·图片加载方式';
+const _pending = '等待优化';
 
+/// Settings-only fixture: it never loads a page, so the reader never has to
+/// resolve an image while these tests exercise the settings entry.
 class _SettingsData extends reader.ReadingData {
   _SettingsData(this.sourceKey);
   @override
@@ -62,6 +73,7 @@ void main() {
     appdata.settings[28] = '0';
     appdata.settings[readerImagePipelineSettingIndex] =
         const ReaderImagePipelineSettings(
+      largeImagePolicy: ReaderLargeImagePolicy.strictOriginal,
       legacyComic: 'comic-marker',
       legacyIllust: 'illust-marker',
     ).encode();
@@ -79,69 +91,90 @@ void main() {
   ReaderImagePipelineSettings current() => ReaderImagePipelineSettings.tryParse(
       appdata.settings[readerImagePipelineSettingIndex])!;
 
-  Future<void> flush(WidgetTester tester) async {
-    final prefs = await SharedPreferences.getInstance();
-    final expected = appdata.settings[readerImagePipelineSettingIndex];
+  String stored() => appdata.settings[readerImagePipelineSettingIndex];
+
+  /// The tier rows are inert, so nothing persists: `updateSettings()` is only
+  /// reachable from the (now disabled) selector callbacks and from the retired
+  /// display-mode pickers, neither of which a tap can still reach. Persistence
+  /// arrived with the deleted dialog, so this pins its absence instead — the
+  /// store keeps whatever an earlier test left (these tests share one root) and
+  /// the pending real-zone IO is drained, so a late write would still show.
+  Future<void> expectNothingPersisted(WidgetTester tester) async {
+    final before = await tester.runAsync(() async {
+      final prefs = await SharedPreferences.getInstance();
+      final file = File('${root.path}/settings');
+      return (
+        prefs: prefs.getStringList('settings'),
+        file: await file.exists() ? await file.readAsString() : null,
+      );
+    });
     // File IO is real-time, while production callbacks resume in the fake zone.
     for (var i = 0; i < 100; i++) {
       await tester.pump();
       await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 5)));
-      if (prefs.getStringList('settings')?[readerImagePipelineSettingIndex] ==
-          expected) {
-        break;
-      }
     }
-    expect(prefs.getStringList('settings')?[readerImagePipelineSettingIndex],
-        expected);
     await tester.runAsync(() async {
-      final file =
-          jsonDecode(await File('${root.path}/settings').readAsString());
-      expect(file[readerImagePipelineSettingIndex], expected);
-      final fresh = Appdata();
-      await fresh.readSettings(prefs);
-      expect(fresh.settings[readerImagePipelineSettingIndex], expected);
+      final prefs = await SharedPreferences.getInstance();
+      final file = File('${root.path}/settings');
+      expect(prefs.getStringList('settings'), before!.prefs,
+          reason: 'an inert row must not reach SharedPreferences');
+      expect(await file.exists() ? await file.readAsString() : null,
+          before.file,
+          reason: 'an inert row must not write the settings file');
     });
   }
 
-  Future<void> choosePolicy(
-      WidgetTester tester, ReaderLargeImagePolicy policy) async {
-    final row = find.byType(ReaderLargeImagePolicySetting);
-    expect(row, findsOneWidget);
-    await tester.ensureVisible(row);
-    await tester.tap(row);
-    await tester.pumpAndSettle();
+  Finder policyRow() => find.byType(ReaderLargeImagePolicySetting);
+
+  /// The policy entry must stay reachable but inert: visible, unselectable and
+  /// carrying the pending copy on its subtitle.
+  void expectInertPolicyRow(WidgetTester tester) {
+    final row = policyRow();
+    expect(row, findsOneWidget,
+        reason: 'the entry keeps its place even though it is not selectable');
+    expect(tester.widget<ReaderLargeImagePolicySetting>(row).value,
+        ReaderLargeImagePolicy.strictOriginal,
+        reason: 'the single track reports the surviving tier');
+    final tile = tester.widget<ListTile>(
+        find.descendant(of: row, matching: find.byType(ListTile)));
+    expect(tile.enabled, isFalse, reason: 'the row must not be selectable');
+    expect(tile.onTap, isNull, reason: 'there is no picker left to open');
     expect(
         find.descendant(
-            of: find.byType(AlertDialog), matching: find.text(_scope)),
+            of: row, matching: find.text(ReaderLargeImagePolicySetting.title)),
         findsOneWidget);
-    final option = find.widgetWithText(RadioListTile<ReaderLargeImagePolicy>,
-        ReaderLargeImagePolicySetting.label(policy));
-    await tester.ensureVisible(option);
-    await tester.tap(option);
-    await tester.pumpAndSettle();
-    await flush(tester);
-    expect(current().largeImagePolicy, policy);
-    expect(tester.widget<ReaderLargeImagePolicySetting>(row).value, policy);
+    expect(find.descendant(of: row, matching: find.text(_pending)),
+        findsOneWidget,
+        reason: 'the entry must read as pending optimisation');
   }
 
-  Future<void> chooseMode(
-      WidgetTester tester, String title, String mode) async {
-    final row =
-        find.ancestor(of: find.text(title), matching: find.byType(ListTile));
-    final selector = find.descendant(
-        of: row, matching: find.byType(PopupMenuButton<String>));
-    await tester.ensureVisible(selector);
-    await tester.tap(selector);
+  /// Tapping the inert row must not open a dialog, must not demand a policy
+  /// change and must not touch the stored settings blob.
+  Future<void> tapInertPolicyRow(WidgetTester tester) async {
+    final before = stored();
+    await tester.ensureVisible(policyRow());
+    await tester.tap(policyRow(), warnIfMissed: false);
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(PopupMenuItem<String>, mode));
-    await tester.pumpAndSettle();
-    await flush(tester);
+    expect(find.byType(AlertDialog), findsNothing,
+        reason: 'the selector dialog was removed with the safeWhole tier');
+    expect(find.byType(RadioListTile<ReaderLargeImagePolicy>), findsNothing,
+        reason: 'no tier radio remains on screen');
+    expect(
+        find.textContaining('超出设备能力时降低显示分辨率'),
+        findsNothing,
+        reason: 'the retired tier is no longer rendered as an option');
+    await expectNothingPersisted(tester);
+    expect(stored(), before,
+        reason: 'an inert row must not rewrite the pipeline settings');
+    expect(current().largeImagePolicy, ReaderLargeImagePolicy.strictOriginal);
+    expect(tester.takeException(), isNull);
   }
 
   Future<void> pumpGlobal(WidgetTester tester) async {
-    await tester.pumpWidget(const MaterialApp(
-      home: Scaffold(
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: App.navigatorKey,
+      home: const Scaffold(
         body:
             SingleChildScrollView(child: settings.ReadingSettings(width: 400)),
       ),
@@ -156,17 +189,21 @@ void main() {
   ]) {
     final sourceKey = fixture.sourceKey;
     testWidgets(
-        'global and $sourceKey reader ${fixture.size} share policy across reopen/restart',
+        'global and $sourceKey reader ${fixture.size} keep the policy entry inert across reopen/restart',
         (tester) async {
       tester.view.physicalSize = fixture.size;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await pumpGlobal(tester);
-      await choosePolicy(tester, ReaderLargeImagePolicy.strictOriginal);
-      await chooseMode(tester, '漫画图片显示', '预览优先');
-      await chooseMode(tester, '插画 / 图集图片显示', '预览优先');
-      expect(current().largeImagePolicy, ReaderLargeImagePolicy.strictOriginal);
+      expectInertPolicyRow(tester);
+      // The former workflow could pick a tier here; the surviving contract is
+      // that the entry changes nothing at all.
+      await tapInertPolicyRow(tester);
+      expect(current().comic, ReaderDisplayMode.sharpFirst);
+      expect(current().illust, ReaderDisplayMode.sharpFirst);
+      expect(current().legacyComic, 'comic-marker');
+      expect(current().legacyIllust, 'illust-marker');
 
       reader.ComicReadingPage(_SettingsData(sourceKey), 1, 1);
       final logic = StateController.find<reader.ComicReadingPageLogic>();
@@ -177,7 +214,6 @@ void main() {
         logic.pageController.dispose();
         logic.scrollController.dispose();
         logic.focusNode.dispose();
-        logic.viewportChanges.dispose();
         logic.dispose();
       });
       await tester.pumpWidget(MaterialApp(
@@ -195,47 +231,31 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('open-reader-settings'));
       await tester.pumpAndSettle();
-      expect(
-          tester
-              .widget<ReaderLargeImagePolicySetting>(
-                  find.byType(ReaderLargeImagePolicySetting))
-              .value,
-          ReaderLargeImagePolicy.strictOriginal);
+      expectInertPolicyRow(tester);
       final before = rebuilds;
       final page = logic.index;
       final chapter = logic.order;
-      await choosePolicy(tester, ReaderLargeImagePolicy.safeWhole);
-      expect(rebuilds, greaterThan(before),
-          reason: 'reader logic.update must run');
-      expect(current().comic, ReaderDisplayMode.previewFirst);
-      expect(current().illust, ReaderDisplayMode.previewFirst);
-      await chooseMode(tester, '图片显示', '清晰优先');
-      expect(current().largeImagePolicy, ReaderLargeImagePolicy.safeWhole);
-      await choosePolicy(tester, ReaderLargeImagePolicy.strictOriginal);
-      expect(current().legacyComic, 'comic-marker');
-      expect(current().legacyIllust, 'illust-marker');
+      // The in-reader row is informational too: a tap must not rebuild the
+      // reader logic, move the page or write the policy.
+      await tester.tap(policyRow(), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(rebuilds, before,
+          reason: 'an inert row must not drive reader logic.update');
       expect(logic.index, page);
       expect(logic.order, chapter);
+      expect(stored(), contains('"largeImagePolicy":"strictOriginal"'));
       App.navigatorKey.currentState!.pop();
       await tester.pumpAndSettle();
+      // Reopen: the value the row reports is untouched by the taps.
       await tester.tap(find.text('open-reader-settings'));
       await tester.pumpAndSettle();
-      expect(
-          tester
-              .widget<ReaderLargeImagePolicySetting>(
-                  find.byType(ReaderLargeImagePolicySetting))
-              .value,
-          ReaderLargeImagePolicy.strictOriginal);
+      expectInertPolicyRow(tester);
       App.navigatorKey.currentState!.pop();
       await tester.pumpAndSettle();
+      // Restart (fresh global page): still the same surviving tier.
       await pumpGlobal(tester);
-      expect(
-          tester
-              .widget<ReaderLargeImagePolicySetting>(
-                  find.byType(ReaderLargeImagePolicySetting))
-              .value,
-          ReaderLargeImagePolicy.strictOriginal);
-      await choosePolicy(tester, ReaderLargeImagePolicy.safeWhole);
+      expectInertPolicyRow(tester);
+      expect(current().largeImagePolicy, ReaderLargeImagePolicy.strictOriginal);
       expect(tester.takeException(), isNull);
     });
   }
@@ -243,15 +263,15 @@ void main() {
   for (final size in [const Size(320, 640), const Size(800, 400)]) {
     for (final scale in [1.0, 2.0, 3.0]) {
       for (final brightness in Brightness.values) {
-        testWidgets('policy dialog wraps $size scale $scale $brightness',
+        testWidgets('inert policy row wraps $size scale $scale $brightness',
             (tester) async {
           tester.view.physicalSize = size;
           tester.view.devicePixelRatio = 1;
           addTearDown(tester.view.resetPhysicalSize);
           addTearDown(tester.view.resetDevicePixelRatio);
           final semantics = tester.ensureSemantics();
+          var changes = 0;
           try {
-            ReaderLargeImagePolicy? selected;
             await tester.pumpWidget(MaterialApp(
               theme: ThemeData(brightness: brightness),
               builder: (context, child) => MediaQuery(
@@ -265,29 +285,36 @@ void main() {
                 body: SingleChildScrollView(
                   child: ReaderLargeImagePolicySetting(
                     value: ReaderLargeImagePolicy.safeWhole,
-                    onChanged: (value) => selected = value,
+                    onChanged: (_) => changes++,
                   ),
                 ),
               ),
             ));
-            await tester.tap(find.text(_policyTitle));
+            final row = policyRow();
+            expect(row, findsOneWidget);
+            final tile = tester.widget<ListTile>(
+                find.descendant(of: row, matching: find.byType(ListTile)));
+            expect(tile.enabled, isFalse,
+                reason: 'the entry is visible but not selectable at $size');
+            expect(find.descendant(of: row, matching: find.text(_policyTitle)),
+                findsOneWidget);
+            expect(find.descendant(of: row, matching: find.text(_pending)),
+                findsOneWidget);
+            // A disabled tile with a long subtitle still has to meet the
+            // minimum touch target at every scale.
+            expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
+            expect(tester.getSemantics(row).getSemanticsData().label,
+                contains(_pending));
+            await tester.tap(find.text(_policyTitle), warnIfMissed: false);
             await tester.pumpAndSettle();
-            final safe = find.widgetWithText(
-                RadioListTile<ReaderLargeImagePolicy>, '安全整图显示');
-            final strict = find.widgetWithText(
-                RadioListTile<ReaderLargeImagePolicy>, '严格原尺寸');
-            for (final option in [safe, strict]) {
-              expect(tester.getSize(option).height, greaterThanOrEqualTo(48));
-            }
-            await tester.ensureVisible(safe);
-            final safeSemantics = tester.getSemantics(safe).getSemanticsData();
-            expect(
-                safeSemantics.flagsCollection.isChecked, CheckedState.isTrue);
-            expect(safeSemantics.label, contains('安全整图显示'));
-            await tester.ensureVisible(strict);
-            await tester.tap(strict);
-            await tester.pumpAndSettle();
-            expect(selected, ReaderLargeImagePolicy.strictOriginal);
+            expect(find.byType(AlertDialog), findsNothing,
+                reason: 'a disabled entry opens no dialog');
+            expect(find.byType(RadioListTile<ReaderLargeImagePolicy>),
+                findsNothing);
+            expect(tester.getSemantics(row).getSemanticsData().label,
+                contains(_pending));
+            expect(changes, 0,
+                reason: 'tapping a disabled row must not request a new tier');
             expect(tester.takeException(), isNull);
           } finally {
             semantics.dispose();
@@ -296,4 +323,25 @@ void main() {
       }
     }
   }
+
+  testWidgets('label and description keep the surviving tier readable',
+      (tester) async {
+    // The entry keeps its place through the static mapping, so the copy for the
+    // one surviving tier must not regress while the other tier reads pending.
+    expect(
+        ReaderLargeImagePolicySetting.label(
+            ReaderLargeImagePolicy.strictOriginal),
+        '原项目方式（原尺寸）');
+    expect(
+        ReaderLargeImagePolicySetting.label(ReaderLargeImagePolicy.safeWhole),
+        _pending);
+    expect(
+        ReaderLargeImagePolicySetting.description(
+            ReaderLargeImagePolicy.strictOriginal),
+        contains('原图清晰度'));
+    expect(
+        ReaderLargeImagePolicySetting.description(
+            ReaderLargeImagePolicy.safeWhole),
+        _pending);
+  });
 }

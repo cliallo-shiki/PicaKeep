@@ -61,7 +61,8 @@ void main() {
         ReaderDisplayMode.previewFirst);
   });
 
-  test('large-image policy defaults and migrates without changing modes', () {
+  test('large-image policy defaults to safeWhole but always normalizes to the '
+      'single surviving track', () {
     const original = ReaderImagePipelineSettings(
       comic: ReaderDisplayMode.previewFirst,
       legacyComic: 'comic-fact',
@@ -77,7 +78,10 @@ void main() {
     ]) {
       final normalized = normalizeReaderImagePipelineSettings(value);
       final config = ReaderImagePipelineSettings.tryParse(normalized)!;
-      expect(config.largeImagePolicy, ReaderLargeImagePolicy.safeWhole);
+      // Single-track reader: normalization no longer preserves whatever policy
+      // was stored (or the safeWhole default for a missing/invalid field). It
+      // forces strictOriginal, which is the only track that still exists.
+      expect(config.largeImagePolicy, ReaderLargeImagePolicy.strictOriginal);
       expect(config.comic, ReaderDisplayMode.previewFirst);
       expect(config.illust, ReaderDisplayMode.sharpFirst);
       expect(config.legacyComic, original.legacyComic);

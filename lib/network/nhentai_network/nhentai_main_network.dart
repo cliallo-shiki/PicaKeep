@@ -1,10 +1,14 @@
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'dart:convert';
 import 'dart:io' show Cookie;
 import 'package:dio/dio.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:html/dom.dart';
 import 'package:picakeep/foundation/explore/providers/nhentai_explore_options.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/network/cloudflare.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/nhentai_network/tags.dart';
@@ -241,6 +245,14 @@ class NhentaiNetwork {
       },
       validateStatus: (i) => i == 200 || i == 301 || i == 302 || i == 308,
     ));
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      if (!ComicSourceSettings.fromSettings(appdata.settings)
+          .isEnabled('nhentai')) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     dio.interceptors.add(CookieManagerSql(cookieJar!));
     dio.interceptors.add(CloudflareInterceptor());
   }
@@ -276,6 +288,26 @@ class NhentaiNetwork {
     } catch (_) {
       return '';
     }
+  }
+
+  /// Stable account identity for modal operations.  The source's token field
+  /// can remain unchanged while the persisted JWT or CSRF cookie changes.
+  String get identitySnapshot {
+    final jar = cookieJar;
+    if (jar == null) return '';
+    final values = jar
+        .loadForRequest(Uri.parse(baseUrl))
+        .where((cookie) => const {
+              'access_token',
+              'refresh_token',
+              'csrftoken',
+            }.contains(cookie.name))
+        .map((cookie) => '${cookie.name}=${cookie.value}')
+        .toList()
+      ..sort();
+    return sha256
+        .convert(utf8.encode(jsonEncode([baseUrl, values])))
+        .toString();
   }
 
   /// 用 refresh_token 刷新 access_token（JWT 过期时调用）。
@@ -654,10 +686,10 @@ class NhentaiNetwork {
                   "Favorite" &&
               logged;
 
-      var thumbnails = <String>[];
-      for (var t in document.querySelectorAll("a.gallerythumb > img")) {
-        thumbnails.add(t.attributes["src"]!);
-      }
+      final previews =
+          parseNhentaiPreviews(res.data, Uri.parse('$baseUrl/g/$id/'));
+      final thumbnails =
+          previews.entries.map((e) => e.thumbnail?.toString() ?? '').toList();
 
       var recommendations = <NhentaiComicBrief>[];
       for (var comic in document.querySelectorAll("div.gallery")) {
@@ -679,7 +711,8 @@ class NhentaiNetwork {
       if (token.isEmpty) token = getCsrfToken();
 
       return Res(NhentaiComic(id, title, subTitle, cover, tags, favorite,
-          thumbnails, recommendations, token));
+          thumbnails, recommendations, token)
+        ..previews = previews);
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");
       return Res(null,
@@ -926,7 +959,9 @@ enum NhentaiSort {
       case "&sort=popular":
         return NhentaiSort.popularAll;
       default:
-        return NhentaiSort.recent;
+        final stable = nhentaiSortFromOptionId(value);
+        if (stable != null) return stable;
+        throw FormatException('不支持的 NH 排序: $value');
     }
   }
 }

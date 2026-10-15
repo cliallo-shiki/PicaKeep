@@ -8,15 +8,23 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/tools/tags_translation.dart';
+import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart'
     show illustWaterfallColumnsSettingIndex, normalizeIllustWaterfallColumns;
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
+import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/explore_selection_state.dart';
+import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
+import 'package:picakeep/foundation/online_cover_pin_store.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/online_image/online_image_cache.dart';
 import 'package:picakeep/pages/explore/explore_category_panel.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
@@ -27,6 +35,22 @@ import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 
 enum ExploreTabKind { recommend, ranking, category }
+
+/// 当前档位是否就是 `'2'`（重启后仍保持）。落盘快照的**读写两侧**都以本判定为准。
+///
+/// 刻意不像 `exploreCachePolicyKeepsAlive` 那样把 `'1'` 也算进来：`'1'` 的契约是
+/// "应用运行期间保持"，重启后必须重拉。若读侧跟着 `keepsAlive` 放行，档位 `'1'`
+/// 重启后会拿上次进程落盘的快照顶上首次加载，直接违背该档位的产品语义。
+///
+/// 定义在文件级而不是某个 State 里，是因为两个 State 都要用：页级
+/// `_ExplorePageState._onCachePolicyChanged`（切走该档位时清盘）与
+/// `_ExploreFeedState`（首次加载读、加载完成写）。放其中一边、另一边抄一份，
+/// 正是本计划要消灭的那类"两份算法"。
+bool _snapshotPolicyIsPersistent() => normalizeExploreCachePolicy(
+        exploreCachePolicySettingIndex < appdata.settings.length
+            ? appdata.settings[exploreCachePolicySettingIndex]
+            : null) ==
+    exploreCachePolicyPersistent;
 
 String? _sessionSourceKey;
 ExploreTabKind _sessionKind = ExploreTabKind.recommend;
@@ -50,13 +74,41 @@ class _ExplorePageState extends State<ExplorePage>
   @override
   void initState() {
     super.initState();
+    ComicSource.availabilityChanges.addListener(_verifyContext);
+    exploreCachePolicyVersion.addListener(_onCachePolicyChanged);
     WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ComicSource.availabilityChanges.removeListener(_verifyContext);
+    exploreCachePolicyVersion.removeListener(_onCachePolicyChanged);
     super.dispose();
+  }
+
+  /// 缓存档位被改：把页内已积累的会话丢弃，让新档位从下一次进入开始生效。
+  ///
+  /// **刻意不 `setState` / 不 `_displayRevision++`**：改档发生在设置页，用户返回
+  /// 探索页时正看着当前内容，就地清屏重拉是明显的倒退。真正的"关闭"语义由主 tab
+  /// 宿主承担（`MainPaneHost.keepAlive == false` ⇒ 切走即销毁），本页只需要丢掉
+  /// 自己攒下的 pane 缓存，避免旧档位的产物越过一次页面重建继续存在。
+  void _onCachePolicyChanged() {
+    if (!mounted) return;
+    if (!_keepsExplorePanes) {
+      _sourcePanes.clear();
+      _visited.clear();
+    }
+    // 落盘快照只在档位 `'2'` 有意义。档位不再是 `'2'` 时立刻清掉，
+    // 否则下次回到 `'2'`（甚至只是本档位被别的会话改过）会拿上次的陈旧
+    // 内容顶上首次加载——那是"用户已经明确关掉跨重启保持"之后不该发生的事。
+    //
+    // 用**当前档位**判断而非"旧档位"，因此重复通知是幂等的；实际写盘放在
+    // 微任务里，监听器内不做 I/O（改档发生在设置页，不该被一次目录删除卡住）。
+    if (!_snapshotPolicyIsPersistent()) {
+      unawaited(Future<void>.microtask(
+          ExploreSnapshotStore.instance.clearAll));
+    }
   }
 
   @override
@@ -67,14 +119,59 @@ class _ExplorePageState extends State<ExplorePage>
   @override
   void onExploreRouteRestored() => _verifyContext();
 
+  /// 上下文核对：只在**身份/站点真的变了**时丢弃对应源的已加载内容。
+  ///
+  /// 三条触发通路共用本函数（`ComicSource.availabilityChanges`、App `resumed`、
+  /// `onExploreRouteRestored`），所以分流只有这一处 —— 分散改会出现"刚设完又被清"。
+  ///
+  /// **红线：保活 ≠ 永不清。** 登录态/站点指纹变化时该源**必须**清（否则切了账号
+  /// 还显示上一个账号的内容，是隐私与正确性问题，优先于保活）。因此：
+  /// - 档位 `'0'`（关闭）：维持改动前的无条件清空；
+  /// - 档位 `'1'`/`'2'`：只清 [refreshContext] 报告**真正变化**的源，其余 pane 保留。
+  ///
+  /// 变化过的源即使在这里没被清，`build` 里的身份比对
+  /// （`_sourceContexts[key] != (fingerprint, loggedIn)`）也会把它摘掉并重建 ——
+  /// 那条路是账号切换能立即重载的兜底，不要依赖本函数做唯一保证。
   void _verifyContext() {
     if (!mounted) return;
-    final changed = ExploreBindings.instance?.refreshContext() ?? <String>[];
-    _visited.removeWhere((key) => key != _sourceKey && changed.contains(key));
+    ExploreBindings.instance?.refreshContext();
+
+    final changed = <String>{};
+    for (final key in _sourceContexts.keys.toList(growable: false)) {
+      final identity = _sourceIdentity(key);
+      if (identity == null) continue;
+      if (_sourceContexts[key] != identity) changed.add(key);
+    }
+
+    if (_keepsExplorePanes) {
+      // 保活档：只清真正变化的源，其余 pane 原样留着。
+      if (changed.isEmpty) return;
+      _visited.removeWhere((key) => key != _sourceKey && changed.contains(key));
+      for (final key in changed) {
+        _sourcePanes.remove(key);
+      }
+    } else {
+      _visited.removeWhere((key) => key != _sourceKey && changed.contains(key));
+      _sourcePanes.clear();
+    }
     _displayRevision++;
-    _sourcePanes.clear();
     setState(() {});
   }
+
+  /// 某个源的当前身份（`(指纹, 登录态)`）；源已不在注册表里返回 `null`。
+  ///
+  /// 与 `build` 里用的判定完全同源，避免"两处各写一份身份比较"再次分叉。
+  (String, bool)? _sourceIdentity(String key) {
+    final provider = ExploreBindings.instance?.registry.providerOf(key);
+    if (provider == null) return null;
+    return (provider.contextFingerprint, provider.isLoggedIn);
+  }
+
+  /// 当前是否处于保活档（`'1'`/`'2'`；`'2'` 在本计划内等同 `'1'`）。
+  bool get _keepsExplorePanes => exploreCachePolicyKeepsAlive(
+      exploreCachePolicySettingIndex < appdata.settings.length
+          ? appdata.settings[exploreCachePolicySettingIndex]
+          : null);
 
   void _selectKind(ExploreTabKind kind) {
     if (_kind == kind) return;
@@ -111,6 +208,7 @@ class _ExplorePageState extends State<ExplorePage>
         cached.active == active &&
         cached.kind == kind &&
         cached.loggedIn == source.loggedIn) {
+      // active 变化时由 didUpdateWidget 更新，无需重建 pane
       return cached;
     }
     return _sourcePanes[key] = _SourceExplorePane(
@@ -137,7 +235,11 @@ class _ExplorePageState extends State<ExplorePage>
       return exploreErrorView(
           error: '探索能力尚未初始化', onRetry: () async => _verifyContext());
     }
-    final sources = registry.listSourceStates();
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final sources = config.orderPages(
+        _kind == ExploreTabKind.category ? 'category' : 'sources',
+        registry.listSourceStates(),
+        (source) => source.descriptor.sourceKey);
     for (final source in sources) {
       final key = source.descriptor.sourceKey;
       final identity =
@@ -320,6 +422,7 @@ class _SourceExplorePaneState extends State<_SourceExplorePane> {
     if (cached is _ExploreFeed &&
         cached.active == active &&
         cached.options == options) {
+      // active 变化时由 didUpdateWidget 更新，无需重建 feed
       return cached;
     }
     return _entryWidgets[entry.id] = _ExploreFeed(
@@ -1058,6 +1161,11 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   ExploreError? _error;
   bool _loading = true;
   int _generation = 0;
+  /// 是否已尝试过快照恢复。只允许**首次** load 尝试一次，刷新一律走网络。
+  ///
+  /// 不用 `preserveContent` 代劳：那个参数表达的是"保留可见内容的重载"，
+  /// 与"这是不是本次实例的第一次加载"并不等价（下拉刷新也带它）。
+  bool _restoreAttempted = false;
   late final String? _fingerprint = widget.registry
       .providerOf(widget.descriptor.sourceKey)
       ?.contextFingerprint;
@@ -1088,6 +1196,55 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     });
   }
 
+  /// 快照 ID：`sourceKey|entryId|optionId|userId`。
+  ///
+  /// 保存（[_maybeSaveSnapshotAndPinCovers]）与恢复（[_load] 的首次分支）**必须**
+  /// 共用本方法：早先保存侧内联了这段算法，若恢复侧再抄一份，任何一侧改口径
+  /// （比如换 `userId` 的取值优先级）都会让两边永远命中不了，而且不报错、只静默失效。
+  ///
+  /// `optionId` 取 `widget.options.first`（榜单类入口的当前选项）；与
+  /// `ExploreListController` 的 `state.optionId` 同源 —— 后者由同一份 options 驱动。
+  String? _snapshotId() {
+    final sourceKey = widget.descriptor.sourceKey;
+    final entryId = widget.entry.id;
+    final optionId = widget.options.first ?? '';
+    final source = ComicSource.find(sourceKey);
+    final data = source?.data;
+    final userId =
+        (data != null ? (data['userId'] ?? data['user_id'])?.toString() : null) ??
+            'anon';
+    return '$sourceKey|$entryId|$optionId|$userId';
+  }
+
+  /// 当前 `options` 是否已能代表这个入口的真实选项。
+  ///
+  /// 榜单入口的选项由 `_SourceExplorePane` 恢复/选择后才传下来，首帧可能为空
+  /// （`widget.options` 为空、入口却声明了 `options` 或 `defaultOptionId`）。
+  /// 此时 `_snapshotId()` 里的 `optionId` 与写盘时不一致，读快照是白读 ——
+  /// 直接等下一轮 `didUpdateWidget`，别把这次尝试当成"已经试过"。
+  bool _snapshotOptionReady() {
+    final declared = widget.entry.options;
+    if (declared.isEmpty && widget.entry.defaultOptionId == null) return true;
+    if (widget.options.isEmpty) return false;
+    if (declared.isEmpty) return true;
+    return declared.any((o) => o.id == widget.options.first);
+  }
+
+  /// 快照是否仍适用于当前上下文。账号/配置有实质改动时 `onlineGeneration` 会变。
+  ///
+  /// 语义与 [ExplorePage 的 `_verifyContext`] 呼应，但**动作相反**：那边是清 pane
+  /// （保活内容作废），这边是丢快照（不拿过期数据糊在首次加载上）。判定保持同源 ——
+  /// 都看 `ComicSource.onlineGeneration`，不另造一套"登录态 + 域名 + 账号"的比较，
+  /// 否则两处会对同一个变化给出不同结论。
+  bool _isSnapshotCompatible(Map<String, dynamic> data) {
+    final meta = data['meta'];
+    if (meta is! Map) return false;
+    final source = ComicSource.find(widget.descriptor.sourceKey);
+    final current = source?.onlineGeneration;
+    if (current == null) return false;
+    return meta['onlineGeneration'] == current;
+  }
+
   void _onScroll() {
     final controller = _controller;
     if (_loading ||
@@ -1101,6 +1258,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       return;
     }
     final state = controller.state;
+    if (state.items.every((item) => item.isBlocked)) return;
     if (!state.loading &&
         !state.loadingMore &&
         state.moreError == null &&
@@ -1115,10 +1273,19 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     super.initState();
     _scroll.addListener(_onScroll);
     App.displaySettingsVersion.addListener(_onDisplaySettingsChanged);
+    QueryCollections.changes.addListener(_onBlockingChanged);
+    tagTranslationChanges.addListener(_onBlockingChanged);
     // Capture identity before the first request, rather than after its completion.
     final identity = _fingerprint;
     assert(identity != null);
     unawaited(_load());
+  }
+
+
+
+  void _onBlockingChanged() {
+    _controller?.applyBlockingResolver(buildExploreBlockingResolver());
+    if (mounted) setState(() {});
   }
 
   void _onDisplaySettingsChanged() {
@@ -1150,6 +1317,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   void dispose() {
     _generation++;
     App.displaySettingsVersion.removeListener(_onDisplaySettingsChanged);
+    QueryCollections.changes.removeListener(_onBlockingChanged);
+    tagTranslationChanges.removeListener(_onBlockingChanged);
     _bookmarks.dispose();
     _release();
     _scroll.dispose();
@@ -1231,7 +1400,42 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     controller.addListener(() {
       if (mounted && generation == _generation) setState(() {});
     });
-    await controller.load(options: widget.options, clearCategory: true);
+
+    // 首次加载：持久档下先尝试从快照恢复，命中就跳过首次网络请求。
+    //
+    // 为什么条件要比 `_keepsExplorePanes`（`keepsAlive`）更严，只认 `'2'`：
+    // 快照是**跨进程**产物，而档位 `'1'`（会话内保持）的产品语义是"应用运行
+    // 期间保持"——跨重启它必须重拉（见计划验收表：「会话内保持」下重启应重新加载）。
+    // 若跟着 `keepsAlive` 一起放行，档位 `'1'` 重启后会拿上次进程落盘的快照顶上，
+    // 直接违背该档位的契约。
+    //
+    // `_restoreAttempted` **只在真正恢复出内容时才置位**，不是"进过这个分支就算"：
+    // 榜单类入口的 options 来自 `_SourceExplorePane` 的 `_restorePixivSelection`，
+    // 首帧可能还是空 —— 那时 `_snapshotId()` 拼出的 `optionId` 与写盘时不同，必然
+    // 命中不了。若在此处就置位，紧随其后的 `didUpdateWidget`（options 就位后重载）
+    // 就再也读不到快照，恢复能力对榜单**恒不生效**。
+    var restoredFromSnapshot = false;
+    if (!_restoreAttempted &&
+        _snapshotPolicyIsPersistent() &&
+        _snapshotOptionReady()) {
+      final snapshotId = _snapshotId();
+      if (snapshotId != null) {
+        final data = await ExploreSnapshotStore.instance.load(snapshotId);
+        // 恢复是异步的：期间用户可能已切源/切档，`_load` 也可能被重入。
+        if (!mounted || generation != _generation) return;
+        if (data != null && _isSnapshotCompatible(data)) {
+          controller.restoreFromSnapshot(data);
+          if (controller.state.items.isNotEmpty) {
+            restoredFromSnapshot = true;
+            _restoreAttempted = true;
+          }
+        }
+      }
+    }
+
+    if (!restoredFromSnapshot) {
+      await controller.load(options: widget.options, clearCategory: true);
+    }
     if (!mounted || generation != _generation) return;
     if (!_contextMatches) {
       _contextChanged();
@@ -1239,7 +1443,12 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     }
     // Restore the previously loaded range in the new session before replacing
     // the visible grid. Old continuation handles belong to the released session.
-    final targetCount = retainedState?.items.length ?? 0;
+    //
+    // 快照恢复路径整段跳过：目标范围本来就是"上个会话续到哪"，而快照里的
+    // `hasMore`/条目数已经是那一刻的事实，再按 `retainedState` 追一遍既无对象
+    // （跨重启时它必为 null）也可能对着快照的选项续页，属于凭空多打一轮网络。
+    final targetCount =
+        restoredFromSnapshot ? 0 : (retainedState?.items.length ?? 0);
     while (controller.state.error == null &&
         controller.state.moreError == null &&
         controller.state.hasMore &&
@@ -1266,6 +1475,44 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       _retainedRecommendationState = null;
       _loading = false;
     });
+    // 档位 '2'（跨重启持久）时保存快照并 pin 封面。
+    unawaited(_maybeSaveSnapshotAndPinCovers(controller));
+  }
+
+  /// 若当前缓存档位为持久（`'2'`），把控制器序列化为快照并 pin 封面。
+  Future<void> _maybeSaveSnapshotAndPinCovers(
+      ExploreListController controller) async {
+    // 写盘与读盘用**同一个**判定（`'2'` 专属）：档位 `'1'` 也写的话，
+    // 用户先选 `'1'` 落一份、再改到 `'2'` 重启，读到的可能是 `'1'` 时代
+    // 那份没有保证的产物。读写对称，不存在"谁写谁读"的口径分歧。
+    if (!_snapshotPolicyIsPersistent()) return;
+    final snapshot = controller.toSnapshot();
+    if (snapshot == null) return;
+    final snapshotId = _snapshotId();
+    if (snapshotId == null) return;
+    // `meta` 写在展开之前，让 `toSnapshot()` 的键保持最后落笔（两者键名不冲突，
+    // 固定一种次序即可读性考虑）。恢复侧靠 `meta.onlineGeneration` 判废。
+    await ExploreSnapshotStore.instance.save(snapshotId, {
+      'meta': {
+        'onlineGeneration': ComicSource.find(widget.descriptor.sourceKey)
+            ?.onlineGeneration,
+      },
+      ...snapshot,
+    });
+    // Pin 封面：对列表里每个 item 的 cover URL 查磁盘缓存，若已缓存则 pin。
+    final items = controller.state.items;
+    final paths = <String>[];
+    for (final item in items) {
+      final cover = item.comic.cover;
+      if (cover.isEmpty) continue;
+      final entry = await OnlineImageCache.instance.get(cover);
+      if (entry != null && await entry.file.exists()) {
+        paths.add(entry.file.path);
+      }
+    }
+    if (paths.isNotEmpty) {
+      await OnlineCoverPinStore.instance.pinAll(paths);
+    }
   }
 
   void _showRefreshError(ExploreError error) {
@@ -1365,7 +1612,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     final result = <({BaseComic comic, String? blockedBy})>[];
     for (final comic in comics) {
       final blockedBy = resolver?.call(comic);
-      if (!hide || blockedBy == null) {
+      if (!hide ||
+          blockedBy == null ||
+          blockedBy == blockingTranslationPending) {
         result.add((comic: comic, blockedBy: blockedBy));
       }
     }
@@ -1375,6 +1624,10 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   Widget _recommendCard(ComicSource source,
       List<({BaseComic comic, String? blockedBy})> items, int index) {
     final item = items[index];
+    if (item.blockedBy == blockingTranslationPending) {
+      return const TagBlockingPendingPlaceholder();
+    }
+    if (item.blockedBy != null) return const BlockedComicPlaceholder();
     return OnlineRecommendationCard(
       key: ValueKey((source.key, item.comic.id)),
       source: source,
@@ -1461,6 +1714,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
                 _recommendItems(state.items.map((item) => item.comic))
                     .map((item) => onlinePixivDetailEntry(source, item.comic)),
                 hasMore: state.hasMore,
+                allowEmptyContinuation: state.hasMore,
               );
             }
           : null,
@@ -1505,8 +1759,13 @@ class _ExploreFeedState extends State<_ExploreFeed> {
 
   Widget _comic(ComicSource source, BaseComic comic) {
     final blockedBy = buildExploreBlockingResolver()?.call(comic);
-    if (blockedBy != null && readHideBlockedComics()) {
-      return const SizedBox.shrink();
+    if (blockedBy == blockingTranslationPending) {
+      return const TagBlockingPendingPlaceholder();
+    }
+    if (blockedBy != null) {
+      return readHideBlockedComics()
+          ? const SizedBox.shrink()
+          : const BlockedComicPlaceholder();
     }
     return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),

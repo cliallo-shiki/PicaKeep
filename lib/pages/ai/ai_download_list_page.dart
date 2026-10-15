@@ -21,7 +21,11 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
   final Set<String> _selectedQueueKeys = {}; // key = 'source:id'
 
   bool _selectingTasks = false; // "下载进度"列表多选态
-  final Set<String> _selectedTaskIds = {}; // key = taskId
+  // key = `task.id`：管理器（retry/resumeOne/pauseOne/moveToFront/cancel/
+  // removeAll）一律以 `_tasks[task.id]` 查表，而 pixiv 的 `task.id` 是复合键
+  // `taskId::libraryId::folderId::operationId`。选中集合与所有动作必须用同一个
+  // 键，否则 pixiv 任务会静默不生效。
+  final Set<String> _selectedTaskIds = {};
 
   static String _itemKey(AiResultItem item) => AiDownloadQueue.itemKey(item);
 
@@ -72,10 +76,10 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
   void _onTaskTap(OnlineDownloadTask task) {
     if (!_selectingTasks) return;
     setState(() {
-      if (_selectedTaskIds.contains(task.taskId)) {
-        _selectedTaskIds.remove(task.taskId);
+      if (_selectedTaskIds.contains(task.id)) {
+        _selectedTaskIds.remove(task.id);
       } else {
-        _selectedTaskIds.add(task.taskId);
+        _selectedTaskIds.add(task.id);
       }
       if (_selectedTaskIds.isEmpty) _selectingTasks = false;
     });
@@ -85,7 +89,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
     if (_selectingQueue) return; // 同一时刻只允许一个列表多选
     setState(() {
       _selectingTasks = true;
-      _selectedTaskIds.add(task.taskId);
+      _selectedTaskIds.add(task.id);
     });
   }
 
@@ -445,7 +449,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
     final colorScheme = Theme.of(context).colorScheme;
     final finished = task.completed || task.cancelled;
     final progressText = _taskProgressText(task);
-    final isSelected = _selectedTaskIds.contains(task.taskId);
+    final isSelected = _selectedTaskIds.contains(task.id);
 
     return GestureDetector(
       onLongPress: () => _onTaskLongPress(task),
@@ -554,11 +558,23 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                         iconSize: 20,
                         padding: EdgeInsets.zero,
                         onPressed: () =>
-                            OnlineDownloadManager.instance.retry(task.taskId),
+                            OnlineDownloadManager.instance.retry(task.id),
                       )
                     else if (task.completed)
                       Icon(Icons.check_circle_outline,
                           size: 20, color: colorScheme.primary)
+                    // 003：取消态与下载页保持同一语义——有可恢复进度的取消
+                    // 给重试入口（retry() 能正确清 cancelled/paused/error），
+                    // 无进度的取消才显示叉号。
+                    else if (task.cancelled && task.hasRecoverableProgress)
+                      IconButton(
+                        icon: const Icon(Icons.refresh),
+                        tooltip: '重试',
+                        iconSize: 20,
+                        padding: EdgeInsets.zero,
+                        onPressed: () =>
+                            OnlineDownloadManager.instance.retry(task.id),
+                      )
                     else if (task.cancelled)
                       Icon(Icons.cancel_outlined,
                           size: 20, color: colorScheme.onSurfaceVariant)
@@ -569,7 +585,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                         iconSize: 20,
                         padding: EdgeInsets.zero,
                         onPressed: () =>
-                            OnlineDownloadManager.instance.resumeOne(task.taskId),
+                            OnlineDownloadManager.instance.resumeOne(task.id),
                       )
                     else ...[
                       IconButton(
@@ -578,7 +594,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                         iconSize: 20,
                         padding: EdgeInsets.zero,
                         onPressed: () =>
-                            OnlineDownloadManager.instance.pauseOne(task.taskId),
+                            OnlineDownloadManager.instance.pauseOne(task.id),
                       ),
                       IconButton(
                         icon: const Icon(Icons.vertical_align_top),
@@ -586,7 +602,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                         iconSize: 18,
                         padding: EdgeInsets.zero,
                         onPressed: () =>
-                            OnlineDownloadManager.instance.moveToFront(task.taskId),
+                            OnlineDownloadManager.instance.moveToFront(task.id),
                       ),
                     ],
                   ],

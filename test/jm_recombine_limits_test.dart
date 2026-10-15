@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_limits.dart';
+import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 
 Uint8List _gif({required bool animated}) {
   img.Image frame(int red, int blue) {
@@ -67,22 +68,110 @@ void main() {
   test('admission keeps raw64/work128 and counts both encoded buffers', () {
     expect(JmRecombineLimits.maximumEncodedBytes, 64 << 20);
     expect(JmRecombineLimits.maximumWorkingBytes, 128 << 20);
-    expect(JmRecombineLimits.admit(encodedBytes: 100, width: 2, height: 3),
-        2 * 100 + 2 * 3 * 24);
+    expect(
+        JmRecombineLimits.admit(encodedBytes: 100, width: 2, height: 3),
+        // 8P + 2*134-byte bounded PNG + 1MiB zlib + three 9-byte rows.
+        2 * 100 + 8 * 6 + 2 * 134 + (1 << 20) + 3 * 9);
+  });
+
+  test('reported page fits both encoders without increasing the work ceiling',
+      () {
+    const encoded = 585520, width = 2083, height = 3052;
+    expect(2 * encoded + width * height * 24, 153746624);
+    expect(
+        JmRecombineLimits.admit(
+            encodedBytes: encoded, width: width, height: height),
+        110634605);
+    expect(
+        JmRecombineLimits.admit(
+            encodedBytes: encoded,
+            width: width,
+            height: height,
+            encoding: JmDownloadImageEncoding.legacyJpeg),
+        126810406);
+    expect(JmRecombineLimits.maximumWorkingBytes, 134217728);
+  });
+
+  test(
+      'two storage choices encode real JPEG100 and PNG with unchanged row geometry',
+      () async {
+    final image = img.Image(width: 32, height: 41, numChannels: 4);
+    for (var y = 0; y < image.height; y++) {
+      for (var x = 0; x < image.width; x++) {
+        image.setPixelRgba(x, y, x * 7, y * 6, (x + y) * 3, 255);
+      }
+    }
+    final original = img.encodePng(image);
+    final source = await _flutterStraightPixels(original);
+    final expected = img.Image(width: 32, height: 41, numChannels: 4);
+    final rows = [
+      for (var y = 36; y < 41; y++) y,
+      for (var segment = 8; segment >= 0; segment--)
+        for (var y = segment * 4; y < segment * 4 + 4; y++) y,
+    ];
+    for (var y = 0; y < expected.height; y++) {
+      for (var x = 0; x < expected.width; x++) {
+        final offset = (rows[y] * source.width + x) * 4;
+        expected.setPixelRgba(
+            x,
+            y,
+            source.rgba[offset],
+            source.rgba[offset + 1],
+            source.rgba[offset + 2],
+            source.rgba[offset + 3]);
+      }
+    }
+    for (final encoding in JmDownloadImageEncoding.values) {
+      final result = await JmRecombine.recombine(original,
+          epsId: '220981',
+          scrambleId: kJmScrambleId,
+          pictureName: 'quality-fixture',
+          originalExtension: '.png',
+          encoding: encoding);
+      final decoded = img.decodeImage(result.bytes)!;
+      expect([decoded.width, decoded.height], [32, 41]);
+      if (encoding == JmDownloadImageEncoding.losslessPng) {
+        expect(result.extension, '.png');
+        expect(img.decodePng(result.bytes), isNotNull);
+        expect(decoded.getBytes(order: img.ChannelOrder.rgba),
+            expected.getBytes(order: img.ChannelOrder.rgba));
+      } else {
+        expect(result.extension, '.jpg');
+        expect(result.bytes.take(3), [0xff, 0xd8, 0xff]);
+        expect(img.decodeJpg(result.bytes), isNotNull);
+        expect(
+            result.bytes,
+            img.encodeJpg(expected,
+                quality: 100, chroma: img.JpegChroma.yuv444),
+            reason:
+                'restore original encoder quality/chroma, not a suffix rename');
+      }
+    }
+    final unchanged = await JmRecombine.recombine(original,
+        epsId: '501',
+        scrambleId: kJmScrambleId,
+        pictureName: 'quality-fixture',
+        originalExtension: '.png',
+        encoding: JmDownloadImageEncoding.legacyJpeg);
+    expect(identical(unchanged.bytes, original), isTrue);
+    expect(unchanged.extension, '.png');
   });
 
   test('encoded-copy boundary rejects before any buffer allocation', () {
     const maximum = JmRecombineLimits.maximumWorkingBytes;
-    const largestPossibleEncoded = (maximum - 24) ~/ 2;
+    const overhead = 8 + 2 * 109 + (1 << 20) + 3 * 5;
+    const largestPossibleEncoded = (maximum - overhead) ~/ 2;
+    const admitted = largestPossibleEncoded * 2 + overhead;
     expect(
-        JmRecombineLimits.admitEncodedBytes(largestPossibleEncoded), maximum);
+        JmRecombineLimits.admitEncodedBytes(largestPossibleEncoded), admitted);
+    expect(admitted, lessThanOrEqualTo(maximum));
     expect(
         () => JmRecombineLimits.admitEncodedBytes(largestPossibleEncoded + 1),
         throwsA(isA<JmRecombineLimit>()
             .having((e) => e.reason, 'reason', 'jm-recombine-budget')
             .having((e) => e.width, 'unknown width', isNull)
             .having((e) => e.estimatedWorkingBytes, 'minimum estimate',
-                maximum + 2)));
+                admitted + 2)));
     expect(() => JmRecombineLimits.admitEncodedBytes(64 << 20),
         throwsA(isA<JmRecombineLimit>()));
     // These are integers only; this test does not allocate 64/128 MiB fixtures.
@@ -92,17 +181,20 @@ void main() {
       () {
     const width = 4, height = 4;
     const maximum = JmRecombineLimits.maximumWorkingBytes;
-    const encoded = (maximum - width * height * 24) ~/ 2;
+    const overhead = 8 * width * height + 2 * 180 + (1 << 20) + 3 * 17;
+    const encoded = (maximum - overhead) ~/ 2;
+    const admitted = encoded * 2 + overhead;
     expect(
         JmRecombineLimits.admit(
             encodedBytes: encoded, width: width, height: height),
-        maximum);
+        admitted);
+    expect(admitted, lessThanOrEqualTo(maximum));
     expect(
         () => JmRecombineLimits.admit(
             encodedBytes: encoded + 1, width: width, height: height),
         throwsA(isA<JmRecombineLimit>()
             .having(
-                (e) => e.estimatedWorkingBytes, 'full estimate', maximum + 2)
+                (e) => e.estimatedWorkingBytes, 'full estimate', admitted + 2)
             .having((e) => e.encodedBytes, 'encoded length', encoded + 1)
             .having((e) => e.width, 'width', width)
             .having((e) => e.height, 'height', height)));
@@ -131,6 +223,18 @@ void main() {
     expect(limit.message, contains('重组超出安全内存预算'));
     expect(limit.message, contains('原文件未修改'));
     expect(limit.message, isNot(contains('切换')));
+    expect(limit.toString(), startsWith(limit.message));
+    final diagnostics =
+        jsonDecode(limit.toString().substring(limit.toString().indexOf('{')));
+    expect(diagnostics, {
+      'reason': 'jm-recombine-budget',
+      'encodedBytes': 12,
+      'width': 20,
+      'height': 30,
+      'estimatedWorkingBytes': 14424,
+      'maximumWorkingBytes': 128 << 20,
+    });
+    expect(limit.toString(), isNot(contains('http')));
     expect(
         jsonDecode(jsonEncode({
           'encodedBytes': limit.encodedBytes,

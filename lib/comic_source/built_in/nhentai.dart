@@ -90,6 +90,8 @@ final ComicSource nhentai = ComicSource.named(
   searchPageData: SearchPageData(
     defaultOption: '',
     enableTagsSuggestions: true,
+    supportsEmptyKeyword: true,
+    supportsLanguage: true,
     searchOptions: const [
       SearchOption(label: '最新', value: ''),
       SearchOption(label: '今日热门', value: '&sort=popular-today'),

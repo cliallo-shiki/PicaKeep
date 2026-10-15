@@ -17,6 +17,48 @@ PixivComicBrief work(String id, {String author = '42'}) => PixivComicBrief(
     );
 
 void main() {
+  test(
+      'initially blocked author and related candidates restore from raw without transport',
+      () async {
+    var blocked = true, authorReads = 0, relatedReads = 0;
+    final preview = PixivAuthorPreviewController(
+        workId: '1',
+        authorId: '42',
+        seed: [work('2'), work('3')],
+        previewCount: 2,
+        ownerIsCurrent: () => true,
+        accepts: (w) => !blocked,
+        loadIds: (_) async {
+          authorReads++;
+          return const Res([]);
+        },
+        loadWorks: (_, __) async => const Res([]));
+    final feed = PixivWorkRecommendationsController(
+        workId: '1',
+        ownerIsCurrent: () => true,
+        accepts: (_) => !blocked,
+        loadInitial: (_) async {
+          relatedReads++;
+          return Res(PixivRecommendationsPage(
+              items: [work('4'), work('5')], nextIds: const []));
+        },
+        loadWorks: (_) async => const Res([]));
+    addTearDown(preview.dispose);
+    addTearDown(feed.dispose);
+    await preview.load();
+    await feed.load();
+    expect(preview.items, isEmpty);
+    expect(feed.items, isEmpty);
+    expect(preview.rawItems.map((w) => w.id), ['2', '3']);
+    expect(feed.rawItems.map((w) => w.id), ['4', '5']);
+    blocked = false;
+    preview.reapplyVisibility();
+    feed.reapplyVisibility();
+    expect(preview.items.map((w) => w.id), ['2', '3']);
+    expect(feed.items.map((w) => w.id), ['4', '5']);
+    expect(authorReads, 1);
+    expect(relatedReads, 1);
+  });
   test('author preview fills five, keeps seed order and fetches only the gap',
       () async {
     var idsReads = 0;

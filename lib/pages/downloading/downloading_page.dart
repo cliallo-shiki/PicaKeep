@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/download_chapter_display.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/components/selection_frame_geometry.dart';
 import 'package:picakeep/tools/download_notification_controller.dart';
 import 'download_background_support.dart';
 
@@ -265,11 +266,85 @@ class _DownloadingTile extends StatelessWidget {
 
   String _progressText() {
     if (task.error != null) return '出错：${task.error}';
-    if (task.completed || task.cancelled) return '';
+    if (task.completed) return '';
+    // 003：有进度的取消任务下面挂着「重试」，进度文案要跟着露出来，
+    // 否则一个带重试按钮的条目却什么进度都不写，用户不知道能恢复多少。
+    if (task.cancelled) {
+      if (!task.hasRecoverableProgress) return '';
+      return '已取消 · 已下载 ${task.currentPage}/${task.totalPages}';
+    }
     if (task.paused) return '已暂停';
     if (task.waitingForNetwork) return '等待网络恢复';
     final pages = '已下载 ${task.currentPage}/${task.totalPages}';
     return '$pages · ${bytesPerSecToText(task.currentSpeed)}';
+  }
+
+  /// 003：右侧操作区。
+  ///
+  /// 旧实现是一条互斥 if-else 链，首项条件 `finished = completed || cancelled`
+  /// 把「已取消」和「已完成」当成同一件事：已取消的任务**永远**只会渲染成
+  /// 圆圈叉号（`Icons.cancel_outlined`），重试分支不可达 —— 任务既下不动、
+  /// 又只能清理，这就是用户报的「卡死」。
+  ///
+  /// 拆开之后有四种情形，语义各自独立：
+  /// - `completed`：真终态，给对勾，不给操作；
+  /// - `cancelled` 且 [OnlineDownloadTask.hasRecoverableProgress]：**给重试**。
+  ///   `retry()` 本来就能正确清 `cancelled` / `paused` / `error`，缺的只是入口；
+  /// - `cancelled` 且无进度：叉号。这类任务在写盘侧也被过滤掉（见
+  ///   `OnlineDownloadManager._shouldPersist`），两处判定同源；
+  /// - 其余：出错给重试，正常给「暂停/继续 + 置顶」。
+  Widget _buildActionArea(ColorScheme colorScheme) {
+    if (task.completed) {
+      return Center(
+        child: Icon(Icons.check_circle_outline, color: colorScheme.primary),
+      );
+    }
+    if (task.cancelled) {
+      if (!task.hasRecoverableProgress) {
+        return Center(
+          child: Icon(Icons.cancel_outlined,
+              color: colorScheme.onSurfaceVariant),
+        );
+      }
+      return Center(
+        child: IconButton(
+          tooltip: '重试',
+          icon: const Icon(Icons.refresh),
+          onPressed: onRetry,
+        ),
+      );
+    }
+    if (task.error != null) {
+      return Center(
+        child: IconButton(
+          tooltip: '重试',
+          icon: const Icon(Icons.refresh),
+          onPressed: onRetry,
+        ),
+      );
+    }
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        // 左上：暂停/继续
+        IconButton(
+          tooltip: task.paused ? '继续' : '暂停',
+          padding: EdgeInsets.zero,
+          icon: Icon(
+            task.paused ? Icons.play_circle_outline : Icons.pause_circle_outline,
+            size: 22,
+          ),
+          onPressed: onPauseResume,
+        ),
+        // 右下：置顶
+        IconButton(
+          tooltip: '置顶',
+          padding: EdgeInsets.zero,
+          icon: const Icon(Icons.vertical_align_top, size: 22),
+          onPressed: onMoveToFront,
+        ),
+      ],
+    );
   }
 
   @override
@@ -365,56 +440,21 @@ class _DownloadingTile extends StatelessWidget {
                   if (!selectMode)
                     SizedBox(
                       width: 50,
-                      child: finished
-                          ? Center(
-                              child: Icon(
-                                task.completed
-                                    ? Icons.check_circle_outline
-                                    : Icons.cancel_outlined,
-                                color: task.completed
-                                    ? colorScheme.primary
-                                    : colorScheme.onSurfaceVariant,
-                              ),
-                            )
-                          : task.error != null
-                              ? Center(
-                                  child: IconButton(
-                                    tooltip: '重试',
-                                    icon: const Icon(Icons.refresh),
-                                    onPressed: onRetry,
-                                  ),
-                                )
-                              : Column(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    // 左上：暂停/继续
-                                    IconButton(
-                                      tooltip: task.paused ? '继续' : '暂停',
-                                      padding: EdgeInsets.zero,
-                                      icon: Icon(
-                                        task.paused
-                                            ? Icons.play_circle_outline
-                                            : Icons.pause_circle_outline,
-                                        size: 22,
-                                      ),
-                                      onPressed: onPauseResume,
-                                    ),
-                                    // 右下：置顶
-                                    IconButton(
-                                      tooltip: '置顶',
-                                      padding: EdgeInsets.zero,
-                                      icon: const Icon(Icons.vertical_align_top,
-                                          size: 22),
-                                      onPressed: onMoveToFront,
-                                    ),
-                                  ],
-                                ),
+                      child: _buildActionArea(colorScheme),
                     ),
                 ],
               ),
               if (isSelected)
-                Positioned.fill(
+                // 007：与「已下载」页同源的同款覆盖层，必须同样内缩。
+                // 本 Stack 位于 `ClipRRect(circular(16))`（`:364-365`）**内部**，
+                // `Positioned.fill` + 同值 16 圆角会让 `Border.all(1.6)` 向外的
+                // 0.8px 被裁掉、且框与卡片零留白。内缩 3px、圆角 13（同心）。
+                // 数值经 `selection_frame_geometry.dart` 与已下载页共享。
+                Positioned(
+                  top: kSelectionInset,
+                  left: kSelectionInset,
+                  right: kSelectionInset,
+                  bottom: kSelectionInset,
                   child: IgnorePointer(
                     child: DecoratedBox(
                       key: ValueKey('download-selection-${task.id}'),
@@ -424,7 +464,7 @@ class _DownloadingTile extends StatelessWidget {
                           color: colorScheme.primary,
                           width: 1.6,
                         ),
-                        borderRadius: BorderRadius.circular(16),
+                        borderRadius: BorderRadius.circular(kSelectionRadius),
                       ),
                       child: DecoratedBox(
                         decoration: BoxDecoration(

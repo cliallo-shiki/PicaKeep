@@ -26,6 +26,26 @@ class JmComicBrief extends BaseComic {
   String get subTitle => author;
   @override
   String get description => desc;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    'kind': 'jm',
+    'id': id,
+    'title': title,
+    'author': author,
+    'tags': tags,
+    'coverUrl': coverUrl,
+    'desc': desc,
+  };
+
+  factory JmComicBrief.fromJson(Map<String, dynamic> json) => JmComicBrief(
+    id: json['id'] as String,
+    title: json['title'] as String,
+    author: json['author'] as String? ?? '',
+    tags: List<String>.from(json['tags'] as List? ?? const []),
+    coverUrl: json['coverUrl'] as String? ?? '',
+    desc: json['desc'] as String? ?? '',
+  );
 }
 
 class JmComicInfo {

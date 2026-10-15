@@ -1,5 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/app.dart';
+import 'search_options_form.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
@@ -58,6 +65,17 @@ List<UntranslatedTagObservation> buildOnlineSearchTagObservations({
 @visibleForTesting
 String resolveSearchOptionForSource(ComicSource source, String option) {
   final data = source.searchPageData;
+  if (source.key == 'nhentai') {
+    option = const {
+          'date': '',
+          'recent': '',
+          'popular-today': '&sort=popular-today',
+          'popular-week': '&sort=popular-week',
+          'popular-month': '&sort=popular-month',
+          'popular': '&sort=popular'
+        }[option] ??
+        option;
+  }
   if (data == null || data.searchOptions.isEmpty) {
     return option;
   }
@@ -75,11 +93,13 @@ class OnlineSearchResultPage extends StatefulWidget {
     required this.source,
     required this.keyword,
     required this.option,
+    this.query,
   });
 
   final ComicSource source;
   final String keyword;
   final String option;
+  final SearchQuery? query;
 
   @override
   State<OnlineSearchResultPage> createState() => _OnlineSearchResultPageState();
@@ -99,6 +119,63 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   late String _keyword = widget.keyword;
   late ComicSource _source;
   late String _option;
+  late SearchQuery _query;
+  late SearchQuerySession _session;
+  final _rawPages = <int, List<BaseComic>>{};
+  final _pageOffsets = <int, double>{};
+  int _furthestPage = 0;
+  int _segmentStart = 1;
+  int _segmentEnd = 1;
+  int? _failedPage;
+  int? _navigationPage;
+  List<BaseComic> _lastRenderedItems = const [];
+  ({String id, double inset})? _captureAnchor() {
+    if (!_scrollController.hasClients || _lastRenderedItems.isEmpty) {
+      return null;
+    }
+    var offset = _scrollController.offset;
+    for (final comic in _lastRenderedItems) {
+      final height = _itemHeight(comic);
+      if (offset < height) return (id: comic.id, inset: offset);
+      offset -= height;
+    }
+    return (id: _lastRenderedItems.last.id, inset: 0);
+  }
+
+  void _restoreAnchor(({String id, double inset})? anchor,
+      {double fallback = 0}) {
+    final generation = _searchGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          generation != _searchGeneration ||
+          !_scrollController.hasClients) {
+        return;
+      }
+      var offset = fallback;
+      if (anchor != null) {
+        var sum = 0.0;
+        for (final comic in _visibleItems) {
+          if (comic.id == anchor.id) {
+            offset = sum + anchor.inset;
+            break;
+          }
+          sum += _itemHeight(comic);
+        }
+      }
+      _scrollController
+          .jumpTo(offset.clamp(0, _scrollController.position.maxScrollExtent));
+    });
+  }
+
+  int _identity = 0;
+  bool get _paginated => appdata.settings[25] == '1';
+  int _sourceIdentity(ComicSource source) => Object.hash(
+      source.key,
+      identical(ComicSource.find(source.key), source),
+      source.onlineGeneration,
+      source.isEnabled,
+      jsonEncode(source.data).hashCode,
+      source.key == 'ehentai' ? appdata.settings[20] : '');
 
   int _page = 1;
   int? _maxPage;
@@ -109,30 +186,99 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
   /// 弹窗进行中标记:只用于避免桌面连击叠开,不参与请求串行。
   bool _dialogOpen = false;
+  bool _modeSaving = false;
 
   @override
   void initState() {
     super.initState();
     _source = widget.source;
     _option = resolveSearchOptionForSource(_source, widget.option);
+    _query = widget.query ??
+        SearchQuery(
+            sourceKey: _source.key, inputKeyword: _keyword, option: _option);
+    _identity = _sourceIdentity(_source);
     _scrollController.addListener(_handleScroll);
+    QueryCollections.changes.addListener(_displayChanged);
+    ComicSource.availabilityChanges.addListener(_availabilityChanged);
+    App.displaySettingsVersion.addListener(_displayChanged);
+    tagTranslationChanges.addListener(_displayChanged);
     _search();
   }
 
   @override
   void dispose() {
+    QueryCollections.changes.removeListener(_displayChanged);
+    ComicSource.availabilityChanges.removeListener(_availabilityChanged);
+    App.displaySettingsVersion.removeListener(_displayChanged);
+    tagTranslationChanges.removeListener(_displayChanged);
+    _rawPages.clear();
+    _pageOffsets.clear();
     _scrollController.removeListener(_handleScroll);
     _scrollController.dispose();
     _keywordController.dispose();
     super.dispose();
   }
 
-  bool get _canChangeOption =>
-      _source.searchPageData?.searchOptions.isNotEmpty ?? false;
+  void _displayChanged() {
+    final anchor = _captureAnchor();
+    if (mounted) {
+      setState(() {
+        _rebuildItems();
+      });
+      _restoreAnchor(anchor);
+    }
+  }
+
+  void _availabilityChanged() {
+    if (!mounted || _identity == _sourceIdentity(_source)) return;
+    _searchGeneration++;
+    final registered = ComicSource.find(_source.key);
+    if (registered == null ||
+        !registered.isEnabled ||
+        (registered.requiresLogin && !registered.isLoggedIn)) {
+      setState(() {
+        _loading = false;
+        _items.clear();
+        _rawPages.clear();
+        _error = '该源已停用或登录状态已改变';
+      });
+    } else {
+      _source = registered;
+      unawaited(_search());
+    }
+  }
+
+  String? _blocking(BaseComic comic) => findBlockingKeyword(comic,
+      keywords: readBlockingKeywords(),
+      translateTag: (tag) => lookupTagTranslation(tag, 'tags').displayText);
+  List<BaseComic> get _allowedItems => _items
+      .where((c) => !needsBlockingTranslation(c) && _blocking(c) == null)
+      .toList();
+  List<BaseComic> get _visibleItems => readHideBlockedComics()
+      ? _items
+          .where((c) => needsBlockingTranslation(c) || _blocking(c) == null)
+          .toList()
+      : _items;
+  double _itemHeight(BaseComic comic) => onlineComicHeight(context, comic);
+  Future<void> _checkIdentityAfterNavigation() async {
+    if (mounted && _identity != _sourceIdentity(_source)) {
+      _availabilityChanged();
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool get _canChangeOption {
+    final data = _source.searchPageData;
+    return data != null &&
+        (data.searchOptions.isNotEmpty ||
+            data.supportsLanguage ||
+            data.supportsEhFilters);
+  }
 
   void _handleScroll() {
-    if (_loading || _items.isEmpty) return;
-    if (_maxPage != null && _page >= _maxPage!) return;
+    if (_paginated || _loading || _allowedItems.isEmpty) return;
+    if (_maxPage != null && _segmentEnd >= _maxPage!) return;
     final pos = _scrollController.position;
     if (pos.pixels >= pos.maxScrollExtent - 420) {
       _search(loadMore: true);
@@ -149,13 +295,37 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _scrollController.jumpTo(0);
   }
 
-  Future<void> _search({bool loadMore = false}) async {
+  Future<void> _search({bool loadMore = false, int? targetPage}) async {
     if (loadMore && _loading) return;
 
     // 快照本次请求的全部归属,await 之后不再读取可变的页面配置。
     final source = _source;
-    final keyword = _keyword;
-    final option = _option;
+    final identity = _sourceIdentity(source);
+    final oldPage = _page;
+    if (loadMore && identity != _identity) {
+      await _search();
+      return;
+    }
+    if (!loadMore) {
+      try {
+        _query = _logic.prepare(
+            source, _query.copyWith(inputKeyword: _keyword, option: _option));
+      } on FormatException catch (e) {
+        setState(() {
+          _error = e.message;
+          _loading = false;
+        });
+        return;
+      }
+      _option = _query.option;
+      _identity = identity;
+      _session = source.searchPageData!.openSession(_query);
+      _rawPages.clear();
+      _pageOffsets.clear();
+      _furthestPage = 0;
+      _segmentStart = 1;
+      _segmentEnd = 1;
+    }
 
     final int generation;
     final String operationId;
@@ -163,7 +333,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     if (loadMore) {
       generation = _searchGeneration;
       operationId = _searchOperationId;
-      nextPage = _page + 1;
+      nextPage = targetPage ?? (_paginated ? _furthestPage : _segmentEnd) + 1;
     } else {
       _searchGeneration++;
       _searchOperationId = 'online-search-${const Uuid().v4()}';
@@ -175,6 +345,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     setState(() {
       _loading = true;
       _error = null;
+      _failedPage = null;
       if (!loadMore) {
         _items.clear();
         _maxPage = null;
@@ -187,28 +358,35 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
     final Res<List<BaseComic>> res;
     try {
-      res = await _logic.search(
-        source: source,
-        keyword: keyword,
-        page: nextPage,
-        option: option,
-      );
+      res = await _session(nextPage);
     } catch (error) {
       if (!mounted || generation != _searchGeneration) return;
+      if (identity != _sourceIdentity(source)) {
+        _availabilityChanged();
+        return;
+      }
       setState(() {
         _loading = false;
         _error = error.toString();
+        _failedPage = nextPage;
+        _page = oldPage;
       });
       return;
     }
 
     if (!mounted || generation != _searchGeneration) return;
+    if (identity != _sourceIdentity(source)) {
+      _availabilityChanged();
+      return;
+    }
 
     if (res.error) {
       // 错误必须在外层终止:失败 Res 的 data getter 会抛异常。
       setState(() {
         _loading = false;
         _error = res.errorMessageWithoutNull;
+        _failedPage = nextPage;
+        _page = oldPage;
       });
       return;
     }
@@ -218,9 +396,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       _loading = false;
       _page = nextPage;
       final sub = res.subData;
-      _maxPage = sub is int ? sub : int.tryParse('$sub');
-      _items.addAll(items);
-      if (items.isEmpty) _maxPage = _page;
+      final total = sub is int ? sub : int.tryParse('$sub');
+      if (total != null) _maxPage = total;
+      _rawPages.remove(nextPage);
+      _rawPages[nextPage] = List<BaseComic>.unmodifiable(items);
+      if (nextPage > _furthestPage) _furthestPage = nextPage;
+      if (items.isEmpty && (source.searchPageData?.stopsOnEmptyPage ?? true)) {
+        _maxPage = _page;
+      }
+      _rebuildItems();
+      _prunePages();
     });
     unawaited(
       _observeSearchResults(
@@ -232,8 +417,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   }
 
   Future<void> _openComic(BaseComic comic) async {
+    final returnPage = _page;
+    _navigationPage = returnPage;
     if (_source.key != 'pixiv') {
       await openOnlineComic(context, _source, comic);
+      _navigationPage = null;
+      await _checkIdentityAfterNavigation();
       return;
     }
     final source = _source;
@@ -246,7 +435,9 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         account == pixivDetailAccountIdentity(source);
     final session = PixivDetailSession(
       scope: PixivDetailScope.search,
-      entries: _items.map((item) => onlinePixivDetailEntry(source, item)),
+      continuationPosition: _furthestPage,
+      entries:
+          _allowedItems.map((item) => onlinePixivDetailEntry(source, item)),
       hasMore: _maxPage == null || _page < _maxPage!,
       ownerIsCurrent: isCurrent,
       loadMore: () async {
@@ -254,25 +445,180 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         await _search(loadMore: true);
         if (_error != null) throw StateError(_error!);
         return PixivDetailBatch(
-          _items.map((item) => onlinePixivDetailEntry(source, item)),
-          hasMore: _maxPage == null || _page < _maxPage!,
+          _allowedItems.map((item) => onlinePixivDetailEntry(source, item)),
+          hasMore: _maxPage == null || _furthestPage < _maxPage!,
+          continuationPosition: _furthestPage,
+          allowEmptyContinuation: true,
         );
       },
     );
     await openOnlineComic(context, source, comic, detailSession: session);
+    if (isCurrent() && _paginated && _rawPages.containsKey(returnPage)) {
+      setState(() {
+        _page = returnPage;
+        _rebuildItems();
+      });
+    }
+    _navigationPage = null;
     if (isCurrent()) setState(() {});
+    await _checkIdentityAfterNavigation();
   }
 
-  void _submitSearch(String keyword) {
-    final kw = keyword.trim();
-    if (kw.isEmpty) return;
-    _logic.addSearchHistory(kw);
+  void _rebuildItems() {
+    _items.clear();
+    if (_paginated) {
+      _items.addAll(_rawPages[_page] ?? const []);
+      return;
+    }
+    var start = _page, end = _page;
+    while (_rawPages.containsKey(start - 1)) {
+      start--;
+    }
+    while (_rawPages.containsKey(end + 1)) {
+      end++;
+    }
+    _segmentStart = start;
+    _segmentEnd = end;
+    for (var p = start; p <= end; p++) {
+      _items.addAll(_rawPages[p] ?? const []);
+    }
+  }
+
+  void _prunePages() {
+    if (!_paginated) return;
+    while (_rawPages.length > 8) {
+      final victim =
+          _rawPages.keys.firstWhere((p) => p != _page && p != _navigationPage);
+      _rawPages.remove(victim);
+      _pageOffsets.remove(victim);
+    }
+  }
+
+  Future<void> _goPage(int page) async {
+    if (_loading || page < 1 || (_maxPage != null && page > _maxPage!)) return;
+    if (_scrollController.hasClients) {
+      _pageOffsets[_page] = _scrollController.offset;
+    }
+    final cached = _rawPages.remove(page);
+    if (cached != null) {
+      setState(() {
+        _rawPages[page] = cached;
+        _page = page;
+        _error = null;
+        _rebuildItems();
+      });
+    } else {
+      await _search(loadMore: true, targetPage: page);
+    }
+    if (!mounted || _page != page || !_scrollController.hasClients) return;
+    _restoreAnchor(null, fallback: _pageOffsets[page] ?? 0);
+  }
+
+  Future<void> _toggleMode() async {
+    if (_loading || _modeSaving) return;
+    _modeSaving = true;
+    final beforeMode = appdata.settings[25];
+    final beforePage = _page;
+    final beforeRaw = Map<int, List<BaseComic>>.of(_rawPages);
+    final beforeOffsets = Map<int, double>.of(_pageOffsets);
+    final wasPaginated = _paginated;
+    final anchor = _captureAnchor();
+    if (wasPaginated && _scrollController.hasClients) {
+      _pageOffsets[_page] = _scrollController.offset;
+    }
+    if (!wasPaginated && anchor != null) {
+      final keys = _rawPages.keys.toList()..sort();
+      for (final p in keys) {
+        if (_rawPages[p]!.any((c) => c.id == anchor.id)) {
+          _page = p;
+          break;
+        }
+      }
+    }
+    appdata.settings[25] = wasPaginated ? '0' : '1';
+    App.notifyDisplaySettingsChanged();
     setState(() {
-      _keyword = kw;
-      _page = 1;
-      _maxPage = null;
-      _items.clear();
-      _error = null;
+      _rebuildItems();
+      _prunePages();
+    });
+    _restoreAnchor(anchor, fallback: _pageOffsets[_page] ?? 0);
+    try {
+      await appdata.writeData();
+      final stored =
+          (await SharedPreferences.getInstance()).getStringList('settings');
+      if (stored == null ||
+          stored.length <= 25 ||
+          stored[25] != appdata.settings[25]) {
+        throw StateError('浏览模式未保存');
+      }
+    } catch (_) {
+      appdata.settings[25] = beforeMode;
+      try {
+        await appdata.writeData();
+      } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _page = beforePage;
+          _rawPages
+            ..clear()
+            ..addAll(beforeRaw);
+          _pageOffsets
+            ..clear()
+            ..addAll(beforeOffsets);
+          _rebuildItems();
+        });
+        App.notifyDisplaySettingsChanged();
+        _restoreAnchor(anchor);
+        _showMessage('浏览模式保存失败，已恢复原模式');
+      }
+    } finally {
+      _modeSaving = false;
+    }
+  }
+
+  Future<void> _jumpPage() async {
+    var pageText = '';
+    final page = await showDialog<int>(
+        context: context,
+        builder: (context) => AlertDialog(
+                title: const Text('跳到页码'),
+                content: TextField(
+                    onChanged: (value) => pageText = value,
+                    keyboardType: TextInputType.number),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () {
+                        final p = int.tryParse(pageText);
+                        if (p != null && p >= 1 && p <= _maxPage!) {
+                          Navigator.pop(context, p);
+                        }
+                      },
+                      child: const Text('确认'))
+                ]));
+    if (page != null) await _goPage(page);
+  }
+
+  Future<void> _submitSearch(String keyword) async {
+    SearchQuery query;
+    try {
+      query = _logic.prepare(_source, _query.copyWith(inputKeyword: keyword));
+    } on FormatException catch (e) {
+      _showMessage(e.message);
+      return;
+    }
+    if (query == _query) return;
+    try {
+      await _logic.addSearchHistory(query.inputKeyword);
+    } catch (_) {
+      if (mounted) _showMessage('搜索历史保存失败，本次搜索仍继续');
+    }
+    if (!mounted) return;
+    setState(() {
+      _keyword = query.inputKeyword;
+      _query = query;
     });
     unawaited(_search());
   }
@@ -327,7 +673,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         _showMessage('该源当前不可搜索');
         return;
       }
-      if (!target.isLoggedIn) {
+      if (!target.isEnabled || (target.requiresLogin && !target.isLoggedIn)) {
         _showMessage('该源未登录');
         return;
       }
@@ -335,6 +681,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
       setState(() {
         _source = target;
+        _query = _logic.initialQuery(target, keyword: _keyword);
         _option = resolveSearchOptionForSource(
           target,
           target.searchPageData!.defaultOption,
@@ -350,28 +697,76 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   Future<void> _changeOption() async {
     if (_dialogOpen) return;
     final data = _source.searchPageData;
-    if (data == null || data.searchOptions.isEmpty) return;
+    if (data == null || !_canChangeOption) return;
     _dialogOpen = true;
     try {
       FocusScope.of(context).unfocus();
-      final picked = await showDialog<String>(
-        context: context,
-        builder: (_) => _SearchOptionPickerDialog(
-          options: data.searchOptions,
-          current: _option,
-        ),
-      );
-      if (!mounted || picked == null) return;
-
-      // 关闭后确认来源未变、返回值仍属于当前源的选项列表。
-      final currentData = _source.searchPageData;
-      if (currentData == null ||
-          !currentData.searchOptions.any((e) => e.value == picked)) {
+      var draft = _query;
+      String? draftError;
+      final formKey = GlobalKey<FormState>();
+      final picked = await showDialog<SearchQuery>(
+          context: context,
+          builder: (context) => StatefulBuilder(
+              builder: (context, update) => AlertDialog(
+                      title: const Text('搜索选项'),
+                      content: SizedBox(
+                          width: 480,
+                          child: SingleChildScrollView(
+                              child: Form(
+                                  key: formKey,
+                                  child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (draftError != null)
+                                          Padding(
+                                              padding: const EdgeInsets.only(
+                                                  bottom: 12),
+                                              child: Semantics(
+                                                  liveRegion: true,
+                                                  child: Text(draftError!,
+                                                      style: TextStyle(
+                                                          color:
+                                                              Theme.of(context)
+                                                                  .colorScheme
+                                                                  .error)))),
+                                        SearchOptionsForm(
+                                            data: data,
+                                            query: draft,
+                                            onChanged: (v) => update(() {
+                                                  draft = v;
+                                                  draftError = null;
+                                                }))
+                                      ])))),
+                      actions: [
+                        TextButton(
+                            onPressed: () => Navigator.pop(context),
+                            child: const Text('取消')),
+                        FilledButton(
+                            onPressed: () {
+                              if (!(formKey.currentState?.validate() ??
+                                  false)) {
+                                return;
+                              }
+                              try {
+                                final q = _logic.prepare(_source, draft);
+                                draftError = null;
+                                Navigator.pop(context, q);
+                              } on FormatException catch (e) {
+                                update(() => draftError = e.message);
+                              }
+                            },
+                            child: const Text('确认'))
+                      ])));
+      if (!mounted ||
+          picked == null ||
+          picked == _query ||
+          picked.sourceKey != _source.key) {
         return;
       }
-      if (picked == _option) return;
-
-      setState(() => _option = picked);
+      setState(() {
+        _query = picked;
+        _option = picked.option;
+      });
       unawaited(_search());
     } finally {
       _dialogOpen = false;
@@ -388,6 +783,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     final canChangeOption = _canChangeOption;
     if (wideLayout) {
       return [
+        IconButton(
+            icon: Icon(_paginated
+                ? Icons.view_day_outlined
+                : Icons.auto_awesome_motion),
+            tooltip: _paginated ? '切换连续浏览' : '切换分页浏览',
+            onPressed: _toggleMode),
+        IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: '刷新搜索',
+            onPressed: () => _search()),
         IconButton(
           icon: const Icon(Icons.dataset_outlined),
           tooltip: '切换源',
@@ -407,18 +812,25 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         onSelected: (value) {
           if (value == 0) {
             unawaited(_changeSource());
-          } else {
+          } else if (value == 1) {
             unawaited(_changeOption());
+          } else if (value == 2) {
+            unawaited(_toggleMode());
+          } else {
+            unawaited(_search());
           }
         },
         itemBuilder: (context) => [
+          PopupMenuItem<int>(
+              value: 2, child: Text(_paginated ? '切换连续浏览' : '切换分页浏览')),
+          const PopupMenuItem<int>(value: 3, child: Text('刷新搜索')),
           const PopupMenuItem<int>(
             value: 0,
             child: Row(
               children: [
                 Icon(Icons.dataset_outlined, size: 20),
                 SizedBox(width: 12),
-                Text('切换源'),
+                Flexible(child: Text('切换源')),
               ],
             ),
           ),
@@ -429,7 +841,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
               children: [
                 Icon(Icons.tune, size: 20),
                 SizedBox(width: 12),
-                Text('搜索选项'),
+                Flexible(child: Text('搜索选项')),
               ],
             ),
           ),
@@ -438,17 +850,56 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     ];
   }
 
+  Widget _buildPageControls({bool side = false}) {
+    final controls = Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          IconButton(
+              tooltip: '上一页',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              onPressed:
+                  !_loading && _page > 1 ? () => _goPage(_page - 1) : null,
+              icon: const Icon(Icons.chevron_left)),
+          Text(_maxPage == null ? '第 $_page 页' : '$_page / $_maxPage 页'),
+          if (_maxPage != null &&
+              (_source.searchPageData?.supportsRandomAccess ?? false))
+            TextButton(
+                onPressed: _loading ? null : _jumpPage,
+                child: const Text('跳页')),
+          IconButton(
+              tooltip: '下一页',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              onPressed: !_loading && (_maxPage == null || _page < _maxPage!)
+                  ? () => _goPage(_page + 1)
+                  : null,
+              icon: const Icon(Icons.chevron_right))
+        ]);
+    return SafeArea(
+        top: false,
+        child: side
+            ? SingleChildScrollView(
+                padding: const EdgeInsets.only(bottom: 16), child: controls)
+            : controls);
+  }
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final visibleItems = _visibleItems;
+    final searchBarHeight =
+        (MediaQuery.textScalerOf(context).scale(20) + 24).clamp(56.0, 112.0);
+    _lastRenderedItems = List<BaseComic>.of(visibleItems);
     return LayoutBuilder(
       builder: (context, constraints) {
         final wideLayout = constraints.maxWidth >= _wideLayoutThreshold;
         return Scaffold(
           appBar: AppBar(
+            toolbarHeight: searchBarHeight,
             titleSpacing: 0,
             title: Container(
-              height: 40,
+              height: searchBarHeight - 8,
               margin: const EdgeInsets.only(right: 4),
               decoration: BoxDecoration(
                 color: colorScheme.surfaceContainerHighest,
@@ -465,6 +916,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                   // 重复的放大镜只会挤占输入区。
                   contentPadding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
                   suffixIcon: IconButton(
+                    tooltip: '搜索',
                     icon: const Icon(Icons.search, size: 20),
                     onPressed: () => _submitSearch(_keywordController.text),
                   ),
@@ -481,46 +933,97 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                   child: Row(
                     children: [
                       Expanded(
-                        child: Text(
-                          _error!,
-                          style: TextStyle(color: colorScheme.error),
-                        ),
+                        child: Semantics(
+                            label: _error!,
+                            child: InkWell(
+                                onTap: () => showDialog<void>(
+                                    context: context,
+                                    builder: (context) => AlertDialog(
+                                            title: const Text('搜索错误'),
+                                            scrollable: true,
+                                            content: SelectableText(_error!),
+                                            actions: [
+                                              TextButton(
+                                                  onPressed: () =>
+                                                      Navigator.pop(context),
+                                                  child: const Text('关闭'))
+                                            ])),
+                                child: Text(
+                                  _error!,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(color: colorScheme.error),
+                                ))),
                       ),
                       TextButton.icon(
-                        onPressed: () => _search(),
+                        onPressed: () => _failedPage == null
+                            ? _search()
+                            : _search(loadMore: true, targetPage: _failedPage),
                         icon: const Icon(Icons.refresh),
                         label: const Text('重试'),
                       ),
                     ],
                   ),
                 ),
+              if (!_paginated && _segmentStart > 1)
+                Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text('当前连续内容从第 $_segmentStart 页开始')),
               Expanded(
-                child: _items.isEmpty && !_loading && _error == null
-                    ? const Center(child: Text('无结果'))
-                    : ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        itemCount: _items.length + (_loading ? 1 : 0),
-                        itemBuilder: (context, index) {
-                          if (index >= _items.length) {
-                            return const Padding(
-                              padding: EdgeInsets.all(16),
-                              child: Center(child: CircularProgressIndicator()),
-                            );
-                          }
-                          final comic = _items[index];
-                          // 卡片由公共组件渲染：它内部按当前源取配置
-                          // （readSearchComicTileDisplayConfig(source.key)），
-                          // 切源后当前 build 立即用新值，无需额外监听
-                          // （_source 变化一定伴随 setState）。
-                          return OnlineComicListItem(
-                            source: _source,
-                            comic: comic,
-                            onTap: () => _openComic(comic),
-                          );
-                        },
-                      ),
+                child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                          child: visibleItems.isEmpty &&
+                                  !_loading &&
+                                  _error == null
+                              ? Center(
+                                  child: Text(
+                                      _items.isNotEmpty ? '本页结果已被屏蔽' : '无结果'))
+                              : ListView.builder(
+                                  controller: _scrollController,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 8),
+                                  itemCount:
+                                      visibleItems.length + (_loading ? 1 : 0),
+                                  itemBuilder: (context, index) {
+                                    if (index >= visibleItems.length) {
+                                      return const Padding(
+                                        padding: EdgeInsets.all(16),
+                                        child: Center(
+                                            child: CircularProgressIndicator()),
+                                      );
+                                    }
+                                    final comic = visibleItems[index];
+                                    if (_blocking(comic) != null) {
+                                      return BlockedComicPlaceholder(
+                                          height: _itemHeight(comic));
+                                    }
+                                    // 卡片由公共组件渲染：它内部按当前源取配置
+                                    // （readSearchComicTileDisplayConfig(source.key)），
+                                    // 切源后当前 build 立即用新值，无需额外监听
+                                    // （_source 变化一定伴随 setState）。
+                                    return OnlineComicListItem(
+                                      source: _source,
+                                      comic: comic,
+                                      onTap: () => _openComic(comic),
+                                    );
+                                  },
+                                )),
+                      if (_paginated && appdata.settings[64] == '1')
+                        SizedBox(
+                            width: 72, child: _buildPageControls(side: true)),
+                    ]),
               ),
+              if (_paginated && appdata.settings[64] != '1')
+                _buildPageControls(),
+              if (!_paginated &&
+                  !_loading &&
+                  (_maxPage == null || _segmentEnd < _maxPage!))
+                TextButton.icon(
+                    onPressed: () => _search(loadMore: true),
+                    icon: const Icon(Icons.expand_more),
+                    label: const Text('继续加载')),
             ],
           ),
         );
@@ -552,11 +1055,16 @@ class _SourcePickerDialogState extends State<_SourcePickerDialog> {
 
   ComicSource? _resolve(String key) {
     final source = ComicSource.find(key);
-    if (source == null || source.searchPageData == null) return null;
+    if (source == null || !source.isEnabled || source.searchPageData == null) {
+      return null;
+    }
     return source;
   }
 
-  bool _selectable(String key) => _resolve(key)?.isLoggedIn ?? false;
+  bool _selectable(String key) {
+    final s = _resolve(key);
+    return s != null && (!s.requiresLogin || s.isLoggedIn);
+  }
 
   void _confirm() {
     final key = _selected;
@@ -566,7 +1074,7 @@ class _SourcePickerDialogState extends State<_SourcePickerDialog> {
       setState(() => _error = '该源当前不可搜索');
       return;
     }
-    if (!source.isLoggedIn) {
+    if (source.requiresLogin && !source.isLoggedIn) {
       setState(() => _error = '该源未登录');
       return;
     }
@@ -629,7 +1137,8 @@ class _SourcePickerDialogState extends State<_SourcePickerDialog> {
 
   Widget _buildSourceTile(String key) {
     final source = _resolve(key);
-    final loggedIn = source?.isLoggedIn ?? false;
+    final loggedIn =
+        source != null && (!source.requiresLogin || source.isLoggedIn);
     return RadioListTile<String>(
       value: key,
       enabled: source != null && loggedIn,

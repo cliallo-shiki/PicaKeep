@@ -67,9 +67,12 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             }),
           ),
           ListTile(
+            enabled: false,
             leading: const Icon(Icons.image_outlined),
             title: Text('图片显示'.tl),
+            subtitle: const Text('等待优化'),
             trailing: reader_select.Select(
+              enabled: false,
               initialValue: readerDisplayMode(
                 sourceKey: logic.data.sourceKey,
                 pipelineSetting:
@@ -77,35 +80,13 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               ).name,
               values: const ['sharpFirst', 'previewFirst'],
               titles: ['清晰优先'.tl, '预览优先'.tl],
-              onChanged: (value) {
-                final config = ReaderImagePipelineSettings.tryParse(
-                      appdata.settings[readerImagePipelineSettingIndex],
-                    ) ??
-                    const ReaderImagePipelineSettings();
-                appdata.settings[readerImagePipelineSettingIndex] = config
-                    .withMode(
-                      readerReadingIsComic(logic.data.sourceKey),
-                      ReaderDisplayMode.fromValue(value),
-                    )
-                    .encode();
-                appdata.updateSettings();
-                logic.update();
-                setState(() {});
-              },
+              onChanged: (_) {},
             ),
           ),
-          ReaderLargeImagePolicySetting(
-            leading: const Icon(Icons.photo_size_select_large_outlined),
-            value: (ReaderImagePipelineSettings.tryParse(
-                      appdata.settings[readerImagePipelineSettingIndex],
-                    ) ??
-                    const ReaderImagePipelineSettings())
-                .largeImagePolicy,
-            onChanged: (policy) {
-              unawaited(appdata.setReaderLargeImagePolicy(policy));
-              logic.update();
-              setState(() {});
-            },
+          const ReaderLargeImagePolicySetting(
+            leading: Icon(Icons.photo_size_select_large_outlined),
+            value: ReaderLargeImagePolicy.strictOriginal,
+            onChanged: _ignorePolicy,
           ),
           if (appdata.settings[9] == "5" || appdata.settings[9] == "6")
             ListTile(
@@ -584,3 +565,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
     );
   }
 }
+
+/// The disabled policy row and the display-mode Select keep their callback
+/// signatures; nothing routes through them while both entries are inert.
+void _ignorePolicy(ReaderLargeImagePolicy policy) {}

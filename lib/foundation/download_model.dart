@@ -2,10 +2,10 @@
 
 import 'dart:convert';
 import 'dart:io';
+import 'package:picakeep/base.dart';
 
 import 'package:flutter/material.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
-import 'package:picakeep/foundation/def.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 
 ComicType comicTypeForDownloadType(DownloadType type) {
@@ -550,7 +550,8 @@ class DownloadedGallery extends DownloadedItem {
   List<String> get eps => ["EP 1"];
 
   @override
-  String get name => subtitle.isNotEmpty ? subtitle : galleryTitle;
+  String get name => appdata.settings[78] == '1' && subtitle.isNotEmpty
+      ? subtitle : galleryTitle;
 
   @override
   String get id {
@@ -1022,6 +1023,7 @@ class NhentaiDownloadedComic extends DownloadedItem {
 /// `DownloadType.other`，区分来源只能靠 `sourceKey`（与 21 号计划
 /// 「信数据自带的 sourceKey」同一结论）。
 FavoriteType customDownloadedFavoriteType(String sourceKey) {
+  if(sourceKey.startsWith('custom_'))return FavoriteType(sourceKey.hashCode);
   if (sourceKey == 'copy_manga') {
     return FavoriteType.copyManga;
   }
@@ -1076,6 +1078,7 @@ bool isPixivDownloadedItem(DownloadedItem item) {
 }
 
 class CustomDownloadedItem extends DownloadedItem {
+  final String? installationId;
   @override
   double? comicSize;
 
@@ -1130,6 +1133,7 @@ class CustomDownloadedItem extends DownloadedItem {
   final String? authorId;
 
   CustomDownloadedItem({
+    this.installationId,
     this.comicSize,
     required this.downloadedEps,
     this.chapters,
@@ -1162,6 +1166,7 @@ class CustomDownloadedItem extends DownloadedItem {
 
   @override
   Map<String, dynamic> toJson() => {
+        if(installationId!=null) 'installationId':installationId,
         "comicSize": comicSize,
         "downloadedEps": downloadedEps,
         "chapters": chapters,
@@ -1180,7 +1185,7 @@ class CustomDownloadedItem extends DownloadedItem {
       };
 
   CustomDownloadedItem.fromJson(Map<String, dynamic> json)
-      : comicSize = json["comicSize"],
+      : installationId=json['installationId'] as String?,comicSize = json["comicSize"],
         downloadedEps = List<int>.from(json["downloadedEps"] ?? []),
         chapters = json["chapters"] != null
             ? Map<String, String>.from(json["chapters"])

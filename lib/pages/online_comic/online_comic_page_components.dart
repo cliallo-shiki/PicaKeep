@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:shimmer_animation/shimmer_animation.dart';
 import 'package:picakeep/components/info_value_action.dart';
+import 'package:picakeep/components/tag_actions.dart';
 import 'package:picakeep/tools/tags_translation.dart'
     show tagTranslateCategory, tagTranslateWithNs;
 
@@ -41,6 +42,7 @@ class OnlineComicCover extends StatelessWidget {
     super.key,
     required this.url,
     this.headers,
+    this.provider,
     this.width = 120,
     this.height = 168,
     this.radius = 8,
@@ -49,6 +51,7 @@ class OnlineComicCover extends StatelessWidget {
 
   final String url;
   final Map<String, String>? headers;
+  final ImageProvider? provider;
   final double width;
   final double height;
   final double radius;
@@ -69,12 +72,11 @@ class OnlineComicCover extends StatelessWidget {
         borderRadius: BorderRadius.circular(radius),
         child: url.isEmpty
             ? placeholder()
-            : Image.network(
-                url,
+            : Image(
+                image: provider ?? NetworkImage(url, headers: headers),
                 width: width,
                 height: height,
                 fit: BoxFit.cover,
-                headers: headers,
                 errorBuilder: (_, __, ___) => placeholder(),
               ),
       ),
@@ -479,6 +481,7 @@ class OnlineComicTagsSection extends StatelessWidget {
     required this.tags,
     required this.onTagTap,
     this.enableTagTranslation = false,
+    this.sourceKey = '',
   });
 
   /// 分组标签：key = 分类名，value = 该类标签列表。
@@ -489,6 +492,7 @@ class OnlineComicTagsSection extends StatelessWidget {
 
   /// 是否启用标签中文翻译（eh/nh 开启，jm/picacg 保持 false）。
   final bool enableTagTranslation;
+  final String sourceKey;
 
   @override
   Widget build(BuildContext context) {
@@ -529,21 +533,40 @@ class OnlineComicTagsSection extends StatelessWidget {
                   textColor: onPalette[i % onPalette.length],
                 ),
                 for (final v in e.value)
-                  InfoValueAction(
-                    data: InfoValueData(
-                      displayText: enableTagTranslation
-                          ? tagTranslateWithNs(v, e.key)
-                          : v,
+                  if (sourceKey.isNotEmpty &&
+                      !{'ID', 'Pages', '页数', '时间', 'Time', '年份', '状态'}
+                          .contains(e.key))
+                    TagAction(
+                        data: TagActionData.forSource(
+                            sourceKey,
+                            v,
+                            e.key,
+                            enableTagTranslation
+                                ? tagTranslateWithNs(v, e.key)
+                                : v),
+                        onTap: () => onTagTap(v, e.key),
+                        child: OnlineComicInfoChip(
+                            label: enableTagTranslation
+                                ? tagTranslateWithNs(v, e.key)
+                                : v,
+                            color: cs.primary.withValues(alpha: .10),
+                            textColor: cs.primary))
+                  else
+                    InfoValueAction(
+                      data: InfoValueData(
+                        displayText: enableTagTranslation
+                            ? tagTranslateWithNs(v, e.key)
+                            : v,
+                      ),
+                      onSearch: () => onTagTap(v, e.key),
+                      child: OnlineComicInfoChip(
+                        label: enableTagTranslation
+                            ? tagTranslateWithNs(v, e.key)
+                            : v,
+                        color: cs.primary.withValues(alpha: 0.10),
+                        textColor: cs.primary,
+                      ),
                     ),
-                    onSearch: () => onTagTap(v, e.key),
-                    child: OnlineComicInfoChip(
-                      label: enableTagTranslation
-                          ? tagTranslateWithNs(v, e.key)
-                          : v,
-                      color: cs.primary.withValues(alpha: 0.10),
-                      textColor: cs.primary,
-                    ),
-                  ),
               ],
             ),
           ),

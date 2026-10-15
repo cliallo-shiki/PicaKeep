@@ -3,6 +3,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_reorderable_grid_view/widgets/reorderable_builder.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/foundation/declarative_identity.dart';
+import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/local_favorite_update_dialog.dart';
@@ -286,6 +290,17 @@ class OpenFavoriteComicHelper {
     final local = await _resolveDownloadedItem(comic);
     if (local != null) {
       return FavoriteOpenLocal(local);
+    }
+    for(final source in ComicSource.sources) {
+      if(source.key.startsWith('custom_')&&source.key.hashCode==comic.type.key) {
+        if(!source.isEnabled)return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
+        final builder=source.comicPageBuilder;
+        final declared=parseDeclarativeReference(comic.target);
+        if(declared!=null&&DeclarativeSources.runtimes[source.key]?.installationId!=declared.installationId) {
+          return const FavoriteOpenUnavailable('原安装身份已不可用；同名新安装不能接管此收藏');
+        }
+        if(builder!=null)return FavoriteOpenOnline(builder(CustomComic(comic.name,comic.author,comic.coverPath,declared?.comicId??comic.target,comic.tags,'',source.key)));
+      }
     }
     final spec = resolveOnlineTargetSpec(comic.target, comic.type);
     if (spec == null) {
@@ -881,6 +896,25 @@ class LocalFavoriteTile extends StatelessWidget {
       coverPath: comic.coverPath,
     );
     final networkCover = coverSource.networkUrl;
+    final declared = parseDeclarativeReference(comic.target);
+    ImageProvider? provider;
+    if (networkCover != null) {
+      if (declared == null) {
+        provider = networkCoverProvider(networkCover);
+      } else {
+        final runtime = DeclarativeSources.runtimes.values.where((value) =>
+            value.installationId == declared.installationId &&
+            value.definition.key.hashCode == comic.type.key).firstOrNull;
+        if (runtime != null && ComicSource.find(runtime.definition.key)?.isEnabled == true) {
+          try {
+            provider = runtime.imageProvider(networkCover);
+          } catch (_) {
+            // An older saved cover can belong to an origin revoked by an update.
+            // Preserve the favorite and expose no uncontrolled network fallback.
+          }
+        }
+      }
+    }
     // 本地收藏只读「local」这一套（不区分源），页面级配置、不随条目变化。
     final displaySettings = readComicTileDisplaySettings();
     final displayConfig = displaySettings.local;
@@ -902,8 +936,7 @@ class LocalFavoriteTile extends StatelessWidget {
       // 本地已命中时不传网络图源，保持原行为（本地优先）。
       // 未命中时走带磁盘缓存的 provider（而非 NetworkImage），避免每次滚入
       // 都重新下载 + 全尺寸解码。
-      imageProvider:
-          networkCover == null ? null : networkCoverProvider(networkCover),
+      imageProvider: provider,
       type: badge,
       // 「显示标签」关闭时不白跑一遍整表标签翻译（_generateTags 是本页最大的
       // CPU 热点之一）：卡片侧本就不会渲染标签区，结果等价。

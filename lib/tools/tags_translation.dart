@@ -2,6 +2,17 @@
 
 import 'dart:convert';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+final tagTranslationChanges = ValueNotifier<int>(0);
+Future<void>? _twLoading;
+bool _twReady = false;
+int _tableRevision = 0;
+final _displayTagCache = <String, String>{};
+void _tableChanged() {
+  _tableRevision++;
+  _displayTagCache.clear();
+}
 
 const _pathCN = "assets/tags.json";
 const _pathTW = "assets/tags_tw.json";
@@ -54,24 +65,66 @@ Future<void> loadTagTranslations() {
 
 Future<void> _loadTagTranslationsInternal() async {
   _tagTranslationLoadState = TagTranslationLoadState.loading;
+  Future<void>.microtask(() => tagTranslationChanges.value++);
   try {
     _tagTranslations = await _loadTagTranslationFile(_pathCN);
     _tagTranslationLoadState = TagTranslationLoadState.ready;
+    _tableChanged();
+    tagTranslationChanges.value++;
   } catch (_) {
     _tagTranslations = {};
     _tagTranslationLoadState = TagTranslationLoadState.failed;
+    _tableChanged();
+    tagTranslationChanges.value++;
     rethrow;
   }
 }
 
-Future<void> loadTagTranslationsTW() async {
-  if (_tagTranslationsTW.isNotEmpty) return;
-  _tagTranslationsTW = await _loadTagTranslationFile(_pathTW);
+Future<void> loadTagTranslationsTW() {
+  if (_twReady) return Future.value();
+  return _twLoading ??= _loadTagTranslationFile(_pathTW).then((value) {
+    _tagTranslationsTW = value;
+    _twReady = true;
+    _tableChanged();
+    tagTranslationChanges.value++;
+  }).whenComplete(() => _twLoading = null);
+}
+
+/// Pure display adaptation. Raw tags remain untouched for every action/store.
+String displayOnlineTag(String rawTag, String sourceKey, Locale locale) {
+  if (locale.languageCode != 'zh' ||
+      !{'ehentai', 'nhentai'}.contains(sourceKey)) {
+    return rawTag;
+  }
+  final traditional = locale.scriptCode == 'Hant' ||
+      {'TW', 'HK', 'MO'}.contains(locale.countryCode);
+  final colon = sourceKey == 'ehentai' ? rawTag.indexOf(':') : -1;
+  final namespace = colon < 0 ? 'tags' : rawTag.substring(0, colon);
+  final raw = colon < 0 ? rawTag : rawTag.substring(colon + 1);
+  if (RegExp(r'^\d+$').hasMatch(raw)) return rawTag;
+  final cacheKey =
+      '$sourceKey/${locale.toLanguageTag()}/$_tableRevision/$rawTag';
+  final cached = _displayTagCache[cacheKey];
+  if (cached != null) return cached;
+  final lookup = lookupTagTranslationInTables(raw, namespace,
+      translations: traditional ? _tagTranslationsTW : _tagTranslations,
+      translationReady: traditional ? _twReady : tagTranslationsReady);
+  final display =
+      lookup.translationReady && lookup.found ? lookup.displayText : rawTag;
+  if (lookup.translationReady) {
+    if (_displayTagCache.length >= 2048) {
+      _displayTagCache.remove(_displayTagCache.keys.first);
+    }
+    _displayTagCache[cacheKey] = display;
+  }
+  return display;
 }
 
 Future<Map<String, Map<String, String>>> _loadTagTranslationFile(
     String path) async {
-  final data = jsonDecode(await rootBundle.loadString(path));
+  // The table has its own ready cache. An asset-bundle cached failed future
+  // would make the explicit retry fail forever even after the asset recovers.
+  final data = jsonDecode(await rootBundle.loadString(path, cache: false));
   final result = <String, Map<String, String>>{};
   if (data is! Map) return result;
   for (final categoryEntry in data.entries) {
@@ -119,6 +172,23 @@ TagTranslationLookupResult lookupTagTranslation(String key, String namespace) {
   );
 }
 
+final _translationIndexes = Expando<_TranslationIndex>();
+
+class _TranslationIndex {
+  _TranslationIndex(Map<String, Map<String, String>> tables) {
+    for (final table in tables.entries) {
+      final ns = normalizeTagNamespace(table.key);
+      final values = namespaces.putIfAbsent(ns, () => {});
+      for (final tag in table.value.entries) {
+        values[tag.key] = tag.value;
+        flat.putIfAbsent(tag.key, () => (value: tag.value, namespace: ns));
+      }
+    }
+  }
+  final namespaces = <String, Map<String, String>>{};
+  final flat = <String, ({String value, String namespace})>{};
+}
+
 TagTranslationLookupResult lookupTagTranslationInTables(
   String key,
   String namespace, {
@@ -129,31 +199,13 @@ TagTranslationLookupResult lookupTagTranslationInTables(
   final normalizedRawTag = normalizeTagValue(rawKey);
   final normalizedNamespace = normalizeTagNamespace(namespace);
 
-  String? lookupInNamespace(String ns) {
-    for (final entry in translations.entries) {
-      if (normalizeTagNamespace(entry.key) != ns) {
-        continue;
-      }
-      final value = entry.value[normalizedRawTag];
-      if (value != null && value.trim().isNotEmpty) {
-        return value.trim();
-      }
-    }
-    return null;
-  }
-
-  String? translated = lookupInNamespace(normalizedNamespace);
-  var matchedNamespace = translated == null ? '' : normalizedNamespace;
-  if (translated == null) {
-    for (final entry in translations.entries) {
-      final value = entry.value[normalizedRawTag];
-      if (value != null && value.trim().isNotEmpty) {
-        translated = value.trim();
-        matchedNamespace = normalizeTagNamespace(entry.key);
-        break;
-      }
-    }
-  }
+  final index =
+      _translationIndexes[translations] ??= _TranslationIndex(translations);
+  final scoped = index.namespaces[normalizedNamespace]?[normalizedRawTag];
+  final any = index.flat[normalizedRawTag];
+  final translated = scoped ?? any?.value;
+  final matchedNamespace =
+      scoped != null ? normalizedNamespace : any?.namespace ?? '';
   return TagTranslationLookupResult(
     displayText: translated ?? rawKey,
     found: translated != null,
@@ -178,12 +230,17 @@ void setTagTranslationsForTesting(
   };
   _tagTranslationLoadState =
       ready ? TagTranslationLoadState.ready : TagTranslationLoadState.notLoaded;
+  _tableChanged();
 }
 
 void resetTagTranslationsForTesting() {
   _tagTranslations = {};
   _tagTranslationLoadState = TagTranslationLoadState.notLoaded;
   _tagTranslationLoadFuture = null;
+  _tableChanged();
+  _tagTranslationsTW = {};
+  _twReady = false;
+  _twLoading = null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

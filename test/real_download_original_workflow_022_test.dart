@@ -17,7 +17,6 @@ import 'package:picakeep/foundation/archive/archive_registry.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
@@ -30,9 +29,7 @@ import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
-import 'package:picakeep/pages/reader/reader_whole_image.dart';
+import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 import 'package:picakeep/server/local_server_runtime.dart';
 import 'package:picakeep/server/server_config.dart';
 import 'package:picakeep_image_engine/picakeep_image_engine.dart';
@@ -217,8 +214,7 @@ void main() {
       await pump(tester);
     }
     if (!predicate()) {
-      // Keep actual raster diagnostics in any failed integration evidence.
-      debugPrint('REAL_022_FAILED ${ReaderSurfaceDiagnostics.snapshot()}');
+      // Keep actual disk/work diagnostics in any failed integration evidence.
       debugPrint(
           'REAL_022_DISK pending=${ImageDiskQuota.shared.pendingCount} ops=${ImageDiskQuota.shared.pendingOperations} stage=${ImageDiskQuota.shared.operationStage} active=${ImageDiskQuota.shared.activeBytes} idle=${ImageDiskQuota.shared.idleBytes} rejected=${ImageDiskQuota.shared.rejectedCount} last=${ImageDiskQuota.shared.lastRejection}');
     }
@@ -364,9 +360,8 @@ void main() {
               navigatorKey: App.navigatorKey,
               home: ComicReadingPage(data, 1, 0)));
           final logic = StateController.find<ComicReadingPageLogic>();
-          final renderer = mode == ReaderDisplayMode.previewFirst
-              ? find.byType(ReaderPreviewPageImage)
-              : find.byType(ReaderWholeImage);
+          // Single-track reader: every tier renders original pages.
+          final renderer = find.byType(reader.ReaderOriginalPageImage);
           await until(
               tester,
               () =>
@@ -379,18 +374,8 @@ void main() {
                       .evaluate()
                       .isNotEmpty,
               'real reader must present complete image pixels');
-          if (mode == ReaderDisplayMode.previewFirst) {
-            expect(find.byType(ReaderPreviewPageImage), findsWidgets);
-            expect(find.byType(ReaderPageImage), findsNothing);
-            expect(find.byType(ReaderWholeImage), findsNothing);
-          } else {
-            expect(find.byType(ReaderPageImage), findsWidgets);
-            expect(find.byType(ReaderWholeImage), findsWidgets);
-            expect(find.byType(ReaderPreviewPageImage), findsNothing);
-          }
-          expect(find.byType(ReaderImageSurface), findsNothing);
-          expect(ReaderSurfaceDiagnostics.activeSurfaces, 0);
-          expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+          expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets,
+              reason: 'mode=${mode.name} must render through the only track');
           logic.tools = true;
           logic.update();
           for (var i = 0; i < 12; i++) {
@@ -470,11 +455,6 @@ void main() {
           await until(
               tester,
               () =>
-                  ReaderSurfaceDiagnostics.activeSurfaces == 0 &&
-                  ReaderSurfaceDiagnostics.residentBytes == 0 &&
-                  ReaderWholeImageResidency.shared.bytes == 0 &&
-                  ReaderPreviewImagePool.globalReservedWorkingBytes == 0 &&
-                  ReaderPreviewImagePool.globalReservedDecodedBytes == 0 &&
                   !ImageWorkScheduler.shared.hasWork &&
                   ReaderPageFileLease.activeLeaseCount == 0 &&
                   ImageTemporaryPool.shared.reservedBytes == 0 &&

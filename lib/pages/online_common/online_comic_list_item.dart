@@ -6,8 +6,14 @@
 library;
 
 import 'dart:io';
+import 'dart:async';
+import 'package:picakeep/tools/tags_translation.dart';
+import 'package:picakeep/network/eh_network/eh_brief_models.dart';
+import 'package:picakeep/network/nhentai_network/models.dart';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/tag_actions.dart';
+import 'blocked_comic_placeholder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_tile.dart';
@@ -25,6 +31,13 @@ import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
 
 /// 在线列表卡片的固定高度（164dp 基线，与搜索页/网络收藏页一致）。
 const double onlineComicListItemHeight = 164;
+
+/// EH metadata needs extra vertical room when accessibility text grows; every
+/// other source retains its established 164dp card.
+double onlineComicHeight(BuildContext context, BaseComic comic) => comic
+        is EhGalleryBrief
+    ? 208 + (MediaQuery.textScalerOf(context).scale(14) - 14).clamp(0, 42) * 5
+    : onlineComicListItemHeight;
 
 /// 封面 provider 实例缓存。
 ///
@@ -105,6 +118,9 @@ ImageProvider onlineComicCoverProvider({
   required BaseComic comic,
 }) {
   final url = comic.cover;
+  if (source.imageProviderBuilder != null) {
+    return source.imageProviderBuilder!(url);
+  }
   final builder = source.imageHeadersBuilder;
   final headers = builder?.call(comic) ?? const <String, String>{};
   return onlineCoverProvider(url: url, headers: headers);
@@ -173,7 +189,17 @@ class OnlineComicListItem extends StatelessWidget {
   final bool highlighted;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+      valueListenable: tagTranslationChanges,
+      builder: (context, _, __) => _buildContent(context));
+  Widget _buildContent(BuildContext context) {
+    if (highlighted) {
+      return BlockedComicPlaceholder(height: onlineComicHeight(context, comic));
+    }
+    if (needsBlockingTranslation(comic)) {
+      return TagBlockingPendingPlaceholder(
+          height: onlineComicHeight(context, comic));
+    }
     final cardConfig = readSearchComicTileDisplayConfig(source.key);
     final authors = resolveSourceAuthors(
       source: source.key,
@@ -183,21 +209,49 @@ class OnlineComicListItem extends StatelessWidget {
     final infoLine = displaySourceInfoLine(
       source: source.key,
       comicId: comic.id,
-      description: comic.description,
+      description: comic is EhGalleryBrief && comic.description == 'Unknown'
+          ? ''
+          : comic.description,
       showId: cardConfig.showId && source.key != 'nhentai',
     );
 
     return SizedBox(
-      height: onlineComicListItemHeight,
+      height: onlineComicHeight(context, comic),
       // 「已屏蔽」才套一层降低不透明度；未屏蔽时不额外产生合成层
       // （搜索页每个条目都会走到这里，无谓的 Opacity 是纯开销）。
-      child: highlighted
-          ? Opacity(
-              opacity: 0.45,
-              child: _buildTile(context, cardConfig, authors, infoLine),
-            )
-          : _buildTile(context, cardConfig, authors, infoLine),
+      child: ValueListenableBuilder<int>(
+          valueListenable: tagTranslationChanges,
+          builder: (context, _, __) {
+            final locale =
+                Localizations.maybeLocaleOf(context) ?? const Locale('zh');
+            if (locale.languageCode == 'zh' &&
+                {'ehentai', 'nhentai'}.contains(source.key)) {
+              final traditional = locale.scriptCode == 'Hant' ||
+                  {'TW', 'HK', 'MO'}.contains(locale.countryCode);
+              unawaited((traditional
+                      ? loadTagTranslationsTW()
+                      : loadTagTranslations())
+                  .catchError((_) {}));
+            }
+            final tile = _buildTile(context, cardConfig, authors, infoLine);
+            return tile;
+          }),
     );
+  }
+
+  Widget? _ehMetadata(EhGalleryBrief brief) {
+    final languages = brief.tags
+        .where((tag) => tag.toLowerCase().startsWith('language:'))
+        .map((tag) => tag.substring(tag.indexOf(':') + 1))
+        .where((v) => v.isNotEmpty)
+        .toSet();
+    final values = [
+      if (brief.starsKnown) '评分 ${brief.stars} / 5',
+      if (languages.isNotEmpty) '语言 ${languages.join(', ')}'
+    ];
+    if (values.isEmpty) return null;
+    return Semantics(
+        label: values.join('，'), child: Text(values.join(' · '), maxLines: 2));
   }
 
   Widget _buildTile(
@@ -227,7 +281,15 @@ class OnlineComicListItem extends StatelessWidget {
       cardDisplayConfig: cardConfig,
       idColorKey: readComicTileDisplaySettings().idColor,
       name: comic.title,
-      author: authors,
+      authorMaxLines: comic is EhGalleryBrief ? 2 : 1,
+      coverMaxWidthFraction: comic is EhGalleryBrief ? .32 : null,
+      author: comic is EhGalleryBrief
+          ? [
+              if ((comic as EhGalleryBrief).uploader.isNotEmpty)
+                '上传者: ${(comic as EhGalleryBrief).uploader}',
+              if (authors.isNotEmpty) '作者: $authors'
+            ].join('\n')
+          : authors,
       imagePath: File(''),
       imageProvider: onlineCoverProvider(url: coverUrl, headers: coverHeaders),
       onCoverReady: source.key != 'pixiv'
@@ -247,15 +309,24 @@ class OnlineComicListItem extends StatelessWidget {
                 provider: provider,
               );
             },
-      type: null,
-      tag: comic.tags,
-      size: infoLine,
-      descriptionLeading: source.key == 'nhentai' && cardConfig.showId
-          ? Text('ID: ${comic.id}')
+      type: comic is EhGalleryBrief &&
+              (comic as EhGalleryBrief).type.isNotEmpty &&
+              (comic as EhGalleryBrief).type != 'Unknown'
+          ? (comic as EhGalleryBrief).type
           : null,
+      tag: comic.tags
+          .map((tag) => displayOnlineTag(tag, source.key,
+              Localizations.maybeLocaleOf(context) ?? const Locale('zh')))
+          .toList(),
+      size: infoLine,
+      descriptionLeading: comic is EhGalleryBrief
+          ? _ehMetadata(comic as EhGalleryBrief)
+          : source.key == 'nhentai' && cardConfig.showId
+              ? Text('ID: ${comic.id}')
+              : null,
       onTap: onTap ?? () => openOnlineComic(context, source, comic),
-      onLongTap: () {},
-      onSecondaryTap: (_) {},
+      onLongTap: () => showComicBlocking(context, comic),
+      onSecondaryTap: (_) => showComicBlocking(context, comic),
     );
     final trailingWidget = trailing;
     if (trailingWidget == null) return tile;
@@ -308,6 +379,12 @@ PixivDetailEntry onlinePixivDetailEntry(ComicSource source, BaseComic comic) =>
       comicId: comic.id,
       builder: (_) => source.comicPageBuilder!(comic),
       preview: onlinePixivDetailPreview(source, comic),
+      isBlocked: () =>
+          findBlockingKeyword(comic,
+              keywords: readBlockingKeywords(),
+              translateTag: (tag) =>
+                  lookupTagTranslation(tag, 'tags').displayText) !=
+          null,
     );
 
 String pixivDetailAccountIdentity(ComicSource source) =>
@@ -331,20 +408,36 @@ String? findBlockingKeyword(
     if (comic.title.contains(word)) return word;
     if (comic.subTitle.contains(word)) return word;
     if (comic.description.contains(word)) return word;
-    for (var tag in comic.tags) {
-      if (tag == word) return word;
-      final separator = tag.indexOf(':');
-      if (separator > 0) {
-        tag = tag.substring(separator + 1);
-        if (tag == word) return word;
-      }
-      if (comic.enableTagsTranslation && translateTag != null) {
-        if (translateTag(tag) == word) return word;
+    for (final rawTag in comic.tags) {
+      if (rawTag == word) return word;
+      final separator = rawTag.indexOf(':');
+      final plain = separator > 0 ? rawTag.substring(separator + 1) : rawTag;
+      if (plain == word) return word;
+      if (comic.enableTagsTranslation) {
+        final namespace =
+            separator > 0 ? rawTag.substring(0, separator) : 'tags';
+        final lookup = lookupTagTranslation(plain, namespace);
+        if (lookup.translationReady &&
+            lookup.found &&
+            lookup.displayText == word) {
+          return word;
+        }
+        if (translateTag != null && translateTag(rawTag) == word) return word;
       }
     }
   }
   return null;
 }
+
+/// A translated legacy blocker cannot be evaluated before the table arrives.
+/// Hold only these source briefs behind a neutral, image-free placeholder.
+bool needsBlockingTranslation(BaseComic comic) =>
+    (comic is EhGalleryBrief || comic is NhentaiComicBrief) &&
+    comic.enableTagsTranslation &&
+    comic.tags.isNotEmpty &&
+    !tagTranslationsReady &&
+    readBlockingKeywords()
+        .any((word) => RegExp(r'[\u3400-\u9fff]').hasMatch(word));
 
 /// 读取当前屏蔽词设置。
 List<String> readBlockingKeywords() =>

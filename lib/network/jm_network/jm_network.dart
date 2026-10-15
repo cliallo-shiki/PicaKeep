@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/network/app_dio.dart';
@@ -109,31 +111,48 @@ class JmNetwork {
 
   String get _baseUrl => 'https://${_domains[_domainIndex]}';
 
+  @visibleForTesting
+  Dio Function(BaseOptions)? dioFactoryOverride;
+  @visibleForTesting
+  Future<List<String>> Function()? domainListOverride;
+  Dio _dio(BaseOptions options) =>
+      dioFactoryOverride?.call(options) ?? logDio(options);
+
   // ── 域名探测 ──────────────────────────────────────────────────────────────
 
-  Future<void> selectDomain() async {
+  bool get automaticDomainSelection => appdata.settings[15] == '1';
+  bool get sourceEnabled =>
+      ComicSourceSettings.fromSettings(appdata.settings).isEnabled('jm');
+
+  Future<void> selectDomain({bool force = false}) async {
+    if (!sourceEnabled || (!force && !automaticDomainSelection)) return;
+    final picked = await _probeDomains(_domains);
+    if (picked != null) {
+      await ComicSourcePreferences.save({17: picked.toString()},
+          sourceKey: 'jm');
+      LogManager.addLog(LogLevel.info, 'JmNetwork',
+          'Selected domain ${picked + 1}: ${_domains[picked]}');
+    }
+  }
+
+  Future<int?> _probeDomains(List<String> domains) async {
     final time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final opts = getJmApiOptions(time, post: true)
       ..validateStatus = (_) => true;
     int? picked;
     final futures = <Future<void>>[];
-    for (var i = 0; i < _domains.length; i++) {
-      final domain = _domains[i];
+    for (var i = 0; i < domains.length; i++) {
+      final domain = domains[i];
       final idx = i;
       futures.add(() async {
         try {
-          final res =
-              await logDio(opts).post('https://$domain/login', data: '&');
+          final res = await _dio(opts).post('https://$domain/login', data: '&');
           if (res.statusCode == 401 && picked == null) picked = idx;
         } catch (_) {}
       }());
     }
     await Future.wait(futures);
-    if (picked != null) {
-      appdata.settings[17] = picked.toString();
-      LogManager.addLog(LogLevel.info, 'JmNetwork',
-          'Selected domain ${picked! + 1}: ${_domains[picked!]}');
-    }
+    return picked;
   }
 
   /// 从单个 bytepluses 节点拉取并解密域名清单，返回前4个域名；失败返回空列表。
@@ -148,7 +167,7 @@ class JmNetwork {
           'user-agent': jmImgUA,
         },
       );
-      final res = await logDio(opts).get<String>(url);
+      final res = await _dio(opts).get<String>(url);
       if (res.statusCode != 200 || res.data == null) return const [];
       final secret = String.fromCharCodes(_domainSecret);
       final decrypted = convertJmData(res.data!, secret);
@@ -158,7 +177,8 @@ class JmNetwork {
       return servers
           .take(4)
           .map((e) => e.toString().trim())
-          .where((s) => s.isNotEmpty)
+          .where((s) =>
+              RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$').hasMatch(s))
           .toList();
     } catch (e) {
       LogManager.addLog(
@@ -170,26 +190,115 @@ class JmNetwork {
   /// 动态获取 jm API 域名清单，写入 settings[85] 并重选有效域名索引。
   /// 失败时静默返回 false，不清空现有域名。
   Future<bool> getApiDomains() async {
-    for (final url in _domainUrls) {
-      final domains = await _tryFetchAndDecrypt(url);
-      if (domains.isNotEmpty) {
-        appdata.settings[85] = domains.join(',');
-        await appdata.updateSettings();
-        await selectDomain();
-        LogManager.addLog(LogLevel.info, 'JmNetwork',
-            'API domains refreshed: ${domains.join(', ')}');
-        return true;
-      }
+    final result = await prepareApiDomainUpdate(refreshVersion: false);
+    if (result.error) return false;
+    try {
+      await ComicSourcePreferences.save(result.data, sourceKey: 'jm');
+      return true;
+    } catch (_) {
+      return false;
     }
-    LogManager.addLog(
-        LogLevel.warning, 'JmNetwork', 'getApiDomains: all nodes failed');
-    return false;
+  }
+
+  /// Fetch and verify all values before the settings layer commits any of them.
+  Future<Res<Map<int, String>>> prepareApiDomainUpdate(
+      {bool refreshVersion = true}) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
+    try {
+      var domains =
+          domainListOverride == null ? <String>[] : await domainListOverride!();
+      if (domainListOverride == null) {
+        for (final url in _domainUrls) {
+          domains = await _tryFetchAndDecrypt(url);
+          if (domains.isNotEmpty) break;
+        }
+      }
+      if (domains.isEmpty ||
+          domains.any((domain) =>
+              !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$')
+                  .hasMatch(domain))) {
+        return const Res.error('域名更新失败，保留当前清单');
+      }
+      final oldHost = _domains[_domainIndex];
+      int selected;
+      if (automaticDomainSelection) {
+        final picked = await _probeDomains(domains);
+        if (picked == null) return const Res.error('新域名均不可用，保留当前清单');
+        selected = picked;
+      } else {
+        final oldIndex = domains.indexOf(oldHost);
+        selected = oldIndex < 0 ? 0 : oldIndex;
+      }
+      final values = {85: domains.join(','), 17: '$selected'};
+      if (refreshVersion) {
+        final version =
+            await _getAppVersionCode('https://${domains[selected]}');
+        if (version.error) return Res.fromErrorRes(version);
+        values[89] = version.data;
+      }
+      return Res(values);
+    } catch (_) {
+      return const Res.error('更新失败，保留当前域名和版本');
+    }
+  }
+
+  Future<Res<String>> updateImgUrl(int channel) async {
+    if (channel < 1 || channel > 4) return const Res.error('无效图片分流');
+    final res = await _get('$_baseUrl/setting?app_img_shunt=$channel');
+    if (res.error) return Res.fromErrorRes(res);
+    final raw = res.data['img_host']?.toString() ?? '';
+    final value = raw.startsWith('http') ? raw : 'https://$raw';
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.host.isEmpty || uri.scheme != 'https') {
+      return const Res.error('图片域名响应无效，继续使用原分流');
+    }
+    return Res(value);
+  }
+
+  Future<Res<String>> getAppVersionCode() async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
+    return _getAppVersionCode(_baseUrl);
+  }
+
+  Future<Res<String>> _getAppVersionCode(String baseUrl) async {
+    try {
+      final res = await _dio(BaseOptions(headers: getJmBaseHeaders()))
+          .get('$baseUrl/static/jmapp3apk/version.json');
+      final raw = res.data is Map ? res.data['version']?.toString() : null;
+      if (raw == null || validatedJmAppVersion(raw) != raw) {
+        return const Res.error('客户端版本响应无效，保留当前版本');
+      }
+      return Res(raw);
+    } catch (error) {
+      return Res.error('$error');
+    }
+  }
+
+  Future<Res<bool>> dailyChk(String uid) async {
+    if (uid.isEmpty) return const Res.error('缺少已登录用户 UID');
+    final initial =
+        await _get('$_baseUrl/daily?user_id=${Uri.encodeComponent(uid)}');
+    if (initial.error) return Res.fromErrorRes(initial);
+    final dailyId = initial.data['daily_id']?.toString();
+    if (dailyId == null || dailyId.isEmpty) {
+      return const Res.error('签到响应缺少 daily_id');
+    }
+    final result = await _post('$_baseUrl/daily_chk',
+        'user_id=${Uri.encodeComponent(uid)}&daily_id=${Uri.encodeComponent(dailyId)}&');
+    if (result.error) return Res.fromErrorRes(result);
+    final message = result.data['msg']?.toString() ?? '';
+    if (message.startsWith('今天') ||
+        message.contains('Jcoin') ||
+        message.contains('EXP')) {
+      return Res(true, subData: message);
+    }
+    return Res.error(message.isEmpty ? '无法确认签到成功' : message);
   }
 
   /// app 启动 / jm 源首次使用时：对现有域名做一次 401 探测重选活域名索引。
   /// 轻量（不打 bytepluses），解决"重登才不404"——重登做的就是 selectDomain。
   void maybeSelectDomainOnStartup() {
-    if (_domainSelectedThisSession) return;
+    if (_domainSelectedThisSession || !sourceEnabled) return;
     _domainSelectedThisSession = true;
     unawaited(selectDomain());
   }
@@ -203,7 +312,7 @@ class JmNetwork {
   /// 收藏/点赞态恒显未收藏。重登的 `login` 自身依赖活域名 `_baseUrl`，
   /// 故必须在 selectDomain 完成后串行执行。整体异步、吞异常，不阻塞、不拖垮启动。
   void warmUpOnStartup() {
-    if (_domainSelectedThisSession) return;
+    if (_domainSelectedThisSession || !sourceEnabled) return;
     _domainSelectedThisSession = true;
     unawaited(_warmUp());
   }
@@ -250,6 +359,8 @@ class JmNetwork {
   // ── GET（带解密）──────────────────────────────────────────────────────────
 
   Future<Res<dynamic>> _get(String url, {bool isRetry = false}) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
     while (_performingLogin) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
@@ -257,7 +368,7 @@ class JmNetwork {
     // 接受所有 4xx 以便读取响应体（jm 有时用 404 而非 401 表示未登录）
     final opts = getJmApiOptions(time)
       ..validateStatus = (i) => i != null && i < 500;
-    final dio = logDio(opts);
+    final dio = _dio(opts);
     dio.interceptors.add(_cookieManager);
     try {
       final res = await dio.get<Uint8List>(url);
@@ -280,6 +391,7 @@ class JmNetwork {
         // 404 自愈：先重选活域名(selectDomain，便宜)，仍不行再拉新清单(getApiDomains)。
         // 仅非登录错误、且本 session 未自愈过。
         if (status == 404 &&
+            automaticDomainSelection &&
             !needsLogin &&
             !isRetry &&
             !_domainRefreshedThisSession) {
@@ -341,10 +453,11 @@ class JmNetwork {
 
   Future<Res<dynamic>> _post(String url, String body,
       {bool isRetry = false}) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
     final time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final opts = getJmApiOptions(time, post: true)
       ..validateStatus = (i) => i == 200 || i == 401;
-    final dio = logDio(opts);
+    final dio = _dio(opts);
     dio.interceptors.add(_cookieManager);
     try {
       final res = await dio.post<Uint8List>(url, data: body);
@@ -742,7 +855,8 @@ class JmNetwork {
   }
 
   Future<Res<List<JmComicBrief>>> getFavorites(int page) async {
-    final res = await _get('$_baseUrl/favorite?page=$page&folder_id=0&o=mr');
+    final res = await _get(
+        '$_baseUrl/favorite?page=$page&folder_id=0&o=${appdata.settings[42] == '1' ? 'mp' : 'mr'}');
     if (res.error) return Res.fromErrorRes(res);
     try {
       final rawList = res.data['list'] as List? ?? [];
@@ -768,8 +882,8 @@ class JmNetwork {
 
   Future<Res<List<JmComicBrief>>> getFolderComicsPage(
       String folderId, int page) async {
-    final res =
-        await _get('$_baseUrl/favorite?page=$page&folder_id=$folderId&o=mr');
+    final res = await _get(
+        '$_baseUrl/favorite?page=$page&folder_id=$folderId&o=${appdata.settings[42] == '1' ? 'mp' : 'mr'}');
     if (res.error) return Res.fromErrorRes(res);
     try {
       final rawList = res.data['list'] as List? ?? [];
@@ -796,7 +910,8 @@ class JmNetwork {
 
   /// 获取收藏夹列表（随收藏列表一起返回的 folder_list）
   Future<Res<List<JmFolder>>> getFolders() async {
-    final res = await _get('$_baseUrl/favorite?page=1&folder_id=0&o=mr');
+    final res = await _get(
+        '$_baseUrl/favorite?page=1&folder_id=0&o=${appdata.settings[42] == '1' ? 'mp' : 'mr'}');
     if (res.error) return Res.fromErrorRes(res);
     try {
       final folders = <JmFolder>[];

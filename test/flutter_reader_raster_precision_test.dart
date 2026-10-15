@@ -158,7 +158,7 @@ void main() {
     const source = ui.Rect.fromLTWH(5, 7, 53, 59);
     const demand = ReaderTileDemand(source, 1, -1, -1);
     final oldIdentity = await ReaderRasterCache.capture(file, demand,
-        pixelVersion: 'flutter-srgb-rgba8-adaptive-v2');
+        pixelVersion: 'flutter-srgb-rgba8-adaptive-v4');
     final store = DerivedImageStore(
         '${App.dataPath}/cache/image_pipeline_v1/local_reader');
     addTearDown(store.dispose);
@@ -182,9 +182,9 @@ void main() {
             canPublish: () => true),
         isNotNull);
     final inherited = await ReaderRasterCache.load(file, demand,
-        backingPath: 'unused', pixelVersion: 'flutter-srgb-rgba8-adaptive-v2');
+        backingPath: 'unused', pixelVersion: 'flutter-srgb-rgba8-adaptive-v4');
     final currentIdentity = await ReaderRasterCache.capture(file, demand,
-        pixelVersion: 'flutter-srgb-rgba8-adaptive-v2');
+        pixelVersion: 'flutter-srgb-rgba8-adaptive-v4');
     final persisted = await store.lookup(oldIdentity.key);
     expect(currentIdentity?.key.token, oldIdentity.key.token,
         reason: 'The poison raster fixture must retain the source stamp');

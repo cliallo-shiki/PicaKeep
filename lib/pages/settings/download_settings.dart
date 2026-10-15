@@ -23,28 +23,107 @@ Widget _buildDownloadSettings(double width) {
     // 留着就会紧挨着出现两条线。删掉这一条，分区线由那套机制统一出。
     SettingsTitle('禁漫 (jm) 网络'.tl),
     const _JmApiDomainsTile(),
+    const _JmDownloadImageEncodingTile(),
     SettingsTitle('Pixiv'.tl),
     const _PixivDirNameTemplateTile(),
     const Divider(),
     const _PixivDownloadDirTile(),
     const Divider(),
     const ListTile(
-      leading: Icon(Icons.folder_zip_outlined), title: Text('作品保存方式'),
+      leading: Icon(Icons.folder_zip_outlined),
+      title: Text('作品保存方式'),
       subtitle: Text('单图直接保存为图片，多图保存为 ZIP；已有作品格式保持不变'),
     ),
     const SelectSetting(
       leading: Icon(Icons.drive_file_move_outline),
-      title: '已下载作品另选文件夹时', settingsIndex: pixivTransferPolicyIndex,
-      values: ['copy', 'move', 'ask'], titles: ['复制', '移动', '每次提示（默认）'],
-      controlWidth: 150, tailing: Icon(Icons.arrow_drop_down),
+      title: '已下载作品另选文件夹时',
+      settingsIndex: pixivTransferPolicyIndex,
+      values: ['copy', 'move', 'ask'],
+      titles: ['复制', '移动', '每次提示（默认）'],
+      controlWidth: 150,
+      tailing: Icon(Icons.arrow_drop_down),
     ),
     const SelectSetting(
       leading: Icon(Icons.folder_delete_outlined),
-      title: '删除下载文件夹时', settingsIndex: pixivFolderDeletePolicyIndex,
-      values: ['delete', 'keep', 'ask'], titles: ['连同作品删除', '先移回主目录', '每次提示（默认）'],
-      controlWidth: 170, tailing: Icon(Icons.arrow_drop_down),
+      title: '删除下载文件夹时',
+      settingsIndex: pixivFolderDeletePolicyIndex,
+      values: ['delete', 'keep', 'ask'],
+      titles: ['连同作品删除', '先移回主目录', '每次提示（默认）'],
+      controlWidth: 170,
+      tailing: Icon(Icons.arrow_drop_down),
     ),
   ]);
+}
+
+class _JmDownloadImageEncodingTile extends StatefulWidget {
+  const _JmDownloadImageEncodingTile();
+  @override
+  State<_JmDownloadImageEncodingTile> createState() =>
+      _JmDownloadImageEncodingTileState();
+}
+
+class _JmDownloadImageEncodingTileState
+    extends State<_JmDownloadImageEncodingTile> {
+  bool _saving = false;
+  String _label(JmDownloadImageEncoding value) =>
+      value == JmDownloadImageEncoding.losslessPng
+          ? '当前方式：无损 PNG（默认）'
+          : '原项目方式：JPEG（质量 100）';
+  Future<void> _choose() async {
+    final current = readJmDownloadImageEncoding(appdata.settings);
+    final selected = await showDialog<JmDownloadImageEncoding>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+                title: const Text('JM 下载图片保存方式'),
+                content: SizedBox(
+                    width: 380,
+                    child: SingleChildScrollView(
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      for (final option in JmDownloadImageEncoding.values)
+                        ListTile(
+                            title: Text(_label(option)),
+                            subtitle: Text(
+                                option == JmDownloadImageEncoding.losslessPng
+                                    ? '重排后无损保存，保留透明度；通常占用更多空间。'
+                                    : '重排后有损保存，不缩小尺寸；通常更省空间，透明度会丢失。'),
+                            trailing: current == option
+                                ? const Icon(Icons.check)
+                                : null,
+                            onTap: () => Navigator.pop(ctx, option)),
+                      const Text(
+                          '只影响新建下载任务。已保存文件不转换，进行中的任务保留原选择；无需重排的图和封面保留原文件格式。'),
+                    ]))),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消'))
+                ]));
+    if (!mounted || selected == null || selected == current) return;
+    setState(() => _saving = true);
+    try {
+      await ComicSourcePreferences.save(
+          {jmDownloadImageEncodingSettingIndex: selected.value});
+    } catch (_) {
+      if (mounted) _showSettingMessage(context, '保存失败，仍使用原方式');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+      key: const ValueKey('jm-download-image-encoding'),
+      leading: const Icon(Icons.image_outlined),
+      title: const Text('JM 下载图片保存方式'),
+      subtitle: Text(
+          '${_label(readJmDownloadImageEncoding(appdata.settings))}\n新任务生效，已有文件不转换；两种方式使用相同的安全内存上限。'),
+      trailing: _saving
+          ? const SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(strokeWidth: 2))
+          : const Icon(Icons.chevron_right),
+      onTap: _saving ? null : _choose);
 }
 
 /// jm API 域名设置：自动更新（拉 bytepluses）+ 手填兜底 + API 分流选择
@@ -389,17 +468,22 @@ class _PixivDownloadDirTileState extends State<_PixivDownloadDirTile> {
 
   Future<void> _applyPixivRoot(String configured, bool migrate) async {
     final previous = effectivePixivDownloadRoot();
-    final target = configured.trim().isEmpty ? defaultPixivDownloadPath() : configured.trim();
+    final target = configured.trim().isEmpty
+        ? defaultPixivDownloadPath()
+        : configured.trim();
     try {
       final library = PixivLibrary(previous);
-      if (migrate && OnlineDownloadManager.instance.tasks.any((t) => t.sourceKey == 'pixiv' && !t.completed && !t.cancelled)) {
+      if (migrate &&
+          OnlineDownloadManager.instance.tasks.any(
+              (t) => t.sourceKey == 'pixiv' && !t.completed && !t.cancelled)) {
         throw StateError('有未完成的Pixiv下载任务，请先完成或取消后迁移下载根');
       }
       if (Directory(previous).existsSync()) {
         await library.initialize();
         rememberPixivLibrary(previous);
         if (migrate && previous != target) {
-          if (previous == appdata.settings[22].trim() || previous == legacyPixivDownloadPath()) {
+          if (previous == appdata.settings[22].trim() ||
+              previous == legacyPixivDownloadPath()) {
             throw StateError('当前目录与漫画共用，请先将Pixiv内容归位到独立目录后迁移');
           }
           await relocatePixivLibrary(previous, target);
@@ -416,39 +500,75 @@ class _PixivDownloadDirTileState extends State<_PixivDownloadDirTile> {
       if (mounted) await _runRescanLocalComics(context);
     } catch (e) {
       if (!mounted) return;
-      await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
-        title: const Text('目录设置未完成'), content: Text('$e'),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('知道了'))]));
+      await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                  title: const Text('目录设置未完成'),
+                  content: Text('$e'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('知道了'))
+                  ]));
     }
   }
 
   Future<void> _showBrowseDialog() async {
     final previous = effectivePixivDownloadRoot();
-    final controller = TextEditingController(text: appdata.settings[pixivDownloadDirSettingIndex]);
-    await showDialog<void>(context: context, builder: (ctx) => _DirectoryPathDialog(
-      title: '设置 Pixiv 专属下载目录', hintText: '留空使用默认位置',
-      helperText: '勾选转移会连同自定义文件夹和数据库迁移到空目录；不勾选则保留旧位置供浏览。长按浏览可打开内置目录选择。',
-      controller: controller, initialPath: appdata.settings[pixivDownloadDirSettingIndex],
-      hasExistingDownloads: Directory(previous).existsSync(),
-      onBrowse: () async { final path = await _pickFolder(); if (path != null && ctx.mounted) controller.text = path; },
-      onLongPressBrowse: () async {
-        final initial = controller.text;
-        Navigator.pop(ctx);
-        final path = await openInternalDirectoryBrowser(context, title: '选择 Pixiv 下载目录', initialPath: initial);
-        if (path != null && mounted) {
-          final move = await showDialog<bool>(context: context, builder: (inner) => AlertDialog(
-            title: const Text('更改Pixiv下载根'), content: Text('新位置：$path'), actions: [
-              TextButton(onPressed: () => Navigator.pop(inner), child: const Text('取消')),
-              TextButton(onPressed: () => Navigator.pop(inner, false), child: const Text('仅更改路径')),
-              TextButton(onPressed: () => Navigator.pop(inner, true), child: const Text('转移到新目录'))]));
-          if (move != null) await _applyPixivRoot(path, move);
-        }
-      },
-      onRestoreDefault: () { controller.text = ''; return Future<void>.value(); },
-      onOpenCurrentDirectory: () => _openCurrentDirectory(controller.text),
-      onCancel: () => Navigator.pop(ctx),
-      onConfirm: (move) async {final next=controller.text;Navigator.pop(ctx);await _applyPixivRoot(next,move);},
-    ));
+    final controller = TextEditingController(
+        text: appdata.settings[pixivDownloadDirSettingIndex]);
+    await showDialog<void>(
+        context: context,
+        builder: (ctx) => _DirectoryPathDialog(
+              title: '设置 Pixiv 专属下载目录',
+              hintText: '留空使用默认位置',
+              helperText: '勾选转移会连同自定义文件夹和数据库迁移到空目录；不勾选则保留旧位置供浏览。长按浏览可打开内置目录选择。',
+              controller: controller,
+              initialPath: appdata.settings[pixivDownloadDirSettingIndex],
+              hasExistingDownloads: Directory(previous).existsSync(),
+              onBrowse: () async {
+                final path = await _pickFolder();
+                if (path != null && ctx.mounted) controller.text = path;
+              },
+              onLongPressBrowse: () async {
+                final initial = controller.text;
+                Navigator.pop(ctx);
+                final path = await openInternalDirectoryBrowser(context,
+                    title: '选择 Pixiv 下载目录', initialPath: initial);
+                if (path != null && mounted) {
+                  final move = await showDialog<bool>(
+                      context: context,
+                      builder: (inner) => AlertDialog(
+                              title: const Text('更改Pixiv下载根'),
+                              content: Text('新位置：$path'),
+                              actions: [
+                                TextButton(
+                                    onPressed: () => Navigator.pop(inner),
+                                    child: const Text('取消')),
+                                TextButton(
+                                    onPressed: () =>
+                                        Navigator.pop(inner, false),
+                                    child: const Text('仅更改路径')),
+                                TextButton(
+                                    onPressed: () => Navigator.pop(inner, true),
+                                    child: const Text('转移到新目录'))
+                              ]));
+                  if (move != null) await _applyPixivRoot(path, move);
+                }
+              },
+              onRestoreDefault: () {
+                controller.text = '';
+                return Future<void>.value();
+              },
+              onOpenCurrentDirectory: () =>
+                  _openCurrentDirectory(controller.text),
+              onCancel: () => Navigator.pop(ctx),
+              onConfirm: (move) async {
+                final next = controller.text;
+                Navigator.pop(ctx);
+                await _applyPixivRoot(next, move);
+              },
+            ));
     await Future<void>.delayed(const Duration(milliseconds: 300));
     controller.dispose();
   }

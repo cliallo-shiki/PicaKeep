@@ -39,7 +39,8 @@ class OnlineImageManager {
   int _nextRevision = 0;
 
   String _baseKey(String url, Map<String, String>? headers, String? identity,
-      int maximumBytes) {
+      int maximumBytes,
+      {bool followRedirects = true}) {
     final entries = (headers?.entries.toList() ?? [])
       ..sort((a, b) => a.key.toLowerCase().compareTo(b.key.toLowerCase()));
     final scope = sha256
@@ -53,13 +54,15 @@ class OnlineImageManager {
       identity ?? url,
       scope,
       if (maximumBytes != OnlineImageCache.maxInputBytes) maximumBytes,
+      if (!followRedirects) 'no-redirects-v1',
     ]);
   }
 
   String _key(String url, Map<String, String>? headers, String? identity,
       int maximumBytes,
-      {bool? managed}) {
-    final base = _baseKey(url, headers, identity, maximumBytes);
+      {bool? managed, bool followRedirects = true}) {
+    final base = _baseKey(url, headers, identity, maximumBytes,
+        followRedirects: followRedirects);
     final revision = _revisions[base];
     if (revision == null && !(managed ?? isManagedImageRetry)) return base;
     return jsonEncode([
@@ -76,12 +79,16 @@ class OnlineImageManager {
     Map<String, String>? headers,
     String? cacheIdentity,
     int maximumBytes = OnlineImageCache.maxInputBytes,
+    bool followRedirects = true,
   }) async {
     final previous = [
-      _key(url, headers, cacheIdentity, maximumBytes, managed: false),
-      _key(url, headers, cacheIdentity, maximumBytes, managed: true),
+      _key(url, headers, cacheIdentity, maximumBytes,
+          managed: false, followRedirects: followRedirects),
+      _key(url, headers, cacheIdentity, maximumBytes,
+          managed: true, followRedirects: followRedirects),
     ];
-    final base = _baseKey(url, headers, cacheIdentity, maximumBytes);
+    final base = _baseKey(url, headers, cacheIdentity, maximumBytes,
+        followRedirects: followRedirects);
     _revisions.remove(base);
     _revisions[base] = ++_nextRevision;
     // Keep this small index of manually invalidated pages for this manager's
@@ -110,12 +117,14 @@ class OnlineImageManager {
     StreamImageAbortSignal? abortSignal,
     String? cacheIdentity,
     int maximumBytes = OnlineImageCache.maxInputBytes,
+    bool followRedirects = true,
   }) async {
     final acquired = await _acquire(url,
         headers: headers,
         abortSignal: abortSignal,
         cacheIdentity: cacheIdentity,
-        maximumBytes: maximumBytes);
+        maximumBytes: maximumBytes,
+        followRedirects: followRedirects);
     try {
       return await acquired.file;
     } finally {
@@ -129,12 +138,14 @@ class OnlineImageManager {
     StreamImageAbortSignal? abortSignal,
     String? cacheIdentity,
     int maximumBytes = OnlineImageCache.maxInputBytes,
+    bool followRedirects = true,
   }) async {
     final acquired = await _acquire(url,
         headers: headers,
         abortSignal: abortSignal,
         cacheIdentity: cacheIdentity,
-        maximumBytes: maximumBytes);
+        maximumBytes: maximumBytes,
+        followRedirects: followRedirects);
     var discarded = false;
     Stream<List<int>> stream() async* {
       try {
@@ -180,12 +191,14 @@ class OnlineImageManager {
     StreamImageAbortSignal? abortSignal,
     String? cacheIdentity,
     required int maximumBytes,
+    bool followRedirects = true,
   }) async {
     if (maximumBytes <= 0 || maximumBytes > OnlineImageCache.maxInputBytes) {
       throw ArgumentError.value(maximumBytes, 'maximumBytes');
     }
     if (abortSignal?.isAborted == true) throw StateError('Image load aborted');
-    final key = _key(url, headers, cacheIdentity, maximumBytes);
+    final key = _key(url, headers, cacheIdentity, maximumBytes,
+        followRedirects: followRedirects);
     final cached = await OnlineImageCache.instance.get(key);
     observeReaderImageFacts(onlineCacheHit: cached != null);
     if (abortSignal?.isAborted == true) throw StateError('Image load aborted');
@@ -232,7 +245,8 @@ class OnlineImageManager {
           headers: headers,
           abortSignal: abortSignal,
           cacheIdentity: cacheIdentity,
-          maximumBytes: maximumBytes);
+          maximumBytes: maximumBytes,
+          followRedirects: followRedirects);
     }
     final ownsStream = transfer == null;
     transfer ??= _ImageTransfer();
@@ -259,7 +273,8 @@ class OnlineImageManager {
       unawaited(active.file.future
           .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
       _inFlight[key] = active;
-      unawaited(_download(url, key, headers, active, maximumBytes));
+      unawaited(
+          _download(url, key, headers, active, maximumBytes, followRedirects));
     }
     try {
       final length = await (abortSignal == null
@@ -315,17 +330,19 @@ class OnlineImageManager {
     StreamImageAbortSignal? abortSignal,
     String? cacheIdentity,
     int maximumBytes = OnlineImageCache.maxInputBytes,
+    bool followRedirects = true,
   }) async* {
     final result = await getImage(url,
         headers: headers,
         abortSignal: abortSignal,
         cacheIdentity: cacheIdentity,
-        maximumBytes: maximumBytes);
+        maximumBytes: maximumBytes,
+        followRedirects: followRedirects);
     yield* result.stream;
   }
 
   Future<void> _download(String url, String key, Map<String, String>? headers,
-          _ImageTransfer transfer, int maximumBytes) =>
+          _ImageTransfer transfer, int maximumBytes, bool followRedirects) =>
       ReaderImageObservation.run(transfer.observation, () async {
         // Cancellation is set by cleanup for EVERY failure, so the real cause
         // must be captured at the boundary BEFORE that call.
@@ -341,7 +358,9 @@ class OnlineImageManager {
           try {
             final response = await _dio.get<ResponseBody>(url,
                 options: Options(
-                    headers: headers, responseType: ResponseType.stream),
+                    headers: headers,
+                    responseType: ResponseType.stream,
+                    followRedirects: followRedirects),
                 cancelToken: transfer.cancelToken);
             observeReaderImageFacts(
                 httpStatusClass: readerHttpStatusClass(response.statusCode));

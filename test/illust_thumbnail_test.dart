@@ -237,27 +237,41 @@ void main() {
     }
   });
 
-  test('an unpainted cover abandons its persistence clone', () async {
-    final path = await source(100, 160, name: 'never-painted.png');
+  testWidgets('an unpainted cover abandons its persistence clone',
+      (tester) async {
+    final path = (await tester
+        .runAsync(() => source(100, 160, name: 'never-painted.png')))!;
     var encodes = 0;
     CoverThumbnailCache.beforeProviderPersistenceForTesting = () async {
       encodes++;
     };
     final trace = CoverThumbnailTrace();
-    final provider = await CoverThumbnailCache.prepareProvider(path, 384,
-        canContinue: () => true, trace: trace);
+    final provider = await tester.runAsync(() =>
+        CoverThumbnailCache.prepareProvider(path, 384,
+            canContinue: () => true, trace: trace));
     expect(provider, isNotNull);
-    await CoverThumbnailCache.waitForProviderPersistenceForTesting()
-        .timeout(const Duration(seconds: 5));
+    await tester.runAsync(() =>
+        CoverThumbnailCache.waitForProviderPersistenceForTesting()
+            .timeout(const Duration(seconds: 5)));
     expect(encodes, 0);
     // Consume and cancel the separate provider-expiry timer. The expired
     // optional persistence is not revived by a later image stream resolution.
+    // Consumption schedules a post-frame callback. A plain test never pumps
+    // that callback, so it can start old backfill in the next widget test's fake
+    // timer zone while that test awaits real-zone IO. Consume the frame here.
     final stream = provider!.resolve(ImageConfiguration.empty);
-    final ready = Completer<void>();
-    final listener = ImageStreamListener((_, __) => ready.complete());
+    var ready = false;
+    final listener = ImageStreamListener((_, __) => ready = true);
     stream.addListener(listener);
-    await ready.future;
+    for (var i = 0; i < 20 && !ready; i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump();
+    }
+    expect(ready, isTrue);
+    CoverThumbnailCache.invalidatePendingPublications();
     stream.removeListener(listener);
+    await tester.pump();
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     expect(trace.stages.where((stage) => stage['stage'] == 'persistEncode'),

@@ -19,10 +19,6 @@ extension PageControllerExtension on PageController {
   }
 }
 
-class ReaderViewportChanges extends ChangeNotifier {
-  void changed() => notifyListeners();
-}
-
 class ComicReadingPageLogic extends StateController {
   ///控制页面, 用于非从上至下(连续)阅读方式
   late PageController pageController;
@@ -52,102 +48,119 @@ class ComicReadingPageLogic extends StateController {
 
   var photoViewControllers = <int, PhotoViewController>{};
   final readerViewportKey = GlobalKey();
-  final sessionRasterCache = ReaderSessionRasterCache();
   final failureDiagnosticsSession = ReaderFailureDiagnosticsSession();
 
-  /// Resolved page sizes keyed by `ReaderPageImage.resourceKey` (053). Pages
+  /// Resolved page sizes keyed by the reader resource key (053). Pages
   /// recycled above the continuous viewport reuse them on rebuild.
   final pageSizeHints = <String, Size>{};
-  final previewImagePool = ReaderPreviewImagePool();
-  late final previewPreloader = ReaderPreviewPreloader(pool: previewImagePool);
-  ReaderDisplayMode? _previewMode;
-  ImageConfiguration _previewConfiguration = ImageConfiguration.empty;
-  bool _previewStopped = false, _previewRefreshQueued = false;
 
-  void syncPreviewPreloads(ReaderDisplayMode mode, BuildContext context) {
-    _previewMode = mode;
-    _previewConfiguration = createLocalImageConfiguration(context);
-    _refreshPreviewWindow();
-  }
+  final _originalPreloads = <String, VoidCallback>{};
 
-  void _schedulePreviewWindow() {
-    if (_previewStopped || _previewMode == null || _previewRefreshQueued) return;
-    _previewRefreshQueued = true;
+  /// Primes the following pages after a page turn. Runs post-frame so the
+  /// viewport is laid out and its image configuration is available.
+  void _scheduleOriginalPreloadWindow() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _previewRefreshQueued = false;
-      _refreshPreviewWindow();
+      if (readerViewportKey.currentContext == null) return;
+      _precacheOriginalWindow(
+          data, order, List<String>.unmodifiable(urls), index - 1);
     });
-    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _refreshPreviewWindow() {
-    final mode = _previewMode;
-    if (_previewStopped || mode == null) return;
-    final episode = order;
-    final pages = List<String>.unmodifiable(urls);
-    final source = data;
-    final current = index - 1;
-    // Keys are captured when the window is queued, not when its asynchronous
-    // worker eventually starts under potentially different credentials.
-    final keys = <int, String>{};
-    final visible = <int>{current};
-    if (readingMethod.isTwoPage && (!singlePageForFirstScreen || current > 0)) {
-      visible.add(current + 1);
+  void _clearOriginalPreloads() {
+    for (final detach in _originalPreloads.values.toList()) {
+      detach();
     }
-    if (readingMethod == ReadingMethod.topToBottomContinuously) {
-      visible.addAll(itemScrollListener.itemPositions.value
-          .where((position) => position.itemTrailingEdge > 0 &&
-              position.itemLeadingEdge < 1)
-          .map((position) => position.index));
+    _originalPreloads.clear();
+  }
+
+  void _precacheOriginalWindow(
+      ReadingData source, int episode, List<String> pages, int current) {
+    // Base window only: the setting's page count. The upstream extra 3 pages
+    // were gated on ImageManager.haveTask, which is now a hollow stub whose
+    // haveTask is hard-coded false, so the expression had degenerated into an
+    // unconditional +3 full-resolution decodes on every scroll. Reinstating the
+    // bonus needs a real cross-source busy/idle observation (in-flight decodes,
+    // transfer pressure); until such a signal exists, the window stays at base.
+    final count = math.max(0, int.tryParse(appdata.settings[28]) ?? 0);
+    for (var page = math.max(0, current + 1);
+        page < pages.length && page <= current + count;
+        page++) {
+      final key = _readerResourceKey(source, episode, page, pages[page]);
+      if (_originalPreloads.containsKey(key)) continue;
+      final provider = source.createOriginalImageProvider(
+          episode, page, pages[page],
+          abortSignal: imageAbortSignal);
+      _startOriginalPreload(key, provider);
     }
-    previewPreloader.update(
-      currentPage: current, pageCount: pages.length,
-      preloadCount: mode == ReaderDisplayMode.previewFirst
-          ? int.tryParse(appdata.settings[28]) ?? 0 : 0,
-      visiblePages: visible,
-      resourceKeyForPage: (page) => keys.putIfAbsent(page,
-          () => _readerResourceKey(source, episode, page, pages[page])),
-      loadProvider: (page, abort) {
-        final expected = keys[page];
-        if (!identical(data, source) || expected == null ||
-            _readerResourceKey(source, episode, page, pages[page]) != expected) {
-          throw observeReaderImageReason(
-              StateError('Queued reader image scope or provider version changed'),
-              ReaderImageReason.sourceChanged);
+  }
+
+  void _startOriginalPreload(String key, ImageProvider provider) {
+    // The preload reuses the visible viewport's image configuration so its SDK
+    // cache key matches the one the widget itself will request.
+    final viewportContext = readerViewportKey.currentContext;
+    if (viewportContext == null) return;
+    final configuration = createLocalImageConfiguration(viewportContext);
+    ImageStream? stream;
+    ImageStreamListener? listener;
+    var detached = false;
+    void detach() {
+      if (detached) return;
+      detached = true;
+      if (stream != null && listener != null) {
+        stream!.removeListener(listener!);
+      }
+      if (identical(_originalPreloads[key], detach)) {
+        _originalPreloads.remove(key);
+      }
+    }
+
+    _originalPreloads[key] = detach;
+    Future<void> start() async {
+      try {
+        final sdkKey = await provider.obtainKey(configuration);
+        if (detached) return;
+        final status = PaintingBinding.instance.imageCache.statusForKey(sdkKey);
+        // Let ordinary SDK cache ownership deduplicate warm or active pages.
+        // After eviction, the next window is free to preload the file again.
+        if (status.keepAlive || status.live || status.pending) {
+          detach();
+          return;
         }
-        return source.createImageProvider(episode, page, pages[page],
-            abortSignal: abort);
-      },
-      configuration: _previewConfiguration,
-      // No fictitious global idle queue: retain the explicit setting's window.
-      // Additional idle pages require a verified cross-source budget signal.
-    );
+        stream = provider.resolve(configuration);
+        listener = ImageStreamListener((info, synchronous) {
+          info.dispose();
+          // Give a visible widget a frame to acquire the ordinary SDK entry.
+          WidgetsBinding.instance.addPostFrameCallback((_) => detach());
+        }, onError: (Object error, StackTrace? stack) => detach());
+        stream!.addListener(listener!);
+      } catch (_) {
+        detach();
+      }
+    }
+
+    unawaited(start());
   }
 
   @override
   void dispose() {
-    _previewStopped = true;
-    previewPreloader.dispose();
-    previewImagePool.dispose();
-    sessionRasterCache.dispose();
+    _clearOriginalPreloads();
     failureDiagnosticsSession.dispose();
     super.dispose();
   }
 
-  final viewportChanges = ReaderViewportChanges();
   final nativePixelScales = <int, double>{};
   final _transformSubscriptions =
       <StreamSubscription<PhotoViewControllerValue>>[];
 
-  void notifyViewportChanged() => viewportChanges.changed();
-
   PhotoViewController ensurePhotoViewController(int index) {
     return photoViewControllers.putIfAbsent(index, () {
       final controller = ReaderPhotoViewController();
-      _transformSubscriptions.add(
-          controller.outputStateStream.listen((_) => notifyViewportChanged()));
       return controller;
     });
+  }
+
+  void probeScale(int key, double scale) {
+    nativePixelScales[key] = scale;
   }
 
   void showNativePixels() {
@@ -182,17 +195,26 @@ class ComicReadingPageLogic extends StateController {
 
   final imageAbortSignal = StreamImageAbortSignal();
 
+  bool _readerCacheLimitsApplied = false;
+
+  /// Single-track reader: the original-size pipeline is the only pipeline, so
+  /// its limits apply unconditionally. The session previously chose between the
+  /// 100 MiB original tier and a 96 MiB / 16 MiB capped tier; that choice is
+  /// gone with the tiers themselves.
   void configureReaderCacheLimits() {
+    if (_readerCacheLimitsApplied) return;
     final imageCache = PaintingBinding.instance.imageCache;
     previousImageCacheMaximumSizeBytes ??= imageCache.maximumSizeBytes;
     previousImageCacheMaximumSize ??= imageCache.maximumSize;
-    imageCache.maximumSizeBytes = 96 * 1024 * 1024;
-    imageCache.maximumSize = 80;
+    _readerCacheLimitsApplied = true;
+    imageCache.maximumSizeBytes = 100 * 1024 * 1024;
+    imageCache.maximumSize = previousImageCacheMaximumSize!;
     BaseImageProvider.clearCache();
-    BaseImageProvider.setCacheSizeLimit(16 * 1024 * 1024);
+    BaseImageProvider.setCacheSizeLimit(100 * 1024 * 1024);
   }
 
   void restoreReaderCacheLimits() {
+    _readerCacheLimitsApplied = false;
     BaseImageProvider.clearCache();
     BaseImageProvider.setCacheSizeLimit(50 * 1024 * 1024);
     final imageCache = PaintingBinding.instance.imageCache;
@@ -221,9 +243,7 @@ class ComicReadingPageLogic extends StateController {
 
   void abortActiveImageLoads() {
     imageAbortSignal.abort();
-    _previewStopped = true;
-    previewPreloader.dispose();
-    previewImagePool.dispose();
+    _clearOriginalPreloads();
     chapterLoadRequestId++;
   }
 
@@ -477,7 +497,6 @@ class ComicReadingPageLogic extends StateController {
           .toList()
         ..sort((a, b) => a.index.compareTo(b.index));
       if (visible.isEmpty) return;
-      notifyViewportChanged();
       var newIndex = visible.first.index + 1;
       if (newIndex != index) {
         index = newIndex;
@@ -526,7 +545,7 @@ class ComicReadingPageLogic extends StateController {
   ///当前的页面, 0和最后一个为空白页, 用于进行章节跳转
   set index(int value) {
     _index = value;
-    _schedulePreviewWindow();
+    _scheduleOriginalPreloadWindow();
     for (var element in _indexChangeCallbacks) {
       element(value);
     }

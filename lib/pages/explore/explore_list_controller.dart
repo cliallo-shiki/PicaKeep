@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/base_comic_codec.dart';
 
 /// 列表的一个可见条目（保留原始条目，便于屏蔽占位展示）。
 class ExploreListItem {
@@ -301,6 +302,72 @@ class ExploreListController extends ChangeNotifier {
   String? _signatureOf(List<BaseComic> items) {
     if (items.isEmpty) return '';
     return items.map((e) => e.id).join(',');
+  }
+
+  /// 把当前已加载的列表序列化为快照数据。
+  ///
+  /// 返回可直接传给 [ExploreSnapshotStore.save] 的 Map；
+  /// 若列表为空或尚未加载完成，返回 null（不值得存盘）。
+  Map<String, dynamic>? toSnapshot() {
+    final items = _state.items;
+    if (items.isEmpty || _state.loading) return null;
+    return {
+      'items': [
+        for (final item in items) item.comic.toJson(),
+      ],
+      'hasMore': _state.hasMore,
+      'optionId': _state.optionId,
+      'optionValues': _options.values,
+      'categoryKind': _category?.kind,
+      'categoryValue': _category?.value,
+      'categoryId': _categoryId,
+    };
+  }
+
+  /// 从快照恢复列表，跳过首次网络请求。
+  ///
+  /// 必须在 [load] 之前调用；若已加载过或已 dispose 则忽略。
+  void restoreFromSnapshot(Map<String, dynamic> data) {
+    if (_disposed) return;
+    if (!_state.loading && _state.items.isNotEmpty) return;
+    try {
+      final rawItems = data['items'];
+      if (rawItems is! List || rawItems.isEmpty) return;
+      final comics = <BaseComic>[];
+      for (final raw in rawItems) {
+        if (raw is! Map<String, dynamic>) continue;
+        final kind = raw['kind'] as String?;
+        if (kind == null) continue;
+        try {
+          comics.add(baseComicFromJson(kind, raw));
+        } catch (_) {
+          continue;
+        }
+      }
+      if (comics.isEmpty) return;
+
+      final optionValues = data['optionValues'];
+      if (optionValues is List && optionValues.isNotEmpty) {
+        _options = ExploreOptions(
+          List<String>.from(optionValues.map((e) => e.toString())),
+        );
+      }
+      final catKind = data['categoryKind'] as String?;
+      final catValue = data['categoryValue'] as String?;
+      if (catKind != null && catValue != null) {
+        _category = ExploreCategoryTarget(kind: catKind, value: catValue);
+      }
+      _categoryId = data['categoryId'] as String?;
+
+      _state = ExploreListState(
+        items: _mapItems(comics),
+        hasMore: data['hasMore'] as bool? ?? false,
+        optionId: data['optionId'] as String?,
+        loading: false,
+      );
+      _generation++;
+      _notify();
+    } catch (_) {}
   }
 
   void _notify() {

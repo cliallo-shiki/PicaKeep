@@ -36,6 +36,7 @@ import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/library_view_selector.dart';
+import 'package:picakeep/components/selection_frame_geometry.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/archive_password_dialog.dart';
 import 'package:picakeep/components/window_frame.dart';
@@ -972,16 +973,35 @@ class _DownloadPageState extends State<DownloadPage>
               ),
             ),
             if (selected)
-              Positioned.fill(
+              // 007：选中层必须**内缩 [kSelectionInset]**，不能 `Positioned.fill`。
+              //
+              // 几何原因：本 Stack 位于 `ClipRRect(circular(16))`（`:901-902`）**内部**，
+              // 而装饰层的 `Border.all(1.6)` 以路径中线为基准向两侧各铺 0.8px ——
+              // 向外的 0.8px 落在裁切范围之外被**整条切掉**，直边处只剩约 0.8px、
+              // 圆角处更窄甚至被吃掉；且装饰层原圆角同为 16，与外轮廓逐像素重合，
+              // 框与卡片之间**零留白**（用户原话「没包住、没有内边距」）。
+              //
+              // 内缩后：描边完整落在裁切范围内（外沿到 13.8 < 16，圆角处不被吃），
+              // 且框与卡片外轮廓之间露出 3px 卡片底色形成留白。
+              // 圆角同步 -3（16 → 13）以保持视觉同心。
+              // 数值经 `selection_frame_geometry.dart` 与队列页共享（007 步骤 5）。
+              Positioned(
+                top: kSelectionInset,
+                left: kSelectionInset,
+                right: kSelectionInset,
+                bottom: kSelectionInset,
                 child: IgnorePointer(
                   child: DecoratedBox(
+                    key: ValueKey('download-selection-${item.id}'),
                     decoration: BoxDecoration(
                       color: colorScheme.primary.withValues(alpha: 0.22),
                       border: Border.all(
                         color: colorScheme.primary,
                         width: 1.6,
                       ),
-                      borderRadius: const BorderRadius.all(Radius.circular(16)),
+                      borderRadius: const BorderRadius.all(
+                        Radius.circular(kSelectionRadius),
+                      ),
                     ),
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -1682,8 +1702,7 @@ class _DownloadPageState extends State<DownloadPage>
       }
       logic.update();
     }
-    messenger.showSnackBar(
-        SnackBar(content: Text(localFavoriteBatchMessage(result))));
+    if(context.mounted) showLocalFavoriteResultFeedback(context,result,batch: true);
   }
 
   Widget _buildEmptyState(BuildContext context, DownloadPageLogic logic) {

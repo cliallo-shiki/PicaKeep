@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'declarative_identity.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
@@ -140,6 +141,8 @@ void _addCustomFavoriteCandidates(Set<String> candidates, String target,
 
 List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
   final candidates = <String>{};
+  final declared=parseDeclarativeReference(target);
+  if(declared!=null)candidates.add(declarativeLocalId(declared.installationId,declared.comicId));
   _addCandidate(candidates, target);
 
   switch (type) {
@@ -357,6 +360,9 @@ class FavoriteItem {
   }
 
   static String _customFavoriteTarget(DownloadedItem comic) {
+    if(comic is CustomDownloadedItem && comic.installationId!=null) {
+      return declarativeReference(comic.installationId!,comic.comicId);
+    }
     if (comic is CustomDownloadedItem && comic.comicId.trim().isNotEmpty) {
       return comic.comicId.trim();
     }
@@ -488,6 +494,7 @@ class LocalFavoriteBatchResult {
     Iterable<LocalFavoriteRelationResult> relations, {
     Iterable<String> createdFolders = const [],
     Map<String, String> folderCreationFailures = const {},
+    this.removedRelations = 0,
   })  : relations = List.unmodifiable(relations),
         createdFolders = List.unmodifiable(createdFolders),
         folderCreationFailures = Map.unmodifiable(folderCreationFailures);
@@ -495,6 +502,7 @@ class LocalFavoriteBatchResult {
   final List<LocalFavoriteRelationResult> relations;
   final List<String> createdFolders;
   final Map<String, String> folderCreationFailures;
+  final int removedRelations;
   int _count(LocalFavoriteAddStatus status) =>
       relations.where((r) => r.status == status).length;
   int get addedRelations => _count(LocalFavoriteAddStatus.added);

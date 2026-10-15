@@ -1,3 +1,4 @@
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -13,6 +14,7 @@ import 'package:sqlite3/sqlite3.dart';
 
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/download_enqueue_receipt.dart';
 import 'package:picakeep/foundation/image_pipeline/image_background_notifications.dart';
 import 'package:picakeep/foundation/chapter_download_state.dart';
 import 'package:picakeep/foundation/download.dart';
@@ -20,6 +22,7 @@ import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_stream_file.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
+import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/image_loader/local_jm_page_repair.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
@@ -50,10 +53,30 @@ import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/download_notification_controller.dart';
 import 'package:uuid/uuid.dart';
+import 'package:picakeep/comic_source/declarative/runtime.dart';
+import 'package:picakeep/comic_source/declarative/bindings.dart';
 
 export 'chapter_download_state.dart';
 
 class OnlineDownloadTask {
+  OnlineDownloadTask.declarative(
+      {required DeclarativeDetail detail,
+      required String installationId,
+      required String revision})
+      : _comic = null,
+        _jmInfo = null,
+        _gallery = null,
+        _nhentaiComic = null,
+        _pixivInfo = null,
+        _komiicInfo = null,
+        sourceKey = detail.sourceKey,
+        _declarativeDetail = detail,
+        _installationId = installationId,
+        _definitionRevision = revision;
+  DeclarativeDetail? _declarativeDetail;
+  String? _installationId;
+  String? _definitionRevision;
+  bool get isDeclarative => _declarativeDetail != null;
   OnlineDownloadTask.jm({required JmComicInfo jmInfo})
       : _comic = null,
         _jmInfo = jmInfo,
@@ -123,6 +146,8 @@ class OnlineDownloadTask {
   final PixivComicInfo? _pixivInfo;
   KomiicComicInfo? _komiicInfo;
   final String sourceKey;
+  JmDownloadImageEncoding jmImageEncoding =
+      readJmDownloadImageEncoding(appdata.settings);
 
   // 向前兼容的 comic getter（仅 picacg 任务有效）
   PicacgComicItem get comic => _comic!;
@@ -141,6 +166,9 @@ class OnlineDownloadTask {
 
   /// 通用 display getters
   String get taskId {
+    if (isDeclarative) {
+      return declarativeDownloadId(_installationId!, _declarativeDetail!.id);
+    }
     switch (sourceKey) {
       case 'jm':
         return 'jm${_jmInfo!.id}';
@@ -163,6 +191,7 @@ class OnlineDownloadTask {
   }
 
   String get taskTitle {
+    if (isDeclarative) return _declarativeDetail!.title;
     switch (sourceKey) {
       case 'jm':
         return _jmInfo!.title;
@@ -180,6 +209,7 @@ class OnlineDownloadTask {
   }
 
   String get taskCover {
+    if (isDeclarative) return _declarativeDetail!.cover;
     switch (sourceKey) {
       case 'jm':
         return _jmInfo!.coverUrl;
@@ -230,6 +260,7 @@ class OnlineDownloadTask {
 
   // 并发下载时每张图各自的 token
   final _cancelTokens = <CancelToken>{};
+  final _imageAborts = <StreamImageAbortSignal>{};
   CancelToken? cancelToken;
   int currentEp = 0;
   int totalEps = 0;
@@ -241,6 +272,19 @@ class OnlineDownloadTask {
   bool paused = false;
   bool waitingForNetwork = false;
   String? error;
+
+  /// 003：暂停计数（每次由「未暂停」进入「已暂停」时 +1，只在 `_pauseOneInner`
+  /// 的自增点写入）。
+  ///
+  /// **存在的理由**：`_OnlineDownloadCancelled` 对 `cancelled` 与 `paused` 是
+  /// **同一个异常类型**，异常本身不携带原因；而 `resumeOne` 会在任务真正收尾前
+  /// 就把 `paused` 清回 false，catch 里读瞬时字段必然失真（「暂停→立即继续」的
+  /// 窗口内收尾 → 被判成用户取消 → 圆圈叉号 + 重启丢条目）。
+  ///
+  /// 本字段**只增不减、resume 不清**，因此「本次运行期间是否发生过暂停」可以
+  /// 用「运行开始时的快照 == 收尾时的当前值」反推，不依赖瞬时标志。Dart 单线程
+  /// 事件循环下自增与快照都在同步段内完成，不存在撕裂读。
+  int pauseEpoch = 0;
 
   /// Null is the old whole-book queue format. All indexes stay zero based.
   List<int>? chapterIndexes;
@@ -264,7 +308,10 @@ class OnlineDownloadTask {
   int _chapterLegacySizeBytes = 0;
   int _chapterCoverBytes = 0;
   bool get isChapterTask =>
-      sourceKey == 'jm' || sourceKey == 'picacg' || sourceKey == 'Komiic';
+      isDeclarative ||
+      sourceKey == 'jm' ||
+      sourceKey == 'picacg' ||
+      sourceKey == 'Komiic';
   List<int> get requestedChapters =>
       chapterIndexes ?? List<int>.generate(totalEps, (index) => index);
 
@@ -275,6 +322,10 @@ class OnlineDownloadTask {
   void removeToken(CancelToken token) => _cancelTokens.remove(token);
 
   void cancelAllTokens() {
+    for (final abort in _imageAborts) {
+      abort.abort();
+    }
+    _imageAborts.clear();
     for (final t in _cancelTokens) {
       if (!t.isCancelled) t.cancel('task cancelled');
     }
@@ -331,6 +382,22 @@ class OnlineDownloadTask {
           .toDouble();
     }
     return ((currentEp - 1).clamp(0, totalEps) + epProgress) / totalEps;
+  }
+
+  /// 003：`cancelled` 是否「尚有可恢复进度」。
+  ///
+  /// 语义分工（**不要把它当成 `progress > 0` 的别名**）：
+  /// - **未开始的取消**（用户刚入队就点「取消」/ 批量移除）：没有任何已落盘内容，
+  ///   重试等于从头下，给重试入口与写盘都是噪音 → 保持原样（不留、不给入口）。
+  /// - **下载中被打断的取消**：已经有页码游标 / 已完成章节 / 章节续传检查点，
+  ///   重试能接着下 → 必须留在列表里、必须有入口。
+  ///
+  /// 这是「写盘过滤」与「重试入口」两处共用的**唯一判定源**，避免两处各写一套
+  /// 后再次分叉（本缺陷的成因之一就是同构逻辑分散在四处）。
+  bool get hasRecoverableProgress {
+    if (completedChapters.isNotEmpty) return true;
+    if (currentPage > 0) return true;
+    return _chapterResumeInitialized;
   }
 }
 
@@ -661,22 +728,46 @@ class OnlineDownloadManager {
   void pauseOne(String id) {
     final task = _tasks[id];
     if (task == null || task.completed || task.cancelled || task.paused) return;
+    _pauseTaskInner(task);
+    unawaited(_saveQueue());
+    _notify();
+  }
+
+  /// 003：把「一个未暂停、未完成的任务置为暂停」的全部副作用收敛到一处。
+  ///
+  /// 存在的理由：暂停有两个入口（用户点单条暂停 `pauseOne`、App 进后台全局暂停
+  /// `pauseAll`），而 003 要求「任何一次暂停都要留下不会被 resume 清除的凭据」。
+  /// 若在两个入口各写一次自增，漏掉一个就会重新长出「暂停被误判成取消」的缺陷
+  /// —— 这正是本缺陷的结构性成因（同构判定散落四处）。调用方负责 `_saveQueue`
+  /// 与 `_notify`，因为两者的合并粒度不同（`pauseAll` 只在循环外做一次）。
+  void _pauseTaskInner(OnlineDownloadTask task) {
     task.paused = true;
+    // 凭据：只增不减，`resumeOne` / `resumeAll` 都不重置它。
+    task.pauseEpoch++;
     if (task.isChapterTask) {
       task.chapterCancellationGeneration++;
       task.chapterRestartAfterUnwind = false;
     }
     task.cancelAllTokens();
     task.stopSpeedTimer();
-    unawaited(_saveQueue());
-    _notify();
   }
+
+  /// Disabling a source pauses unfinished work without deleting progress.
+  void pauseSource(String key) {
+    for (final task in _tasks.values.toList()) {
+      if (task.sourceKey.toLowerCase() == key.toLowerCase()) pauseOne(task.id);
+    }
+  }
+
+  bool _sourceEnabled(String key) =>
+      ComicSource.find(key.toLowerCase())?.isEnabled ?? true;
 
   void resumeOne(String id) {
     final task = _tasks[id];
     if (task == null || task.completed || task.cancelled || !task.paused) {
       return;
     }
+    if (!_sourceEnabled(task.sourceKey)) return;
     task.paused = false;
     if (task.isChapterTask && identical(_activeTask, task)) {
       task.chapterRestartAfterUnwind = true;
@@ -726,13 +817,7 @@ class OnlineDownloadManager {
     _globalPaused = true;
     for (final task in _tasks.values) {
       if (!task.completed && !task.cancelled && task.error == null) {
-        task.paused = true;
-        if (task.isChapterTask) {
-          task.chapterCancellationGeneration++;
-          task.chapterRestartAfterUnwind = false;
-        }
-        task.cancelAllTokens();
-        task.stopSpeedTimer();
+        _pauseTaskInner(task);
       }
     }
     unawaited(_saveQueue());
@@ -742,7 +827,10 @@ class OnlineDownloadManager {
   void resumeAll() {
     _globalPaused = false;
     for (final task in _tasks.values) {
-      if (task.paused && !task.completed && !task.cancelled) {
+      if (task.paused &&
+          !task.completed &&
+          !task.cancelled &&
+          _sourceEnabled(task.sourceKey)) {
         task.paused = false;
         if (task.isChapterTask && identical(_activeTask, task)) {
           task.chapterRestartAfterUnwind = true;
@@ -781,7 +869,7 @@ class OnlineDownloadManager {
     if (source == 'jm') return item.type == DownloadType.jm;
     if (source == 'picacg') return item.type == DownloadType.picacg;
     return item is CustomDownloadedItem &&
-        item.sourceKey.toLowerCase() == 'komiic';
+        item.sourceKey.toLowerCase() == source;
   }
 
   Future<List<_ChapterRecord>> _chapterRecords(
@@ -918,7 +1006,8 @@ class OnlineDownloadManager {
     required int chapterCount,
   }) async {
     final source = sourceKey.toLowerCase();
-    if (!['jm', 'picacg', 'komiic'].contains(source)) {
+    if (!['jm', 'picacg', 'komiic'].contains(source) &&
+        !source.startsWith('custom_')) {
       throw const FormatException('该来源不支持选择章节');
     }
     if (chapterCount < 0) throw const FormatException('章节数量无效');
@@ -1026,8 +1115,8 @@ class OnlineDownloadManager {
                 ChapterDownloadStatus.available)
             .toList();
         if (added.isEmpty) {
-          return const Res<bool>.error('所选章节已下载或已在队列中',
-              errorCode: ResErrorCode.invalidArgument);
+          return const Res<bool>(true,
+              subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
         }
         final existing = _tasks[incoming.id];
         if (existing != null &&
@@ -1086,7 +1175,13 @@ class OnlineDownloadManager {
         }
         _notify();
         _scheduleNext();
-        return const Res<bool>(true);
+        return Res<bool>(true,
+            subData: DownloadEnqueueReceipt(
+                identical(task, existing)
+                    ? DownloadEnqueueStatus.supplemented
+                    : DownloadEnqueueStatus.added,
+                added: added.length,
+                skipped: selected.length - added.length));
       } on FormatException catch (error) {
         return Res<bool>.error(error.message,
             errorCode: ResErrorCode.invalidArgument);
@@ -1105,8 +1200,9 @@ class OnlineDownloadManager {
           chapterIndexes,
           [comic.id, 'picacg${comic.id}']);
 
-  List<String> _chapterStableIds(OnlineDownloadTask task) =>
-      task.sourceKey == 'jm'
+  List<String> _chapterStableIds(OnlineDownloadTask task) => task.isDeclarative
+      ? task._declarativeDetail!.chapters.keys.toList()
+      : task.sourceKey == 'jm'
           ? (task._jmInfo!.chapterIds.isEmpty
               ? [task._jmInfo!.id]
               : task._jmInfo!.chapterIds)
@@ -1125,17 +1221,11 @@ class OnlineDownloadManager {
   ///
   /// 去重：同 [getGalleryId] 标识不重复入队。totalEps 恒为 1（无章节）。
   Future<Res<bool>> enqueueEhentai(Gallery gallery, [int type = 0]) async {
-    final key = getGalleryId(gallery.link);
-    if (_tasks.containsKey(key)) return const Res(true);
     final task = OnlineDownloadTask.ehentai(gallery: gallery)
       ..totalEps = 1
       ..totalPages = int.tryParse(gallery.maxPage) ?? 0
       ..downloadType = type;
-    _tasks[task.id] = task;
-    _notify();
-    unawaited(_saveQueue());
-    _scheduleNext();
-    return const Res(true);
+    return _enqueueSingleGallery(task);
   }
 
   /// 入队一个 nhentai 画廊（单画廊多图、无章节）。供详情页下载按钮调用。
@@ -1143,16 +1233,34 @@ class OnlineDownloadManager {
   /// 去重：同 `nhentai{id}` 标识不重复入队。totalEps 恒为 1（无章节）；
   /// totalPages 先用详情页缩略图数预估，下载时以 getImages 实际数为准。
   Future<Res<bool>> enqueueNhentai(NhentaiComic comic) async {
-    final key = 'nhentai${comic.id}';
-    if (_tasks.containsKey(key)) return const Res(true);
     final task = OnlineDownloadTask.nhentai(nhentaiComic: comic)
       ..totalEps = 1
       ..totalPages = comic.thumbnails.length;
-    _tasks[task.id] = task;
-    _notify();
-    unawaited(_saveQueue());
-    _scheduleNext();
-    return const Res(true);
+    return _enqueueSingleGallery(task);
+  }
+
+  Future<Res<bool>> _enqueueSingleGallery(OnlineDownloadTask task) {
+    final next = _chapterEnqueueTail.then((_) async {
+      if (_tasks.containsKey(task.id)) {
+        return const Res(true,
+            subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
+      }
+      task.paused = _globalPaused;
+      _tasks[task.id] = task;
+      try {
+        await _saveQueue(requireSuccess: true);
+      } catch (_) {
+        if (identical(_tasks[task.id], task)) _tasks.remove(task.id);
+        _notify();
+        return const Res<bool>.error('下载队列保存失败，请重试');
+      }
+      _notify();
+      _scheduleNext();
+      return const Res(true,
+          subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.added));
+    });
+    _chapterEnqueueTail = next.then((_) {});
+    return next;
   }
 
   /// 入队一个 Pixiv 作品（**单本多图、无章节**）。供详情页下载按钮调用。
@@ -1183,7 +1291,8 @@ class OnlineDownloadManager {
         !t.cancelled &&
         t.pixivTarget?['libraryId'] == task.pixivTarget?['libraryId'] &&
         t.pixivTarget?['folderId'] == task.pixivTarget?['folderId'])) {
-      return const Res(true);
+      return const Res(true,
+          subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
     }
     _tasks[task.id] = task;
     _notify();
@@ -1195,7 +1304,8 @@ class OnlineDownloadManager {
       rethrow;
     }
     _scheduleNext();
-    return const Res(true);
+    return const Res(true,
+        subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.added));
   }
 
   bool hasPixivFolderTasks(PixivFolder folder) => tasks.any((t) =>
@@ -1217,6 +1327,23 @@ class OnlineDownloadManager {
           chapterIndexes,
           ['komiic${comic.id}', 'Komiic-${comic.id}']);
 
+  Future<Res<bool>> enqueueDeclarative(
+      DeclarativeRuntime runtime, DeclarativeDetail detail,
+      {List<int>? chapterIndexes}) {
+    if (!DeclarativeSources.isTaskCurrent(detail.sourceKey,
+        runtime.installationId, runtime.definition.revision)) {
+      return Future.value(const Res.error('源已停用、移除或修订已变更'));
+    }
+    return _enqueueChapters(
+        OnlineDownloadTask.declarative(
+            detail: detail,
+            installationId: runtime.installationId,
+            revision: runtime.definition.revision)
+          ..totalEps = detail.chapters.length,
+        chapterIndexes,
+        [runtime.downloadId(detail.id)]);
+  }
+
   /// 找队列里第一个待下载的任务启动（若已有任务在跑则跳过）
   void _scheduleNext() {
     if (_running) return;
@@ -1227,6 +1354,7 @@ class OnlineDownloadManager {
     for (final task in _tasks.values) {
       if (!task.completed &&
           !task.cancelled &&
+          _sourceEnabled(task.sourceKey) &&
           !task.paused &&
           task.error == null) {
         task.waitingForNetwork = false;
@@ -1238,7 +1366,16 @@ class OnlineDownloadManager {
   }
 
   Future<void> _runTask(OnlineDownloadTask task) async {
-    if (task.sourceKey == 'jm') {
+    if (task.isDeclarative) {
+      if (!DeclarativeSources.isTaskCurrent(
+          task.sourceKey, task._installationId!, task._definitionRevision!)) {
+        task.paused = true;
+        task.error = '源未安装、停用或修订不一致；进度已保留';
+        _notify();
+        return;
+      }
+      await _runChapterTask(task);
+    } else if (task.sourceKey == 'jm') {
       await _runJmTask(task);
     } else if (task.sourceKey == 'ehentai') {
       await _runEhentaiTask(task);
@@ -1248,8 +1385,12 @@ class OnlineDownloadManager {
       await _runPixivTask(task);
     } else if (task.sourceKey == 'Komiic') {
       await _runKomiicTask(task);
-    } else {
+    } else if (task.sourceKey == 'picacg') {
       await _runPicacgTask(task);
+    } else {
+      task.paused = true;
+      task.error = '未知下载来源，任务已保留';
+      _notify();
     }
   }
 
@@ -1258,6 +1399,21 @@ class OnlineDownloadManager {
   Future<void> _runJmTask(OnlineDownloadTask task) => _runChapterTask(task);
 
   Future<Res<List<String>>> _loadChapter(OnlineDownloadTask task, int index) {
+    if (task.isDeclarative) {
+      return (() async {
+        if (!DeclarativeSources.isTaskCurrent(
+            task.sourceKey, task._installationId!, task._definitionRevision!)) {
+          return const Res<List<String>>.error('声明式源身份或修订不一致');
+        }
+        try {
+          return Res(await DeclarativeSources.runtimes[task.sourceKey]!.images(
+              task._declarativeDetail!.id,
+              task._declarativeDetail!.chapters.keys.elementAt(index)));
+        } catch (_) {
+          return const Res<List<String>>.error('声明式章节解析失败');
+        }
+      })();
+    }
     final source = task.sourceKey.toLowerCase();
     final comicId = task.sourceKey == 'jm'
         ? task._jmInfo!.id
@@ -1281,15 +1437,17 @@ class OnlineDownloadManager {
             : PicacgNetwork().getComicContent(comicId, index + 1);
   }
 
-  List<String> _chapterNames(OnlineDownloadTask task) => List.generate(
-      task.totalEps,
-      (index) => task.sourceKey == 'jm'
-          ? (index < task._jmInfo!.epNames.length
-              ? task._jmInfo!.epNames[index]
-              : '第${index + 1}章')
-          : task.sourceKey == 'Komiic'
-              ? task.komiicInfo.chapters[index].displayName
-              : task.comic.eps[index]);
+  List<String> _chapterNames(OnlineDownloadTask task) => task.isDeclarative
+      ? task._declarativeDetail!.chapters.values.toList()
+      : List.generate(
+          task.totalEps,
+          (index) => task.sourceKey == 'jm'
+              ? (index < task._jmInfo!.epNames.length
+                  ? task._jmInfo!.epNames[index]
+                  : '第${index + 1}章')
+              : task.sourceKey == 'Komiic'
+                  ? task.komiicInfo.chapters[index].displayName
+                  : task.comic.eps[index]);
 
   Future<void> _writeChapterPage(
       OnlineDownloadTask task, int index, String url, String basePath,
@@ -1315,7 +1473,33 @@ class OnlineDownloadManager {
       });
     }
     final file = File('$basePath${_imageExtension(url)}');
-    if (_chapterFileWriter != null) {
+    if (task.isDeclarative) {
+      if (await file.exists() && await file.length() > 0) return;
+      if (!DeclarativeSources.isTaskCurrent(
+          task.sourceKey, task._installationId!, task._definitionRevision!)) {
+        throw StateError('源身份或修订已变更');
+      }
+      final abort = StreamImageAbortSignal();
+      task._imageAborts.add(abort);
+      try {
+        final response = await DeclarativeSources
+            .runtimes[task.sourceKey]!.transport
+            .image(url, abortSignal: abort);
+        try {
+          await writeDownloadStreamFile(
+              target: file,
+              stream: response.stream,
+              expectedLength: response.expectedTotalBytes,
+              onChunk: task.onData,
+              checkCancelled: () => _throwIfCancelled(task));
+        } finally {
+          await response.cancel?.call();
+        }
+      } finally {
+        abort.abort();
+        task._imageAborts.remove(abort);
+      }
+    } else if (_chapterFileWriter != null) {
       if (await file.exists() && await file.length() > 0) return;
       await file.parent.create(recursive: true);
       await _chapterFileWriter!(source, url, file, headers);
@@ -1340,6 +1524,26 @@ class OnlineDownloadManager {
     final completed =
         {...task._chapterPreserved, ...task.completedChapters}.toList()..sort();
     final names = _chapterNames(task);
+    if (task.isDeclarative) {
+      final comic = task._declarativeDetail!;
+      return CustomDownloadedItem(
+          id: task.chapterRecordId ?? task.taskId,
+          name: comic.title,
+          installationId: task._installationId,
+          subTitle: comic.subTitle,
+          tags: comic.tags,
+          sourceKey: comic.sourceKey,
+          sourceName:
+              DeclarativeSources.runtimes[comic.sourceKey]?.definition.name ??
+                  comic.sourceKey,
+          cover: comic.cover,
+          comicId: comic.id,
+          chapters: {
+            for (var i = 0; i < names.length; i++) '${i + 1}': names[i]
+          },
+          downloadedEps: completed,
+          comicSize: _chapterSizeMb(task));
+    }
     if (task.sourceKey == 'jm') {
       final info = task._jmInfo!;
       return DownloadedJmComic(
@@ -1481,6 +1685,8 @@ class OnlineDownloadManager {
     task.startSpeedTimer(_notify);
     _notify();
     final runGeneration = task.chapterCancellationGeneration;
+    // 003：本次运行的暂停凭据快照（见 _shouldCancelAfterInterrupt）。
+    final runPauseEpoch = task.pauseEpoch;
     void checkRun() {
       _throwIfCancelled(task);
       if (runGeneration != task.chapterCancellationGeneration) {
@@ -1649,10 +1855,10 @@ class OnlineDownloadManager {
           'task=${task.id} phase=completed chapters='
               '${task.completedChapters.length}/${task.requestedChapters.length}');
     } on _OnlineDownloadCancelled {
-      if (runGeneration == task.chapterCancellationGeneration &&
-          !task.paused &&
-          !task.waitingForNetwork) {
-        task.cancelled = true;
+      // 章节任务多一道代际判定：runGeneration 变了说明这一趟已被新一轮
+      // 重启替代，本趟的收尾不应再写状态（保留原有语义）。
+      if (runGeneration == task.chapterCancellationGeneration) {
+        _settleTaskInterruption(task, runPauseEpoch);
       }
     } catch (error, stackTrace) {
       if (runGeneration == task.chapterCancellationGeneration &&
@@ -1700,6 +1906,8 @@ class OnlineDownloadManager {
     task.startSpeedTimer(_notify);
     _notify();
     final gallery = task._gallery!;
+    // 003：本次运行的暂停凭据快照（见 _shouldCancelAfterInterrupt）。
+    final runPauseEpoch = task.pauseEpoch;
     try {
       final downloadRoot = await _resolveOnlineDownloadRoot();
       final safeDirectory = _safeName(gallery.title);
@@ -1962,8 +2170,8 @@ class OnlineDownloadManager {
             p.join(downloadRoot, safeDirectory));
         App.notifyLocalDataChanged();
       }
-    } on _OnlineDownloadCancelled catch (_) {
-      if (!task.paused && !task.waitingForNetwork) task.cancelled = true;
+    } on _OnlineDownloadCancelled {
+      _settleTaskInterruption(task, runPauseEpoch);
     } catch (error, stackTrace) {
       if (!task.paused && !task.cancelled && !task.waitingForNetwork) {
         task.error = error.toString();
@@ -1990,6 +2198,8 @@ class OnlineDownloadManager {
     task.startSpeedTimer(_notify);
     _notify();
     final comic = task._nhentaiComic!;
+    // 003：本次运行的暂停凭据快照（见 _shouldCancelAfterInterrupt）。
+    final runPauseEpoch = task.pauseEpoch;
     try {
       final downloadRoot = await _resolveOnlineDownloadRoot();
       final safeDirectory = _safeName(comic.title);
@@ -2080,8 +2290,8 @@ class OnlineDownloadManager {
       ImageBackgroundNotifications.committed(
           p.join(downloadRoot, safeDirectory));
       App.notifyLocalDataChanged();
-    } on _OnlineDownloadCancelled catch (_) {
-      if (!task.paused && !task.waitingForNetwork) task.cancelled = true;
+    } on _OnlineDownloadCancelled {
+      _settleTaskInterruption(task, runPauseEpoch);
     } catch (error, stackTrace) {
       if (!task.paused && !task.cancelled && !task.waitingForNetwork) {
         task.error = error.toString();
@@ -2113,6 +2323,8 @@ class OnlineDownloadManager {
     task.startSpeedTimer(_notify);
     _notify();
     final comic = task._pixivInfo!;
+    // 003：本次运行的暂停凭据快照（见 _shouldCancelAfterInterrupt）。
+    final runPauseEpoch = task.pauseEpoch;
     String? lease;
     try {
       final saved = task.pixivTarget;
@@ -2282,8 +2494,8 @@ class OnlineDownloadManager {
       ImageBackgroundNotifications.committed(
           p.join(downloadRoot, artifactDirectory));
       App.notifyLocalDataChanged();
-    } on _OnlineDownloadCancelled catch (_) {
-      if (!task.paused && !task.waitingForNetwork) task.cancelled = true;
+    } on _OnlineDownloadCancelled {
+      _settleTaskInterruption(task, runPauseEpoch);
     } catch (error, stackTrace) {
       if (!task.paused && !task.cancelled && !task.waitingForNetwork) {
         task.error = error.toString();
@@ -2483,60 +2695,88 @@ class OnlineDownloadManager {
     bool allowRecombine = true,
   }) async {
     _throwIfCancelled(task);
-    // 已存在检查：任一可能的扩展名命中即视为已下载
-    for (final ext in const ['.png', '.webp', '.jpg', '.jpeg']) {
-      final existing = File('$basePath$ext');
-      if (await existing.exists() && await existing.length() > 0) return;
-    }
-    await Directory(basePath).parent.create(recursive: true);
-
-    // 下载原始字节（带重试）
-    Uint8List? raw;
-    var attempt = 0;
-    while (true) {
-      attempt++;
-      try {
-        raw = await _downloadJmBytes(task, url);
-        break;
-      } catch (error) {
-        _throwIfCancelled(task);
-        if (attempt >= 3) rethrow;
-        final msg = error.toString();
-        final retryable = isRetryableHttpImageError(error) ||
-            msg.contains('HandshakeException') ||
-            msg.contains('SocketException') ||
-            msg.contains('Connection');
-        if (!retryable) rethrow;
-        await Future<void>.delayed(const Duration(seconds: 2));
+    final generation = task.chapterCancellationGeneration;
+    final abort = StreamImageAbortSignal();
+    task._imageAborts.add(abort);
+    void checkInvocation() {
+      _throwIfCancelled(task);
+      // A quick resume cannot revive a page from the stopped invocation.
+      if (abort.isAborted || generation != task.chapterCancellationGeneration) {
+        throw const _OnlineDownloadCancelled();
       }
     }
-    if (raw.isEmpty) throw const HttpImageBodyException('empty-body');
 
-    // 图块重组（若允许）
-    final Uint8List bytes;
-    final String extension;
-    if (allowRecombine) {
-      final result = await JmRecombine.recombine(
-        raw,
-        epsId: chapterId,
-        scrambleId: kJmScrambleId,
-        pictureName: pictureName,
-        originalExtension: originalExtension,
+    try {
+      // 已存在检查：任一可能的扩展名命中即视为已下载
+      for (final ext in const ['.png', '.webp', '.jpg', '.jpeg']) {
+        final existing = File('$basePath$ext');
+        if (await existing.exists() && await existing.length() > 0) {
+          checkInvocation();
+          return;
+        }
+      }
+      await Directory(basePath).parent.create(recursive: true);
+
+      // 下载原始字节（带重试）
+      Uint8List? raw;
+      var attempt = 0;
+      while (true) {
+        checkInvocation();
+        attempt++;
+        try {
+          raw = await _downloadJmBytes(task, url);
+          break;
+        } catch (error) {
+          checkInvocation();
+          if (attempt >= 3) rethrow;
+          final msg = error.toString();
+          final retryable = isRetryableHttpImageError(error) ||
+              msg.contains('HandshakeException') ||
+              msg.contains('SocketException') ||
+              msg.contains('Connection');
+          if (!retryable) rethrow;
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+      }
+      checkInvocation();
+      if (raw.isEmpty) throw const HttpImageBodyException('empty-body');
+
+      // 图块重组（若允许）
+      final Uint8List bytes;
+      final String extension;
+      if (allowRecombine) {
+        final result = await JmRecombine.recombine(
+          raw,
+          epsId: chapterId,
+          scrambleId: kJmScrambleId,
+          pictureName: pictureName,
+          originalExtension: originalExtension,
+          encoding: task.jmImageEncoding,
+          abortSignal: abort,
+        );
+        checkInvocation();
+        bytes = result.bytes;
+        extension = result.extension;
+      } else {
+        // 封面等不重组的：直接存原始
+        bytes = raw;
+        extension = originalExtension;
+      }
+      checkInvocation();
+      final file = File('$basePath$extension');
+      await writeDownloadStreamFile(
+        target: file,
+        stream: Stream.value(bytes),
+        checkCancelled: checkInvocation,
+        expectedLength: bytes.length,
       );
-      bytes = result.bytes;
-      extension = result.extension;
-    } else {
-      // 封面等不重组的：直接存原始
-      bytes = raw;
-      extension = originalExtension;
+    } catch (_) {
+      checkInvocation();
+      rethrow;
+    } finally {
+      task._imageAborts.remove(abort);
+      abort.abort();
     }
-    final file = File('$basePath$extension');
-    await writeDownloadStreamFile(
-      target: file,
-      stream: Stream.value(bytes),
-      checkCancelled: () => _throwIfCancelled(task),
-      expectedLength: bytes.length,
-    );
   }
 
   Future<Uint8List> _downloadJmBytes(
@@ -2699,6 +2939,53 @@ class OnlineDownloadManager {
     }
   }
 
+  /// 003：四处同构 catch 的唯一出口——判断本次 `_OnlineDownloadCancelled`
+  /// 是否**应当把任务置为终态 cancelled**。
+  ///
+  /// `_OnlineDownloadCancelled` 有三种触发源，语义完全不同：
+  /// 1. **用户暂停**（`task.paused`，含后台全局暂停）→ 不是取消，任务必须留在列表里；
+  /// 2. **等网络**（`task.waitingForNetwork`）→ 更不是取消，网络回来要自动续；
+  /// 3. **用户取消 / 批量移除**（`task.cancelled`，显式操作）→ `cancel()` 已经置过位，
+  ///    这里无需重复，也不是本方法的职责。
+  ///
+  /// 「用户暂停 → 立即点继续 → 收尾」是本缺陷的竞态窗口：`resumeOne` 会在任务
+  /// 真正收尾前把 `paused` / `waitingForNetwork` 清掉，于是旧实现读到的是
+  /// 「都没置位」，误判成第 3 类并置 `cancelled = true`。
+  ///
+  /// [runPauseEpoch] 是**本次运行开始时**对 `task.pauseEpoch` 的快照。只要两者不等，
+  /// 说明这一趟运行期间发生过暂停（暂停凭据只增不减、resume 不清），无论此刻
+  /// `paused` 被清成了什么，都**不能**判为取消。反之快照相等且两个瞬时标志也为空，
+  /// 才是真正的取消语义。
+  bool _shouldCancelAfterInterrupt(OnlineDownloadTask task, int runPauseEpoch) {
+    if (task.cancelled) return false; // 显式取消已置位，不重复
+    if (task.paused || task.waitingForNetwork) return false; // 暂停 / 等网络
+    if (runPauseEpoch != task.pauseEpoch) return false; // 运行期间暂停过
+    return true;
+  }
+
+  /// 003：四处同构 catch 的统一处理体（ehentai / nhentai / pixiv / chapter）。
+  ///
+  /// 抽出来的收益是**唯一判定源**：四处原本各写一遍 `if (!task.paused &&
+  /// !task.waitingForNetwork) task.cancelled = true;`，任何一处漏改就重新分叉。
+  void _settleTaskInterruption(OnlineDownloadTask task, int runPauseEpoch) {
+    if (!_shouldCancelAfterInterrupt(task, runPauseEpoch)) return;
+    task.cancelled = true;
+  }
+
+  /// 003 测试钩子：读出「本次运行开始时」应当快照的暂停凭据。
+  ///
+  /// 真机复现需要「下载进行中 → 暂停 → 立即继续 → 收尾」的时序，在单测里
+  /// 无法驱动真实网络，因此把「快照 → 收尾判定」这条纯逻辑链单独暴露：
+  /// 测试先取快照，再制造暂停/继续，最后用同一个快照调
+  /// [_settleTaskInterruption] 断言结果。钩子只读、不改状态。
+  @visibleForTesting
+  int pauseEpochSnapshotFor(OnlineDownloadTask task) => task.pauseEpoch;
+
+  /// 003 测试钩子：以给定快照走一遍收尾判定（等价于 runner catch 的出口）。
+  @visibleForTesting
+  void settleInterruptionForTest(OnlineDownloadTask task, int runPauseEpoch) =>
+      _settleTaskInterruption(task, runPauseEpoch);
+
   /// 续传兜底：判断第 [page] 页是否已经真实落盘（任一已知扩展名、非空文件）。
   /// 用于并发改造后跳过已完成页而不发起 getEhImageUrl 网络请求，
   /// 同时不依赖 currentPage 数值本身语义（暂停瞬间的计数可能与实际落盘不完全一致）。
@@ -2759,12 +3046,37 @@ class OnlineDownloadManager {
     try {
       final rootPath = await _defaultOnlineDownloadRoot();
       await Directory(rootPath).create(recursive: true);
-      final pending =
-          _tasks.values.where((t) => !t.completed && !t.cancelled).map((t) {
-        if (t.sourceKey == 'jm') {
+      // 003：写盘过滤。
+      //
+      // 旧实现是 `!t.completed && !t.cancelled`，把**所有** cancelled 任务整条
+      // 排除——这是「重启丢条目」的直接原因：任务被误判为取消后，下一次
+      // `_saveQueue()`（catch 的 finally 里就有一次）就把它从 JSON 里抹掉了。
+      //
+      // 现在的规则：`completed` 永不写盘（完成即出队，由 clearFinished 统一清理，
+      // 所以这里不写不会丢数据）；`cancelled` 只在**尚有可恢复进度**时写盘
+      // （见 [hasRecoverableProgress]）。这样：
+      // - 被误置取消的任务 → 条目留在文件里，重启后仍在列表里；
+      // - 用户对**未开始的**任务显式取消/批量移除 → 不写盘，队列文件不膨胀
+      //   （显式取消一条已下了一半的任务仍会留档，这是刻意的：进度有真实价值）。
+      final pending = _tasks.values
+          .where((t) => !t.completed && _shouldPersist(t))
+          .map((t) {
+        if (t.isDeclarative) {
+          return {
+            'sourceKey': t.sourceKey,
+            'taskType': 'declarative-v1',
+            'installationId': t._installationId,
+            'definitionRevision': t._definitionRevision,
+            'detail': t._declarativeDetail!.toJson(),
+            ..._chapterQueueFields(t),
+            'currentEp': t.currentEp,
+            'paused': t.paused
+          };
+        } else if (t.sourceKey == 'jm') {
           return {
             'sourceKey': 'jm',
             'jmJson': _jmComicInfoToQueueJson(t._jmInfo!),
+            'jmImageEncoding': t.jmImageEncoding.value,
             ..._chapterQueueFields(t),
             'currentEp': t.currentEp,
             'paused': t.paused,
@@ -2776,6 +3088,12 @@ class OnlineDownloadManager {
             'currentPage': t.currentPage,
             'paused': t.paused,
             'downloadType': t.downloadType,
+            // 003：无章节源的 `error` / `cancelled` 必须显式落盘。
+            // 它们不走 _chapterQueueFields（那条路径才写这两个字段），
+            // 过去因此完全丢失——重启后「出错」退化成「暂停」、
+            // 「被取消」干脆整条消失。
+            'error': t.error,
+            'cancelled': t.cancelled,
           };
         } else if (t.sourceKey == 'nhentai') {
           return {
@@ -2783,6 +3101,8 @@ class OnlineDownloadManager {
             'nhentaiJson': t._nhentaiComic!.toMap(),
             'currentPage': t.currentPage,
             'paused': t.paused,
+            'error': t.error,
+            'cancelled': t.cancelled,
           };
         } else if (t.sourceKey == 'pixiv') {
           // Pixiv：无章节，只需页码游标。
@@ -2794,6 +3114,8 @@ class OnlineDownloadManager {
             'operationId': t.pixivOperationId,
             'currentPage': t.currentPage,
             'paused': t.paused,
+            'error': t.error,
+            'cancelled': t.cancelled,
           };
         } else if (t.sourceKey == 'Komiic') {
           // Komiic：有章节，需要章节游标（与 jm 同形态）。
@@ -2826,6 +3148,14 @@ class OnlineDownloadManager {
     }
   }
 
+  /// 003：任务是否参与写盘。
+  ///
+  /// `completed` 由调用方先过滤（见 `_saveQueueNow`）。这里只回答
+  /// 「这条 cancelled 任务值不值得留档」：有可恢复进度的留，没有的丢。
+  /// 非取消任务一律留。
+  bool _shouldPersist(OnlineDownloadTask task) =>
+      !task.cancelled || task.hasRecoverableProgress;
+
   Map<String, dynamic> _chapterQueueFields(OnlineDownloadTask task) => {
         'chapterIndexes': task.requestedChapters,
         'completedChapters': task.completedChapters.toList()..sort(),
@@ -2855,9 +3185,17 @@ class OnlineDownloadManager {
             'coverBytes': task._chapterCoverBytes,
           },
         'error': task.error,
+        // 003：`cancelled` 必须落盘，否则「被误判取消」的任务重启后读回来是
+        // 「暂停」而不是「取消」——语义与状态图标都会漂移。
+        'cancelled': task.cancelled,
       };
 
   void _restoreChapterQueueFields(OnlineDownloadTask task, Map item) {
+    if (task.sourceKey == 'jm') {
+      // A legacy queue predates the download choice and always used PNG.
+      task.jmImageEncoding =
+          JmDownloadImageEncoding.parse(item['jmImageEncoding']);
+    }
     final selection = item['chapterIndexes'];
     task.chapterIndexes = normalizeChapterIndexes(
         selection == null ? null : List<int>.from(selection as List),
@@ -2947,6 +3285,27 @@ class OnlineDownloadManager {
     task._chapterResumeInitialized = true;
   }
 
+  /// 003：把写盘时落下的两个状态字段还原到任务上。
+  ///
+  /// 调用点**必须**在各自的 `..paused = true` 之后（暂停态由调用方保留，
+  /// 这是既有正确行为：重启后不自动开跑）。
+  ///
+  /// 两件事：
+  /// - `error`：出错的任务重启后仍是「出错」而不是退化成「暂停」，
+  ///   重试入口才可达（原先只有走 _restoreChapterQueueFields 的章节任务才读它）；
+  /// - `cancelled`：被误判取消 / 用户取消但留有进度的任务重启后仍是「取消」，
+  ///   状态图标不漂移。
+  ///
+  /// **不还原 `paused`**：落盘条目里的 `paused` 只表达「写这份文件时该任务的
+  /// 暂停位」，而重启后的暂停语义由调用方的 `..paused = true` 决定——重启不自动
+  /// 开跑是既有契约（见各分支与 chapter_download_manager_test 的
+  /// 「队列恢复...并暂停」用例）。曾试过按 `paused: false` 清位重新排队，结果
+  /// 让「文件里恰好写着 false」的历史条目在重启后被自动拉起，违反契约，故移除。
+  void _restoreQueueState(OnlineDownloadTask task, Map item) {
+    task.error = (item['error'] as String?) ?? task.error;
+    if (item['cancelled'] == true) task.cancelled = true;
+  }
+
   Future<void> loadQueue({bool strict = false}) async {
     var succeeded = false;
     var invalidItem = false;
@@ -2962,7 +3321,27 @@ class OnlineDownloadManager {
       for (final item in list) {
         try {
           final sourceKey = item['sourceKey']?.toString() ?? 'picacg';
-          if (sourceKey == 'jm') {
+          if (item['taskType'] == 'declarative-v1') {
+            final detail = DeclarativeDetail.fromJson(
+                Map<String, dynamic>.from(item['detail'] as Map));
+            if (detail.sourceKey != sourceKey) {
+              throw const FormatException('任务来源不一致');
+            }
+            final task = OnlineDownloadTask.declarative(
+                detail: detail,
+                installationId: item['installationId'] as String,
+                revision: item['definitionRevision'] as String)
+              ..totalEps = detail.chapters.length
+              ..currentEp = (item['currentEp'] as int?) ?? 0
+              ..paused = true;
+            _restoreChapterQueueFields(task, item as Map);
+            _restoreQueueState(task, item);
+            if (!DeclarativeSources.isTaskCurrent(
+                sourceKey, task._installationId!, task._definitionRevision!)) {
+              task.error = '源未安装、停用或修订不一致；进度已保留';
+            }
+            _tasks[task.id] = task;
+          } else if (sourceKey == 'jm') {
             final jmJson = item['jmJson'] as Map;
             final info = _jmComicInfoFromQueueJson(jmJson);
             final key = 'jm${info.id}';
@@ -2972,6 +3351,7 @@ class OnlineDownloadManager {
               ..currentEp = (item['currentEp'] as int?) ?? 0
               ..paused = true;
             _restoreChapterQueueFields(task, item as Map);
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
           } else if (sourceKey == 'ehentai') {
             final galleryJson = (item['galleryJson'] as Map)
@@ -2986,6 +3366,7 @@ class OnlineDownloadManager {
               ..currentPage = (item['currentPage'] as int?) ?? 0
               ..downloadType = (item['downloadType'] as int?) ?? 0
               ..paused = true;
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
           } else if (sourceKey == 'nhentai') {
             final nhentaiJson = (item['nhentaiJson'] as Map)
@@ -2997,6 +3378,7 @@ class OnlineDownloadManager {
               ..totalEps = 1
               ..currentPage = (item['currentPage'] as int?) ?? 0
               ..paused = true;
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
           } else if (sourceKey == 'pixiv') {
             final pixivJson = (item['pixivJson'] as Map)
@@ -3013,6 +3395,7 @@ class OnlineDownloadManager {
               ..totalPages = info.pageCount
               ..currentPage = (item['currentPage'] as int?) ?? 0
               ..paused = true;
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
           } else if (sourceKey == 'Komiic') {
             final komiicJson = (item['komiicJson'] as Map)
@@ -3025,8 +3408,9 @@ class OnlineDownloadManager {
               ..currentEp = (item['currentEp'] as int?) ?? 0
               ..paused = true;
             _restoreChapterQueueFields(task, item as Map);
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
-          } else {
+          } else if (sourceKey == 'picacg') {
             final comicJson = item['comicJson'] as Map;
             final comic = PicacgComicItem.fromQueueJson(comicJson);
             if (_tasks.containsKey(comic.id)) continue;
@@ -3035,7 +3419,10 @@ class OnlineDownloadManager {
               ..currentEp = (item['currentEp'] as int?) ?? 0
               ..paused = true;
             _restoreChapterQueueFields(task, item as Map);
+            _restoreQueueState(task, item);
             _tasks[task.id] = task;
+          } else {
+            throw const FormatException('未知下载来源，拒绝落入 Pica');
           }
         } catch (e) {
           invalidItem = true;
@@ -3931,6 +4318,7 @@ class OnlineDownloadedCustom extends CustomDownloadedItem {
     super.height,
     super.pageCount,
     super.authorId,
+    super.installationId,
   });
 
   factory OnlineDownloadedCustom.fromCustomDownloadedItem(
@@ -3956,6 +4344,7 @@ class OnlineDownloadedCustom extends CustomDownloadedItem {
       height: item.height,
       pageCount: item.pageCount,
       authorId: item.authorId,
+      installationId: item.installationId,
     )
       ..time = item.time
       ..directory = directoryName;
@@ -4368,16 +4757,20 @@ class OnlineLocalReadingData extends ReadingData {
     final raw = await _downloadJmRawWithRetry(onlineUrl,
         abort: abort, cancelToken: cancelToken, checkCancelled: check);
     check();
-    final recombine = _jmRecombiner ?? JmRecombine.recombine;
-    final result = await recombine(
-      raw,
-      epsId: info.chapterId,
-      scrambleId: kJmScrambleId,
-      pictureName: pictureName,
-      originalExtension: originalExt,
-    );
-    // Recombination cannot be preempted. Admission remains occupied until its
-    // real completion, and cancellation after that must prevent publication.
+    final result = _jmRecombiner == null
+        ? await JmRecombine.recombine(raw,
+            epsId: info.chapterId,
+            scrambleId: kJmScrambleId,
+            pictureName: pictureName,
+            originalExtension: originalExt,
+            abortSignal: abort)
+        : await _jmRecombiner(raw,
+            epsId: info.chapterId,
+            scrambleId: kJmScrambleId,
+            pictureName: pictureName,
+            originalExtension: originalExt);
+    // Cancel queued restoration immediately. Running native/worker cleanup
+    // retains its JM reservation, and this check also prevents late publication.
     check();
     final type = readerPageTypeFromHeader(result.bytes);
     final extension =

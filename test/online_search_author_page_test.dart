@@ -58,6 +58,8 @@ class _IdComic extends BaseComic {
   List<String> get tags => const <String>[];
   @override
   String get description => '';
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 /// 声明了 idMatcher / comicPageBuilder，但**没有**作者页钩子的假源。
@@ -140,7 +142,8 @@ void main() {
   }
 
   Future<void> enterId(WidgetTester tester, String text) async {
-    await tester.enterText(find.byType(TextField).first, text);
+    await tester.enterText(
+        find.byKey(const ValueKey('online-search-input')), text);
     await tester.pump();
   }
 

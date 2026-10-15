@@ -1,10 +1,14 @@
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:flutter/foundation.dart';
+import 'package:picakeep/network/eh_network/eh_search_request.dart';
 import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/favorite_source_id.dart' as source_id_rules;
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
+import 'package:picakeep/network/eh_network/eh_site.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/eh_cookie_management_view.dart';
@@ -14,73 +18,73 @@ import 'package:picakeep/pages/online_comic/eh_login_page.dart';
 // ═══════════════════════════════════════════════════════════════════════════
 //  搜索分页游标缓存器
 //
-//  移植自上游 PicaComic 的 _EhentaiGalleriesLoader。
-//  ehentai 翻页靠 next 游标而非页码，无总页数。本缓存器把游标细节藏在内部，
-//  对外暴露标准的 int page 接口，配合 PicaKeep 的 subData 判停协议：
-//    - nextPage == null（到末页）→ subData = cache.length（令框架停止上拉）
-//    - nextPage != null            → 不传 subData（框架认为还有更多页）
+//  Each route owns its search loader. Known page URLs may be revisited without
+//  treating page 1 as reset; refresh is explicit. The in-memory budgets are
+//  eight raw pages and sixty-four cursor/signature entries. Unknown distant
+//  pages never trigger a sequential background scan.
 // ═══════════════════════════════════════════════════════════════════════════
 
 class _EhGalleryLoader {
   _EhGalleryLoader({required this.firstPageLoader});
-
-  /// 首页加载闭包（由搜索或收藏页构造时注入）
   final Future<Res<Galleries>> Function() firstPageLoader;
-
-  /// ehentai 服务器返回的下一页游标；null 表示到末页
-  String? nextPage;
-
-  /// 已加载的分页缓存，cache[i] 对应第 i+1 页
-  final List<List<EhGalleryBrief>> _cache = [];
-
-  /// 对外入口：page 从 1 开始
-  Future<Res<List<BaseComic>>> call(int page) async {
-    // page==1 或缓存为空 → 重置并重新加载首页
-    if (page == 1 || _cache.isEmpty) {
-      final res = await _firstRequest();
-      if (res.error) return Res.fromErrorRes(res);
+  final _pages = <int, List<EhGalleryBrief>>{};
+  final _urls = <int, String>{};
+  int? _lastPage;
+  final _pageSignatures = <int, String>{};
+  Future<Res<List<BaseComic>>> call(int page, {bool refresh = false}) async {
+    if (refresh) {
+      _pages.clear();
+      _urls.clear();
+      _lastPage = null;
+      _pageSignatures.clear();
     }
-    final idx = page - 1;
-    // 按需续翻直到缓存有目标页
-    while (idx >= _cache.length) {
-      if (nextPage == null) break; // 末页，不能再往后翻
-      final res = await _loadNext();
-      if (res.error) return Res.fromErrorRes(res);
+    if (page < 1) return const Res.error('页码越界');
+    if (_pages.containsKey(page)) {
+      final cached = _pages.remove(page)!;
+      _pages[page] = cached;
+      return Res<List<BaseComic>>(cached, subData: _lastPage);
     }
-    if (idx >= _cache.length) {
-      return const Res.error('页数超出范围');
+    if (page > 1 && !_urls.containsKey(page)) {
+      return const Res.error('该页游标尚未取得或已过期，请从已知下一页继续或刷新');
     }
-    if (nextPage == null) {
-      // 到达末页：subData = 当前缓存总页数，框架据此停止上拉
-      return Res<List<BaseComic>>(_cache[idx], subData: _cache.length);
+    final result = page == 1
+        ? await firstPageLoader()
+        : await _searchRequest(_urls[page]!);
+    if (result.error) return Res.fromErrorRes(result);
+    final signature = result.data.galleries.map((c) => c.id).join('|');
+    if (signature.isNotEmpty &&
+        _pageSignatures.entries
+            .any((entry) => entry.key != page && entry.value == signature)) {
+      _lastPage = page - 1;
+      return const Res.error('远端返回重复页，已停止自动续页；请刷新或重新调整搜索');
     }
-    return Res<List<BaseComic>>(_cache[idx]);
-  }
-
-  Future<Res<void>> _firstRequest() async {
-    _cache.clear();
-    nextPage = null;
-    final res = await firstPageLoader();
-    if (res.error) return Res.fromErrorRes(res);
-    _cache.add(res.data.galleries);
-    nextPage = res.data.next;
-    return const Res(null);
-  }
-
-  Future<Res<void>> _loadNext() async {
-    final url = nextPage;
-    if (url == null) return const Res(null);
-    final res = await EhNetwork().getGalleries(url);
-    if (res.error) return Res.fromErrorRes(res);
-    _cache.add(res.data.galleries);
-    nextPage = res.data.next;
-    return const Res(null);
+    _pageSignatures[page] = signature;
+    while (_pageSignatures.length > 64) {
+      _pageSignatures.remove(_pageSignatures.keys.first);
+    }
+    _pages[page] = result.data.galleries;
+    final next = result.data.next;
+    if (next == null || next == _urls[page]) {
+      _lastPage = page;
+    } else {
+      _urls[page + 1] = next;
+    }
+    while (_pages.length > 8) {
+      _pages.remove(_pages.keys.first);
+    }
+    while (_urls.length > 64) {
+      _urls.remove(_urls.keys.first);
+    }
+    return Res<List<BaseComic>>(result.data.galleries, subData: _lastPage);
   }
 }
 
-// 当前搜索 loader（新关键词/选项时重建）
-_EhGalleryLoader? _searchLoader;
-String? _lastSearchKey; // "keyword|option" 指纹，变化时重建 loader
+/// Local fixture hook for the real search declaration/session adapter. It does
+/// not alter production networking and receives the exact encoded request URI.
+@visibleForTesting
+Future<Res<Galleries>> Function(String uri)? ehSearchRequestForTesting;
+Future<Res<Galleries>> _searchRequest(String uri) =>
+    ehSearchRequestForTesting?.call(uri) ?? EhNetwork().getGalleries(uri);
 
 // 收藏夹 loader
 _EhGalleryLoader? _favLoader;
@@ -146,6 +150,39 @@ final ComicSource ehentai = ComicSource.named(
   searchPageData: SearchPageData(
     defaultOption: '',
     enableTagsSuggestions: true,
+    supportsEmptyKeyword: true,
+    supportsLanguage: true,
+    supportsEhFilters: true,
+    supportsRandomAccess: false,
+    stopsOnEmptyPage: false,
+    createSession: (query) {
+      final filters = query.ehFilters;
+      final option = query.option;
+      int? fCats = filters.fCats;
+      int? minStars = filters.minStars;
+      if (option == 'doujinshi') {
+        fCats = EhGalleryCategory.doujinshi.singleFCats;
+      }
+      if (option == 'manga') fCats = EhGalleryCategory.manga.singleFCats;
+      if (option == 'stars3') minStars = 3;
+      if (option == 'stars4') minStars = 4;
+      // 站点判定收敛到 `eh_site.dart` 的单一来源（与 EhNetwork.ehBaseUrl 同源）：
+      // 搜索与详情必须落在同一个站点，否则会变成"搜索走表站、点进去走里站"。
+      final siteBase = ehSelectedSiteOrigin(
+          publicSite: ehPublicSiteSelected(appdata.settings[20]));
+      final loader = _EhGalleryLoader(
+        firstPageLoader: () => _searchRequest(buildEhSearchUri(
+          siteBase,
+          query.effectiveKeyword,
+          fCats: fCats,
+          startPages: filters.startPages,
+          endPages: filters.endPages,
+          minStars: minStars,
+          expunged: filters.expunged ? 1 : null,
+        ).toString()),
+      );
+      return (page, {bool refresh = false}) => loader(page, refresh: refresh);
+    },
     searchOptions: const [
       SearchOption(label: '全部', value: ''),
       SearchOption(label: '同人', value: 'doujinshi'),
@@ -153,37 +190,13 @@ final ComicSource ehentai = ComicSource.named(
       SearchOption(label: '3星以上', value: 'stars3'),
       SearchOption(label: '4星以上', value: 'stars4'),
     ],
+    // Compatibility callers must use the explicit session API to paginate.
+    // A stateless one-page call cannot carry another result route's cursor.
     loadPage: (keyword, page, option) async {
-      final searchKey = '$keyword|$option';
-      // 关键词或选项变化时重建 loader（重置游标）
-      if (page == 1 || _lastSearchKey != searchKey) {
-        _lastSearchKey = searchKey;
-        // 解析 option → ehentai 过滤参数
-        int? fCats;
-        int? minStars;
-        switch (option) {
-          case 'doujinshi':
-            // f_cats 反码：排除除 Doujinshi(2) 外所有分类
-            fCats = 1021;
-          case 'manga':
-            // 排除除 Manga(4) 外所有分类
-            fCats = 1019;
-          case 'stars3':
-            minStars = 3;
-          case 'stars4':
-            minStars = 4;
-        }
-        _searchLoader = _EhGalleryLoader(
-          firstPageLoader: () => EhNetwork().search(
-            keyword,
-            fCats: fCats,
-            minStars: minStars,
-          ),
-        );
-      }
-      final loader = _searchLoader;
-      if (loader == null) return const Res.error('搜索状态异常');
-      return loader(page);
+      if (page != 1) return const Res.error('EH 翻页需使用查询会话');
+      final query = SearchQuery(
+          sourceKey: 'ehentai', inputKeyword: keyword, option: option);
+      return ehentai.searchPageData!.openSession(query)(page);
     },
   ),
 

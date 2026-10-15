@@ -4,13 +4,19 @@ part of pica_reader;
 // adapter's provider version (not just the URL), but never log its credentials.
 String _readerResourceKey(ReadingData data, int ep, int page, String url) =>
     'reader-page-v1:${sha256.convert(utf8.encode(jsonEncode([
-      data.sourceKey, data.id, data.downloadId, data.imageAccessScope,
-      data.buildImageKey(ep, page, url), ep, page,
-    ])))}';
+          data.sourceKey,
+          data.id,
+          data.downloadId,
+          data.imageAccessScope,
+          data.buildImageKey(ep, page, url),
+          ep,
+          page,
+        ])))}';
 
 class _ScopedReaderImageProvider extends StreamImageProvider {
-  _ScopedReaderImageProvider(FutureOr<StreamImageLoadResult> Function() load,
-      String key, this.verify, {StreamImageAbortSignal? abortSignal})
+  _ScopedReaderImageProvider(
+      FutureOr<StreamImageLoadResult> Function() load, String key, this.verify,
+      {StreamImageAbortSignal? abortSignal})
       : super.withProgress(load, key, abortSignal: abortSignal);
   final VoidCallback verify;
 
@@ -21,17 +27,29 @@ class _ScopedReaderImageProvider extends StreamImageProvider {
   }
 
   @override
-  Future<bool> evict({ImageCache? cache,
-      ImageConfiguration configuration = ImageConfiguration.empty}) async =>
+  Future<bool> evict(
+          {ImageCache? cache,
+          ImageConfiguration configuration = ImageConfiguration.empty}) async =>
       (cache ?? PaintingBinding.instance.imageCache).evict(this);
 
   @override
-  ImageStreamCompleter loadImage(StreamImageProvider key, ImageDecoderCallback decode) {
+  ImageStreamCompleter loadImage(
+      StreamImageProvider key, ImageDecoderCallback decode) {
     verify();
     return super.loadImage(key, (buffer, {getTargetSize}) async {
-      try { verify(); } catch (_) { buffer.dispose(); rethrow; }
+      try {
+        verify();
+      } catch (_) {
+        buffer.dispose();
+        rethrow;
+      }
       final codec = await decode(buffer, getTargetSize: getTargetSize);
-      try { verify(); } catch (_) { codec.dispose(); rethrow; }
+      try {
+        verify();
+      } catch (_) {
+        codec.dispose();
+        rethrow;
+      }
       return codec;
     });
   }
@@ -148,15 +166,19 @@ abstract class ReadingData {
       void verify() {
         if (_readerResourceKey(this, ep, page, url) != resourceKey) {
           throw observeReaderImageReason(
-              StateError('Reader image access scope or provider version changed'),
+              StateError(
+                  'Reader image access scope or provider version changed'),
               ReaderImageReason.sourceChanged);
         }
       }
+
       return _ScopedReaderImageProvider(() async {
         verify();
         final result = await loadOriginalNetworkWithProgress(ep, page, url,
             abortSignal: abortSignal);
-        try { verify(); } catch (_) {
+        try {
+          verify();
+        } catch (_) {
           await _discardReaderResponse(result);
           rethrow;
         }
@@ -176,10 +198,77 @@ abstract class ReadingData {
             if (!subscribed) await _discardReaderResponse(result);
           }
         }
-        return StreamImageLoadResult(stream: guarded(),
-            expectedTotalBytes: result.expectedTotalBytes, cancel: result.cancel);
+
+        return StreamImageLoadResult(
+            stream: guarded(),
+            expectedTotalBytes: result.expectedTotalBytes,
+            cancel: result.cancel);
       }, resourceKey, verify, abortSignal: abortSignal);
     }
+  }
+
+  /// The original full-size Flutter reader path. Source adapters continue to
+  /// own downloads, credentials, cancellation and staging; this provider only
+  /// replaces the display decode with the SDK's file-backed image provider.
+  ImageProvider createOriginalImageProvider(
+    int ep,
+    int page,
+    String url, {
+    StreamImageAbortSignal? abortSignal,
+  }) {
+    // Every page, online included, resolves through resolvePageSource and is
+    // decoded from a real file. Online no longer detours into the stream
+    // provider: that early return kept "original" from ever meaning original
+    // for network sources. Each source keeps its own credentials, cache
+    // writer and cancellation inside resolvePageSource; only the decode
+    // layer is unified.
+    final downloadedPage = downloaded && checkEpDownloaded(ep);
+    final resourceKey = _readerResourceKey(this, ep, page, url);
+    void verify() {
+      if (_readerResourceKey(this, ep, page, url) != resourceKey) {
+        throw observeReaderImageReason(
+            StateError('Reader image access scope or provider version changed'),
+            ReaderImageReason.sourceChanged);
+      }
+    }
+
+    return OriginalReaderImageProvider.fromSource(
+      imageKey: 'original-sdk:$resourceKey',
+      abortSignal: abortSignal,
+      verify: verify,
+      resolveSource: (abort) async {
+        verify();
+        if (abort.isAborted) {
+          throw StateError('Original reader image cancelled');
+        }
+        if (downloadedPage) {
+          await downloadManager.init();
+          verify();
+          if (abort.isAborted) {
+            throw StateError('Original reader image cancelled');
+          }
+          final file =
+              downloadManager.getImage(downloadId, hasEp ? ep : 0, page);
+          return FileReaderPageSource(
+            identity: _pageIdentity(ep, page, url),
+            file: file,
+          );
+        }
+        // Virtual resolution preserves archive/privileged staging and local
+        // JM's shared missing-page repair queue without reading a Dart byte list.
+        final source = await resolvePageSource(ep, page, url);
+        try {
+          verify();
+          if (abort.isAborted) {
+            throw StateError('Original reader image cancelled');
+          }
+          return source;
+        } catch (_) {
+          await source.dispose();
+          rethrow;
+        }
+      },
+    );
   }
 
   Size? imageSize(int ep, int page, String url) => null;
@@ -204,6 +293,10 @@ abstract class ReadingData {
 
   Stream<List<int>> loadImageNetwork(int ep, int page, String url);
 
+  /// Deliberately NOT wrapped in [runWithManagedImageRetry]: the streaming
+  /// progress path and the page source's file opener hold separate cache
+  /// policies on purpose (see the managed/ordinary retry-policy invalidation
+  /// contract), so only the original page source enters the managed domain.
   Future<StreamImageLoadResult> loadOriginalNetworkWithProgress(
           int ep, int page, String url,
           {StreamImageAbortSignal? abortSignal}) async =>
@@ -470,7 +563,13 @@ abstract class ReadingData {
         final abort = StreamImageAbortSignal();
         unawaited(cancellation.cancelled.then((_) => abort.abort()));
         cancellation.throwIfCancelled();
-        final file = await (imageManager ?? OnlineImageManager.instance).getImageFile(
+        // Deliberately NOT wrapped in runWithManagedImageRetry here. The
+        // managed domain is entered by the reader image provider's loadImage,
+        // so the transport still stands aside for reader pages while a direct
+        // resolvePageSource consumer (the source-retry contract's own path)
+        // keeps the ordinary cache identity the progress stream shares.
+        final file =
+            await (imageManager ?? OnlineImageManager.instance).getImageFile(
           url,
           headers: headers,
           abortSignal: abort,

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:picakeep/base.dart';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -11,6 +12,12 @@ const String _jmAuthKey = '18comicAPPContent';
 const String kJmSecret = '185Hcomic3PAPP7R';
 const String _jmPkgName = 'com.example.app';
 const String jmAppVersion = '2.0.11';
+String validatedJmAppVersion(String? value) =>
+    RegExp(r'^\d{1,3}\.\d{1,3}\.\d{1,4}$').hasMatch(value ?? '')
+        ? value!
+        : jmAppVersion;
+String get currentJmAppVersion =>
+    validatedJmAppVersion(appdata.settings.elementAtOrNull(89));
 
 String get _ua => 'Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Version/4.0 Chrome/138.0.0.0 Mobile Safari/537.36';
@@ -54,7 +61,7 @@ BaseOptions getJmApiOptions(int time, {bool post = false}) {
       'Authorization': 'Bearer',
       'Sec-Fetch-Storage-Access': 'active',
       'token': token.toString(),
-      'tokenparam': '$time,$jmAppVersion',
+      'tokenparam': '$time,$currentJmAppVersion',
       'user-agent': _ua,
       if (post) 'Content-Type': 'application/x-www-form-urlencoded',
     },

@@ -18,8 +18,14 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/favorite_query_display.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -87,6 +93,9 @@ void main() {
   });
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    appdata.favoriteTags = {};
+    appdata.blockingKeyword = [];
     final dir = Directory(dataPath);
     if (await dir.exists()) {
       await dir.delete(recursive: true);
@@ -107,6 +116,45 @@ void main() {
   }
 
   // ── 导出 ────────────────────────────────────────────────────────────────
+  test('查询收藏和屏蔽词备份导入后重读且不覆盖既有查询', () async {
+    final displaySettings = Appdata().settings;
+    displaySettings[favoriteQueryDisplayOrderSettingIndex] =
+        FavoriteQueryDisplayOrder.sourceTypeContent.value;
+    await writeFile('settings', displaySettings);
+    await QueryCollections.addFavorite('EHentai', 'artist:"sample:full color"',
+        metadata: const FavoriteQueryMetadata(
+            kind: FavoriteQueryKind.author,
+            content: 'sample:full color',
+            namespace: 'artist'));
+    await QueryCollections.addBlocking('CaseSensitive');
+    final out = p.join(workspace.path, 'queries.picadata');
+    expect((await UserDataTransfer.export(outFile: out)).ok, isTrue);
+    SharedPreferences.setMockInitialValues({
+      'favoriteTags': ['unknown:kept'],
+      'blockingKeyword': ['existing']
+    });
+    appdata.favoriteTags = {'unknown:kept'};
+    appdata.blockingKeyword = ['existing'];
+    expect((await UserDataTransfer.import(out)).ok, isTrue);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    expect(prefs.getStringList('favoriteTags'),
+        ['unknown:kept', 'ehentai:artist:"sample:full color"']);
+    expect(
+        prefs.getStringList('blockingKeyword'), ['existing', 'CaseSensitive']);
+    expect(appdata.favoriteTags, prefs.getStringList('favoriteTags')!.toSet());
+    expect(
+        QueryCollections.metadataFor('ehentai', 'artist:"sample:full color"')!
+            .kind,
+        FavoriteQueryKind.author);
+    final restored = Appdata();
+    await restored.readSettings(prefs);
+    expect(FavoriteQueryDisplayOrder.fromSettings(restored.settings),
+        FavoriteQueryDisplayOrder.sourceTypeContent);
+    await restored.readDeferredData();
+    expect(restored.favoriteQueryMetadata.values.single.content,
+        'sample:full color');
+  });
   group('导出', () {
     test('settings 改名成 appdata（原项目才认）', () async {
       await writeFile('settings', ['1', 'dd', 'x']);
@@ -148,7 +196,113 @@ void main() {
     });
   });
 
+  test(
+      'source settings explicit imports round-trip new values and re-migrate legacy',
+      () async {
+    final unknownIndex = Appdata().settings.length;
+    final exported = List<String>.filled(unknownIndex + 1, '');
+    final config = ComicSourceSettings(defaultSearchSource: 'jm', enabled: {
+      'ehentai': false
+    }, pageOrder: {
+      'favorites': ['jm', 'picacg']
+    }, automaticCheckIn: {
+      'jm': true
+    });
+    config.writeTo(exported);
+    await writeFile('settings', exported);
+    final package = p.join(workspace.path, 'roundtrip.picadata');
+    expect((await UserDataTransfer.export(outFile: package)).ok, isTrue);
+    await writeFile('settings', List<String>.filled(unknownIndex + 1, 'keep'));
+    expect((await UserDataTransfer.import(package)).ok, isTrue);
+    List<String> read() =>
+        (jsonDecode(File(p.join(dataPath, 'settings')).readAsStringSync())
+                as List)
+            .cast<String>();
+    var restored = ComicSourceSettings.fromSettings(read());
+    expect(restored.defaultSearchSource, 'jm');
+    expect(restored.isEnabled('ehentai'), isFalse);
+    expect(restored.automaticCheckIn['jm'], isTrue);
+    expect(read()[unknownIndex], 'keep');
+    final legacy = List<String>.filled(95, '');
+    legacy[82] = '111110';
+    legacy[63] = 'picacg';
+    final legacyPackage = p.join(workspace.path, 'legacy.picadata');
+    await File(legacyPackage).writeAsBytes(buildPackage(settings: legacy));
+    expect((await UserDataTransfer.import(legacyPackage)).ok, isTrue);
+    restored = ComicSourceSettings.fromSettings(read());
+    expect(restored.defaultSearchSource, 'picacg');
+    expect(restored.isEnabled('ehentai'), isTrue);
+    expect(restored.isEnabled('nhentai'), isFalse);
+    expect(restored.automaticCheckIn, isEmpty);
+  });
+
   // ── 导入：settings ──────────────────────────────────────────────────────
+  test(
+      'same-version JM encoding round-trip restores mode while legacy import preserves it',
+      () async {
+    final current = List<String>.filled(173, '');
+    current[jmDownloadImageEncodingSettingIndex] =
+        JmDownloadImageEncoding.legacyJpeg.value;
+    await writeFile('settings', current);
+    final pkg = p.join(workspace.path, 'jm-encoding.picadata');
+    expect((await UserDataTransfer.export(outFile: pkg)).ok, isTrue);
+    current[jmDownloadImageEncodingSettingIndex] =
+        JmDownloadImageEncoding.losslessPng.value;
+    await writeFile('settings', current);
+    expect((await UserDataTransfer.import(pkg)).ok, isTrue);
+    List<String> read() =>
+        (jsonDecode(File(p.join(dataPath, 'settings')).readAsStringSync())
+                as List)
+            .cast<String>();
+    expect(read()[jmDownloadImageEncodingSettingIndex],
+        JmDownloadImageEncoding.legacyJpeg.value);
+    await File(pkg)
+        .writeAsBytes(buildPackage(settings: List<String>.filled(95, '')));
+    expect((await UserDataTransfer.import(pkg)).ok, isTrue);
+    expect(read()[jmDownloadImageEncodingSettingIndex],
+        JmDownloadImageEncoding.legacyJpeg.value);
+  });
+  test(
+      'short legacy backup preserves missing source fields and later disabled sources',
+      () async {
+    final current = List<String>.filled(172, '');
+    ComicSourceSettings(defaultSearchSource: 'jm', enabled: {
+      'ehentai': false,
+      'custom_sample': false,
+      'pixiv': false
+    }, pageOrder: {
+      'favorites': ['jm', 'picacg'],
+      'explore': ['jm/jm.home']
+    }, pageVisibility: {
+      'favorites/ehentai': false
+    }, automaticCheckIn: {
+      'jm': true
+    }).writeTo(current);
+    await writeFile('settings', current);
+    final pkg = p.join(workspace.path, 'short.picadata');
+    await File(pkg).writeAsBytes(buildPackage(settings: ['1', 'dd']));
+    expect((await UserDataTransfer.import(pkg)).ok, isTrue);
+    List<String> read() =>
+        (jsonDecode(File(p.join(dataPath, 'settings')).readAsStringSync())
+                as List)
+            .cast<String>();
+    var restored = ComicSourceSettings.fromSettings(read());
+    expect(restored.defaultSearchSource, 'jm');
+    expect(restored.isEnabled('ehentai'), isFalse);
+    expect(restored.isEnabled('custom_sample'), isFalse);
+    expect(restored.isEnabled('pixiv'), isFalse);
+    expect(restored.pageOrder['favorites'], ['jm', 'picacg']);
+    expect(restored.pageVisibility['favorites/ehentai'], isFalse);
+    expect(restored.automaticCheckIn['jm'], isTrue);
+    final full = List<String>.filled(95, '');
+    full[82] = '111111';
+    await File(pkg).writeAsBytes(buildPackage(settings: full));
+    expect((await UserDataTransfer.import(pkg)).ok, isTrue);
+    restored = ComicSourceSettings.fromSettings(read());
+    expect(restored.isEnabled('ehentai'), isTrue);
+    expect(restored.isEnabled('custom_sample'), isFalse);
+    expect(restored.isEnabled('pixiv'), isFalse);
+  });
   group('导入 settings', () {
     test('只覆盖原项目含义一致的前 95 项，保留本应用新增项', () async {
       // 本应用有 121 项，尾部是新增功能；用哨兵值确认它们没被动。
@@ -169,7 +323,7 @@ void main() {
       ) as List)
           .map((e) => e.toString())
           .toList();
-      expect(settings.length, 121);
+      expect(settings.length, Appdata().settings.length);
       expect(settings[0], 'new');
       expect(settings[94], 'new');
       // 第 96 项之后是 PicaKeep 自己的，不能被覆盖。

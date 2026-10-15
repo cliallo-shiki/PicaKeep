@@ -23,6 +23,9 @@ import 'package:picakeep/components/scrollable_list/src/scrollable_positioned_li
 import 'package:picakeep/components/window_frame.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/file_image_loader.dart';
+import 'package:picakeep/foundation/image_loader/original_reader_image_provider.dart';
+import 'package:picakeep/foundation/image_loader/reader_image_observation.dart';
+import 'package:picakeep/foundation/image_loader/reader_image_retry.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/archive/archive_reading_service.dart';
 import 'package:picakeep/foundation/archive/archive_models.dart';
@@ -40,12 +43,11 @@ import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
+import 'package:picakeep/foundation/image_loader/reader_resolved_original.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_failure_diagnostics.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_session_raster_cache.dart';
+import 'package:picakeep/network/managed_image_retry.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
 import 'package:picakeep/pages/reader/reader_photo_view_owner.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
@@ -60,8 +62,6 @@ import 'package:picakeep/network/pixiv_network/pixiv_network.dart';
 import 'package:picakeep/network/komiic_network/komiic_network.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/jm_page_loader.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_preloader.dart';
 import 'package:picakeep/tools/save_image.dart';
 import 'package:picakeep/tools/time.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -76,7 +76,7 @@ part 'eps_view.dart';
 part 'image_view.dart';
 
 part 'image.dart';
-part 'reader_preview_page_image.dart';
+part 'reader_original_page_image.dart';
 
 part 'touch_control.dart';
 
@@ -358,7 +358,6 @@ class ComicReadingPage extends StatelessWidget {
     }, dispose: (logic) {
       TapController.reset();
       logic.abortActiveImageLoads();
-      logic.sessionRasterCache.dispose();
       // 恢复共享缓存限额，阅读会话资源已独立释放，保留列表封面。
       logic.restoreReaderCacheLimits();
       logic.clearPhotoViewControllers();

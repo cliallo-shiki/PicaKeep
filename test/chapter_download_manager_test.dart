@@ -11,6 +11,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/download_enqueue_receipt.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
@@ -383,8 +384,12 @@ void main() {
     expect(await Directory(p.join(root.path, 'Renamed')).exists(), isFalse);
     expect((await record('jm41'))['downloadedChapters'], [0, 2]);
     expect(reads.map((entry) => entry.$2), [0, 2]);
-    expect(
-        (await manager.enqueueJm(_jm(), chapterIndexes: [0, 2])).error, isTrue);
+    final duplicate = await manager.enqueueJm(_jm(), chapterIndexes: [0, 2]);
+    expect(duplicate.success, isTrue);
+    expect((duplicate.subData as DownloadEnqueueReceipt).status,
+        DownloadEnqueueStatus.existing);
+    expect(manager.tasks, hasLength(1));
+    expect((await record('jm41'))['downloadedChapters'], [0, 2]);
   });
 
   test('活动任务追加保留同一实例，只执行新增章节，无双执行', () async {
@@ -422,7 +427,15 @@ void main() {
       manager.enqueueJm(_jm(), chapterIndexes: [3]),
       manager.enqueueJm(_jm(), chapterIndexes: [1]),
     ]);
-    expect(results.map((result) => result.success), [true, true, false]);
+    expect(results.map((result) => result.success), [true, true, true]);
+    expect(
+        results
+            .map((result) => (result.subData as DownloadEnqueueReceipt).status),
+        [
+          DownloadEnqueueStatus.added,
+          DownloadEnqueueStatus.supplemented,
+          DownloadEnqueueStatus.existing
+        ]);
     expect(manager.tasks, hasLength(1));
     expect(manager.tasks.single.requestedChapters, [1, 3]);
     manager.resumeAll();

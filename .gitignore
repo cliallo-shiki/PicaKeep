@@ -95,3 +95,18 @@ webview*.apk
 test/fixtures/reader_066/run-*.json
 test/fixtures/reader_066/vendor-before-pubspec.yaml
 test/fixtures/reader_066/vendor-before-pubspec.lock
+
+# AI 会话工作笔记与真机验收 scratch（截图 / ui dump / 调研中间产物）
+_critic.md
+_gate_result.md
+_review_013.md
+_wf_results.md
+_research_round20.md
+_research_014/
+_s1_fav.png
+_shot_back.png
+_ui.xml
+.verify/
+
+# 抢救用的未提交改动补丁备份（根目录，不入库）
+/backup-*.patch

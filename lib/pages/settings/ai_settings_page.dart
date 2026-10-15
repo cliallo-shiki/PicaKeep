@@ -12,6 +12,7 @@ class AiSettingsPage extends StatefulWidget {
 class _AiSettingsPageState extends State<AiSettingsPage> {
   bool _providerExpanded = false;
   bool _showApiKey = false;
+  bool _chineseReasoningSaving = false;
 
   // 15轮03号计划：OCR 配置区折叠态与 API Key 遮蔽态。
   bool _ocrExpanded = false;
@@ -279,7 +280,8 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
           // 15轮03号计划：视觉开关（属主模型属性，放 Provider 配置区内）。
           _buildSwitch(
             title: '当前模型支持图片识别（视觉）'.tl,
-            subtitle: '开启后图片直接发给模型；关闭后先经 OCR 转文字'.tl,
+            subtitle:
+                '由你声明当前模型支持视觉。开启后可发送用户图片及按需获取的详情封面；关闭后用户图片经 OCR，封面仅保留文字详情'.tl,
             settingIndex: aiModelSupportsVisionSettingIndex,
             leading: const Icon(Icons.remove_red_eye_outlined),
           ),
@@ -297,6 +299,30 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
             subtitle: '在会话中流式展示并可展开思考；关闭后仍会接收并保存思考内容'.tl,
             settingIndex: aiShowReasoningSettingIndex,
             leading: const Icon(Icons.visibility_outlined),
+          ),
+          SwitchListTile(
+            key: const ValueKey('ai-chinese-reasoning-setting'),
+            secondary: const Icon(Icons.translate),
+            title: Text('思考使用中文'.tl),
+            subtitle: Text('向模型请求使用中文思考，具体语言由模型决定'.tl),
+            value: isAiChineseReasoningEnabled,
+            onChanged: _chineseReasoningSaving
+                ? null
+                : (enabled) async {
+                    setState(() => _chineseReasoningSaving = true);
+                    try {
+                      await setAiChineseReasoningEnabled(enabled);
+                    } catch (_) {
+                      if (mounted) {
+                        showOperationFeedback(context, '思考语言保存失败，请重试',
+                            status: OperationFeedbackStatus.failed);
+                      }
+                    } finally {
+                      if (mounted) {
+                        setState(() => _chineseReasoningSaving = false);
+                      }
+                    }
+                  },
           ),
           const SizedBox(height: 12),
           Padding(

@@ -322,11 +322,19 @@ class JmPageLoader {
           // JM recombine invocation plus output validation is a transform boundary.
           final recombined = await observeReaderImageStage(
               ReaderImageStage.transform, () async {
-            final result = await (_recombine ?? JmRecombine.recombine)(raw,
-                epsId: episodeId,
-                scrambleId: scrambleId,
-                pictureName: pictureName,
-                originalExtension: rawType.extension);
+            final recombine = _recombine;
+            final result = await (recombine == null
+                ? JmRecombine.recombine(raw,
+                    epsId: episodeId,
+                    scrambleId: scrambleId,
+                    pictureName: pictureName,
+                    originalExtension: rawType.extension,
+                    abortSignal: transfer.abort)
+                : recombine(raw,
+                    epsId: episodeId,
+                    scrambleId: scrambleId,
+                    pictureName: pictureName,
+                    originalExtension: rawType.extension));
             _check(transfer.abort);
             outputCount = result.bytes.length;
             if (outputCount == 0 || outputCount > maximumOutputBytes) {

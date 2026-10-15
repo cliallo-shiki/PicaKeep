@@ -5,6 +5,8 @@ import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/pixiv_detail_preview.dart';
 import 'package:picakeep/foundation/pixiv_local_detail.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/pages/local_comic_detail_page.dart';
 
 Future<void> openPixivDetailSession(
@@ -84,6 +86,7 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
   late int _current = widget.session.indexOf(widget.initialKey).clamp(0,
       widget.session.entries.isEmpty ? 0 : widget.session.entries.length - 1);
   late PageController _controller = PageController(initialPage: _current);
+  late String _currentKey = widget.initialKey;
   late final _retainedIndex = ValueNotifier<int>(_current);
   PixivDetailCoverPrefetchQueue? _coverPrefetchQueue;
   bool _coverPrefetchScheduled = false;
@@ -98,6 +101,9 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
   void initState() {
     super.initState();
     widget.session.addListener(_changed);
+    QueryCollections.changes.addListener(_visibilityChanged);
+    tagTranslationChanges.addListener(_visibilityChanged);
+    App.displaySettingsVersion.addListener(_visibilityChanged);
     _scheduleCoverPrefetch();
   }
 
@@ -126,6 +132,7 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
       _controller = PageController(initialPage: _current);
       previousController.dispose();
       _retainedIndex.value = _current;
+      _currentKey = widget.initialKey;
     }
     if (oldWidget.session != widget.session ||
         oldWidget.prefetchCover != widget.prefetchCover) {
@@ -138,6 +145,21 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
     if (!mounted) return;
     setState(() {});
     _scheduleCoverPrefetch();
+  }
+
+  void _visibilityChanged() {
+    if (!mounted) return;
+    final key = _currentKey;
+    widget.session.reapplyVisibility();
+    final entries = widget.session.entries;
+    final target = widget.session.indexOf(key);
+    _current = target >= 0
+        ? target
+        : _current.clamp(0, entries.isEmpty ? 0 : entries.length - 1);
+    _retainedIndex.value = _current;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _controller.hasClients) _controller.jumpToPage(_current);
+    });
   }
 
   void _scheduleCoverPrefetch() {
@@ -191,6 +213,9 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
   @override
   void dispose() {
     widget.session.removeListener(_changed);
+    QueryCollections.changes.removeListener(_visibilityChanged);
+    tagTranslationChanges.removeListener(_visibilityChanged);
+    App.displaySettingsVersion.removeListener(_visibilityChanged);
     _stopCoverPrefetch();
     _controller.dispose();
     _retainedIndex.dispose();
@@ -210,12 +235,18 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
           child: PageView.builder(
             key: const Key('pixiv-work-pager'),
             controller: _controller,
-            itemCount: entries.length + (session.hasMore ? 1 : 0),
+            itemCount: entries.isEmpty
+                ? 1
+                : entries.length + (session.hasMore ? 1 : 0),
             onPageChanged: (index) {
               setState(() => _current = index);
               _retainedIndex.value = index;
+              if (index < entries.length) _currentKey = entries[index].key;
               _scheduleCoverPrefetch();
-              if (index >= entries.length) session.requestMore();
+              if (index >= entries.length &&
+                  !session.manualContinuationRequired) {
+                session.requestMore();
+              }
             },
             itemBuilder: (context, index) {
               if (index == entries.length) {
@@ -224,11 +255,13 @@ class _PixivDetailPagerState extends State<PixivDetailPager> {
                   body: Center(
                     child: session.busy
                         ? const CircularProgressIndicator()
-                        : TextButton.icon(
-                            onPressed: session.requestMore,
-                            icon: const Icon(Icons.refresh),
-                            label: Text(session.error ?? '加载下一批'),
-                          ),
+                        : !session.hasMore
+                            ? const Text('当前入口作品已被屏蔽，可返回管理屏蔽词')
+                            : TextButton.icon(
+                                onPressed: session.requestMore,
+                                icon: const Icon(Icons.refresh),
+                                label: Text(session.error ?? '加载下一批'),
+                              ),
                   ),
                 );
               }

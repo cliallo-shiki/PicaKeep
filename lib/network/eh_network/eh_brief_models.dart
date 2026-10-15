@@ -18,6 +18,7 @@ class EhGalleryBrief extends BaseComic {
   String time;
   String uploader;
   double stars; // 0-5
+  bool starsKnown;
   String coverPath;
   String link;
   @override
@@ -34,6 +35,7 @@ class EhGalleryBrief extends BaseComic {
     this.link,
     this.tags, {
     this.pages,
+    this.starsKnown = true,
   });
 
   @override
@@ -51,6 +53,36 @@ class EhGalleryBrief extends BaseComic {
 
   @override
   bool get enableTagsTranslation => true;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    'kind': 'eh',
+    'title': title,
+    'type': type,
+    'time': time,
+    'uploader': uploader,
+    'stars': stars,
+    'starsKnown': starsKnown,
+    'coverPath': coverPath,
+    'link': link,
+    'tags': tags,
+    if (pages != null) 'pages': pages,
+  };
+
+  factory EhGalleryBrief.fromJson(Map<String, dynamic> json) {
+    return EhGalleryBrief(
+      json['title'] as String? ?? '',
+      json['type'] as String? ?? '',
+      json['time'] as String? ?? '',
+      json['uploader'] as String? ?? '',
+      json['coverPath'] as String? ?? '',
+      (json['stars'] as num?)?.toDouble() ?? 0.0,
+      json['link'] as String,
+      List<String>.from(json['tags'] as List? ?? const []),
+      pages: json['pages'] as int?,
+      starsKnown: json['starsKnown'] as bool? ?? true,
+    );
+  }
 }
 
 /// 一页搜索 / 收藏列表的结果集，附带下一页游标。

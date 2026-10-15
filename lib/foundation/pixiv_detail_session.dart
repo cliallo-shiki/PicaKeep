@@ -20,6 +20,7 @@ class PixivDetailEntry {
     required this.builder,
     this.localFavoriteFolder,
     this.preview,
+    this.isBlocked,
   });
 
   final String key;
@@ -27,11 +28,15 @@ class PixivDetailEntry {
   final WidgetBuilder builder;
   final String? localFavoriteFolder;
   final PixivDetailPreview? preview;
+  final bool Function()? isBlocked;
 }
 
 class PixivDetailBatch {
   const PixivDetailBatch(this.entries,
-      {required this.hasMore, this.total, this.continuationPosition});
+      {required this.hasMore,
+      this.total,
+      this.continuationPosition,
+      this.allowEmptyContinuation = false});
 
   final Iterable<PixivDetailEntry> entries;
   final bool hasMore;
@@ -40,6 +45,10 @@ class PixivDetailBatch {
   /// Related-work ID queues may consume a batch with no visible new entries.
   /// Other scopes retain the existing stop-on-empty contract.
   final int? continuationPosition;
+
+  /// A caller may know its remote cursor advanced despite a fully filtered page.
+  /// Continue only after another explicit gesture, never auto-drain the source.
+  final bool allowEmptyContinuation;
 }
 
 /// A route owns a stable snapshot; continuation remains owned by its source.
@@ -74,12 +83,25 @@ class PixivDetailSession extends ChangeNotifier {
   int? _continuationPosition;
   String? _error;
   int? total;
+  bool manualContinuationRequired = false;
 
-  List<PixivDetailEntry> get entries => List.unmodifiable(_entries);
+  bool get _filtersBlocked => const {
+        PixivDetailScope.search,
+        PixivDetailScope.author,
+        PixivDetailScope.recommendation,
+        PixivDetailScope.related
+      }.contains(scope);
+  List<PixivDetailEntry> get entries => List.unmodifiable(_filtersBlocked
+      ? _entries.where((e) => !(e.isBlocked?.call() ?? false))
+      : _entries);
+  void reapplyVisibility() {
+    if (!_disposed) notifyListeners();
+  }
+
   bool get hasMore => _hasMore;
   bool get busy => _busy;
   String? get error => _error;
-  int indexOf(String key) => _entries.indexWhere((entry) => entry.key == key);
+  int indexOf(String key) => entries.indexWhere((entry) => entry.key == key);
 
   /// Retain lightweight successful reads across evicted page states, with
   /// account/work/kind identity. Failed reads can be retried immediately.
@@ -142,6 +164,7 @@ class PixivDetailSession extends ChangeNotifier {
     }
     final generation = _generation;
     _busy = true;
+    manualContinuationRequired = false;
     _error = null;
     notifyListeners();
     try {
@@ -151,16 +174,25 @@ class PixivDetailSession extends ChangeNotifier {
         _stop('入口已变化，请返回刷新后继续浏览');
         return;
       }
-      final oldCount = _entries.length;
+      final oldCount = entries.length;
+      final oldRawCount = _entries.length;
       _append(batch.entries);
       total = batch.total ?? total;
       _hasMore = batch.hasMore;
       final position = batch.continuationPosition;
-      final queueAdvanced = scope == PixivDetailScope.related &&
-          position != null &&
-          position > (_continuationPosition ?? 0);
+      final queueAdvanced =
+          position != null && position > (_continuationPosition ?? 0);
       if (queueAdvanced) _continuationPosition = position;
-      if (_entries.length == oldCount && batch.hasMore && !queueAdvanced) {
+      if (entries.length == oldCount &&
+          batch.hasMore &&
+          (queueAdvanced ||
+              batch.allowEmptyContinuation ||
+              _entries.length > oldRawCount)) {
+        manualContinuationRequired = true;
+        _error = '本批没有可显示作品，点击继续下一批';
+      } else if (entries.length == oldCount &&
+          batch.hasMore &&
+          !queueAdvanced) {
         _hasMore = false;
         _error = '没有收到新的作品，请返回刷新';
       }

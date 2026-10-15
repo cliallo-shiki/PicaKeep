@@ -9,7 +9,9 @@ import 'package:picakeep/foundation/archive/archive_memory_cache.dart';
 import 'package:picakeep/foundation/archive/archive_reading_service.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/cache_file_inventory.dart';
+import 'package:picakeep/foundation/cache_size_refresh.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
+import 'package:picakeep/foundation/online_cover_pin_store.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/pages/app_capabilities_page.dart';
 import 'package:picakeep/pages/eh_subscription_page.dart';
@@ -40,9 +42,9 @@ class _ToolsPageState extends State<ToolsPage> {
   bool _customizingExternalTools = false;
   bool _cacheManagementExpanded = false;
   bool _onlineToolsExpanded = false;
-  bool _loadingCacheSize = false;
   int? _cacheSizeBytes;
   Map<String, int> _cachePurposeBytes = const {};
+  late final CacheSizeRefreshController _cacheRefresh;
   late List<String> _orderedExternalIds;
   late Set<String> _visibleExternalIds;
 
@@ -50,9 +52,20 @@ class _ToolsPageState extends State<ToolsPage> {
   void initState() {
     super.initState();
     _customizingExternalTools = widget.startInCustomizeMode;
+    _cacheRefresh = CacheSizeRefreshController(scanner: _scanCacheSnapshot);
     final preferences = readToolDisplayPreferences();
     _orderedExternalIds = List<String>.from(preferences.orderedExternalIds);
     _visibleExternalIds = Set<String>.from(preferences.visibleExternalIds);
+  }
+
+  /// 扫描动作。总占用与七项小计**必须在同一次扫描里**取——这是本页的核心
+  /// 不变量：分成两次取值就会出现"总占用是新的、小计是旧的"的自相矛盾。
+  Future<CacheSizeSnapshot> _scanCacheSnapshot() async {
+    // 先按 cacheLimit 清理超限的旧缓存（LRU），再统计——否则 trim 只在远程
+    // 封面下载后触发，平时缓存会一直超限不降，工具页显示的"当前"也下不来。
+    await RemoteLibraryDataSource.trimCacheToLimit();
+    final inventory = await _calculateCacheSize();
+    return CacheSizeSnapshot(inventory.totalBytes, inventory.purposeBytes);
   }
 
   @override
@@ -120,24 +133,37 @@ class _ToolsPageState extends State<ToolsPage> {
     });
   }
 
-  Future<void> _refreshCacheSize() async {
-    if (_loadingCacheSize) {
-      return;
+  /// 刷新总占用与七项小计，并让两者**来自同一次扫描**。
+  ///
+  /// 闸门与"排队一次补跑"的语义在 [CacheSizeRefreshController] 里：正在扫描时
+  /// 到达的请求不会被丢弃，而是合并成一次补跑——"改完缓存上限立刻点清除缓存"
+  /// 这类顺序不会出现"清完了数字还是旧的"。
+  ///
+  /// [discardCurrent] 用于"清完缓存"：先把已有结果作废，让 UI **立刻**退回
+  /// "计算中"，而不是在全盘扫描的这段可感知耗时里继续画清空前的旧数字。
+  Future<void> _refreshCacheSize({bool discardCurrent = false}) async {
+    // 立刻进入"计算中"：全盘 stat 走 Isolate.run，有可感知耗时，没有这一帧
+    // 用户点完会以为卡住。
+    if (mounted) {
+      setState(() {
+        if (discardCurrent) {
+          _cacheRefresh.reset();
+          _cacheSizeBytes = null;
+          _cachePurposeBytes = const {};
+        }
+      });
     }
-    setState(() {
-      _loadingCacheSize = true;
-    });
-    // 先按 cacheLimit 清理超限的旧缓存（LRU），再统计——否则 trim 只在远程
-    // 封面下载后触发，平时缓存会一直超限不降，工具页显示的"当前"也下不来。
-    await RemoteLibraryDataSource.trimCacheToLimit();
-    final inventory = await _calculateCacheSize();
+    await _cacheRefresh.refresh();
     if (!mounted) {
       return;
     }
+    final snapshot = _cacheRefresh.value;
+    if (snapshot == null) {
+      return;
+    }
     setState(() {
-      _cacheSizeBytes = inventory.totalBytes;
-      _cachePurposeBytes = inventory.purposeBytes;
-      _loadingCacheSize = false;
+      _cacheSizeBytes = snapshot.totalBytes;
+      _cachePurposeBytes = snapshot.purposeBytes;
     });
   }
 
@@ -152,11 +178,22 @@ class _ToolsPageState extends State<ToolsPage> {
 
   String get _cacheLimitText {
     final current = _cacheSizeBytes == null
-        ? (_loadingCacheSize ? '计算中'.tl : '--')
+        ? (_cacheRefresh.isScanning ? '计算中'.tl : '--')
         : bytesLengthToReadableSize(_cacheSizeBytes!);
     final limit =
         bytesLengthToReadableSize(appdata.appSettings.cacheLimit * 1024 * 1024);
     return '$current / $limit';
+  }
+
+  /// 七项小计的同一行文案。
+  ///
+  /// 计算中时显示"计算中"而不是 `0 B`——后者会和上方的总占用自相矛盾
+  /// （"0 B / 524 MB"配着七个"0 B"，或总占用已更新而小计还是旧值）。
+  String _cachePurposeText(String key) {
+    if (_cacheRefresh.isScanning) {
+      return '计算中'.tl;
+    }
+    return bytesLengthToReadableSize(_cachePurposeBytes[key] ?? 0);
   }
 
   Future<void> _editCacheLimit(BuildContext context) async {
@@ -275,9 +312,13 @@ class _ToolsPageState extends State<ToolsPage> {
     if (!context.mounted) {
       return;
     }
-    setState(() {
-      _cacheSizeBytes = 0;
-    });
+    // **重算**而不是乐观归零：`eraseCache()` 会跳过被 lease / 受保护的文件，
+    // 清完往往不是 0。硬写 0 会让总占用和下方七项小计自相矛盾（"0 B" 配着
+    // "图片处理临时文件：194.81 MB"）。
+    await _refreshCacheSize(discardCurrent: true);
+    if (!mounted) {
+      return;
+    }
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
@@ -335,6 +376,20 @@ class _ToolsPageState extends State<ToolsPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('压缩包阅读缓存已清理'.tl),
+        duration: const Duration(seconds: 1),
+      ),
+    );
+  }
+
+  Future<void> _clearPinnedCovers(BuildContext context) async {
+    if (!context.mounted) return;
+    await OnlineCoverPinStore.instance.clearAll();
+    if (!context.mounted) return;
+    _cacheRefresh.reset();
+    unawaited(_cacheRefresh.refresh());
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('探索快照封面已清除'.tl),
         duration: const Duration(seconds: 1),
       ),
     );
@@ -559,11 +614,12 @@ class _ToolsPageState extends State<ToolsPage> {
                             'readerLevel': '阅读清晰层',
                             'readerTile': '阅读分块',
                             'original': '原图临时文件',
+                            'pinnedCover': '探索快照封面',
                             'workspace': '图片处理临时文件',
                             'other': '其它缓存',
                           }.entries)
                             Text(
-                                '${category.value.tl}：${bytesLengthToReadableSize(_cachePurposeBytes[category.key] ?? 0)}'),
+                                '${category.value.tl}：${_cachePurposeText(category.key)}'),
                           Text(
                               '${'正在处理的临时空间'.tl}：${bytesLengthToReadableSize(ImageTemporaryPool.shared.reservedBytes)} / '
                               '${bytesLengthToReadableSize(ImageTemporaryPool.shared.maximumBytes)}'),
@@ -582,6 +638,13 @@ class _ToolsPageState extends State<ToolsPage> {
                   title: Text('清理压缩包阅读缓存'.tl),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => _clearArchiveCache(context),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.image_not_supported_outlined),
+                  title: Text('清除探索快照封面'.tl),
+                  subtitle: Text('释放被探索页快照 pin 住的封面缓存'.tl),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _clearPinnedCovers(context),
                 ),
               ],
             ),

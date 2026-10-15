@@ -171,7 +171,10 @@ class SearchByImageTool extends AiTool {
 
     // fallback：阈值内为空且隐藏池非空 → 自动展示全部。
     final useFallback = kept.isEmpty && hiddenItems.isNotEmpty;
-    final displayItems = (includeAll || useFallback) ? allItems : kept;
+    final displayItems =
+        ((includeAll || useFallback) ? allItems : kept).toList();
+    // 按相似度降序，最高匹配优先
+    displayItems.sort((a, b) => b.similarity.compareTo(a.similarity));
     final hiddenCount = (includeAll || useFallback) ? 0 : hiddenItems.length;
 
     if (displayItems.isEmpty) {

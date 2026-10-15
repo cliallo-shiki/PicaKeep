@@ -137,6 +137,40 @@ class PixivComicBrief extends BaseComic {
   /// 列表项不含简介（简介只在详情 `illustComment` 里），因此恒返回空串。
   @override
   String get description => '';
+
+  @override
+  Map<String, dynamic> toJson() => {
+    'kind': 'pixiv',
+    'id': id,
+    'title': title,
+    'cover': cover,
+    'author': author,
+    'tags': tags,
+    'illustType': illustType,
+    'pageCount': pageCount,
+    if (width != null) 'width': width,
+    if (height != null) 'height': height,
+    'authorId': authorId,
+    'authorAvatar': authorAvatar,
+    // 运行态字段不序列化，恢复时全部用默认值
+  };
+
+  factory PixivComicBrief.fromJson(Map<String, dynamic> json) =>
+      PixivComicBrief(
+    id: json['id'] as String,
+    title: json['title'] as String? ?? '',
+    cover: json['cover'] as String? ?? '',
+    author: json['author'] as String? ?? '',
+    tags: List<String>.from(json['tags'] as List? ?? const []),
+    illustType: json['illustType'] as int? ?? 0,
+    pageCount: json['pageCount'] as int? ?? 1,
+    width: json['width'] as int?,
+    height: json['height'] as int?,
+    authorId: json['authorId'] as String? ?? '',
+    authorAvatar: json['authorAvatar'] as String? ?? '',
+    bookmarkStateKnown: false,
+    canLoadBookmarkState: true,
+  );
 }
 
 /// One work's recommendation seed response, separate from embedded author works.

@@ -45,6 +45,7 @@ class OnlineWaterfallCard extends StatelessWidget {
     this.onCoverReady,
     required this.imageHeaders,
     required this.onTap,
+    this.onLongPress,
     this.author = '',
     this.pageCount = 0,
     this.width,
@@ -87,6 +88,7 @@ class OnlineWaterfallCard extends StatelessWidget {
   final Map<String, String> imageHeaders;
 
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final String author;
 
   /// 页数；`<= 1` 或 `0` 时**不显示**（与图集页卡片同一规则）。
@@ -124,6 +126,8 @@ class OnlineWaterfallCard extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
+        onLongPress: onLongPress,
+        onSecondaryTap: onLongPress,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,

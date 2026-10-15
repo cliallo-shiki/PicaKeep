@@ -9,6 +9,13 @@ import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_comic/jm_comic_page_v2.dart';
 
 final _jmNet = JmNetwork();
+@visibleForTesting
+Future<Res<List<JmComicBrief>>> Function(
+    String keyword, String option, int page)? jmSearchRequestForTesting;
+Future<Res<List<JmComicBrief>>> _jmSearch(
+        String keyword, String option, int page) =>
+    jmSearchRequestForTesting?.call(keyword, option, page) ??
+    _jmNet.search(keyword, option, page);
 
 final ComicSource jm = ComicSource.named(
   key: 'jm',
@@ -108,6 +115,19 @@ final ComicSource jm = ComicSource.named(
   ),
   searchPageData: SearchPageData(
     defaultOption: 'mr',
+    createSession: (query) {
+      int? firstTotalPages;
+      return (page, {bool refresh = false}) async {
+        if (refresh) firstTotalPages = null;
+        final res = await _jmSearch(query.effectiveKeyword, query.option, page);
+        if (res.error) return Res.fromErrorRes(res);
+        if (page == 1) {
+          firstTotalPages = res.subData is int ? res.subData as int : null;
+        }
+        return Res<List<BaseComic>>(res.data,
+            subData: res.data.isEmpty ? page : firstTotalPages);
+      };
+    },
     // 七项排序与原项目 `built_in/jm.dart` 的值、文案、顺序一致;
     // order 直接进搜索 URL 的 `o=`,本声明同时供入口页与结果页读取。
     searchOptions: const [

@@ -26,6 +26,8 @@ class _FakeComic extends BaseComic {
   List<String> get tags => const <String>[];
   @override
   String get description => '';
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 /// 可编程 fake provider：记录收到的请求，按脚本返回结果。

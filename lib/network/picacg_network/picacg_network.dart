@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 
 import 'package:picakeep/comic_source/built_in/picacg.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -31,6 +34,9 @@ class PicacgNetwork {
 
   static PicacgNetwork? _cache;
 
+  @visibleForTesting
+  Dio Function(BaseOptions)? dioFactoryOverride;
+
   final String apiUrl = 'https://picaapi.picacomic.com';
 
   String get token => picacg.data['token']?.toString() ?? '';
@@ -45,11 +51,15 @@ class PicacgNetwork {
     bool retryingLogin = false,
     bool noRetry = false,
   }) async {
+    if (!ComicSourceSettings.fromSettings(appdata.settings).isEnabled('picacg')) {
+      return const Res.error('漫画源已停用');
+    }
     if (!allowAnonymous && token.isEmpty) {
       return const Res.error('未登录', errorCode: ResErrorCode.loginRequired);
     }
     final path = url.replaceFirst('$apiUrl/', '');
-    final dio = logDio(picacgHeaders(method, token, path));
+    final options = picacgHeaders(method, token, path);
+    final dio = dioFactoryOverride?.call(options) ?? logDio(options);
     try {
       final response = await dio.request<String>(
         url,
@@ -305,11 +315,17 @@ class PicacgNetwork {
   }
 
   Future<Res<List<PicacgComicItemBrief>>> getFavorites(int page) async {
-    final response = await get('$apiUrl/users/favourite?s=dd&page=$page');
+    final response = await get('$apiUrl/users/favourite?s=${appdata.settings[30] == '0' ? 'da' : 'dd'}&page=$page');
     if (response.error) {
       return Res.fromErrorRes(response);
     }
     return _parseComicList(response.data['data']?['comics']);
+  }
+
+  Future<Res<bool>> punchIn() async {
+    final response = await post('$apiUrl/users/punch-in', null, noRetry: true);
+    if (response.error) return Res.fromErrorRes(response);
+    return const Res(true);
   }
 
   Future<Res<bool>> favouriteOrUnfavouriteComic(String id) async {

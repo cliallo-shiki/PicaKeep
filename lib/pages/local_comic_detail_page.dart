@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:photo_view/photo_view.dart';
@@ -995,17 +996,17 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
         if (pixivLocalFavoriteFolders(target).contains(folder)) {
           throw StateError('收藏关系未能移除');
         }
-        _showMessage('已取消此收藏夹中的本地收藏');
+        showOperationFeedback(context,'已取消此收藏夹中的本地收藏',kind: OperationFeedbackKind.localFavorite);
       } else {
         final result = await showLocalFavoriteFolders(context, favorite,
             identityAliases: identity.aliases(target));
         if (mounted && result != null) {
-          _showMessage(localFavoriteSingleMessage(result));
+          showLocalFavoriteResultFeedback(context,result);
         }
       }
       App.notifyLocalDataChanged();
     } catch (error) {
-      if (mounted) _showMessage('本地收藏操作失败：$error');
+      if (mounted) showOperationFeedback(context,'本地收藏操作失败，请重试',kind: OperationFeedbackKind.localFavorite,status: OperationFeedbackStatus.failed);
     } finally {
       if (mounted) setState(() => _pixivFavoriteBusy = false);
     }

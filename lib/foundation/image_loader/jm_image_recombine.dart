@@ -1,9 +1,4 @@
-/// 转换自 https://github.com/tonquer/JMComic-qt/blob/main/src/tools/tool.py
-/// 照搬原项目 image_recombine.dart 核心算法，去掉原项目框架依赖。
-///
-/// 2026-06-28 修复：package:image 的 VP8 lossy WebP 解码器对 jm 图片系统性越界，
-/// 改用 Flutter 引擎 ui.instantiateImageCodec 解码（主 isolate），
-/// 重排+编码仍在后台 isolate（不卡 UI）。
+/// Full-resolution JM restoration with serialized decode and bounded encoding.
 library;
 
 import 'dart:async';
@@ -13,15 +8,16 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
-import 'package:image/image.dart' as img;
-import 'package:picakeep/foundation/log.dart';
 
+import '../image_pipeline/image_work_scheduler.dart';
+import '../jm_download_image_encoding.dart';
+import 'jm_streaming_encoder.dart';
 import 'reader_image_limits.dart';
+import 'stream_image_provider.dart';
 
 const String kJmScrambleId = '220980';
 
-/// A terminal source-restoration refusal, not a display quality choice. Neither
-/// safeWhole nor resizing the eventual display can repair this condition.
+/// A source-restoration refusal. Display resizing cannot repair this condition.
 class JmRecombineLimit extends ReaderImageLimit {
   const JmRecombineLimit(
     super.reason, {
@@ -34,50 +30,109 @@ class JmRecombineLimit extends ReaderImageLimit {
   final int encodedBytes;
   final int? width, height;
 
-  /// A conservative estimate (minimum one pixel before metadata is available).
-  /// Null means the arithmetic result exceeds the exact JSON integer range;
-  /// never publish a wrapped, truncated or falsely saturated estimate.
+  /// Null when the untrusted arithmetic exceeds the exact JSON integer range.
   final int? estimatedWorkingBytes;
   int get maximumWorkingBytes => JmRecombineLimits.maximumWorkingBytes;
 
   @override
-  String get message => reason == 'jm-recombine-animation'
-      ? '暂不支持对 JM 动态图片重组，无法保持完整动画；原文件未修改。'
-      : 'JM 图片重组超出安全内存预算，暂时无法处理此图片；原文件未修改。';
+  String get message => switch (reason) {
+        'jm-recombine-animation' => '暂不支持对 JM 动态图片重组，无法保持完整动画；原文件未修改。',
+        'jm-recombine-jpeg-dimensions' =>
+          '此图片尺寸超出 JPEG 格式限制，请改用 PNG 无损保存；原文件未修改。',
+        'jm-recombine-output-budget' => 'JM 重组图片的编码结果超出安全内存预算；原文件未修改。',
+        _ => 'JM 图片重组超出安全内存预算，暂时无法处理此图片；原文件未修改。',
+      };
+
+  @override
+  String toString() => '$message ${jsonEncode({
+            'reason': reason,
+            'encodedBytes': encodedBytes,
+            if (width != null) 'width': width,
+            if (height != null) 'height': height,
+            if (estimatedWorkingBytes != null)
+              'estimatedWorkingBytes': estimatedWorkingBytes,
+            'maximumWorkingBytes': maximumWorkingBytes,
+          })}';
 }
 
-/// Pure admission arithmetic; tests need not allocate a budget-sized buffer.
-/// Keep both existing limits. The extra encoded copy must fit inside the same
-/// 128 MiB work budget, rather than increasing it to admit the previous mistake.
+/// Estimates peak *live buffers*, rather than summing every sequential phase.
+/// The limits remain raw 64 MiB / work 128 MiB. No image is resized to admit it.
 class JmRecombineLimits {
   static const maximumEncodedBytes = 64 << 20;
   static const maximumWorkingBytes = 128 << 20;
-  static const _workingBytesPerPixel = 4 * 6;
   static final _maximumExactJsonInteger = BigInt.from(0x1fffffffffffff);
 
-  /// ImmutableBuffer.fromUint8List copies the input. Reject a definitely
-  /// impossible job before making that copy, allowing at least one source pixel.
   static int admitEncodedBytes(int encodedBytes) =>
-      _admit(encodedBytes, 1, 1, includeDimensions: false);
+      _admit(encodedBytes, 1, 1, JmDownloadImageEncoding.losslessPng,
+          includeDimensions: false);
 
-  /// Called after metadata, but before instantiating/decoding the full codec.
-  static int admit(
-          {required int encodedBytes,
-          required int width,
-          required int height}) =>
-      _admit(encodedBytes, width, height);
+  static int admit({
+    required int encodedBytes,
+    required int width,
+    required int height,
+    JmDownloadImageEncoding encoding = JmDownloadImageEncoding.losslessPng,
+  }) =>
+      _admit(encodedBytes, width, height, encoding);
 
-  static int _admit(int encodedBytes, int width, int height,
+  static BigInt _ceil(BigInt value, int divisor) =>
+      (value + BigInt.from(divisor - 1)) ~/ BigInt.from(divisor);
+
+  static int _admit(
+      int encodedBytes, int width, int height, JmDownloadImageEncoding encoding,
       {bool includeDimensions = true}) {
     if (encodedBytes < 0 || width <= 0 || height <= 0) {
       throw ArgumentError('JM image byte length and dimensions are invalid');
     }
-    // Header dimensions are untrusted. Compute before narrowing so very large
-    // products cannot wrap into a small, apparently admissible working set.
-    final working = BigInt.from(encodedBytes) * BigInt.two +
-        BigInt.from(width) *
-            BigInt.from(height) *
-            BigInt.from(_workingBytesPerPixel);
+    final w = BigInt.from(width), h = BigInt.from(height);
+    final pixels = w * h;
+    final encodedCopies = BigInt.from(encodedBytes) * BigInt.two;
+    // Engine raster, a conservative native decoder workspace, straight RGBA
+    // readback and its transferable copy. All native handles are disposed
+    // before the encoder starts; that phase has no complete destination raster.
+    final decoding =
+        encodedCopies + pixels * BigInt.from(16) + BigInt.from(1 << 20);
+    final filtered = pixels * BigInt.from(4) + h;
+    final deflate = filtered +
+        _ceil(filtered, 8) +
+        _ceil(filtered, 256) +
+        _ceil(filtered, 512) +
+        BigInt.from(32);
+    final pngCapacity =
+        deflate + BigInt.from(57) + _ceil(deflate, 64 << 10) * BigInt.from(12);
+    BigInt encodingPeak;
+    if (encoding == JmDownloadImageEncoding.losslessPng) {
+      // Transferred RGBA and possible readback pending GC, bounded output and
+      // its compact copy, zlib workspace, and three row-sized buffers.
+      encodingPeak = encodedCopies +
+          pixels * BigInt.from(8) +
+          pngCapacity * BigInt.two +
+          BigInt.from(1 << 20) +
+          (w * BigInt.from(4) + BigInt.one) * BigInt.from(3);
+    } else {
+      final mcus = _ceil(w, 8) * _ceil(h, 8);
+      if (useClassicJmJpegEncoder(width, height)) {
+        // Small old-compatible JPEG: full destination plus old/grown output
+        // buffers (growth factor 3), compact result and encoder lookup tables.
+        final scratch = pixels * BigInt.from(4) +
+            (mcus * BigInt.from(8192) + BigInt.from(65536)) * BigInt.from(4) +
+            BigInt.from(8 << 20);
+        encodingPeak = encodedCopies + pixels * BigInt.from(8) + scratch;
+      } else {
+        final stripBound = w * BigInt.from(1024) + BigInt.from(65536);
+        final scratch = stripBound * BigInt.from(4) +
+            w * BigInt.from(32) +
+            BigInt.from(8 << 20);
+        final capacity = pngCapacity > BigInt.from(64 << 10)
+            ? pngCapacity
+            : BigInt.from(64 << 10);
+        encodingPeak = encodedCopies +
+            pixels * BigInt.from(8) +
+            capacity * BigInt.two +
+            scratch;
+      }
+    }
+    final working = decoding > encodingPeak ? decoding : encodingPeak;
+    // Header dimensions are untrusted: only narrow after the BigInt comparison.
     if (encodedBytes > maximumEncodedBytes ||
         working > BigInt.from(maximumWorkingBytes)) {
       throw JmRecombineLimit('jm-recombine-budget',
@@ -87,280 +142,195 @@ class JmRecombineLimits {
           estimatedWorkingBytes:
               working <= _maximumExactJsonInteger ? working.toInt() : null);
     }
-    // Admission guarantees this conversion is <= 128 MiB on every platform.
+    if (encoding == JmDownloadImageEncoding.legacyJpeg &&
+        (width > 65535 || height > 65535)) {
+      throw JmRecombineLimit('jm-recombine-jpeg-dimensions',
+          encodedBytes: encodedBytes,
+          width: width,
+          height: height,
+          estimatedWorkingBytes: working.toInt());
+    }
     return working.toInt();
   }
 }
 
-// ── 分块数算法（零容错，照搬原项目）──────────────────────────────────────
-
+// Original JM algorithm: remainder rows belong entirely to the last block.
 int _getSegmentationNum(String epsId, String scrambleID, String pictureName) {
-  final scrambleId = int.parse(scrambleID);
-  final epsID = int.parse(epsId);
-
+  final scrambleId = int.parse(scrambleID), epsID = int.parse(epsId);
   if (epsID < scrambleId) return 0;
   if (epsID < 268850) return 10;
-
-  final string = epsID.toString() + pictureName;
-  final hash = md5.convert(utf8.encode(string)).toString();
+  final hash =
+      md5.convert(utf8.encode(epsID.toString() + pictureName)).toString();
   final charCode = hash.codeUnitAt(hash.length - 1);
-
-  if (epsID > 421926) {
-    return (charCode % 8) * 2 + 2;
-  } else {
-    return (charCode % 10) * 2 + 2;
-  }
+  return epsID > 421926 ? (charCode % 8) * 2 + 2 : (charCode % 10) * 2 + 2;
 }
 
-// ── 像素重排（后台 isolate）────────────────────────────────────────────────
-// 入参已是解码后的 RGBA 字节（主 isolate 用 ui 引擎解的）。
-// 直接在 RGBA 字节层面按行拷贝重排，最后 PNG 无损编码——
-// 完全不经过任何有损压缩，像素级精确，彻底消除块拼接横纹。
+enum JmRecombineStage { queued, decoding, encoding, completed }
 
-Future<Uint8List> _segmentationPicture(_RecombineTask data) async {
-  final num = _getSegmentationNum(data.epsId, data.scrambleId, data.bookId);
-
-  final width = data.width;
-  final height = data.height;
-  final src = data.rgbaBytes;
-  const channels = 4; // RGBA
-  final rowBytes = width * channels;
-
-  // 校验字节数
-  if (src.length < height * rowBytes) {
-    throw Exception(
-        'RGBA byte length ${src.length} < expected ${height * rowBytes} '
-        '(${width}x$height)');
-  }
-
-  try {
-    // 按原算法计算分块：高度切 num 块，余数全部加到最后一块
-    // （原项目就是这样分的，不要"优化"成均匀分配——会导致块边界错位）
-    final blockSize = (height / num).floor();
-    final remainder = height % num;
-    final blocks = <({int start, int h})>[];
-    var y = 0;
-    for (var i = 0; i < num; i++) {
-      final h = blockSize + (i == num - 1 ? remainder : 0);
-      blocks.add((start: y, h: h));
-      y += h;
-    }
-
-    // 倒序重排：直接整行字节块拷贝（RGBA 原始数据，无损）
-    final dst = Uint8List(height * rowBytes);
-    var destY = 0;
-    for (var i = blocks.length - 1; i >= 0; i--) {
-      final block = blocks[i];
-      final srcOffset = block.start * rowBytes;
-      final destOffset = destY * rowBytes;
-      final lengthBytes = block.h * rowBytes;
-      // 一次性整段拷贝（含整数行，像素精确对齐）
-      dst.setRange(destOffset, destOffset + lengthBytes,
-          src.sublist(srcOffset, srcOffset + lengthBytes));
-      destY += block.h;
-    }
-
-    // 用重排后的 RGBA 构造图像 → PNG 无损编码
-    final desImg = img.Image.fromBytes(
-      width: width,
-      height: height,
-      bytes: dst.buffer,
-      numChannels: 4,
-      order: img.ChannelOrder.rgba,
-    );
-    return Uint8List.fromList(img.encodePng(desImg));
-  } catch (e, stack) {
-    throw Exception('Image recombine failed:\n'
-        '  epsId: ${data.epsId}\n'
-        '  scrambleId: ${data.scrambleId}\n'
-        '  pictureName: ${data.bookId}\n'
-        '  size: ${width}x$height\n'
-        '  num: $num\n'
-        '  error: $e\n'
-        '  stack: $stack');
-  }
+class _DecodedJm {
+  const _DecodedJm(this.rgba, this.width, this.height,
+      this.estimatedWorkingBytes, this.outputCapacity);
+  final TransferableTypedData rgba;
+  final int width, height, estimatedWorkingBytes, outputCapacity;
 }
 
-// ── Isolate 任务数据 ───────────────────────────────────────────────────────
-
-class _RecombineTask {
-  _RecombineTask(this.rgbaBytes, this.width, this.height, this.epsId,
-      this.scrambleId, this.bookId, this.completer);
-
-  final Uint8List rgbaBytes; // RGBA 字节（主 isolate 用 ui 解码得到）
-  final int width;
-  final int height;
-  final String epsId;
-  final String scrambleId;
-  final String bookId;
-  final Completer<Uint8List>? completer;
-
-  _RecombineTask withoutCompleter() =>
-      _RecombineTask(rgbaBytes, width, height, epsId, scrambleId, bookId, null);
+// A successful reader may retain its abort signal for the lifetime of the
+// provider. Its pending Future must not retain the completed ticket, raw input
+// and encoded output. A bound method retains only this detachable binding.
+class _JmAbortBinding {
+  _JmAbortBinding(this._cancel);
+  void Function()? _cancel;
+  void onAborted(Object? _) => _cancel?.call();
+  void release() => _cancel = null;
 }
 
-// ── Isolate 管理 ─────────────────────────────────────────────────────────
+// This closure captures only scalar metadata and a transferable pixel buffer.
+// Isolate.run transfers the final result using Isolate.exit, without a second
+// SendPort copy of the complete PNG/JPEG output.
+Future<Uint8List> _encodeInWorker(
+        _DecodedJm data, int segments, JmDownloadImageEncoding encoding) =>
+    Isolate.run(
+        () => encodeJmReorderedRgba(data.rgba.materialize().asUint8List(),
+            width: data.width,
+            height: data.height,
+            segments: segments,
+            encoding: encoding,
+            maximumOutputBytes: data.outputCapacity),
+        debugName: 'JmRecombine');
 
 class JmRecombine {
-  static Isolate? _isolate;
-  static ReceivePort? _receivePort;
-  static ReceivePort? _errorPort;
-  static SendPort? _sendPort;
-  static final List<_RecombineTask> _queue = [];
-  static _RecombineTask? _current;
+  // Reserve the entire per-job ceiling before even creating ImmutableBuffer.
+  // Readers and downloads share this lane, so parallel callers cannot decode
+  // several full rasters while the old encoder queue processes just one.
+  static final _scheduler = ImageWorkScheduler(
+      maxConcurrent: 1,
+      maxExecutionPending: 32,
+      memoryBudgetBytes: JmRecombineLimits.maximumWorkingBytes);
+  static int _sequence = 0;
 
-  /// 主 isolate 入口：用 Flutter 引擎解码 WebP → 传 RGBA 给后台 isolate 重排
-  ///
-  /// 返回 (bytes, extension)：
-  /// - num<=1（不重组）：直接返回原始字节，扩展名沿用原始（零损失、零重编码）
-  /// - num>1（重组）：引擎解码 → 重排 → PNG 无损编码，扩展名 .png
+  /// Test-only phase gates do not replace the production decoder/encoder.
+  static Future<void> Function(JmRecombineStage, int)? stageHookForTesting;
+  static int get activeCountForTesting => _scheduler.activeCount;
+  static int get reservedBytesForTesting => _scheduler.reservedBytes;
+  static int get pendingCountForTesting => _scheduler.pendingCount;
+
+  static Future<void> _stage(JmRecombineStage stage, int estimate) async {
+    await stageHookForTesting?.call(stage, estimate);
+  }
+
   static Future<({Uint8List bytes, String extension})> recombine(
     Uint8List imgData, {
     required String epsId,
     required String scrambleId,
     required String pictureName,
     String originalExtension = '.webp',
+    JmDownloadImageEncoding encoding = JmDownloadImageEncoding.losslessPng,
+    StreamImageAbortSignal? abortSignal,
   }) async {
-    final num = _getSegmentationNum(epsId, scrambleId, pictureName);
-    if (num <= 1) {
-      // 不需要重排：直接保存原始字节，零损失、零重编码、零 CPU
-      return (bytes: imgData, extension: originalExtension);
+    if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
+    final segments = _getSegmentationNum(epsId, scrambleId, pictureName);
+    if (segments <= 1) return (bytes: imgData, extension: originalExtension);
+    JmRecombineLimits.admitEncodedBytes(imgData.length);
+    await _stage(
+        JmRecombineStage.queued, JmRecombineLimits.maximumWorkingBytes);
+    if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
+    final ticket = _scheduler.submit<({Uint8List bytes, String extension})>(
+        key: 'jm-recombine-${_sequence++}',
+        priority: ImageWorkPriority.visible,
+        estimatedBytes: JmRecombineLimits.maximumWorkingBytes,
+        run: (cancellation) async {
+          cancellation.throwIfCancelled();
+          final decoded = await _decodeToRgba(imgData, encoding, cancellation);
+          cancellation.throwIfCancelled();
+          await _stage(
+              JmRecombineStage.encoding, decoded.estimatedWorkingBytes);
+          cancellation.throwIfCancelled();
+          Uint8List bytes;
+          try {
+            bytes = await _encodeInWorker(decoded, segments, encoding);
+          } on JmStreamingEncoderLimit {
+            throw JmRecombineLimit('jm-recombine-output-budget',
+                encodedBytes: imgData.length,
+                width: decoded.width,
+                height: decoded.height,
+                estimatedWorkingBytes: decoded.estimatedWorkingBytes);
+          }
+          cancellation.throwIfCancelled();
+          await _stage(
+              JmRecombineStage.completed, decoded.estimatedWorkingBytes);
+          cancellation.throwIfCancelled();
+          return (
+            bytes: bytes,
+            extension:
+                encoding == JmDownloadImageEncoding.legacyJpeg ? '.jpg' : '.png'
+          );
+        });
+    final abortBinding =
+        abortSignal == null ? null : _JmAbortBinding(ticket.cancel);
+    if (abortSignal != null) {
+      unawaited(abortSignal.aborted.then(abortBinding!.onAborted));
     }
-
-    // 需要重排：主 isolate 解码 → 后台 isolate 重排 → PNG 无损
-    final decoded = await _decodeToRgba(imgData);
-    final completer = Completer<Uint8List>();
-    final task = _RecombineTask(decoded.rgba, decoded.width, decoded.height,
-        epsId, scrambleId, pictureName, completer);
-    _queue.add(task);
-    if (_isolate == null && _receivePort == null) {
-      _receivePort = ReceivePort();
-      await _start();
+    try {
+      return await ticket.future;
+    } finally {
+      abortBinding?.release();
     }
-    _push();
-    final bytes = await completer.future;
-    return (bytes: bytes, extension: '.png');
   }
 
-  /// 主 isolate：用 ui 引擎解码 WebP → RGBA 字节 + 尺寸
-  static Future<({Uint8List rgba, int width, int height})> _decodeToRgba(
-      Uint8List webpBytes) async {
-    // Recombination has the source raster, readback, destination, isolate copy
-    // and encoder workspace alive together. The engine also copies encoded
-    // bytes while callers may still retain the input. Admit that copy first.
-    JmRecombineLimits.admitEncodedBytes(webpBytes.length);
-    final buffer = await ui.ImmutableBuffer.fromUint8List(webpBytes);
+  static Future<_DecodedJm> _decodeToRgba(
+      Uint8List source,
+      JmDownloadImageEncoding encoding,
+      ImageWorkCancellation cancellation) async {
+    cancellation.throwIfCancelled();
+    final buffer = await ui.ImmutableBuffer.fromUint8List(source);
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     ui.Image? image;
     try {
+      cancellation.throwIfCancelled();
       descriptor = await ui.ImageDescriptor.encoded(buffer);
-      final estimatedWorking = JmRecombineLimits.admit(
-          encodedBytes: webpBytes.length,
+      cancellation.throwIfCancelled();
+      final estimated = JmRecombineLimits.admit(
+          encodedBytes: source.length,
           width: descriptor.width,
-          height: descriptor.height);
+          height: descriptor.height,
+          encoding: encoding);
+      await _stage(JmRecombineStage.decoding, estimated);
+      cancellation.throwIfCancelled();
       codec = await descriptor.instantiateCodec();
-      // A single reordered PNG cannot preserve later frames, timing or loops.
-      // No-reorder pages return their original bytes before entering this path.
+      cancellation.throwIfCancelled();
       if (codec.frameCount > 1) {
         throw JmRecombineLimit('jm-recombine-animation',
-            encodedBytes: webpBytes.length,
+            encodedBytes: source.length,
             width: descriptor.width,
             height: descriptor.height,
-            estimatedWorkingBytes: estimatedWorking);
+            estimatedWorkingBytes: estimated);
       }
-      final frame = await codec.getNextFrame();
-      image = frame.image;
-      // package:image/PNG stores straight RGBA. Passing Flutter's premultiplied
-      // rawRgba here would encode already-darkened RGB and multiply alpha again
-      // when the resulting PNG is displayed. Keep the row algorithm unchanged.
+      image = (await codec.getNextFrame()).image;
+      cancellation.throwIfCancelled();
+      // PNG and package:image consume straight RGBA; premultiplied rawRgba
+      // would darken semi-transparent pixels when the saved file is displayed.
       final byteData =
           await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+      cancellation.throwIfCancelled();
       if (byteData == null) throw StateError('JM pixel readback failed');
-      return (
-        rgba: byteData.buffer.asUint8List(),
-        width: image.width,
-        height: image.height
-      );
+      final capacity = jmStreamingPngCapacity(image.width, image.height);
+      return _DecodedJm(
+          TransferableTypedData.fromList([
+            byteData.buffer
+                .asUint8List(byteData.offsetInBytes, byteData.lengthInBytes)
+          ]),
+          image.width,
+          image.height,
+          estimated,
+          encoding == JmDownloadImageEncoding.legacyJpeg && capacity < 64 << 10
+              ? 64 << 10
+              : capacity);
     } finally {
       image?.dispose();
       codec?.dispose();
       descriptor?.dispose();
       buffer.dispose();
     }
-  }
-
-  static void _push() {
-    if (_sendPort != null && _current == null && _queue.isNotEmpty) {
-      _current = _queue.removeAt(0);
-      _sendPort!.send(_current!.withoutCompleter());
-    }
-  }
-
-  static Future<void> _start() async {
-    _errorPort = ReceivePort();
-    _isolate = await Isolate.spawn(
-      _run,
-      _receivePort!.sendPort,
-      onError: _errorPort!.sendPort,
-      debugName: 'JmRecombine',
-    );
-    _listen();
-  }
-
-  static void _listen() {
-    _receivePort!.listen((message) {
-      if (message is SendPort) {
-        _sendPort = message;
-        _push();
-      } else if (message is Uint8List) {
-        _current!.completer!.complete(message);
-        _current = null;
-        _push();
-      } else if (message is Exception) {
-        _current!.completer!.completeError(message);
-        _current = null;
-        _push();
-      }
-    });
-
-    _errorPort!.listen((message) {
-      LogManager.addLog(
-          LogLevel.error, 'JmRecombine', 'isolate error: $message');
-      _handleError();
-    });
-  }
-
-  static Future<void> _handleError() async {
-    _receivePort?.close();
-    _errorPort?.close();
-    _isolate = null;
-    _sendPort = null;
-    if (_current != null) {
-      _queue.insert(0, _current!);
-      _current = null;
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    if (_isolate == null && _receivePort == null) {
-      _receivePort = ReceivePort();
-      await _start();
-    } else {
-      _push();
-    }
-  }
-
-  static void _run(SendPort port) {
-    final rp = ReceivePort();
-    rp.listen((message) async {
-      if (message is _RecombineTask) {
-        try {
-          final bytes = await _segmentationPicture(message);
-          port.send(bytes);
-        } catch (e) {
-          port.send(Exception(e.toString()));
-        }
-      }
-    });
-    port.send(rp.sendPort);
   }
 }

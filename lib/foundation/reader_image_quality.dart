@@ -134,16 +134,24 @@ String normalizeReaderImagePipelineSettings(
   String? legacyIllust,
   ReaderLargeImagePolicy missingLargeImagePolicy =
       ReaderLargeImagePolicy.safeWhole,
-}) =>
-    (ReaderImagePipelineSettings.tryParse(
-              value,
-              missingLargeImagePolicy: missingLargeImagePolicy,
-            ) ??
-            ReaderImagePipelineSettings(
-              legacyComic: legacyComic ?? '<missing>',
-              legacyIllust: legacyIllust ?? '<missing>',
-            ))
-        .encode();
+}) {
+  // Single-track reader: every read path now decodes the original file, so the
+  // stored policy is forced rather than parsed. A user upgrading from any
+  // historical tier (safeWhole, or a legacy quality switch) lands here and is
+  // moved to the original pipeline; the legacy pair is preserved verbatim as a
+  // record of what they had, since 159/160 remain restorable from a backup.
+  final parsed = ReaderImagePipelineSettings.tryParse(
+        value,
+        missingLargeImagePolicy: missingLargeImagePolicy,
+      ) ??
+      ReaderImagePipelineSettings(
+        legacyComic: legacyComic ?? '<missing>',
+        legacyIllust: legacyIllust ?? '<missing>',
+      );
+  return parsed
+      .withLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal)
+      .encode();
+}
 
 ReaderDisplayMode readerDisplayMode({
   required String sourceKey,

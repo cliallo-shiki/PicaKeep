@@ -15,7 +15,7 @@ import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_raster_backend.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
 import 'package:picakeep/foundation/local_library.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
+import 'package:picakeep/foundation/image_loader/reader_resolved_original.dart';
 
 class _UnresolvedProvider extends ImageProvider<_UnresolvedProvider> {
   int decodes = 0;

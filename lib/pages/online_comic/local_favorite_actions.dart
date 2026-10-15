@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 
 /// Returns true only when the user explicitly chooses the platform action.
 Future<bool> choosePlatformFavorite(
@@ -56,9 +57,25 @@ Future<void> showLocalFavoriteFoldersWithFeedback(
   final result = await showLocalFavoriteFolders(context, item,
       identityAliases: identityAliases);
   if (result == null || !context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(localFavoriteSingleMessage(result))));
+  showLocalFavoriteResultFeedback(context, result);
 }
+
+void showLocalFavoriteResultFeedback(
+        BuildContext context, LocalFavoriteBatchResult result,
+        {bool batch = false}) =>
+    showOperationFeedback(
+        context,
+        batch
+            ? localFavoriteBatchMessage(result)
+            : localFavoriteSingleMessage(result),
+        kind: OperationFeedbackKind.localFavorite,
+        status: result.failedRelations > 0
+            ? result.addedRelations > 0
+                ? OperationFeedbackStatus.partial
+                : OperationFeedbackStatus.failed
+            : result.alreadyPresentRelations > 0 && result.addedRelations == 0
+                ? OperationFeedbackStatus.existing
+                : OperationFeedbackStatus.success);
 
 /// 单本收藏提交后的提示文案。
 String localFavoriteSingleMessage(LocalFavoriteBatchResult result) {
@@ -71,8 +88,13 @@ String localFavoriteSingleMessage(LocalFavoriteBatchResult result) {
     }
     return base;
   }
-  if (result.addedRelations > 0) return '已添加到本地收藏';
-  return '已取消本地收藏';
+  if (result.addedRelations > 0) {
+    return result.removedRelations > 0
+        ? '已更新本地收藏（新增 ${result.addedRelations} 项，移除 ${result.removedRelations} 项）'
+        : '已添加到本地收藏';
+  }
+  if (result.alreadyPresentRelations > 0) return '已在本地收藏夹中';
+  return result.removedRelations > 0 ? '已取消本地收藏' : '本地收藏没有变化';
 }
 
 Future<LocalFavoriteBatchResult?> showAddToLocalFavoriteFolders(
@@ -211,69 +233,91 @@ class _LocalFavoriteFoldersState extends State<_LocalFavoriteFolders> {
       _total = (toAdd.length + toRemove.length) * items.length;
     });
 
-    // 先执行移除侧（同步操作，量小，不单独上报进度）。
-    var removed = 0;
-    final removalFailures = <String>[];
-    for (final folder in toRemove) {
-      for (final item in items) {
-        try {
-          _manager.deleteComicWithTarget(folder, item.target, item.type);
-          if (!widget.batch) {
-            for (final alias in widget.identityAliases) {
-              _manager.deleteComicWithTarget(folder, alias.target, alias.type);
+    final ticket = beginOperationFeedback(context, '正在更新本地收藏…',
+        kind: OperationFeedbackKind.localFavorite);
+    try {
+      // 先执行移除侧（同步操作，量小，不单独上报进度）。
+      var removed = 0;
+      final removalFailures = <String>[];
+      for (final folder in toRemove) {
+        for (final item in items) {
+          try {
+            _manager.deleteComicWithTarget(folder, item.target, item.type);
+            if (!widget.batch) {
+              for (final alias in widget.identityAliases) {
+                _manager.deleteComicWithTarget(
+                    folder, alias.target, alias.type);
+              }
             }
-          }
-          // 校验是否真的移除成功：多库合并场景下部分库可能拒绝删除。
-          if ([item, if (!widget.batch) ...widget.identityAliases].any(
-              (identity) => _manager.comicExists(
-                  folder, identity.target, identity.type.key))) {
+            // 校验是否真的移除成功：多库合并场景下部分库可能拒绝删除。
+            if ([item, if (!widget.batch) ...widget.identityAliases].any(
+                (identity) => _manager.comicExists(
+                    folder, identity.target, identity.type.key))) {
+              removalFailures.add(folder);
+            }
+          } catch (_) {
             removalFailures.add(folder);
           }
-        } catch (_) {
-          removalFailures.add(folder);
+          removed++;
         }
-        removed++;
       }
-    }
-    if (removalFailures.isNotEmpty) {
-      // 取消收藏未完全生效：停在对话框内让用户看到并重试，不继续执行添加。
-      _submittingFolders = null;
-      setState(() {
-        _busy = false;
-        _error = '部分收藏取消失败，请重试';
-      });
-      return;
-    }
-
-    // 待新建的收藏夹，交给 addComicsToFolders 统一记账。
-    final created = <String>[];
-    final failures = <String, String>{};
-    for (final folder in toAdd.where(_pending.contains)) {
-      try {
-        if (!_manager.folderNames.contains(folder)) {
-          _manager.createFolder(folder);
-          created.add(folder);
-        }
-      } catch (e) {
-        failures[folder] = '无法创建「$folder」：$e';
+      if (removalFailures.isNotEmpty) {
+        // 取消收藏未完全生效：停在对话框内让用户看到并重试，不继续执行添加。
+        _submittingFolders = null;
+        setState(() {
+          _busy = false;
+          _error = '部分收藏取消失败，请重试';
+        });
+        ticket.finish('部分收藏取消失败，已取消的关系保留',
+            status: OperationFeedbackStatus.partial);
+        return;
       }
-    }
 
-    final result = await _manager.addComicsToFolders(
-      toAdd,
-      items,
-      createdFolders: created,
-      folderCreationFailures: failures,
-      onProgress: (done, total) {
-        if (mounted) {
-          setState(() {
-            _completed = removed + done;
-            _total = removed + total;
-          });
+      // 待新建的收藏夹，交给 addComicsToFolders 统一记账。
+      final created = <String>[];
+      final failures = <String, String>{};
+      for (final folder in toAdd.where(_pending.contains)) {
+        try {
+          if (!_manager.folderNames.contains(folder)) {
+            _manager.createFolder(folder);
+            created.add(folder);
+          }
+        } catch (e) {
+          failures[folder] = '无法创建「$folder」：$e';
         }
-      },
-    );
-    if (mounted) Navigator.pop(context, result);
+      }
+
+      final result = await _manager.addComicsToFolders(
+        toAdd,
+        items,
+        createdFolders: created,
+        folderCreationFailures: failures,
+        onProgress: (done, total) {
+          if (mounted) {
+            setState(() {
+              _completed = removed + done;
+              _total = removed + total;
+            });
+          }
+        },
+      );
+      if (mounted) {
+        Navigator.pop(
+            context,
+            LocalFavoriteBatchResult(result.relations,
+                createdFolders: result.createdFolders,
+                folderCreationFailures: result.folderCreationFailures,
+                removedRelations: removed));
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = '本地收藏保存失败，请重试');
+        ticket.finish('本地收藏保存失败，请重试', status: OperationFeedbackStatus.failed);
+      }
+    } finally {
+      ticket.cancel();
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override

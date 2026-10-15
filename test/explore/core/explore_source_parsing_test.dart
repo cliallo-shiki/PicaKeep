@@ -447,9 +447,29 @@ void main() {
       expect(parsed.isParseFailure, isFalse);
     });
 
-    test('列表容器存在却一行都解析不出：必须判为解析失败（不是空结果）', () {
+    test('容器内有行却一行都命中不了排版选择器：必须判为解析失败（不是空结果）', () {
       // 这是用户真机报的"EH 加载不出任何内容"的**可诊断化**保障：
       // 结构变了时必须报错，而不是静默显示"没有内容"。
+      //
+      // 判据在 004 计划中收紧为「**同一容器内的矛盾**」：必须是容器里**真的有
+      // tr**，却没有任何一行命中四排版选择器。旧判据只看"容器存在"（且把它算
+      // 成"容器存在 + 零数据行"），会把 `div#gdt` 这类详情页容器也算进来，
+      // 于是"拿到非列表页"被误报成"页面结构已变化"。
+      final parsed = parseEhGalleryList(
+        '<html><body><table class="itg">'
+        '<tr><td>unknown layout</td></tr></table></body></html>',
+        responseUri: 'https://e-hentai.org/?p=0',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.rawRowCount, 0);
+      expect(parsed.containerRowCount, greaterThan(0));
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.isParseFailure, isTrue);
+    });
+
+    test('容器存在但里面一行都没有：不是结构变化（真无结果）', () {
+      // 空容器（站点给了表壳却没给行）不构成"同容器内的矛盾"，
+      // 判成结构变化只会把"没有内容"说成故障。真正的改版是上一用例的形态。
       final parsed = parseEhGalleryList(
         '<html><body><table class="itg"><tbody></tbody></table></body></html>',
         responseUri: 'https://e-hentai.org/?p=0',
@@ -457,7 +477,8 @@ void main() {
       expect(parsed.galleries, isEmpty);
       expect(parsed.rawRowCount, 0);
       expect(parsed.containerFound, isTrue);
-      expect(parsed.isParseFailure, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
     });
 
     test('compact 列顺序被打乱仍能按特征解析（不依赖列下标）', () {

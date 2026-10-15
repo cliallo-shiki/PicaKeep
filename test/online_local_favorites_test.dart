@@ -111,7 +111,8 @@ void main() {
       expect(saved.type, type);
       expect(saved.author, author);
       expect(saved.name, 'Fixture');
-      expect(find.text('已添加到本地收藏').hitTestable(), findsOneWidget);
+      expect(find.text('已添加到本地收藏'), findsOneWidget);
+      expect(find.byType(SnackBar),findsNothing);
 
       // 重开数据库仍可读。
       await tester.runAsync(() async {

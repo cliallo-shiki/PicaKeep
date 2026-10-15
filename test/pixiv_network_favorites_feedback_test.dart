@@ -147,7 +147,12 @@ void main() {
           data: MediaQuery.of(context)
               .copyWith(textScaler: TextScaler.linear(textScale)),
           child: child!),
-      home: Scaffold(body: NetworkFavoriteWidget(source: fixture.source)),
+      home: Scaffold(
+        body: NetworkFavoriteWidget(
+          source: fixture.source,
+          onExitSource: () {},
+        ),
+      ),
     ));
     await tester.pumpAndSettle();
     expect(fixture.loads, [(1, null)]);
@@ -273,7 +278,7 @@ void main() {
     });
   }
 
-  testWidgets('other sources retain their original failure SnackBar',
+  testWidgets('other sources use scoped failure capsules',
       (tester) async {
     final fixture = _Favorites(key: 'jm')..result = const Res.error('离线其他源原因');
     await pumpFavorites(tester, fixture);
@@ -283,8 +288,8 @@ void main() {
     expect(fixture.writes, [('123', false)]);
     expect(find.byType(DownloadedComicTile), findsNWidgets(2));
     expect(_capsule, findsNothing);
-    expect(find.byType(SnackBar), findsOneWidget);
-    expect(find.text('操作失败：离线其他源原因'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(find.text('取消网络收藏失败'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

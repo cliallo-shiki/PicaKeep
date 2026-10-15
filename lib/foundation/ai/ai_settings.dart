@@ -1,4 +1,5 @@
 import '../../base.dart';
+import '../comic_source_preferences.dart';
 import 'ai_tool_plugin_store.dart';
 
 // AI Tab 可见性
@@ -55,6 +56,25 @@ const aiCapabilitySearchByImageSettingIndex = 145;
 const aiThinkingEnabledSettingIndex = 146;
 // 147 显示思考过程：纯 UI 开关。'0' 时思考内容仍接收+存档，只是不渲染。
 const aiShowReasoningSettingIndex = 147;
+
+/// Request Chinese reasoning from the model without changing whether reasoning
+/// is enabled or displayed. Providers may ignore this language preference.
+const aiChineseReasoningSettingIndex = 174;
+
+String normalizeAiChineseReasoningEnabled(String? value) =>
+    value == '1' ? '1' : '0';
+
+bool readAiChineseReasoningEnabled([List<String>? settings]) =>
+    normalizeAiChineseReasoningEnabled((settings ?? appdata.settings)
+        .elementAtOrNull(aiChineseReasoningSettingIndex)) ==
+    '1';
+
+bool get isAiChineseReasoningEnabled => readAiChineseReasoningEnabled();
+
+/// Commit both authoritative stores before exposing the changed value to UI.
+Future<void> setAiChineseReasoningEnabled(bool enabled) =>
+    ComicSourcePreferences.save(
+        {aiChineseReasoningSettingIndex: enabled ? '1' : '0'});
 
 /// 已了解「当前会话长期状态」卡片，永久隐藏（'1'=隐藏）。
 ///

@@ -23,6 +23,7 @@ Widget buildExploreSettings(double width, BuildContext context) {
     SelectSetting(
       title: "漫画列表显示方式".tl,
       settingsIndex: 25,
+      onChanged: (_) => App.notifyDisplaySettingsChanged(),
       values: const ["0", "1"],
       titles: ["连续".tl, "分页".tl],
     ),
@@ -97,6 +98,34 @@ Widget buildExploreSettings(double width, BuildContext context) {
       onTap: () => showWaterfallTagSettings(context),
     ),
     SettingsTitle('在线浏览'.tl),
+    // 探索页缓存策略（`settings[175]`）。放在「在线浏览」而不是「列表与视图」：
+    // 它管的是**在线探索页的会话生命周期**（切源/切主 tab 是否重拉），不是本地
+    // 列表的排版与列数。三档语义由用户裁决，默认关闭（不静默改变现有体验）。
+    //
+    // 副标题不再标注"后续版本生效"：跨重启读取路径已由 021 接上，档位 2 重启后
+    // 直接渲染上次内容。如实描述现状即可，过期括号说明会让用户以为做不到。
+    SelectSetting(
+      key: const ValueKey('explore-cache-policy-setting'),
+      title: '探索页缓存'.tl,
+      subTitle:
+          '关闭：每次切换重新加载｜会话内：应用运行期间保持已访问的源与页签｜重启后仍保持：含封面，重启后直接显示上次内容'
+              .tl,
+      settingsIndex: exploreCachePolicySettingIndex,
+      values: const [
+        exploreCachePolicyOff,
+        exploreCachePolicySession,
+        exploreCachePolicyPersistent,
+      ],
+      titles: [
+        '关闭'.tl,
+        '本次会话内保持'.tl,
+        '重启后仍保持'.tl,
+      ],
+      // 探索页现在是保活的：改完档位从设置页返回不会重建，必须主动通知，
+      // 否则这一轮不生效、要等下次进探索页。
+      onChanged: (_) => notifyExploreCachePolicyChanged(),
+    ),
+    const FavoriteQueryDisplayOrderTile(),
     const _PixivDetailFeedCountTile(
       key: ValueKey('pixiv-author-preview-count-setting'),
       title: '作者作品预览数量',
@@ -153,6 +182,7 @@ Widget buildExploreSettings(double width, BuildContext context) {
     SwitchSetting(
       title: "启用侧边翻页栏".tl,
       settingsIndex: 64,
+      onChanged: (_) => App.notifyDisplaySettingsChanged(),
     ),
     SettingsTitle('内容过滤'.tl),
     NewPageSetting(
@@ -162,6 +192,7 @@ Widget buildExploreSettings(double width, BuildContext context) {
     SwitchSetting(
       title: "完全隐藏屏蔽的作品".tl,
       settingsIndex: 83,
+      onChanged: (_) => App.notifyDisplaySettingsChanged(),
     ),
     SettingsTitle('其它'.tl),
     ListTile(
@@ -527,68 +558,78 @@ class _KeywordBlockingSettingState extends State<KeywordBlockingSetting> {
   Widget build(BuildContext context) {
     return PopUpWidgetScaffold(
       title: "关键词屏蔽".tl,
-      child: Column(
+      // The description and editor used to occupy a fixed column above a
+      // second viewport. In landscape and large text that upper column could
+      // exceed the window before the list received any height. A single
+      // scrollable flow keeps every control reachable at every viewport while
+      // preserving the same ordering and persistence callbacks.
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 24),
         children: [
+          const Padding(
+              padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Text(
+                  '全局作用于在线列表已取得的标题、描述与标签，区分大小写；收藏夹、历史和本地资料不受影响。多个词用分号分隔。')),
           Padding(
             padding: const EdgeInsets.all(16),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
                   child: TextField(
                     controller: _controller,
-                    decoration: InputDecoration(
-                      hintText: "输入关键词".tl,
-                    ),
-                    onSubmitted: (value) {
-                      _addKeyword(value);
-                    },
+                    decoration: InputDecoration(hintText: "输入关键词".tl),
+                    onSubmitted: _addKeyword,
                   ),
                 ),
                 const SizedBox(width: 8),
                 ElevatedButton(
-                  onPressed: () {
-                    _addKeyword(_controller.text);
-                  },
-                  child: Text("添加".tl),
-                ),
+                    onPressed: () => _addKeyword(_controller.text),
+                    child: Text("添加".tl)),
               ],
             ),
           ),
-          Expanded(
-            child: ListView.builder(
-              itemCount: appdata.blockingKeyword.length,
-              itemBuilder: (context, index) {
-                return ListTile(
-                  title: Text(appdata.blockingKeyword[index]),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete),
-                    onPressed: () {
-                      _removeKeyword(index);
-                    },
-                  ),
-                );
-              },
+          for (var index = 0; index < appdata.blockingKeyword.length; index++)
+            ListTile(
+              title: Text(appdata.blockingKeyword[index]),
+              trailing: IconButton(
+                  tooltip: '删除屏蔽词',
+                  icon: const Icon(Icons.delete),
+                  onPressed: () => _removeKeyword(index)),
             ),
-          ),
         ],
       ),
     );
   }
 
-  void _addKeyword(String keyword) {
+  void _addKeyword(String keyword) async {
     if (keyword.trim().isEmpty) return;
     if (appdata.blockingKeyword.contains(keyword.trim())) return;
-    setState(() {
-      appdata.blockingKeyword.add(keyword.trim());
-    });
-    _controller.clear();
-    appdata.updateSettings();
+    try {
+      await QueryCollections.addBlocking(keyword);
+      if (!mounted) return;
+      setState(() {});
+      _controller.clear();
+    } catch (_) {
+      if (mounted) {
+        showOperationFeedback(context, '屏蔽词保存失败，请重试',
+            kind: OperationFeedbackKind.tag,
+            status: OperationFeedbackStatus.failed);
+      }
+    }
   }
 
-  void _removeKeyword(int index) {
-    setState(() {
-      appdata.blockingKeyword.removeAt(index);
-    });
-    appdata.updateSettings();
+  void _removeKeyword(int index) async {
+    final keyword = appdata.blockingKeyword[index];
+    try {
+      await QueryCollections.removeBlocking(keyword);
+      if (mounted) setState(() {});
+    } catch (_) {
+      if (mounted) {
+        showOperationFeedback(context, '屏蔽词保存失败，请重试',
+            kind: OperationFeedbackKind.tag,
+            status: OperationFeedbackStatus.failed);
+      }
+    }
   }
 }

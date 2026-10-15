@@ -55,6 +55,9 @@ class PixivNetwork {
   }
 
   final Dio Function() _dioFactory;
+  @visibleForTesting
+  Dio Function()? dioFactoryOverride;
+  Dio _newDio() => dioFactoryOverride?.call() ?? _dioFactory();
   final PixivBookmarkStateStore _bookmarkStore;
   final bool _usesSourceAccount;
 
@@ -377,7 +380,15 @@ class PixivNetwork {
 
   Future<String?> _fetchCsrfTokenFromPage() async {
     if (_session == null) return null;
-    final dio = _dioFactory();
+    final dio = _newDio();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      final source = ComicSource.find('pixiv');
+      if (source != null && !source.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     try {
       final response = await dio.get<String>(
         '$pixivWebBase/',
@@ -464,7 +475,15 @@ class PixivNetwork {
       );
     }
 
-    final dio = _dioFactory();
+    final dio = _newDio();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      final source = ComicSource.find('pixiv');
+      if (source != null && !source.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     try {
       final response = await dio.get<String>(
         url,
@@ -640,7 +659,15 @@ class PixivNetwork {
           errorCode: ResErrorCode.loginRequired);
     }
 
-    final dio = _dioFactory();
+    final dio = _newDio();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      final source = ComicSource.find('pixiv');
+      if (source != null && !source.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     try {
       final response = await dio.post<String>(
         url,
@@ -801,7 +828,15 @@ class PixivNetwork {
       return const Res.error('登录状态已变化，请重试',
           errorCode: ResErrorCode.loginRequired);
     }
-    final dio = _dioFactory();
+    final dio = _newDio();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      final source = ComicSource.find('pixiv');
+      if (source != null && !source.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     try {
       final response = await dio.post<String>(
         url,
@@ -1509,7 +1544,15 @@ class PixivNetwork {
     if (_session == null) {
       return const Res.error('需要登录', errorCode: ResErrorCode.loginRequired);
     }
-    final dio = _dioFactory();
+    final dio = _newDio();
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      final source = ComicSource.find('pixiv');
+      if (source != null && !source.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     try {
       final response = await dio.get<String>(
         '$pixivWebBase/',

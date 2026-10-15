@@ -17,7 +17,6 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/original_image_operations.dart';
@@ -27,9 +26,7 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
-import 'package:picakeep/pages/reader/reader_whole_image.dart';
+import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 import 'package:share_plus_platform_interface/method_channel/method_channel_share.dart';
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -249,6 +246,14 @@ void main() {
     appdata.settings[55] = '0';
     appdata.settings[76] = '0';
     appdata.implicitData[1] = '0';
+    // Every test in this file decodes the same four task-owned PNG paths, so
+    // the provider key (and therefore the SDK image cache entry) repeats across
+    // tests. A previous test's reader release disposes its codec, and a later
+    // test that re-resolves the still-cached provider then reads that retired
+    // codec ("Original reader codec has been disposed"). Retire the decoded
+    // entries between tests so each one decodes its own provider instance.
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     saveDialog = _TaskSaveDialog(File(
         '${root.path}/saved-${DateTime.now().microsecondsSinceEpoch}.png'));
     FileSelectorPlatform.instance = saveDialog;
@@ -288,9 +293,9 @@ void main() {
         theme: ThemeData(
             colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue))));
     final logic = StateController.find<ComicReadingPageLogic>();
-    final renderer = mode == ReaderDisplayMode.previewFirst
-        ? find.byType(ReaderPreviewPageImage)
-        : find.byType(ReaderWholeImage);
+    // Single-track reader: every display tier renders through the original
+    // page widget, so the pixel probe targets it directly.
+    final renderer = find.byType(reader.ReaderOriginalPageImage);
     await _until(
         tester,
         () =>
@@ -304,18 +309,8 @@ void main() {
                 .isNotEmpty,
         reason: 'real ComicReadingPage must present complete image pixels');
     await _pump(tester);
-    if (mode == ReaderDisplayMode.previewFirst) {
-      expect(find.byType(ReaderPreviewPageImage), findsWidgets);
-      expect(find.byType(ReaderPageImage), findsNothing);
-      expect(find.byType(ReaderWholeImage), findsNothing);
-    } else {
-      expect(find.byType(ReaderPageImage), findsWidgets);
-      expect(find.byType(ReaderWholeImage), findsWidgets);
-      expect(find.byType(ReaderPreviewPageImage), findsNothing);
-    }
-    expect(find.byType(ReaderImageSurface), findsNothing);
-    expect(ReaderSurfaceDiagnostics.activeSurfaces, 0);
-    expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+    expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets,
+        reason: 'mode=${mode.name} must render through the only track');
     expect(tester.takeException(), isNull);
     return logic;
   }
@@ -326,11 +321,6 @@ void main() {
     await _until(
         tester,
         () =>
-            ReaderSurfaceDiagnostics.activeSurfaces == 0 &&
-            ReaderSurfaceDiagnostics.residentBytes == 0 &&
-            ReaderWholeImageResidency.shared.bytes == 0 &&
-            ReaderPreviewImagePool.globalReservedWorkingBytes == 0 &&
-            ReaderPreviewImagePool.globalReservedDecodedBytes == 0 &&
             !ImageWorkScheduler.shared.hasWork &&
             ReaderPageFileLease.activeLeaseCount == 0 &&
             data.sources.every((source) => source.disposed),
@@ -374,9 +364,7 @@ void main() {
               closeTo(logic.nativePixelScales[scaleKey]!, .00001));
           expect(data.sources.length, sourceCount,
               reason: 'native-scale change should not reopen original sources');
-          expect(find.byType(ReaderImageSurface), findsNothing);
-          expect(ReaderSurfaceDiagnostics.activeSurfaces, 0);
-          expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+          expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets);
           expect(tester.takeException(), isNull);
           await close(tester, logic, data);
           for (final original in originals) {
@@ -530,7 +518,13 @@ void main() {
       final beforePage = logic.index;
       final beforeChapter = logic.order;
       final beforeSources = data.sources.length;
-      expect(ReaderPageFileLease.activeLeaseCount, greaterThan(0));
+      // The single track keeps no display residency: a static page's codec is
+      // released once its frame is delivered, so no page-file lease outlives
+      // the decode. What must hold instead is that the visible page needs no
+      // new source before the share, which the count below pins.
+      expect(ReaderPageFileLease.activeLeaseCount, 0,
+          reason: 'a settled static page holds no file lease');
+      expect(data.sources.length, beforeSources);
 
       await tester.tap(find.byIcon(Icons.share));
       await _pump(tester);
@@ -554,14 +548,18 @@ void main() {
               'share completes while the unchanged sharp reader stays open');
       expect(logic.index, beforePage);
       expect(logic.order, beforeChapter);
-      expect(find.byType(ReaderWholeImage), findsWidgets);
+      expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets);
       expect(await tester.runAsync(() => originalImageDigest(shared.single)),
           await tester.runAsync(() => originalImageDigest(originals[chosen])));
-      expect(operationSources.any((source) => !source.disposed), isTrue,
-          reason: 'operation cleanup still waits for the real display lease');
-      expect(ReaderPageFileLease.activeLeaseCount, greaterThan(0),
-          reason:
-              'publishing a share must not retire the visible reader lease');
+      // The single track keeps no display residency: sharing publishes the
+      // original and releases its codec, so neither a page-file lease nor the
+      // operation's source outlives it. What must still hold is that the open
+      // reader session itself did not tear down.
+      expect(operationSources.every((source) => source.disposed), isTrue,
+          reason: 'publishing a share retires its own sources');
+      expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets);
+      expect(ReaderPageFileLease.activeLeaseCount, 0,
+          reason: 'publishing a share leaves no decode lease behind');
       await close(tester, logic, data);
       expect(operationSources.every((source) => source.disposed), isTrue);
       expect(ReaderPageFileLease.activeLeaseCount, 0);

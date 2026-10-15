@@ -1,3 +1,4 @@
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -106,6 +107,12 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   @override
   void initState() {
     super.initState();
+    // 同步还原上次会话状态，使第一帧就是正确展开状态，避免从默认值动画过去
+    _currentFolder = _FavoritesPageSession.currentFolder;
+    _foldersExpanded = _FavoritesPageSession.currentFolder != null
+        ? _FavoritesPageSession.foldersExpanded
+        : true;
+    ComicSource.availabilityChanges.addListener(_handleSourceAvailability);
     App.localDataVersion.addListener(_handleLocalDataRefresh);
     App.serviceConfigVersion.addListener(_handleLocalDataRefresh);
     App.serviceRuntimeVersion.addListener(_handleLocalDataRefresh);
@@ -117,12 +124,20 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   @override
   void dispose() {
+    ComicSource.availabilityChanges.removeListener(_handleSourceAvailability);
     App.localDataVersion.removeListener(_handleLocalDataRefresh);
     App.serviceConfigVersion.removeListener(_handleLocalDataRefresh);
     App.serviceRuntimeVersion.removeListener(_handleLocalDataRefresh);
     _foldersSubscription?.cancel();
     _foldersScrollController.dispose();
     super.dispose();
+  }
+
+  void _handleSourceAvailability() {
+    if (!mounted) return;
+    setState(() {
+      if (_selectedNetworkSource?.isEnabled == false) _selectedNetworkSource = null;
+    });
   }
 
   void _handleLocalDataRefresh() {
@@ -354,7 +369,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   bool get _hasAnyItems =>
       _folders.isNotEmpty ||
-      ComicSource.sources.any((s) => s.favoriteData != null);
+      ComicSource.availableSources.any((s) => s.favoriteData != null);
 
   void _toggleFolders() {
     if (!_hasAnyItems) return;
@@ -376,6 +391,20 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       _FavoritesPageSession.foldersExpanded = false;
       _selectedComics.clear();
       _contentVersion++;
+    });
+  }
+
+  /// 从某个网络源的文件夹列表退回网络源列表。
+  /// 由 `NetworkFavoriteWidget` 在系统返回时调用（源的选择状态存在这里，
+  /// 子组件无法自行清除）。
+  void _exitNetworkSource() {
+    if (_selectedNetworkSource == null) return;
+    setState(() {
+      _selectedNetworkSource = null;
+      _currentFolder = null;
+      _foldersExpanded = true;
+      _FavoritesPageSession.currentFolder = null;
+      _FavoritesPageSession.foldersExpanded = true;
     });
   }
 
@@ -709,9 +738,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   }
 
   Widget _buildFoldersDrawer(BuildContext context, double height) {
-    final networkSources = ComicSource.sources
-        .where((s) => s.favoriteData != null)
-        .toList(growable: false);
+    final networkSources = ComicSourceSettings.fromSettings(appdata.settings).orderPages(
+        'favorites', ComicSource.availableSources.where((s) => s.favoriteData != null), (source) => source.key);
 
     return Material(
       elevation: 1,
@@ -913,6 +941,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       return NetworkFavoriteWidget(
         key: ValueKey('network:${networkSource.key}'),
         source: networkSource,
+        onExitSource: _exitNetworkSource,
       );
     }
 
@@ -954,13 +983,30 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     // `if (_loading) return Center(CircularProgressIndicator())`，于是远程库响应慢
     // 时整页变成一个转圈：顶栏、本地/远程切换、操作区全部不可用，网络一直不返回
     // 就永远转下去，用户只能断开连接 —— 真机反馈正是这个现象。
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final drawerHeight = constraints.maxHeight > _kSecondaryTopBarHeight
-            ? constraints.maxHeight - _kSecondaryTopBarHeight
-            : 0.0;
+    return PopScope(
+      canPop: _currentFolder == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        // 该回调会被通知给同一路由上的**所有** PopEntry，所以网络收藏视图
+        // （`_currentFolder == null`，由 NetworkFavoriteWidget 自己消费返回）下
+        // 这里也会被调到。没有这一层时就什么都不做，否则会平白把抽屉顶开、
+        // 与子组件的收起/退出逻辑打架。
+        if (_currentFolder == null) return;
+        // 从文件夹内容页退回文件夹列表
+        setState(() {
+          _currentFolder = null;
+          _foldersExpanded = true;
+          _FavoritesPageSession.currentFolder = null;
+          _FavoritesPageSession.foldersExpanded = true;
+        });
+      },
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final drawerHeight = constraints.maxHeight > _kSecondaryTopBarHeight
+              ? constraints.maxHeight - _kSecondaryTopBarHeight
+              : 0.0;
 
-        return Stack(
+          return Stack(
           children: [
             Positioned(
               top: _kSecondaryTopBarHeight,
@@ -1001,7 +1047,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
           ],
         );
       },
-    );
+    ),
+  );
   }
 }
 

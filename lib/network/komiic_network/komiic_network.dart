@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -59,14 +60,23 @@ class KomiicNetwork {
 
   bool get isLoggedIn => token.isNotEmpty;
 
+  @visibleForTesting
+  Dio Function(BaseOptions)? dioFactoryOverride;
+
   Dio _dio() {
-    final dio = logDio(
-      BaseOptions(
-        headers: _headers(),
-        validateStatus: (status) =>
-            status == 200 || (status != null && status >= 400 && status < 500),
-      ),
+    final options = BaseOptions(
+      headers: _headers(),
+      validateStatus: (status) =>
+          status == 200 || (status != null && status >= 400 && status < 500),
     );
+    final dio = dioFactoryOverride?.call(options) ?? logDio(options);
+    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
+      if (_source != null && !_source!.isEnabled) {
+        handler.reject(DioException(requestOptions: options, error: '漫画源已停用'));
+      } else {
+        handler.next(options);
+      }
+    }));
     dio.interceptors.add(CookieManagerSql(_cookieJar));
     return dio;
   }

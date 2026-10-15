@@ -9,6 +9,7 @@ import '../../base.dart';
 import '../app.dart';
 import '../cache_file_inventory.dart';
 import '../local_cover_cache.dart';
+import '../online_cover_pin_store.dart';
 import 'derived_image_store.dart';
 
 class ImageDiskSpace {
@@ -122,11 +123,13 @@ class ImageDiskQuota {
         final root = LocalCoverCache.rootDirectory().path;
         final registered = await LocalCoverCache.registeredReproduciblePaths();
         final inventory = await scanCacheFiles([root]);
+        final pinned = await OnlineCoverPinStore.instance.pinnedPaths();
         return {
           for (final item in inventory.files)
             if (!p.isWithin(p.join(root, 'thumbs'), item.path) &&
                 !registered.contains(item.path))
-              item.path
+              item.path,
+          ...pinned,
         };
       });
   static final Set<String> _registeredRoots = {};

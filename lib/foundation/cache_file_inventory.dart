@@ -80,8 +80,21 @@ String _cachePurpose(String path) {
       parts.contains('remote_library_covers')) {
     return 'cover';
   }
+  if (parts.contains('online_images')) {
+    // pinnedPathsSync() is only valid after OnlineCoverPinStore has been loaded
+    // on the main isolate (called before scanCacheFiles). Files in the pin set
+    // are classified separately so the tools page can show them as a distinct
+    // category and expose a dedicated clear button.
+    //
+    // Note: _cachePurpose runs inside a worker isolate via Isolate.run. We
+    // cannot access the singleton's memory cache here, so callers must supply
+    // the current pinned set via the caller-isolate boundary. For now we fall
+    // back to 'original' so unpinned online_images remain correctly classified;
+    // the separate pinnedCover classification is applied post-scan in tools.dart
+    // using the main-isolate pin store.
+    return 'original';
+  }
   if (parts.contains('inputs') ||
-      parts.contains('online_images') ||
       parts.contains('reader_original') ||
       parts.contains('reader_sources')) {
     return 'original';

@@ -173,19 +173,16 @@ class _ReaderLargeImagePolicySettingState
     extends State<_ReaderLargeImagePolicySetting> {
   @override
   Widget build(BuildContext context) {
-    final config = ReaderImagePipelineSettings.tryParse(
-          appdata.settings[readerImagePipelineSettingIndex],
-        ) ??
-        const ReaderImagePipelineSettings();
-    return ReaderLargeImagePolicySetting(
-      value: config.largeImagePolicy,
-      onChanged: (policy) {
-        unawaited(appdata.setReaderLargeImagePolicy(policy));
-        setState(() {});
-      },
+    // Single-track reader: the shared row renders disabled, so there is no
+    // policy left to persist and the resolved value is informational only.
+    return const ReaderLargeImagePolicySetting(
+      value: ReaderLargeImagePolicy.strictOriginal,
+      onChanged: _ignorePolicy,
     );
   }
 }
+
+void _ignorePolicy(ReaderLargeImagePolicy policy) {}
 
 class _ReaderDisplayModeSetting extends StatefulWidget {
   const _ReaderDisplayModeSetting({required this.isComic});
@@ -217,8 +214,11 @@ class _ReaderDisplayModeSettingState extends State<_ReaderDisplayModeSetting> {
         const ReaderImagePipelineSettings();
     final mode = widget.isComic ? config.comic : config.illust;
     return ListTile(
+      enabled: false,
       title: Text((widget.isComic ? '漫画图片显示' : '插画 / 图集图片显示').tl),
+      subtitle: const Text('等待优化'),
       trailing: Select(
+        enabled: false,
         initialValue: mode.name,
         values: const ['sharpFirst', 'previewFirst'],
         titles: ['清晰优先'.tl, '预览优先'.tl],

@@ -71,7 +71,8 @@ void main() {
     await _pumpChatPage(tester);
 
     final first = _requireMessageController(tester);
-    expect(first.position.maxScrollExtent, greaterThan(0),
+    expect(first.position.maxScrollExtent - first.position.minScrollExtent,
+        greaterThan(0),
         reason: '预置 30 条消息应撑出可滚动区域');
     expect(first.offset, closeTo(first.position.maxScrollExtent, 1),
         reason: '首次加载（无记忆位置）应落在最底部');

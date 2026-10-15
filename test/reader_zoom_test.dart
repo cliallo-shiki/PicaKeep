@@ -8,21 +8,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_raster_cache.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
-import 'package:picakeep/pages/reader/reader_page_image.dart';
-import 'package:picakeep/pages/reader/reader_whole_image.dart';
 
 import 'support/image_disk_quota_fixture.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
 
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
+import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 
 class _MemoryReadingData extends ReadingData {
   _MemoryReadingData(this.bytes, this.file);
@@ -201,7 +197,6 @@ void main() {
     logic.pageController.dispose();
     logic.scrollController.dispose();
     logic.focusNode.dispose();
-    logic.viewportChanges.dispose();
     logic.dispose();
   }
 
@@ -222,7 +217,7 @@ void main() {
       return find
           .descendant(
               of: find.byWidgetPredicate((widget) =>
-                  widget is ReaderPageImage &&
+                  widget is reader.ReaderOriginalPageImage &&
                   widget.failureDiagnostics?.page == targetPage),
               matching: raw)
           .hitTestable();
@@ -242,28 +237,18 @@ void main() {
         reason:
             'actual original pixels must resolve before gesture assertions; '
             'targetPage=$targetPage, '
-            'mountedPages=${tester.widgetList<ReaderPageImage>(find.byType(ReaderPageImage)).map((widget) => widget.failureDiagnostics?.page).toList()}, '
-            'whole=${find.byType(ReaderWholeImage).evaluate().length}, '
+            'mountedPages=${tester.widgetList<reader.ReaderOriginalPageImage>(find.byType(reader.ReaderOriginalPageImage)).map((widget) => widget.failureDiagnostics?.page).toList()}, '
             'work=${ImageWorkScheduler.shared.hasWork}, '
             'UI=${tester.widgetList<Text>(find.byType(Text)).map((text) => text.data).toList()}');
     for (final image in images) {
       expect((image.image!.width, image.image!.height), (400, 600));
     }
-    expect(find.byType(ReaderPageImage), findsWidgets);
-    expect(find.byType(ReaderWholeImage), findsWidgets);
-    expect(find.byType(ReaderPreviewPageImage), findsNothing);
-    expect(find.byType(ReaderImageSurface), findsNothing);
-    expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+    expect(find.byType(reader.ReaderOriginalPageImage), findsWidgets,
+        reason: 'the single-track reader paints original pages');
   }
 
   bool budgetsDrained() =>
-      ReaderSurfaceDiagnostics.activeSurfaces == 0 &&
-      ReaderSurfaceDiagnostics.residentBytes == 0 &&
-      ReaderWholeImageResidency.shared.bytes == 0 &&
-      ReaderPreviewImagePool.globalReservedWorkingBytes == 0 &&
-      ReaderPreviewImagePool.globalReservedDecodedBytes == 0 &&
       ReaderPageFileLease.activeLeaseCount == 0 &&
-      ReaderRasterCache.pendingBytes == 0 &&
       !ImageWorkScheduler.shared.hasWork &&
       ImageWorkScheduler.shared.reservedBytes == 0 &&
       ImageTemporaryPool.shared.reservedBytes == 0 &&

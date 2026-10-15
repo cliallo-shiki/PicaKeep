@@ -84,19 +84,23 @@ class PixivAuthorPreviewController extends _OwnedPixivFeed {
   int _cursor = 0;
   bool attempted = false;
 
-  List<PixivComicBrief> get items => List.unmodifiable(_items);
+  List<PixivComicBrief> get items => List.unmodifiable(
+      _items.where((item) => accepts?.call(item) ?? true).take(previewCount));
+  List<PixivComicBrief> get rawItems => List.unmodifiable(_items);
+  void reapplyVisibility() {
+    if (isCurrent) notifyListeners();
+  }
+
   bool get hasMore =>
       _validId(authorId) &&
-      _items.length < previewCount &&
+      items.length < previewCount &&
       (_ids == null || _cursor < _ids!.length);
 
   void _append(Iterable<PixivComicBrief> incoming) {
     for (final item in incoming) {
-      if (_items.length >= previewCount) break;
       if (!_validId(item.id) ||
           item.id == workId ||
           (item.authorId.isNotEmpty && item.authorId != authorId) ||
-          !(accepts?.call(item) ?? true) ||
           !_seen.add(item.id)) {
         continue;
       }
@@ -124,7 +128,7 @@ class PixivAuthorPreviewController extends _OwnedPixivFeed {
       for (var batch = 0; batch < budget && hasMore; batch++) {
         final ids = _ids!
             .skip(_cursor)
-            .take((previewCount - _items.length).clamp(1, 5))
+            .take((previewCount - items.length).clamp(1, 5))
             .toList(growable: false);
         final result = await loadWorks(authorId, ids);
         if (!isCurrent) return;
@@ -168,7 +172,12 @@ class PixivWorkRecommendationsController extends _OwnedPixivFeed {
   int completedRounds = 0;
 
   bool get usesPixivCount => batchSize == null;
-  List<PixivComicBrief> get items => List.unmodifiable(_items);
+  List<PixivComicBrief> get items =>
+      List.unmodifiable(_items.where((item) => accepts?.call(item) ?? true));
+  List<PixivComicBrief> get rawItems => List.unmodifiable(_items);
+  void reapplyVisibility() {
+    if (isCurrent) notifyListeners();
+  }
 
   /// Snapshot sessions only continue known IDs; they never rerun init on their
   /// own. The parent exposes a separate explicit gesture for another round.
@@ -182,17 +191,20 @@ class PixivWorkRecommendationsController extends _OwnedPixivFeed {
       if (!_validId(item.id) || item.id == workId || !_seen.add(item.id)) {
         continue;
       }
-      if (accepts?.call(item) ?? true) _buffer.add(item);
+      _buffer.add(item);
     }
   }
 
   void _revealBuffered() {
-    final count = batchSize == null
-        ? _buffer.length
-        : _buffer.length.clamp(0, batchSize!);
+    var count = 0, visible = 0;
+    while (
+        count < _buffer.length && (batchSize == null || visible < batchSize!)) {
+      if (accepts?.call(_buffer[count]) ?? true) visible++;
+      count++;
+    }
     _items.addAll(_buffer.take(count));
     _buffer.removeRange(0, count);
-    lastAddedCount = count;
+    lastAddedCount = visible;
     completedRounds++;
   }
 

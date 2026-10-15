@@ -9,18 +9,14 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
 import 'package:image/image.dart' as img;
-import 'package:picakeep/foundation/image_loader/reader_preview_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
-import 'package:picakeep/foundation/image_pipeline/reader_raster_cache.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
-import 'package:picakeep/pages/reader/reader_whole_image.dart';
 
 import 'support/image_disk_quota_fixture.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
-import 'package:picakeep/pages/reader/reader_image_surface.dart';
 
 class _BoundaryReadingData extends ReadingData {
   _BoundaryReadingData(this.file, this.fixtureId);
@@ -148,7 +144,6 @@ void main() {
     logic.pageController.dispose();
     logic.scrollController.dispose();
     logic.focusNode.dispose();
-    logic.viewportChanges.dispose();
     logic.dispose();
   }
 
@@ -168,14 +163,12 @@ void main() {
     }
   }
 
+  // Single-track reader: no tile/whole/preview budgets exist any more, and
+  // the raster disk cache only serves covers nowadays. What still owns reader
+  // resources is the page-source file lease, the shared work scheduler and the
+  // disk quota.
   bool budgetsDrained() =>
-      ReaderSurfaceDiagnostics.activeSurfaces == 0 &&
-      ReaderSurfaceDiagnostics.residentBytes == 0 &&
-      ReaderWholeImageResidency.shared.bytes == 0 &&
-      ReaderPreviewImagePool.globalReservedWorkingBytes == 0 &&
-      ReaderPreviewImagePool.globalReservedDecodedBytes == 0 &&
       ReaderPageFileLease.activeLeaseCount == 0 &&
-      ReaderRasterCache.pendingBytes == 0 &&
       !ImageWorkScheduler.shared.hasWork &&
       ImageWorkScheduler.shared.reservedBytes == 0 &&
       ImageTemporaryPool.shared.reservedBytes == 0 &&
@@ -197,7 +190,7 @@ void main() {
       }
       expect(budgetsDrained(), isTrue,
           reason:
-              'boundary reader exit releases all real whole/preview/cache budgets');
+              'boundary reader exit releases every real page/source budget');
       await tester.runAsync(quota.drain);
       expect(tester.takeException(), isNull);
     });
@@ -242,10 +235,8 @@ void main() {
       expect((image.image!.width, image.image!.height),
           (400, data.imageHeight.toInt()));
     }
-    expect(find.byType(ReaderWholeImage), findsWidgets);
-    expect(find.byType(ReaderPreviewPageImage), findsNothing);
-    expect(find.byType(ReaderImageSurface), findsNothing);
-    expect(ReaderSurfaceDiagnostics.residentBytes, 0);
+    expect(find.byType(ReaderOriginalPageImage), findsWidgets,
+        reason: 'the single track keeps rendering original pages at the boundary');
     await tester.pumpAndSettle();
     expect(
         logic.readingMethod == ReadingMethod.topToBottomContinuously

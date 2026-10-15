@@ -2,18 +2,24 @@ import 'package:picakeep/foundation/pixiv_library.dart';
 // ignore_for_file: depend_on_referenced_packages
 
 import 'dart:convert';
+import 'package:picakeep/foundation/query_collections.dart';
 import 'dart:io';
 
 import 'foundation/archive/archive_memory_cache.dart';
 import 'foundation/archive/archive_password_store.dart';
 import 'foundation/ai/ai_prompt_tags.dart';
+import 'foundation/ai/ai_settings.dart';
 import 'foundation/app.dart';
+import 'foundation/comic_source_settings.dart';
+import 'foundation/jm_download_image_encoding.dart';
+import 'foundation/favorite_query_display.dart';
 import 'foundation/app_runtime_mode.dart';
 import 'foundation/illust_card_info_config.dart';
 import 'foundation/local_data_source.dart';
 import 'foundation/local_library_illust_view.dart';
 import 'foundation/local_library_settings.dart';
 import 'foundation/log.dart';
+import 'foundation/explore/explore_cache_policy.dart';
 import 'foundation/explore/explore_selection_state.dart';
 import 'foundation/pixiv_download_naming.dart';
 import 'foundation/pixiv_bookmark_feedback_settings.dart';
@@ -34,6 +40,7 @@ var downloadManager = DownloadManager();
 class Appdata {
   List<String> searchHistory = [];
   Set<String> favoriteTags = {};
+  Map<String, FavoriteQueryMetadata> favoriteQueryMetadata = {};
 
   var history = HistoryManager();
 
@@ -209,6 +216,11 @@ class Appdata {
     '5', //168 pixivAuthorPreviewCount: 详情作者横排作品数（1..30）
     '5', //169 pixivRelatedBatchSize: 相关推荐自定义每轮数量（1..18），Pixiv 模式保留此值
     pixivRelatedModePixiv, //170 pixivRelatedMode: 默认由 Pixiv 返回，custom 使用 169
+    '', //171 versioned comic source management
+    'png-lossless', //172 JM download image encoding; task snapshots this value
+    'type-content-source', //173 favorite query display field order
+    '0', //174 request Chinese AI reasoning; independent of thinking/display
+    '0', //175 explore page cache policy: 0=off 1=session 2=persistent，见 foundation/explore/explore_cache_policy.dart
   ];
 
   List<String> implicitData = [
@@ -407,6 +419,21 @@ class Appdata {
     // Legacy numeric values cannot reveal whether the old default was chosen.
     settings[pixivRelatedModeSettingIndex] = normalizePixivRelatedMode(
         st.elementAtOrNull(pixivRelatedModeSettingIndex));
+    settings[comicSourceSettingsIndex] = normalizeComicSourceSettings(settings);
+    settings[jmDownloadImageEncodingSettingIndex] =
+        normalizeJmDownloadImageEncoding(
+            settings[jmDownloadImageEncodingSettingIndex]);
+    settings[favoriteQueryDisplayOrderSettingIndex] =
+        FavoriteQueryDisplayOrder.fromValue(
+                st.elementAtOrNull(favoriteQueryDisplayOrderSettingIndex))
+            .value;
+    settings[aiChineseReasoningSettingIndex] =
+        normalizeAiChineseReasoningEnabled(
+            st.elementAtOrNull(aiChineseReasoningSettingIndex));
+    // 探索页缓存策略（settings[175]）：三档 `'0'`/`'1'`/`'2'`，非法回落 `'0'`。
+    // 与导入路径 `readDataFromJson` 共用同一个归一化函数 —— **两处都要接**。
+    settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
+        st.elementAtOrNull(exploreCachePolicySettingIndex));
     setManagedDataSourceMode(settings[managedDataSourceModeSettingIndex]);
     _syncArchiveRuntimeSettings();
     var settingsChanged = hadMissingSettings;
@@ -484,6 +511,21 @@ class Appdata {
       decodeServiceScanCustomPorts(
           settings[serviceScanCustomPortsSettingIndex]),
     );
+    settings[comicSourceSettingsIndex] = normalizeComicSourceSettings(settings);
+    settings[jmDownloadImageEncodingSettingIndex] =
+        normalizeJmDownloadImageEncoding(
+            settings[jmDownloadImageEncodingSettingIndex]);
+    settings[favoriteQueryDisplayOrderSettingIndex] =
+        FavoriteQueryDisplayOrder.fromSettings(settings).value;
+    settings[aiChineseReasoningSettingIndex] =
+        normalizeAiChineseReasoningEnabled(
+            settings[aiChineseReasoningSettingIndex]);
+    // 写回也归一化：磁盘上的 settings 可能短于当前数组（老用户第一次导入），
+    // `_ensureCurrentSettingsLength` 补进来的是空串而不是 `'0'` —— 不在这里
+    // 归一化，那个空串会一直留在盘上（读的时候虽然也会被归一化，但"盘上值
+    // 与默认值不一致"是后续误判的来源）。
+    settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
+        settings[exploreCachePolicySettingIndex]);
     _syncArchiveRuntimeSettings();
     // 落盘是尽力而为：设置本身已经写在内存的 settings 与 SharedPreferences 里，
     // 仅因 dataPath 未就绪或目录不可写就抛异常，会把"改一个开关"升级成崩溃。
@@ -493,7 +535,9 @@ class Appdata {
     } catch (_) {}
     if (syncData) {}
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList("settings", settings);
+    if (!await prefs.setStringList("settings", settings)) {
+      throw StateError("设置保存失败");
+    }
   }
 
   void _ensureCurrentSettingsLength() {
@@ -510,14 +554,13 @@ class Appdata {
     await s.setStringList("firstUse", firstUse);
   }
 
-  void writeHistory() async {
-    var s = await SharedPreferences.getInstance();
-    await s.setStringList("search", searchHistory);
-    await s.setStringList("favoriteTags", favoriteTags.toList());
+  Future<void> writeHistory() async {
+    await QueryCollections.persistAppdata(this);
   }
 
   Future<void> writeData([bool sync = true]) async {
     await updateSettings();
+    await writeHistory();
   }
 
   Future<bool> readEssentialData() async {
@@ -545,6 +588,10 @@ class Appdata {
       AppStartupTrace.log('appdata.readDeferredData.start');
       searchHistory = s.getStringList("search") ?? [];
       favoriteTags = (s.getStringList("favoriteTags") ?? []).toSet();
+      favoriteQueryMetadata = QueryCollections.metadataForFavorites(
+          QueryCollections.decodeMetadata(
+              s.getStringList(QueryCollections.metadataPreferenceKey) ?? []),
+          favoriteTags);
       blockingKeyword = s.getStringList("blockingKeyword") ?? [];
       readImplicitData();
       AppStartupTrace.log('appdata.readDeferredData.done');
@@ -568,6 +615,9 @@ class Appdata {
         "firstUse": firstUse,
         "blockingKeywords": blockingKeyword,
         "favoriteTags": favoriteTags.toList(),
+        QueryCollections.metadataPreferenceKey: QueryCollections.encodeMetadata(
+            QueryCollections.metadataForFavorites(
+                favoriteQueryMetadata, favoriteTags)),
       };
 
   bool readDataFromJson(Map<String, dynamic> json) {
@@ -705,6 +755,8 @@ class Appdata {
               .toString();
       settings[pixivRelatedModeSettingIndex] = normalizePixivRelatedMode(
           newSettings.elementAtOrNull(pixivRelatedModeSettingIndex));
+      settings[comicSourceSettingsIndex] =
+          normalizeComicSourceSettings(settings);
       setManagedDataSourceMode(settings[managedDataSourceModeSettingIndex]);
       settings[22] = downloadPath;
       settings[13] = authRequired;
@@ -720,6 +772,19 @@ class Appdata {
           .toList();
       favoriteTags =
           Set.from((json["favoriteTags"] ?? []) + List.from(favoriteTags));
+      favoriteQueryMetadata = QueryCollections.metadataForFavorites({
+        ...favoriteQueryMetadata,
+        ...QueryCollections.decodeMetadata(List<String>.from(
+            json[QueryCollections.metadataPreferenceKey] ?? const <String>[])),
+      }, favoriteTags);
+      settings[favoriteQueryDisplayOrderSettingIndex] =
+          FavoriteQueryDisplayOrder.fromSettings(settings).value;
+      settings[aiChineseReasoningSettingIndex] =
+          normalizeAiChineseReasoningEnabled(
+              settings[aiChineseReasoningSettingIndex]);
+      // 与 readSettings 同一行：导入路径也必须归一化（漏一处就会出现"导入后不生效"）。
+      settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
+          settings[exploreCachePolicySettingIndex]);
       writeData(false);
       return true;
     } catch (e, s) {

@@ -58,9 +58,21 @@ class ExploreRegistry {
     ExploreSessionPolicy policy = const ExploreSessionPolicy(),
     ExploreClock? clock,
     ExploreContinuationCodec? codec,
+    this.sourceEnabled,
+    this.transformDescriptor,
+    this.orderSources,
   })  : _policy = policy,
         _clock = clock ?? DateTime.now,
         _codec = codec ?? const _Base64ContinuationCodec();
+
+  bool Function(String key)? sourceEnabled;
+  ExploreSourceDescriptor Function(ExploreSourceDescriptor descriptor)?
+      transformDescriptor;
+  List<ExploreSourceDescriptor> Function(List<ExploreSourceDescriptor>)?
+      orderSources;
+  bool _enabled(String key) => sourceEnabled?.call(key) ?? true;
+  ExploreSourceDescriptor _descriptor(ExploreProvider provider) =>
+      transformDescriptor?.call(provider.descriptor) ?? provider.descriptor;
 
   final ExploreSessionPolicy _policy;
   final ExploreClock _clock;
@@ -75,25 +87,36 @@ class ExploreRegistry {
     return this;
   }
 
+  void unregister(String sourceKey) {
+    invalidateSource(sourceKey);
+    _providers.remove(sourceKey);
+  }
+
   bool hasSource(String sourceKey) =>
       _providers.containsKey(sourceKey.trim().toLowerCase());
 
   /// 全部源的描述，按注册顺序。
-  List<ExploreSourceDescriptor> listSources() => _providers.values
-      .map((provider) => provider.descriptor)
-      .toList(growable: false);
+  List<ExploreSourceDescriptor> listSources() {
+    final sources = _providers.values
+        .where((p) => _enabled(p.descriptor.sourceKey))
+        .map(_descriptor)
+        .where((d) => d.entries.isNotEmpty)
+        .toList();
+    return orderSources?.call(sources) ?? sources;
+  }
 
   /// 全部源及其实时可用状态。
-  List<ExploreSourceState> listSourceStates() => _providers.values
-      .map((provider) => ExploreSourceState(
-            descriptor: provider.descriptor,
-            loggedIn: provider.isLoggedIn,
-          ))
+  List<ExploreSourceState> listSourceStates() => listSources()
+      .map((descriptor) => ExploreSourceState(
+          descriptor: descriptor,
+          loggedIn: _providers[descriptor.sourceKey]!.isLoggedIn))
       .toList(growable: false);
 
   /// 单个源的描述；未知源返回 `null`。
-  ExploreSourceDescriptor? describe(String sourceKey) =>
-      _providers[sourceKey.trim().toLowerCase()]?.descriptor;
+  ExploreSourceDescriptor? describe(String sourceKey) {
+    final provider = _providers[sourceKey.trim().toLowerCase()];
+    return provider == null || !_enabled(sourceKey) ? null : _descriptor(provider);
+  }
 
   ExploreProvider? providerOf(String sourceKey) =>
       _providers[sourceKey.trim().toLowerCase()];
@@ -208,7 +231,11 @@ class ExploreRegistry {
             ExploreErrorCode.unsupported, '未知的探索源：${request.sourceKey}'),
       );
     }
-    final descriptor = provider.descriptor;
+    if (!_enabled(key)) {
+      return const ExploreFailure(
+          ExploreError(ExploreErrorCode.accessDenied, '漫画源已停用'));
+    }
+    final descriptor = _descriptor(provider);
     final entry = descriptor.entryById(request.entryId);
     if (entry == null) {
       return ExploreFailure(
@@ -453,7 +480,8 @@ class ExploreRegistry {
         ExploreError(ExploreErrorCode.loginRequired, '登录状态已变化，请重新登录'),
       );
     }
-    if (!identical(current, provider) ||
+    if (!_enabled(resolved.request.sourceKey) ||
+        !identical(current, provider) ||
         currentLoggedIn != loggedIn ||
         current?.contextFingerprint != fingerprint) {
       releaseSession(resolved.request.sessionId);

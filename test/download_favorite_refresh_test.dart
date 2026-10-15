@@ -369,7 +369,8 @@ void main() {
     expect(find.byType(DownloadPage), findsOneWidget);
     expect(manager.getAllComics('A'), hasLength(2));
     expect(manager.getAllComics('B'), hasLength(2));
-    expect(find.text('已添加 2 本到本地收藏（2 个收藏夹）').hitTestable(), findsOneWidget);
+    expect(find.text('已添加 2 本到本地收藏（2 个收藏夹）'), findsOneWidget);
+    expect(find.byType(SnackBar),findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
@@ -388,7 +389,8 @@ void main() {
     expect(logic.selecting, isTrue);
     expect(logic.selectedNum, 2);
     expect(logic.selected, everyElement(true));
-    expect(find.textContaining('1 项失败').hitTestable(), findsOneWidget);
+    expect(find.textContaining('1 项失败'), findsOneWidget);
+    expect(find.byType(SnackBar),findsNothing);
     expect(manager.getAllComics('A'), hasLength(2));
     expect(manager.getAllComics('B'), hasLength(1));
     db.execute('DROP TRIGGER reject');

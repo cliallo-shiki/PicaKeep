@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'local_favorite_actions.dart';
 import 'platform_favorite_panel.dart';
+import 'download_feedback.dart';
 import 'chapter_download_selection.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
@@ -193,27 +195,20 @@ class PicacgComicPageV2 extends BaseOnlineComicPage<PicacgComicItem> {
       return;
     }
     if (supportsChapterDownloads(data)) {
-      final added = await showOnlineChapterDownloadSelection(context,
+      await showOnlineChapterDownloadSelection(context,
           title: data.title,
           chapterNames: data.eps,
           sourceKey: sourceKey,
           candidateIds: downloadCandidateIds(data)!,
           onSubmit: (indexes) => OnlineDownloadManager.instance
               .enqueuePicacg(data, chapterIndexes: indexes));
-      if (added && context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已加入下载队列')));
-      }
+
       return;
     }
     final res = await OnlineDownloadManager.instance
         .enqueuePicacg(data, chapterIndexes: [0]);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(res.error ? res.errorMessageWithoutNull : '已加入下载队列'),
-      ),
-    );
+    showDownloadEnqueueFeedback(context, res);
   }
 
   @override
@@ -268,23 +263,22 @@ class PicacgComicPageV2 extends BaseOnlineComicPage<PicacgComicItem> {
     );
 
     if (!context.mounted || result == null) return;
-    switch (result.action) {
-      case PlatformFavoriteAction.platformSubmitted:
-        final nowFavorite = result.favoriteTarget ?? wasFavorite;
-        refreshFavorite(nowFavorite);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(nowFavorite ? '收藏成功' : '已取消收藏')),
-        );
-      case PlatformFavoriteAction.localSubmitted:
-        final localResult = result.localResult;
-        if (localResult != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(localFavoriteSingleMessage(localResult))),
-          );
-        }
-        // 本地操作不改变平台态，但图标是「平台 OR 本地」，重算一次。
-        refreshFavorite(wasFavorite || isLocallyFavorited(localItem));
+    final platformNow = result.platformSubmitted
+        ? (result.platformTarget ?? wasFavorite)
+        : wasFavorite;
+    if (result.platformSubmitted) {
+      showOperationFeedback(
+          context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
+          status: result.partial
+              ? OperationFeedbackStatus.partial
+              : OperationFeedbackStatus.success);
     }
+    final localResult = result.localResult;
+    if (localResult != null) {
+      showLocalFavoriteResultFeedback(context, localResult);
+    }
+    // 图标是「平台 OR 本地」，两侧都落定后按真实状态重算一次。
+    refreshFavorite(platformNow || isLocallyFavorited(localItem));
   }
 
   // === 可选功能 ===

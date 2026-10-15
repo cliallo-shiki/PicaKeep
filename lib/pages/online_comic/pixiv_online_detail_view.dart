@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:picakeep/components/tag_actions.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,8 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_detail_feeds.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/foundation/pixiv_detail_feed_settings.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/foundation/pixiv_detail_preview.dart';
@@ -147,6 +150,8 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
     _bookmarkStore.addListener(_onBookmarkChanged);
     App.localDataVersion.addListener(_onLocalChanged);
     App.displaySettingsVersion.addListener(_onDisplaySettingsChanged);
+    QueryCollections.changes.addListener(_onFeedChanged);
+    tagTranslationChanges.addListener(_onFeedChanged);
     _load(reuseSession: true);
   }
 
@@ -315,6 +320,8 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
     _disposeDiscovery();
     App.localDataVersion.removeListener(_onLocalChanged);
     App.displaySettingsVersion.removeListener(_onDisplaySettingsChanged);
+    QueryCollections.changes.removeListener(_onFeedChanged);
+    tagTranslationChanges.removeListener(_onFeedChanged);
     _bookmarks.dispose();
     _bookmarkStore.removeListener(_onBookmarkChanged);
     super.dispose();
@@ -839,7 +846,7 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
     final session = PixivDetailSession(
       scope:
           recommendation ? PixivDetailScope.related : PixivDetailScope.author,
-      entries: (recommendation ? feed!.items : preview!.items)
+      entries: (recommendation ? feed!.rawItems : preview!.rawItems)
           .map((work) => onlinePixivDetailEntry(source, work)),
       hasMore: recommendation && feed!.hasMore,
       continuationPosition: recommendation ? feed!.continuationPosition : null,
@@ -852,7 +859,8 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
               await feed!.loadMore();
               if (feed.error != null) throw StateError(feed.error!);
               return PixivDetailBatch(
-                feed.items.map((work) => onlinePixivDetailEntry(source, work)),
+                feed.rawItems
+                    .map((work) => onlinePixivDetailEntry(source, work)),
                 hasMore: feed.hasMore,
                 continuationPosition: feed.continuationPosition,
               );
@@ -1078,6 +1086,8 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
                                 compactPreview: true,
                                 source: ComicSource.find('pixiv')!,
                                 comic: work,
+                                blockedBy:
+                                    buildExploreBlockingResolver()?.call(work),
                                 bookmarks: _bookmarks,
                                 ownerIsCurrent: () =>
                                     preview.isCurrent &&
@@ -1315,9 +1325,13 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
                   spacing: 8,
                   runSpacing: 2,
                   children: data.tags
-                      .map((tag) => TextButton(
-                          onPressed: () => widget.onTagTap(context, tag, '标签'),
-                          child: Text('#$tag')))
+                      .map((tag) => TagAction(
+                          data: TagActionData.forSource('pixiv', tag, '', tag),
+                          onTap: () => widget.onTagTap(context, tag, '标签'),
+                          child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 12),
+                              child: Text('#$tag'))))
                       .toList()),
               if (data.description.isNotEmpty)
                 Padding(

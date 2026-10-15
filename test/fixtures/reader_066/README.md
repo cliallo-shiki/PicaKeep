@@ -7,8 +7,8 @@ no package installation. This directory is exclusive to the 066 tests.
 ## F4 / R3 fixed quality reference
 
 Generator: [reader_format_fixtures_066.py](<../../support/reader_format_fixtures_066.py>).
-Manifest: [manifest.json](<manifest.json>). Test:
-[reader_real_format_matrix_066_test.dart](<../../reader_real_format_matrix_066_test.dart>).
+Manifest: [manifest.json](<manifest.json>). Test: removed with the preview/whole
+tiers (see the note above); the oracle below is retained as reference.
 
 - Bundled Pillow **12.3.0**, libjpeg-turbo **3.1.4.1**, libwebp **1.6.0**.
 - Eleven real encodings: JPEG EXIF 1–8 (quality 95, 4:4:4, baseline,
@@ -73,17 +73,22 @@ render-box size; the painted destination must retain the original aspect.
   raster writers, preview/whole/work/temporary budgets and file leases to reach
   zero. This is logical accounting, not measured process/GPU memory.
 
-Wider layout/source/selection/export interaction coverage is explicitly composed
-with [production routes](<../../reader_production_whole_routes_test.dart>),
-[full workflow](<../../reader_full_workflow_022_test.dart>) and
-[whole renderer contract tests](<../../reader_whole_image_render_test.dart>).
-No old test or assertion is modified.
+Wider layout/source/selection/export interaction coverage is composed with
+[full workflow](<../../reader_full_workflow_022_test.dart>).
+
+**Note (single-track reader).** The 066 matrix and safety suites
+(`reader_real_format_matrix_066_test.dart`,
+`reader_real_safety_066_test.dart`) were removed together with the preview and
+safe-whole display tiers they were written to measure: those renderers no longer
+exist, so the suites could not survive as written. The fixtures, generator and
+manifests below are retained unchanged as the recorded oracle, and the
+`--write`/`--check` procedure still reproduces them byte-for-byte.
 
 ## F5 / R4 narrow real safety evidence
 
 Generator: [generate_safety.py](<generate_safety.py>). Manifest:
-[safety_manifest.json](<safety_manifest.json>). Test:
-[reader_real_safety_066_test.dart](<../../reader_real_safety_066_test.dart>).
+[safety_manifest.json](<safety_manifest.json>). Test: removed with the
+preview/whole tiers (see the note above).
 
 - A real **24×6000 RGBA PNG**, 576,000 decoded RGBA bytes. Top/middle/bottom
   color bands and a distinct yellow left third make whole-image retention
@@ -124,13 +129,9 @@ From repository root, using the bundled Python reported by
 Changing Pillow/codec/zlib versions may break reproducibility and requires an
 explicit reference review, not automatic golden replacement.
 
-After the main controller explicitly grants the Flutter serial lock:
-
-```powershell
-& 'E:\SDK\flutter_windows_3.38.5-stable\flutter\bin\flutter.bat' test --no-pub --concurrency=1 --reporter expanded test/reader_real_format_matrix_066_test.dart test/reader_real_safety_066_test.dart
-```
-
-The commands above are offline tests, **not application builds or installs**.
+The generator commands above are offline fixture checks, **not application
+builds or installs**. No committed Flutter test consumes these fixtures any
+more; see the single-track note near the top of this file.
 This document specifies coverage and procedure, not a pre-filled passing result.
 Report the actual run result separately. Device validation remains with the user;
 HDR/ICC/all bit depths/all image formats and the original field incident are

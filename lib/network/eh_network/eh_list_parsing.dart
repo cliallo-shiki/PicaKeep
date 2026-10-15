@@ -18,6 +18,7 @@ class EhParsedGalleryList {
     required this.rawRowCount,
     required this.failedRowCount,
     this.containerFound = false,
+    this.containerRowCount = 0,
   });
 
   final List<EhGalleryBrief> galleries;
@@ -36,14 +37,37 @@ class EhParsedGalleryList {
   /// 用于区分两种"0 条"：真正的"无结果页"（页面里根本没有列表容器）与
   /// "容器在、我们却一行都没解析出来"（结构变了）。后者必须报解析失败，
   /// 否则界面会显示"没有内容"，把**解析故障伪装成空结果**。
+  ///
+  /// **不含 `div#gdt`**：那是画廊**详情页**容器，出现在列表请求里恰恰说明
+  /// "拿到的不是列表页"，把它当作"容器存在"是历史误报的来源（见 file 头部注释）。
   final bool containerFound;
+
+  /// 探测到的列表容器内，`tr` 候选行总数（含表头行与解析失败的坏行）。
+  ///
+  /// [rawRowCount] 只统计**命中四排版选择器**的行；本字段统计"容器里到底有
+  /// 没有行"。二者一起构成"结构变了"的**因果**判据：只有在同一个容器内部
+  /// "有行可读、却一行都读不出"才是真改版；容器为空（真实无结果页）不是。
+  final int containerRowCount;
 
   /// 识别到数据行却**全部**解析失败 —— 必须报 parse，不能伪装成空列表。
   bool get allRowsFailed => rawRowCount > 0 && galleries.isEmpty;
 
   /// 该页是"解析失败"而不是"真的没有内容"。
+  ///
+  /// 判据（收紧后）：**同一容器内的矛盾**。
+  ///
+  /// - [allRowsFailed]：命中了排版选择器、拿到行，但每行都取不到字段；
+  /// - `containerRowCount > 0`：容器里明明有 `tr`，却没有任何一行命中四排版
+  ///   选择器（站点换了表格类名/层级）。
+  ///
+  /// 两者都要求"容器里真的有行"。真正的无结果页（容器都不存在，或容器为空）
+  /// 因此不再被误报成"页面结构已变化"。
+  ///
+  /// **只在此处**放宽是不够的：真正"拿到别的页面"（详情页 / 论坛跳转页）应由
+  /// 请求层的 [classifyEhListPage] 前置识别按**落点**拦掉，而不是指望解析器
+  /// 从正文反推。两条防线各管各的：这里管"容器在、行读不出"，那里管"落点不对"。
   bool get isParseFailure =>
-      allRowsFailed || (rawRowCount == 0 && containerFound);
+      allRowsFailed || (rawRowCount == 0 && containerRowCount > 0);
 }
 
 /// EH 列表页解析（四种布局 + 榜单名次列）。
@@ -73,7 +97,12 @@ EhParsedGalleryList parseEhGalleryList(
   // 标签找 `div[title]`、页数找含 "pages" 的 div、时间找能被 `DateTime.parse`
   // 识别的 div、上传者取"非标题、非封面"的链接文本。列序与列数因此都不再重要，
   // 榜单的名次列也就天然不需要 [leaderboard] 做偏移（该参数仍保留用于分页导航）。
-  for (var item in document.querySelectorAll('table.itg.gltc > tbody > tr')) {
+  // 后代选择器（不是 `> tbody > tr`）：真实站点源码里**没有** `<tbody>`，
+  // 现能命中只是因为 html5lib 的 "in table" 插入模式遇 `<tr>` 会
+  // `startTagImplyTbody` 自动补出来。那是**解析器实现细节**，换解析库或
+  // 升级到行为不同的版本就会静默归零。后代选择器语义等价且无此依赖。
+  for (var item in document.querySelectorAll('table.itg.gltc tr')) {
+    if (isEhListHeaderRow(item)) continue;
     rawRows++;
     try {
       final brief = parseEhCompactRow(item, responseUri);
@@ -113,8 +142,8 @@ EhParsedGalleryList parseEhGalleryList(
               .nums ??
           '');
       final brief = EhGalleryBrief(
-          title, type, time, '', coverPath, stars, link, [],
-          pages: pages);
+          title, type, time, '', coverPath, stars ?? 0, link, [],
+          pages: pages, starsKnown: stars != null);
       final normalized = normalizeEhGalleryBrief(brief, responseUri);
       if (normalized == null) {
         failedRows++;
@@ -127,7 +156,8 @@ EhParsedGalleryList parseEhGalleryList(
   }
 
   // ── Extended mode（glte）───────────────────────────────────────────────
-  for (var item in document.querySelectorAll('table.itg.glte > tbody > tr')) {
+  for (var item in document.querySelectorAll('table.itg.glte tr')) {
+    if (isEhListHeaderRow(item)) continue;
     rawRows++;
     try {
       final title =
@@ -166,8 +196,8 @@ EhParsedGalleryList parseEhGalleryList(
               .nums ??
           '');
       final brief = EhGalleryBrief(
-          title, type, time, uploader, coverPath, stars, link, tags,
-          pages: pages);
+          title, type, time, uploader, coverPath, stars ?? 0, link, tags,
+          pages: pages, starsKnown: stars != null);
       final normalized = normalizeEhGalleryBrief(brief, responseUri);
       if (normalized == null) {
         failedRows++;
@@ -180,7 +210,8 @@ EhParsedGalleryList parseEhGalleryList(
   }
 
   // ── minimal mode（gltm）────────────────────────────────────────────────
-  for (var item in document.querySelectorAll('table.itg.gltm > tbody > tr')) {
+  for (var item in document.querySelectorAll('table.itg.gltm tr')) {
+    if (isEhListHeaderRow(item)) continue;
     rawRows++;
     try {
       final title =
@@ -200,7 +231,8 @@ EhParsedGalleryList parseEhGalleryList(
       final stars = _starsFromPosition(
           item.querySelector('td.gl4m > div.ir')?.attributes['style'] ?? '');
       final brief = EhGalleryBrief(
-          title, type, time, uploader, coverPath ?? '', stars, link, []);
+          title, type, time, uploader, coverPath ?? '', stars ?? 0, link, [],
+          starsKnown: stars != null);
       final normalized = normalizeEhGalleryBrief(brief, responseUri);
       if (normalized == null) {
         failedRows++;
@@ -223,10 +255,21 @@ EhParsedGalleryList parseEhGalleryList(
 
   // 页面里是否存在列表容器：用于把"结构变了导致一行都没解析出"与真正的
   // "无结果页"区分开（后者不该被报成解析失败）。
-  final containerFound = document.querySelector('table.itg') != null ||
-      document.querySelector('div.gl1t') != null ||
-      document.querySelector('table.ptt') != null ||
-      document.querySelector('div#gdt') != null;
+  //
+  // **`div#gdt` 已移出探测**：它是画廊**详情页**容器。搜索词恰好只命中一本时
+  // 站点会 302 到详情页，此时页面里没有 `table.itg`，但有一个 `div#gdt`；
+  // 旧判据把它算成"列表容器存在"+"零数据行" → 误报"页面结构已变化"。
+  // 它是**误判来源**，不是结构变化的证据。
+  //
+  // 探测刻意**宽**（`table.itg` 不过滤类名）：这里问的是"页面像不像列表页"，
+  // 宁可多认几个容器，也不能因为类名变了就漏掉真实改版。
+  final containers =
+      document.querySelectorAll('table.itg, div.gl1t, table.ptt');
+  final containerFound = containers.isNotEmpty;
+  // 容器内 `tr` 候选行数：与 rawRows 一起构成"同容器内矛盾"的因果判据。
+  final containerRowCount = containers
+      .expand((container) => container.querySelectorAll('tr'))
+      .length;
 
   return EhParsedGalleryList(
     galleries: galleries,
@@ -234,7 +277,88 @@ EhParsedGalleryList parseEhGalleryList(
     rawRowCount: rawRows,
     failedRowCount: failedRows,
     containerFound: containerFound,
+    containerRowCount: containerRowCount,
   );
+}
+
+/// 列表请求实际落在什么页面上。
+///
+/// 请求层在解析前用它做**前置识别**：命中非列表页时直接报"登录态/网络"，
+/// 不再把详情页/跳转页塞给解析器，从源头消除"页面结构已变化"的误报。
+enum EhListPageKind {
+  /// 像是正常的列表页（或至少不是下面几种可明确识别的异常页）。
+  normal,
+
+  /// 拿到的是登录/跳转页（cookie 失效、里站未登录）。
+  loginRequired,
+
+  /// 拿到的是论坛/API 端点或自环落地页 —— 仍是登录态问题的表现。
+  unexpectedEndpoint,
+}
+
+/// 判定列表请求的落点，**纯函数**（不触网、不依赖 Flutter）。
+///
+/// [minContentLength] 是"合理列表页正文下限"：真实零结果页实测 5372 字节，
+/// 故下限取 2048 足够宽松——它只为拦住"空/明显截断"的响应，不参与正常判定。
+///
+/// 注意：`?poni=no` 自环在 dio 侧就会被判成 Redirect loop 落到 network 分支，
+/// 这里对它的识别是**兜底**（例如 `followRedirects: false` 的实现下能拿到该
+/// 地址的响应）。两条路径都归到"登录态/非列表页"，不冲突。
+EhListPageKind classifyEhListPage({
+  required String finalUri,
+  required String body,
+  int? statusCode,
+  int minContentLength = 2048,
+}) {
+  final uri = Uri.tryParse(finalUri);
+  if (uri == null) return EhListPageKind.unexpectedEndpoint;
+
+  final host = uri.host.toLowerCase();
+  // 论坛跳转：里站无 cookie 时 302 到 forums；`remoteapi.php` 是同一链路的
+  // API 落点。两者都不是列表页。
+  if (host == 'forums.e-hentai.org' || host.endsWith('.forums.e-hentai.org')) {
+    return EhListPageKind.unexpectedEndpoint;
+  }
+  if (uri.path.contains('remoteapi.php')) {
+    return EhListPageKind.unexpectedEndpoint;
+  }
+  if (uri.queryParameters.containsKey('poni')) {
+    return EhListPageKind.unexpectedEndpoint;
+  }
+
+  // 站点明确要求登录/跳登录页。
+  if (uri.path.contains('bounce_login.php')) {
+    return EhListPageKind.loginRequired;
+  }
+
+  // 空/过短正文：拿到的不是列表页（详情页不会这么短，列表页必然远超下限）。
+  if (body.trim().isEmpty) return EhListPageKind.loginRequired;
+  if (body.length < minContentLength) return EhListPageKind.loginRequired;
+
+  // 3xx/4xx：明确没拿到内容页；dio 默认不抛（validateStatus 放行）时靠这里兜。
+  if (statusCode != null && (statusCode >= 300 && statusCode < 500)) {
+    return EhListPageKind.unexpectedEndpoint;
+  }
+
+  return EhListPageKind.normal;
+}
+
+/// 该 `tr` 是否是**表头行**（不是一条画廊，不该计入 [EhParsedGalleryList.failedRowCount]）。
+///
+/// 真实 compact 表首行是 `<th class="glh1">`-类表头（可能就是被 `.glhide`
+/// 隐藏的列标题行）。旧实现靠"行内没有 `/g/` 链接"让它隐式失败，使
+/// `failedRowCount` **恒定 +1**——那个 +1 会污染诊断日志，也会让
+/// "仅 1 行且解析失败"这类边界统计偏移。
+///
+/// 判据取两者之一（都不依赖具体列文案）：
+/// - 行内存在 `<th>`（表头语义，站点改版时依然如此）；
+/// - 行内有 `.glhide`（站点用它隐藏"页数/上传者"等列标题）。
+///
+/// 数据行不会含 `<th>`，也不会给自身挂 `.glhide`，故不会误跳。
+bool isEhListHeaderRow(dom.Element row) {
+  if (row.querySelector('th') != null) return true;
+  if (row.querySelector('.glhide') != null) return true;
+  return false;
 }
 
 /// 解析 compact 表格的一行（按特征，不按列下标）。
@@ -297,11 +421,18 @@ EhGalleryBrief? parseEhCompactRow(dom.Element row, String responseUri) {
     }
   }
 
-  // 上传者：行内**不是**标题链接、且不含 img 的链接文本。
+  // 上传者：行内的**其他**链接文本（非标题、非封面）。
+  //
+  // 判据是"这个链接**不是**标题链接"而不是"它不等于第一个画廊链接"：真实
+  // 站点里封面缩略图**也是** `/g/...` 链接，于是 `galleryAnchors.first` 是封面
+  // 而不是标题，标题链接会被当成"另一个链接"从而**拿标题冒充上传者**。
+  // 同时排除含 `div.glink` 的链接（标题格的显式特征）、含 `img` 的（封面）
+  // 与标题链接自身。
   var uploader = '';
   for (final anchor in row.querySelectorAll('a')) {
     if (identical(anchor, titleAnchor)) continue;
     if (anchor.querySelector('img') != null) continue;
+    if (anchor.querySelector('div.glink') != null) continue;
     final text = anchor.text.trim();
     if (text.isEmpty) continue;
     uploader = text;
@@ -309,8 +440,8 @@ EhGalleryBrief? parseEhCompactRow(dom.Element row, String responseUri) {
   }
 
   final brief = EhGalleryBrief(
-      title, type, time, uploader, cover, stars, link, tags,
-      pages: pages);
+      title, type, time, uploader, cover, stars ?? 0, link, tags,
+      pages: pages, starsKnown: stars != null);
   return normalizeEhGalleryBrief(brief, responseUri);
 }
 
@@ -402,32 +533,12 @@ bool _hasEhGalleryShape(String link) {
   return RegExp(r'^/g/\d+/[0-9a-fA-F]+/?$').hasMatch(uri.path);
 }
 
-double _starsFromPosition(String position) {
-  int i = 0;
-  while (i < position.length && position[i] != ';') {
-    i++;
-  }
-  switch (position.substring(0, i)) {
-    case 'background-position:0px -1px':
-      return 5;
-    case 'background-position:0px -21px':
-      return 4.5;
-    case 'background-position:-16px -1px':
-      return 4;
-    case 'background-position:-16px -21px':
-      return 3.5;
-    case 'background-position:-32px -1px':
-      return 3;
-    case 'background-position:-32px -21px':
-      return 2.5;
-    case 'background-position:-48px -1px':
-      return 2;
-    case 'background-position:-48px -21px':
-      return 1.5;
-    case 'background-position:-64px -1px':
-      return 1;
-    case 'background-position:-64px -21px':
-      return 0.5;
-  }
-  return 0.5;
+double? _starsFromPosition(String position) {
+  final match = RegExp(r'background-position:\s*(-?\d+)px\s+(-?\d+)px')
+      .firstMatch(position);
+  if (match == null) return null;
+  final x = int.parse(match[1]!);
+  final y = int.parse(match[2]!);
+  if (!{0, -16, -32, -48, -64}.contains(x) || !{-1, -21}.contains(y)) { return null; }
+  return 5 + x / 16 - (y == -21 ? .5 : 0);
 }

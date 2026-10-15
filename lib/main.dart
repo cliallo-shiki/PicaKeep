@@ -1,3 +1,4 @@
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -196,7 +197,8 @@ Future<void> _initializeOnlineFoundation() async {
   unawaited(_warmTagTranslations());
   // jm 启动预热：活域名重选 + 已登录则用存储账密重换新鲜会话 cookie。
   // 必须在 ComicSource.init() 之后（账密已读回内存）。
-  JmNetwork().warmUpOnStartup();
+  if (ComicSource.find('jm')?.isEnabled == true) JmNetwork().warmUpOnStartup();
+  unawaited(ComicSourceCheckIn.instance.synchronize());
 }
 
 Future<void> _warmTagTranslations() async {

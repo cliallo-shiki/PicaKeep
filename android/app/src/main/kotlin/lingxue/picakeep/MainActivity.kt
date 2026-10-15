@@ -287,6 +287,21 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ComicSourceCheckInJobService.CHANNEL)
+            .setMethodCallHandler { call, result ->
+                val key = call.argument<String>("sourceKey")
+                if (key != "picacg" && key != "jm") {
+                    result.error("invalid_source", "Unsupported check-in source", null)
+                } else {
+                    try {
+                        when (call.method) {
+                            "schedule" -> { ComicSourceCheckInJobService.schedule(this, key); result.success(null) }
+                            "cancel" -> { ComicSourceCheckInJobService.cancel(this, key); result.success(null) }
+                            else -> result.notImplemented()
+                        }
+                    } catch (error: Exception) { result.error("schedule_failed", error.message, null) }
+                }
+            }
         DownloadRuntime.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         Log.i(TAG, "startup configureFlutterEngine +${SystemClock.elapsedRealtime() - launchStartElapsedMs}ms")
         flutterEngine.renderer.addIsDisplayingFlutterUiListener(

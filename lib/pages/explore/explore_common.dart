@@ -14,6 +14,8 @@ import 'package:picakeep/pages/favorites/local_favorites.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/tools/translations.dart';
 
+const blockingTranslationPending = '__tag_translation_pending__';
+
 /// 通用错误视图。
 Widget exploreErrorView({
   required String error,
@@ -114,11 +116,14 @@ Future<void> showExploreAccountsPage(BuildContext context) {
 ExploreBlockingResolverBuilder? buildExploreBlockingResolver() {
   final keywords = readBlockingKeywords();
   if (keywords.isEmpty) return null;
-  return (BaseComic comic) => findBlockingKeyword(
-        comic,
-        keywords: keywords,
-        translateTag: comic.enableTagsTranslation ? translateOnlineTag : null,
-      );
+  return (BaseComic comic) {
+    if (needsBlockingTranslation(comic)) return blockingTranslationPending;
+    return findBlockingKeyword(
+      comic,
+      keywords: keywords,
+      translateTag: comic.enableTagsTranslation ? translateOnlineTag : null,
+    );
+  };
 }
 
 typedef ExploreBlockingResolverBuilder = String? Function(BaseComic comic);

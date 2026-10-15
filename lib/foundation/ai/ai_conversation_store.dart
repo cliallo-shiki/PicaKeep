@@ -44,6 +44,9 @@ class AiConversationMeta {
 class AiConversationStore {
   AiConversationStore._();
 
+  @visibleForTesting
+  static Future<void> Function(String id)? afterConversationReadForTesting;
+
   static const int _maxConversations = 50;
 
   static Future<String> get _dir async {
@@ -84,7 +87,9 @@ class AiConversationStore {
       if (!await file.exists()) return null;
 
       final content = await file.readAsString();
-      return jsonDecode(content) as Map<String, dynamic>;
+      final data = jsonDecode(content) as Map<String, dynamic>;
+      await afterConversationReadForTesting?.call(id);
+      return data;
     } catch (e) {
       print('Failed to load conversation $id: $e');
       return null;

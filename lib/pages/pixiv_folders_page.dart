@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
+import 'package:picakeep/pages/online_comic/download_feedback.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' hide Row;
 import 'package:picakeep/base.dart';
@@ -103,9 +105,14 @@ class _FolderPickerState extends State<_FolderPicker> {
     try {
       folders = widget.library.folders(counts: true);
     } catch (error) {
-      return AlertDialog(title: const Text('无法读取下载文件夹'),
-        content: Text('$error'), actions: [TextButton(
-          onPressed: () => Navigator.pop(context), child: const Text('关闭'))]);
+      return AlertDialog(
+          title: const Text('无法读取下载文件夹'),
+          content: Text('$error'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('关闭'))
+          ]);
     }
     return AlertDialog(
       title: const Text('选择下载文件夹'),
@@ -232,8 +239,9 @@ Future<void> downloadPixivToFolder(BuildContext context, PixivComicInfo info,
     if (library.find(target.id, id) case final existing?) {
       await PixivLibrary.snapshotOf(existing.path);
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('此文件夹已存在该作品')));
+        showOperationFeedback(context, '此文件夹已存在该作品',
+            kind: OperationFeedbackKind.download,
+            status: OperationFeedbackStatus.existing);
       }
       return;
     }
@@ -250,11 +258,11 @@ Future<void> downloadPixivToFolder(BuildContext context, PixivComicInfo info,
       }
       return;
     }
-    await OnlineDownloadManager.instance.enqueuePixiv(info, target: target);
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已加入下载队列：${target.name}')));
-    }
+    if(!context.mounted) return;
+    await enqueueDownloadWithFeedback(
+        context,
+        () =>
+            OnlineDownloadManager.instance.enqueuePixiv(info, target: target));
   } catch (e) {
     if (context.mounted) await _showError(context, e);
   }

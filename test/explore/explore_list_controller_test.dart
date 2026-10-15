@@ -45,6 +45,8 @@ class _FakeComic extends BaseComic {
   List<String> get tags => const <String>[];
   @override
   String get description => '';
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 /// 一次 `loadComics` 的脚本：条目 id 序列 + 续页游标 + 可选错误 / 挂起闸门。

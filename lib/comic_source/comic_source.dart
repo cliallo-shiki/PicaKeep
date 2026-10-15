@@ -6,8 +6,14 @@ import 'package:flutter/widgets.dart';
 import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
+import 'declarative/bindings.dart';
+import 'search_query.dart';
+export 'search_query.dart';
+
 
 import 'built_in/picacg.dart';
 import 'built_in/jm.dart';
@@ -16,6 +22,8 @@ import 'built_in/nhentai.dart';
 // 第十八轮新增在线源。
 import 'built_in/pixiv.dart';
 import 'built_in/komiic.dart';
+
+typedef SearchQuerySession = Future<Res<List<BaseComic>>> Function(int page, {bool refresh});
 
 typedef LoginHandler = Future<Res<bool>> Function(
   String username,
@@ -68,11 +76,39 @@ class ComicSource {
     this.comicPageBuilder,
     this.authorPageBuilder,
     this.imageHeadersBuilder,
+    this.imageProviderBuilder,
+    this.requiresLogin = true,
+    this.sourceDataPath,
+    this.onDataLoaded,
     this.idMatcher,
     Map<String, dynamic>? data,
   }) : data = data ?? <String, dynamic>{};
 
+  /// Installed definitions remain available for accounts and offline records.
   static final List<ComicSource> sources = <ComicSource>[];
+  static final ValueNotifier<int> availabilityChanges = ValueNotifier<int>(0);
+  static List<ComicSource> get availableSources =>
+      sources.where((source) => source.isEnabled).toList(growable: false);
+  bool get isEnabled =>
+      ComicSourceSettings.fromSettings(appdata.settings).isEnabled(key);
+  int get onlineGeneration => _onlineGeneration;
+  int _onlineGeneration = 0;
+
+  /// Called only after the authoritative preferences have persisted.
+  static void notifyAvailabilityChanged([String? sourceKey, bool invalidateOnline = true]) {
+    for (final source in sources) {
+      if (invalidateOnline && (sourceKey == null || source.key == sourceKey)) {
+        source._onlineGeneration++;
+      }
+    }
+    availabilityChanges.value++;
+  }
+
+  static ComicSource requireOnline(String key) {
+    final source = require(key);
+    if (!source.isEnabled) throw StateError('漫画源已停用：${source.name}');
+    return source;
+  }
 
   static List<ComicSource> get builtIn =>
       <ComicSource>[picacg, jm, ehentai, nhentai, pixiv, komiic];
@@ -88,10 +124,7 @@ class ComicSource {
   }
 
   static Future<void> _loadCustomSources() async {
-    // JS custom sources are intentionally disabled in this phase. The hook is
-    // left here so a later JS-engine task can attach directory scanning without
-    // changing the source registry contract.
-    return;
+    await DeclarativeSources.load();
   }
 
   static ComicSource? find(String key) {
@@ -125,6 +158,10 @@ class ComicSource {
 
   /// 可选:源级别封面/图片请求头钩子。默认 `null`,消费端回退裸 `NetworkImage`。
   final ImageHeadersBuilder? imageHeadersBuilder;
+  final ImageProvider Function(String url)? imageProviderBuilder;
+  final bool requiresLogin;
+  final String? sourceDataPath;
+  final FutureOr<void> Function(ComicSource source)? onDataLoaded;
 
   /// 可选:ID 直跳正则。搜索页检测到输入文本匹配时，建议列表出现「打开漫画」条目。
   /// 匹配后搜索页将文本传给 [comicPageBuilder]（前缀剥离由源自行处理）。
@@ -139,7 +176,7 @@ class ComicSource {
   /// 本轮保存期间是否又发生了新修改（需要再写一轮）。
   bool _saveAgain = false;
 
-  String get filePath => '${App.dataPath}${Platform.pathSeparator}comic_source'
+  String get filePath => sourceDataPath ?? '${App.dataPath}${Platform.pathSeparator}comic_source'
       '${Platform.pathSeparator}$key.data';
 
   /// 文件写入接缝：默认写 [filePath]，测试可替换为受控实现。
@@ -161,6 +198,7 @@ class ComicSource {
   Future<void> loadData() async {
     final file = File(filePath);
     if (!await file.exists()) {
+      await onDataLoaded?.call(this);
       return;
     }
     try {
@@ -175,9 +213,12 @@ class ComicSource {
       LogManager.addLog(
         LogLevel.error,
         'ComicSource',
-        'Failed to load $key data: $error\n$stackTrace',
+        key.startsWith('custom_')
+            ? 'Custom source account data could not be loaded'
+            : 'Failed to load $key data: $error\n$stackTrace',
       );
     }
+    await onDataLoaded?.call(this);
   }
 
   /// 保存源数据，并在返回时保证"调用者此前的修改已经落盘"。
@@ -278,6 +319,12 @@ class SearchPageData {
     this.searchOptions = const <SearchOption>[],
     this.defaultOption = '',
     this.enableTagsSuggestions = false,
+    this.supportsEmptyKeyword = false,
+    this.supportsLanguage = false,
+    this.supportsEhFilters = false,
+    this.createSession,
+    this.supportsRandomAccess = true,
+    this.stopsOnEmptyPage = true,
   });
 
   final OnlineSearchLoader loadPage;
@@ -287,6 +334,11 @@ class SearchPageData {
   /// 是否在搜索框输入时显示标签建议列表。
   /// eh/nh 源设为 true；picacg/jm 保持默认 false。
   final bool enableTagsSuggestions;
+  final bool supportsEmptyKeyword, supportsLanguage, supportsEhFilters;
+  final bool supportsRandomAccess, stopsOnEmptyPage;
+  final SearchQuerySession Function(SearchQuery query)? createSession;
+  SearchQuerySession openSession(SearchQuery query) => createSession?.call(query)
+    ?? ((page, {bool refresh = false}) => loadPage(query.effectiveKeyword, page, query.option));
 }
 
 class SearchOption {

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:photo_view/photo_view.dart';
 
 import 'package:picakeep/components/info_value_action.dart';
+import 'package:picakeep/components/operation_feedback.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/state_controller.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
 import 'package:picakeep/network/res.dart';
@@ -10,6 +12,11 @@ import 'package:picakeep/tools/translations.dart';
 
 import 'online_comic_page_components.dart';
 import 'online_comic_page_logic.dart';
+
+class FavoriteCancellationPartial implements Exception {
+  const FavoriteCancellationPartial(this.message);
+  final String message;
+}
 
 /// 通用在线漫画详情页基类。
 ///
@@ -103,11 +110,12 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
   Future<void> _confirmAndCancelPlatformFavorite(
       BuildContext context, T data, bool wasFavorite) async {
     if (!wasFavorite) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('当前未收藏，无需取消')),
-      );
+      showOperationFeedback(context, '当前未收藏，无需取消',
+          status: OperationFeedbackStatus.existing);
       return;
     }
+    final source = ComicSource.find(sourceKey);
+    final account = source?.data['token'];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -127,22 +135,36 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     );
     if (confirmed != true || !context.mounted) return;
 
-    final ok = await performCancelPlatformFavorite(data);
-    if (!context.mounted) return;
-    if (ok == null || ok == true) {
-      // 图标语义是「平台 OR 本地」，但这里只做平台取消：直接熄灭图标。
-      // **不能**重读 loadFavoriteState —— 四源它读的都是页面加载时的快照
-      //（`data.isFavourite` / `data.favorite`），取消后重读仍是旧值，
-      // 图标会"提示已取消却还亮着"（真机实测到的 bug）。
-      refreshFavorite(ok == true ? false : await loadFavoriteState(data));
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已取消网络收藏')),
-      );
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('取消网络收藏失败')),
-      );
+    if (!identical(source, ComicSource.find(sourceKey)) ||
+        source?.data['token'] != account) {
+      showOperationFeedback(context, '账号或来源已改变，请重新确认',
+          status: OperationFeedbackStatus.failed);
+      return;
+    }
+    final ticket = beginOperationFeedback(context, '正在取消网络收藏…',
+        identityIsCurrent: () =>
+            identical(source, ComicSource.find(sourceKey)) &&
+            source?.data['token'] == account);
+    try {
+      final ok = await performCancelPlatformFavorite(data);
+      if (!context.mounted || !ticket.isCurrent) return;
+      if (ok == null || ok == true) {
+        // 图标语义是「平台 OR 本地」，但这里只做平台取消：直接熄灭图标。
+        // **不能**重读 loadFavoriteState —— 四源它读的都是页面加载时的快照
+        //（`data.isFavourite` / `data.favorite`），取消后重读仍是旧值，
+        // 图标会"提示已取消却还亮着"（真机实测到的 bug）。
+        refreshFavorite(ok == true ? false : await loadFavoriteState(data));
+        if (!context.mounted) return;
+        ticket.finish(ok == true ? '已取消网络收藏' : '操作已提交，收藏状态已重新核验');
+      } else {
+        ticket.finish('取消网络收藏失败', status: OperationFeedbackStatus.failed);
+      }
+    } on FavoriteCancellationPartial catch(result) {
+      ticket.finish(result.message,status: OperationFeedbackStatus.partial);
+    } catch (_) {
+      ticket.finish('取消失败，未能确认网络收藏结果', status: OperationFeedbackStatus.failed);
+    } finally {
+      ticket.cancel();
     }
   }
 
@@ -404,6 +426,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
                   const SizedBox(height: 8),
                   buildTagsSectionOverride(context, data, tags) ??
                       OnlineComicTagsSection(
+                        sourceKey: sourceKey,
                         tags: tags,
                         onTagTap: (t, c) => onTagTap(context, t, c),
                         enableTagTranslation: enableTagTranslation,
@@ -524,6 +547,9 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
         OnlineComicCover(
           url: extractCover(data) ?? '',
           headers: imageHeaders,
+          provider: ComicSource.find(sourceKey)
+              ?.imageProviderBuilder
+              ?.call(extractCover(data) ?? ''),
           onTap: (extractCover(data) ?? '').isEmpty
               ? null
               : () {
@@ -533,6 +559,9 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
                       url: extractCover(data)!,
                       headers: imageHeaders,
                       heroTag: heroTag,
+                      provider: ComicSource.find(sourceKey)
+                          ?.imageProviderBuilder
+                          ?.call(extractCover(data)!),
                     ),
                   ));
                 },
@@ -825,11 +854,13 @@ class _OnlineCoverPreviewPage extends StatelessWidget {
     required this.url,
     required this.headers,
     required this.heroTag,
+    this.provider,
   });
 
   final String url;
   final Map<String, String>? headers;
   final String heroTag;
+  final ImageProvider? provider;
 
   @override
   Widget build(BuildContext context) {
@@ -841,7 +872,7 @@ class _OnlineCoverPreviewPage extends StatelessWidget {
         tag: heroTag,
         child: PhotoView(
           minScale: PhotoViewComputedScale.contained * 0.9,
-          imageProvider: NetworkImage(url, headers: headers),
+          imageProvider: provider ?? NetworkImage(url, headers: headers),
           filterQuality: FilterQuality.medium,
           loadingBuilder: (context, event) {
             return const ColoredBox(

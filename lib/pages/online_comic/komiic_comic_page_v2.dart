@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
+import 'download_feedback.dart';
 import 'package:flutter/services.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
@@ -251,28 +253,20 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
       return;
     }
     if (supportsChapterDownloads(data)) {
-      final added = await showOnlineChapterDownloadSelection(context,
+      await showOnlineChapterDownloadSelection(context,
           title: data.title,
           chapterNames: extractEpisodes(data)!,
           sourceKey: sourceKey,
           candidateIds: downloadCandidateIds(data)!,
           onSubmit: (indexes) => OnlineDownloadManager.instance
               .enqueueKomiic(data, chapterIndexes: indexes));
-      if (added && context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已加入下载队列')));
-      }
+
       return;
     }
     final res = await OnlineDownloadManager.instance
         .enqueueKomiic(data, chapterIndexes: [0]);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-            res.error ? '加入下载队列失败：${res.errorMessageWithoutNull}' : '已加入下载队列'),
-      ),
-    );
+    showDownloadEnqueueFeedback(context, res);
   }
 
   @override
@@ -322,8 +316,12 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
     // 让已收藏时底部按钮直接是「取消收藏」。查询失败按未收藏处理，不阻断面板。
     final currentRes = await network.getComicFolders(data.id);
     if (!context.mounted) return;
-    final currentFolderIds =
-        currentRes.error ? const <String>[] : currentRes.data;
+    if (currentRes.error) {
+      showOperationFeedback(context, '未能确认当前收藏夹，请重试',
+          status: OperationFeedbackStatus.failed);
+      return;
+    }
+    final currentFolderIds = List<String>.of(currentRes.data);
 
     final result = await showPlatformFavoritePanel(
       context,
@@ -353,18 +351,24 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
           if (currentFolderIds.isEmpty) {
             return const PlatformFavoriteSubmitResult.ok();
           }
-          for (final id in currentFolderIds) {
+          final removed = <String>[];
+          for (final id in [...currentFolderIds]) {
             final res = await network.addOrDelFavorite(
               comicId: data.id,
               folderId: id,
               isAdding: false,
             );
             if (res.error) {
+              currentFolderIds.removeWhere(removed.contains);
               return PlatformFavoriteSubmitResult.failed(
-                '取消收藏失败: ${res.errorMessageWithoutNull}',
+                removed.isEmpty
+                    ? '取消收藏失败，请重试'
+                    : '已从 ${removed.length} 个收藏夹移除，其余取消失败；再次提交只处理剩余收藏夹',
               );
             }
+            removed.add(id);
           }
+          currentFolderIds.clear();
           return const PlatformFavoriteSubmitResult.ok();
         }
 
@@ -388,24 +392,23 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
     );
 
     if (!context.mounted || result == null) return;
-    switch (result.action) {
-      case PlatformFavoriteAction.platformSubmitted:
-        // 平台态已确定（面板只在提交成功后才回传目标态），直接刷图标。
-        final nowFavorite = result.favoriteTarget ?? wasFavorite;
-        refreshFavorite(nowFavorite);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(nowFavorite ? '收藏成功' : '已取消收藏')),
-        );
-      case PlatformFavoriteAction.localSubmitted:
-        final localResult = result.localResult;
-        if (localResult != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(localFavoriteSingleMessage(localResult))),
-          );
-        }
-        // 本地收藏不影响平台态，但图标语义是「平台 OR 本地」，重算一次。
-        refreshFavorite(wasFavorite || isLocallyFavorited(localItem));
+    // 平台态已确定（面板只在提交成功后才回传目标态），直接刷图标。
+    final platformNow = result.platformSubmitted
+        ? (result.platformTarget ?? wasFavorite)
+        : wasFavorite;
+    if (result.platformSubmitted) {
+      showOperationFeedback(
+          context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
+          status: result.partial
+              ? OperationFeedbackStatus.partial
+              : OperationFeedbackStatus.success);
     }
+    final localResult = result.localResult;
+    if (localResult != null) {
+      showLocalFavoriteResultFeedback(context, localResult);
+    }
+    // 图标语义是「平台 OR 本地」，两侧都落定后按真实状态重算一次。
+    refreshFavorite(platformNow || isLocallyFavorited(localItem));
   }
 
   /// 长按收藏按钮「取消网络收藏」：从该书所在的**所有**夹移除。
@@ -421,13 +424,21 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
     if (foldersRes.error) return false;
     final folderIds = foldersRes.data;
     if (folderIds.isEmpty) return true;
+    var removed = 0;
     for (final id in folderIds) {
       final res = await network.addOrDelFavorite(
         comicId: data.id,
         folderId: id,
         isAdding: false,
       );
-      if (res.error) return false;
+      if (res.error) {
+        if (removed > 0) {
+          throw FavoriteCancellationPartial(
+              '已从 $removed 个收藏夹移除，剩余收藏取消未能确认；已移除的结果保留');
+        }
+        return false;
+      }
+      removed++;
     }
     return true;
   }

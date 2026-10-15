@@ -377,7 +377,8 @@ void main() {
     appdata.settings[83] = '0';
     App.notifyDisplaySettingsChanged();
     await tester.pumpAndSettle();
-    expect(find.text('已屏蔽：屏蔽词'), findsOneWidget);
+    expect(find.text('已屏蔽'), findsOneWidget);
+    expect(find.text('屏蔽词 作品0'), findsNothing);
     expect(provider.overviews, 1);
   });
 

@@ -6,6 +6,9 @@ import 'package:flutter/scheduler.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/network/res.dart';
+import 'package:picakeep/components/operation_feedback.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
+import 'download_feedback.dart';
 
 final _openChapterPanels = <String>{};
 
@@ -16,20 +19,35 @@ Future<bool> showOnlineChapterDownloadSelection(
   required String sourceKey,
   required List<String> candidateIds,
   required Future<Res<bool>> Function(List<int>) onSubmit,
-}) =>
-    showChapterDownloadSelection(
-      context,
-      title: title,
-      chapterNames: chapterNames,
-      identity: '$sourceKey/${candidateIds.join("|")}',
-      loadStatuses: () => OnlineDownloadManager.instance.chapterStatuses(
-          sourceKey: sourceKey,
-          candidateIds: candidateIds,
-          chapterCount: chapterNames.length),
-      statusChanges: Listenable.merge(
-          [OnlineDownloadManager.instance.version, App.localDataVersion]),
-      onSubmit: onSubmit,
-    );
+}) {
+  final source = ComicSource.find(sourceKey);
+  final account = source?.data['token'];
+  Res<bool>? committed;
+  return showChapterDownloadSelection(
+    context,
+    title: title,
+    chapterNames: chapterNames,
+    identity: '$sourceKey/${candidateIds.join("|")}',
+    loadStatuses: () => OnlineDownloadManager.instance.chapterStatuses(
+        sourceKey: sourceKey,
+        candidateIds: candidateIds,
+        chapterCount: chapterNames.length),
+    statusChanges: Listenable.merge(
+        [OnlineDownloadManager.instance.version, App.localDataVersion]),
+    onSubmit: (indexes) async {
+      if (!identical(source, ComicSource.find(sourceKey)) ||
+          source?.data['token'] != account) {
+        return const Res.error('账号或来源已改变，请重新选择');
+      }
+      return committed = await onSubmit(indexes);
+    },
+  ).then((added) {
+    if (added && committed != null && context.mounted) {
+      showDownloadEnqueueFeedback(context, committed!);
+    }
+    return added;
+  });
+}
 
 Future<bool> showChapterDownloadSelection(
   BuildContext context, {
@@ -336,15 +354,19 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
       _submitting = true;
       _submitError = null;
     });
+    final ticket = beginOperationFeedback(context, '正在加入下载队列…',
+        kind: OperationFeedbackKind.download);
     try {
       final result = await widget.onSubmit(indexes);
       if (!mounted || generation != _generation) return;
       if (result.error || result.data != true) {
+        ticket.finish('入队失败，请重试', status: OperationFeedbackStatus.failed);
         setState(() {
           _submitError =
               result.error ? result.errorMessageWithoutNull : '未加入下载队列';
         });
       } else {
+        ticket.cancel();
         setState(() {
           _submitting = false;
           _completed = true;
@@ -354,12 +376,14 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
         });
       }
     } catch (error) {
+      ticket.finish('入队失败，请重试', status: OperationFeedbackStatus.failed);
       if (mounted && generation == _generation) {
         setState(() {
           _submitError = '加入下载队列失败：$error';
         });
       }
     } finally {
+      ticket.cancel();
       if (mounted && generation == _generation) {
         setState(() {
           _submitting = false;

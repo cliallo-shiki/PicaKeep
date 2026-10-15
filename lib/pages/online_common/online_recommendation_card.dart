@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/components/pixiv_bookmark_button.dart';
+import 'package:picakeep/components/tag_actions.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
@@ -20,6 +21,7 @@ import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/online_comic/pixiv_author_page_v2.dart';
 import 'online_comic_list_item.dart';
 import 'online_waterfall_card.dart';
+import 'blocked_comic_placeholder.dart';
 
 class _BookmarkState {
   _BookmarkState(this.input, this.value)
@@ -382,6 +384,8 @@ class OnlineRecommendationCard extends StatefulWidget {
 }
 
 class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
+  final _slotKey = GlobalKey();
+  double? _slotHeight;
   bool _openingAccounts = false;
   int _generation = 0;
   int _detailGeneration = 0;
@@ -598,6 +602,18 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.blockedBy != null) {
+      if (widget.compactPreview) {
+        return const BlockedComicPlaceholder(height: 120);
+      }
+      return LayoutBuilder(builder: (context, constraints) {
+        final ratio = (_pixiv?.width ?? 0) > 0 && (_pixiv?.height ?? 0) > 0
+            ? _pixiv!.width! / _pixiv!.height!
+            : .75;
+        return BlockedComicPlaceholder(
+            height: _slotHeight ?? constraints.maxWidth / ratio + 76);
+      });
+    }
     final comic = widget.comic;
     final pixiv = _pixiv;
     if (widget.compactPreview) {
@@ -646,6 +662,7 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
             },
       imageHeaders: headers,
       onTap: _openDetail,
+      onLongPress: () => showComicBlocking(context, comic),
       author: widget.isAuthorPage ? '' : author,
       authorAvatarUrl: widget.isAuthorPage ? '' : pixiv?.authorAvatar ?? '',
       showAuthorAvatar: !widget.isAuthorPage,
@@ -680,18 +697,14 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
           (PixivBookmarkFeedbackHost.maybeOf(context)?.isCurrent ?? true),
       favoriteEvent: (_eventTicket?.isCurrent ?? true) ? _bookmarkEvent : null,
     );
-    if (widget.blockedBy == null) return card;
-    return Opacity(
-      opacity: .45,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        card,
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-          child: Text('已屏蔽：${widget.blockedBy}',
-              style: Theme.of(context).textTheme.labelSmall),
-        ),
-      ]),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_slotKey.currentContext?.findRenderObject()
+          case final RenderBox box) {
+        if (box.hasSize) _slotHeight = box.size.height;
+      }
+    });
+    return KeyedSubtree(key: _slotKey, child: card);
   }
 
   Widget _compactPreview(BuildContext context, PixivComicBrief? pixiv) {
@@ -711,6 +724,7 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
             child: InkWell(
               key: const ValueKey('compact-preview-detail'),
               onTap: _actionsCurrent ? _openDetail : null,
+              onLongPress: () => showComicBlocking(context, comic),
               child: _compactImage(context, pixiv, headers),
             ),
           ),
@@ -758,7 +772,7 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
           ),
       ]),
     );
-    return widget.blockedBy == null ? tile : Opacity(opacity: .45, child: tile);
+    return tile;
   }
 
   Widget _compactImage(BuildContext context, PixivComicBrief? pixiv,

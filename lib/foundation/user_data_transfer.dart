@@ -36,12 +36,21 @@
 ///    也只取其中的 `comic_source/`（原项目的打包逻辑会把非源目录塞进 download/）。
 library;
 
+import 'comic_source_settings.dart';
+import 'ai/ai_settings.dart';
+import 'jm_download_image_encoding.dart';
+import 'favorite_query_display.dart';
+import 'query_collections.dart';
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
+// `base.dart` 只为读"本应用当前 settings 数组长度"（补齐槽位用）。
+// Dart 允许 import 环（无需延迟初始化），此处只读 `Appdata().settings.length`。
+import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/user_data_transfer_sqlite.dart';
@@ -108,6 +117,10 @@ class UserDataTransfer {
       void addBytes(String name, List<int> bytes) {
         archive.addFile(ArchiveFile(name, bytes.length, bytes));
       }
+
+      addBytes('query_collections.json',
+          utf8.encode(jsonEncode(await QueryCollections.exportSnapshot())));
+      details.add('查询收藏与全局屏蔽词（版本2，含标签显示信息，独立于账号数据）');
 
       // settings 打包时**改名为 appdata**，与原项目导出一致 ——
       // 这样产出的文件能被原项目直接导入，反之亦然。
@@ -200,6 +213,14 @@ class UserDataTransfer {
       }
 
       await _importSettings(entries, details);
+      if (entries['query_collections.json'] case final Uint8List bytes) {
+        if (bytes.length > 1024 * 1024) {
+          throw const FormatException('查询收藏备份超过上限');
+        }
+        await QueryCollections.importSnapshot(
+            jsonDecode(utf8.decode(bytes)) as Map);
+        details.add('查询收藏与全局屏蔽词（已合并并保存）');
+      }
       await _importCookies(entries, details);
       await _importComicSources(entries, details);
       await _importDatabase(entries, 'history.db', details);
@@ -253,16 +274,90 @@ class UserDataTransfer {
     }
 
     // 只取前缀长度内的项；包比前缀短就取包的整个长度。
+    final previousSourceConfig = ComicSourceSettings.fromSettings(current);
     final take = imported.length < kPicacomicSettingsPrefixLength
         ? imported.length
         : kPicacomicSettingsPrefixLength;
-    if (current.length < imported.length) {
+    // 补齐到"本应用当前数组长度"与"包长度"的较大值。
+    //
+    // 只按包长度补齐是不够的：磁盘上的 settings 可能短于当前版本（老用户第一次
+    // 导入），补完仍短一条，末尾新增的设置项就会**缺位** —— 导入后不生效。
+    // 这里不落任何默认值（留空串，由 `readSettings` / `readDataFromJson` 归一化），
+    // 只是把槽位补足，保持"包只覆盖前 95 项"的既有语义不变。
+    final targetLength = imported.length > Appdata().settings.length
+        ? imported.length
+        : Appdata().settings.length;
+    if (current.length < targetLength) {
       current = List<String>.of(current)
-        ..addAll(List<String>.filled(imported.length - current.length, ''));
+        ..addAll(List<String>.filled(targetLength - current.length, ''));
     }
     for (var i = 0; i < take; i++) {
       current[i] = imported[i];
     }
+    // Restore only this plan's high setting. Explicit legacy imports re-migrate
+    // imported preferences rather than silently keeping the newer enabled map.
+    final sourceConfig = ComicSourceSettings.fromSettings(imported,
+        preferLegacy: imported.length <= comicSourceSettingsIndex);
+    if (imported.length <= comicSourceSettingsIndex) {
+      // A short legacy prefix has no authority over absent source preferences.
+      // Even a full old package cannot re-enable later custom/Pixiv/Komiic keys.
+      for (final entry in previousSourceConfig.enabled.entries) {
+        if (imported.length <= 82 ||
+            !{'picacg', 'ehentai', 'jm', 'nhentai'}.contains(entry.key)) {
+          sourceConfig.enabled[entry.key] = entry.value;
+        }
+      }
+      if (imported.length <= 63) {
+        sourceConfig.defaultSearchSource =
+            previousSourceConfig.defaultSearchSource;
+      }
+      for (final section
+          in {'category': 67, 'favorites': 68, 'explore': 77}.entries) {
+        if (imported.length <= section.value) {
+          if (previousSourceConfig.pageOrder[section.key] != null) {
+            sourceConfig.pageOrder[section.key] =
+                List.of(previousSourceConfig.pageOrder[section.key]!);
+          }
+          sourceConfig.pageVisibility.addEntries(previousSourceConfig
+              .pageVisibility.entries
+              .where((entry) => entry.key.startsWith('${section.key}/')));
+        }
+      }
+      if (imported.length < kPicacomicSettingsPrefixLength) {
+        sourceConfig.automaticCheckIn
+            .addAll(previousSourceConfig.automaticCheckIn);
+      }
+    }
+    sourceConfig.writeTo(current);
+    // Same-version JM storage policy is an explicit high-slot allowlist item.
+    // Older backups have no authority to reset the current download choice.
+    while (current.length <= jmDownloadImageEncodingSettingIndex) {
+      current.add('');
+    }
+    current[jmDownloadImageEncodingSettingIndex] =
+        normalizeJmDownloadImageEncoding(
+            imported.length > jmDownloadImageEncodingSettingIndex
+                ? imported[jmDownloadImageEncodingSettingIndex]
+                : current[jmDownloadImageEncodingSettingIndex]);
+    while (current.length <= favoriteQueryDisplayOrderSettingIndex) {
+      current.add('');
+    }
+    current[favoriteQueryDisplayOrderSettingIndex] =
+        FavoriteQueryDisplayOrder.fromValue(
+                imported.length > favoriteQueryDisplayOrderSettingIndex
+                    ? imported[favoriteQueryDisplayOrderSettingIndex]
+                    : current[favoriteQueryDisplayOrderSettingIndex])
+            .value;
+    // Only a package that explicitly contains this same-version field may
+    // change it; an older package preserves the current reasoning language.
+    while (current.length <= aiChineseReasoningSettingIndex) {
+      current.add('');
+    }
+    current[aiChineseReasoningSettingIndex] =
+        normalizeAiChineseReasoningEnabled(
+            imported.length > aiChineseReasoningSettingIndex
+                ? imported[aiChineseReasoningSettingIndex]
+                : current[aiChineseReasoningSettingIndex]);
     await target.writeAsString(jsonEncode(current), flush: true);
     details.add('设置（覆盖前 $take 项，保留本应用新增的 '
         '${current.length - take} 项）');

@@ -1,4 +1,5 @@
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/network/eh_network/eh_brief_models.dart';
 
 // 列表条目 / 分页结果 / HTML 响应 / 分类榜期枚举已拆到纯 Dart 的
@@ -10,6 +11,7 @@ export 'package:picakeep/network/eh_network/eh_brief_models.dart';
 /// 历史接入：照 PicaKeep 现有 picacg 范式，直接定义 [historyType] / [target] /
 /// [cover] getter（PicaKeep 已移除上游的 HistoryMixin 抽象，不再 with mixin）。
 class Gallery {
+  ComicPreviewDocument? previews;
   String title;
   String? subTitle;
   String type;

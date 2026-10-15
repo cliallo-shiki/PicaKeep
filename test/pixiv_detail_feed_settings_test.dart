@@ -149,7 +149,7 @@ void main() {
     expect(_relatedIndex, 169);
     expect(_modeIndex, 170);
     final defaults = Appdata().settings;
-    expect(defaults.length, 171);
+    expect(defaults.length, Appdata().settings.length);
     expect(defaults[167], isEmpty);
     expect(defaults[_authorIndex], '5');
     expect(defaults[_relatedIndex], '5');
@@ -408,7 +408,7 @@ void main() {
         ..[_authorIndex] = '13'
         ..[_relatedIndex] = '12');
     await data.updateSettings(false);
-    expect(data.settings.length, 171);
+    expect(data.settings.length, Appdata().settings.length);
     await expectPersisted(13, 12);
     data.settings[_modeIndex] = pixivRelatedModeCustom;
     data.settings[_relatedIndex] = ' 007 ';

@@ -1,3 +1,9 @@
+import 'comic_sources_settings.dart';
+import 'favorite_query_display_setting.dart';
+import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/jm_download_image_encoding.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/foundation/ai/ai_tool_plugin_store.dart';
 import 'package:picakeep/pages/illust_folder_selector.dart';
 import 'dart:async';
@@ -26,6 +32,7 @@ import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_directory_migration.dart';
 import 'package:picakeep/foundation/illust_card_info_config.dart';
 import 'package:picakeep/foundation/download_migration_controller.dart';
+import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
@@ -175,6 +182,7 @@ class _SettingsPageState extends State<SettingsPage> {
     "APP",
     "网络",
     "AI",
+    "漫画源",
     "下载",
     "APP能力",
     "关于"
@@ -188,6 +196,7 @@ class _SettingsPageState extends State<SettingsPage> {
     Icons.apps,
     Icons.wifi,
     Icons.smart_toy_outlined,
+    Icons.source_outlined,
     Icons.download_outlined,
     Icons.cloud_sync_outlined,
     Icons.info
@@ -512,9 +521,10 @@ class _SettingsPageState extends State<SettingsPage> {
         4 => buildAppSettings(width, context),
         5 => buildNetworkSettings(width, context),
         6 => AiSettingsPage(width: width),
-        7 => _buildDownloadSettings(width),
-        8 => buildAppCapabilitiesSettings(width, context),
-        9 => buildAbout(width),
+        7 => const ComicSourcesSettings(),
+        8 => _buildDownloadSettings(width),
+        9 => buildAppCapabilitiesSettings(width, context),
+        10 => buildAbout(width),
         _ => throw UnimplementedError()
       };
     }
@@ -847,6 +857,7 @@ class SelectSetting extends StatefulWidget {
     super.key,
     this.leading,
     required this.title,
+    this.subTitle,
     required this.settingsIndex,
     required this.values,
     required this.titles,
@@ -860,6 +871,13 @@ class SelectSetting extends StatefulWidget {
 
   final Widget? leading;
   final String title;
+
+  /// 可选的说明行（与 [SwitchSetting.subTitle] 同款）。
+  ///
+  /// 用在"选项含义无法自解释"的设置上，例如探索页缓存策略要说明三档各自的
+  /// 行为边界与当前实现范围。不传时布局与改动前逐字节一致。
+  final String? subTitle;
+
   final int settingsIndex;
   final List<String> values;
   final List<String> titles;
@@ -880,6 +898,7 @@ class _SelectSettingState extends State<SelectSetting> {
     return buildResponsiveSettingTile(
       leading: widget.leading,
       title: Text(widget.title),
+      subtitle: widget.subTitle != null ? Text(widget.subTitle!) : null,
       trailingWidth: widget.controlWidth,
       trailing: Select(
         width: widget.controlWidth,

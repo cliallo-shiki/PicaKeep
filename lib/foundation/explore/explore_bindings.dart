@@ -6,8 +6,15 @@
 /// 页面与未来 AI 工具都只拿 `ExploreRegistry`，不直接 new 网络单例。
 library;
 
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/comic_source/declarative/adapter.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/providers/eh_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/jm_explore_provider.dart';
@@ -60,6 +67,51 @@ class ExploreBindings {
   /// `ComicSource.init()` 之后调用；未初始化时调用方必须保持旧的探索实例不变。
   static ExploreBindings install({ExploreRegistry? registry}) {
     final target = registry ?? ExploreRegistry();
+    target.sourceEnabled = (key) => ComicSource.find(key)?.isEnabled ?? false;
+    final descriptorCache = <String, (String, ExploreSourceDescriptor)>{};
+    target.transformDescriptor = (descriptor) {
+      final config = ComicSourceSettings.fromSettings(appdata.settings);
+      final identity = jsonEncode([
+        config.pageOrder,
+        config.pageVisibility,
+        descriptor.sourceKey == 'picacg' ? config.picacgDefaultSort : null
+      ]);
+      final cached = descriptorCache[descriptor.sourceKey];
+      if (cached?.$1 == identity) return cached!.$2;
+      final entries = <ExploreEntry>[];
+      for (final kind in ExploreSectionKind.values) {
+        final section =
+            kind == ExploreSectionKind.category ? 'category' : 'explore';
+        entries.addAll(config.orderPages(
+            section,
+            descriptor.entriesOf(kind).map((entry) {
+              if (descriptor.sourceKey != 'picacg' ||
+                  entry.optionById('dd') == null) { return entry; }
+              return ExploreEntry(
+                  id: entry.id,
+                  label: entry.label,
+                  kind: entry.kind,
+                  options: entry.options,
+                  defaultOptionId: config.picacgDefaultSort,
+                  description: entry.description,
+                  singlePage: entry.singlePage,
+                  supportsRefresh: entry.supportsRefresh,
+                  availableAsTab: entry.availableAsTab,
+                  directoryAsTab: entry.directoryAsTab);
+            }),
+            (entry) => '${descriptor.sourceKey}/${entry.id}'));
+      }
+      final transformed = ExploreSourceDescriptor(
+          sourceKey: descriptor.sourceKey,
+          name: descriptor.name,
+          entries: entries,
+          requiresLogin: descriptor.requiresLogin);
+      descriptorCache[descriptor.sourceKey] = (identity, transformed);
+      return transformed;
+    };
+    target.orderSources = (sources) =>
+        ComicSourceSettings.fromSettings(appdata.settings)
+            .orderPages('sources', sources, (source) => source.sourceKey);
     target
       ..register(JmExploreProvider(
         isLoggedInGetter: () => _sourceLoggedIn('jm'),
@@ -93,6 +145,11 @@ class ExploreBindings {
         contextFingerprintGetter: () => _pixivFingerprint(),
         network: PixivNetwork(),
       ));
+    for (final runtime in DeclarativeSources.runtimes.values) {
+      if (runtime.definition.endpoint('browse') != null) {
+        target.register(DeclarativeExploreProvider(runtime));
+      }
+    }
     final bindings = ExploreBindings._(target, target.contextFingerprints());
     _instance = bindings;
     return bindings;
@@ -138,7 +195,7 @@ class ExploreBindings {
         ? account.first.toString().hashCode.toString()
         : '';
     final domainIndex = _settingsValue(17);
-    return '$token|$accountKey|$domainIndex';
+    return '${source.isEnabled}|${source.onlineGeneration}|$token|$accountKey|$domainIndex';
   }
 
   /// Picacg：token + 用户 id。
@@ -148,7 +205,7 @@ class ExploreBindings {
     final token = source.data['token']?.toString() ?? '';
     final user = source.data['user'];
     final userId = user is Map ? (user['id']?.toString() ?? '') : '';
-    return '$token|$userId';
+    return '${source.isEnabled}|${source.onlineGeneration}|$token|$userId|${source.data['imageQuality']}|${source.data['appChannel']}';
   }
 
   /// EH：站点选择（表站 / 里站）+ 成员 id + igneous 摘要。
@@ -160,7 +217,7 @@ class ExploreBindings {
     final memberId = network.id;
     final igneousKey =
         network.igneous.isEmpty ? '' : network.igneous.hashCode.toString();
-    return '${source?.isLoggedIn ?? false}|$site|$memberId|$igneousKey';
+    return '${source?.isEnabled}|${source?.onlineGeneration}|${source?.isLoggedIn ?? false}|$site|$memberId|$igneousKey';
   }
 
   /// NH：JWT 是否存在 + 账号标记。
@@ -169,7 +226,7 @@ class ExploreBindings {
     if (source == null) return 'missing';
     final token = source.data['token']?.toString() ?? '';
     final name = source.data['name']?.toString() ?? '';
-    return '$token|$name';
+    return '${source.isEnabled}|${source.onlineGeneration}|$token|$name';
   }
 
   /// Komiic：Bearer token 是否存在 + 账号标记。
@@ -181,9 +238,11 @@ class ExploreBindings {
     final source = ComicSource.find('komiic');
     if (source == null) return 'loggedOut';
     final token = source.data['token']?.toString() ?? '';
-    if (token.isEmpty) return 'loggedOut';
+    if (token.isEmpty) {
+      return '${source.isEnabled}|${source.onlineGeneration}|loggedOut';
+    }
     final name = source.data['name']?.toString() ?? '';
-    return '${token.hashCode}|$name';
+    return '${source.isEnabled}|${source.onlineGeneration}|${token.hashCode}|$name';
   }
 
   /// Pixiv：PHPSESSID 是否存在 + userId + 账号标记。
@@ -198,10 +257,12 @@ class ExploreBindings {
     final source = ComicSource.find('pixiv');
     if (source == null) return 'loggedOut';
     final token = source.data['token']?.toString() ?? '';
-    if (token.isEmpty) return 'loggedOut';
+    if (token.isEmpty) {
+      return '${source.isEnabled}|${source.onlineGeneration}|loggedOut';
+    }
     final userId = source.data['userId']?.toString() ?? '';
     final name = source.data['name']?.toString() ?? '';
-    return '${token.hashCode}|$userId|$name';
+    return '${source.isEnabled}|${source.onlineGeneration}|${token.hashCode}|$userId|$name';
   }
 
   /// 读取 settings 的容错版本（越界/未初始化返回空串）。

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -9,6 +10,8 @@ import 'package:flutter/material.dart';
 // 17号计划步骤 6：Ticker 本体在 scheduler 里，material.dart 只导出
 // TickerProvider/SingleTickerProviderStateMixin，不带 Ticker 类本身。
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:picakeep/base.dart';
@@ -57,7 +60,10 @@ bool mergePendingAiAttachmentSelection(
 }
 
 class AiChatPage extends StatefulWidget {
-  const AiChatPage({super.key});
+  const AiChatPage({super.key, this.onMessageItemBuiltForTesting});
+
+  @visibleForTesting
+  final ValueChanged<int>? onMessageItemBuiltForTesting;
 
   @override
   State<AiChatPage> createState() => _AiChatPageState();
@@ -86,9 +92,16 @@ class _AiChatPageState extends State<AiChatPage>
   bool get wantKeepAlive => true;
 
   AiConversationController? _controller;
+  int _conversationLoadTicket = 0;
+  bool _conversationLoadPending = false;
+  String? _pendingConversationId;
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   late final TextEditingController _inputController;
   late final ScrollController _scrollController;
+  late final ScrollController _queuedScrollController;
+  final Set<String> _expandedQueuedIds = {};
+  PageStorageBucket _messagePageStorage = PageStorageBucket();
+  bool _pendingBottomReanchor = false;
 
   // 15号计划：消息列表改用 ScrollablePositionedList。
   // _itemScrollController 负责按 index 跳转（恢复阅读位置、后续索引面板点击跳转），
@@ -181,6 +194,9 @@ class _AiChatPageState extends State<AiChatPage>
   // _schedulePendingScroll 时若已有一帧在途，不再二次注册，避免同一帧内两次
   // _applyPendingScroll 导致 _pendingScrollFrames/extentSettled 误计。
   bool _pendingScrollScheduled = false;
+  bool _followLatest = true;
+  bool _userScrollInProgress = false;
+  Timer? _followTimer;
 
   /// pending 滚动最多连续重试的帧数（约 8 帧 ≈ 130ms）。有界重试保证标志不会
   /// 无限存活——否则一旦目标 offset 永远追不上（如会话被清空），用户之后的每次
@@ -208,9 +224,11 @@ class _AiChatPageState extends State<AiChatPage>
   final List<String> _pendingAttachments = [];
 
   /// 15轮03号计划：_send() 在 isLoading 置位前有一段 await 窗口（标签初始化、
-  /// 压缩落盘），期间用户可能再点发送/回车造成重复发送；该标志覆盖整个 _send()
-  /// 生命周期，发送与选图按钮据此禁用（计划「风险」项的二选一，选了禁用方案）。
+  /// 压缩落盘），期间用户可能再点发送/回车造成重复发送；该标志只覆盖准备和
+  /// 提交阶段，控制器接纳后即释放，不锁住后续模型生成。
   bool _sendInFlight = false;
+  int _composerSubmissionSerial = 0;
+  int _composerDraftRevision = 0;
 
   final AiPromptTagSettingsController _promptTagSettings =
       AiPromptTagSettingsController.instance;
@@ -222,15 +240,41 @@ class _AiChatPageState extends State<AiChatPage>
     super.initState();
     _inputController = TextEditingController();
     _scrollController = ScrollController();
+    _queuedScrollController = ScrollController();
     _promptTagSettings.addListener(_onPromptTagSettingsUpdate);
     _promptTagSettings.initialize();
     _loadController();
   }
 
+  int _beginConversationLoad(String? id) {
+    _conversationLoadPending = true;
+    _pendingConversationId = id;
+    return ++_conversationLoadTicket;
+  }
+
+  int _invalidateConversationLoad() {
+    _conversationLoadPending = false;
+    _pendingConversationId = null;
+    return ++_conversationLoadTicket;
+  }
+
+  bool _isCurrentConversationLoad(int ticket) =>
+      mounted && ticket == _conversationLoadTicket;
+
+  bool _acceptConversationLoad(int ticket, AiConversationController ctrl) {
+    if (!_isCurrentConversationLoad(ticket)) return false;
+    _conversationLoadPending = false;
+    _pendingConversationId = null;
+    return !ctrl.isDisposed;
+  }
+
   Future<void> _loadController() async {
+    final ticket = _beginConversationLoad(null);
     final lastId = await AiConversationStore.loadLastActiveId();
+    if (!_isCurrentConversationLoad(ticket)) return;
+    _pendingConversationId = lastId;
     final ctrl = await AiConversationRegistry.instance.getOrCreate(lastId);
-    if (mounted) {
+    if (_acceptConversationLoad(ticket, ctrl)) {
       // Fix B（13号计划）：先置 pending（Opacity=0 遮住首帧），再 setState 触发渲染，
       // 防止列表在第一帧渲染出旧位置/顶部后才 jumpTo，产生可见跳帧。
       // Fix C（13号计划）：改为 _restoreScrollOffsetAfterFrame——有记忆位置就恢复，
@@ -239,10 +283,13 @@ class _AiChatPageState extends State<AiChatPage>
       setState(() => _controller = ctrl);
       _controller!.addListener(_onControllerUpdate);
       _restoreDraft(ctrl);
+    } else if (_isCurrentConversationLoad(ticket) && _controller == null) {
+      await _newConversation();
     }
   }
 
   Future<void> _switchConversation(AiConversationMeta meta) async {
+    final ticket = _beginConversationLoad(meta.id);
     _clearPromptPanelState();
     // 15轮03号计划：附件不跨会话带草稿（见计划「不执行的内容」）。
     _pendingAttachments.clear();
@@ -252,7 +299,7 @@ class _AiChatPageState extends State<AiChatPage>
     // 换成新会话的内容，此时可见 index / offset 已不属于旧会话。
     _saveScrollOffset();
     final newCtrl = await AiConversationRegistry.instance.getOrCreate(meta.id);
-    if (mounted) {
+    if (_acceptConversationLoad(ticket, newCtrl)) {
       // controller 生命周期交给 AiConversationRegistry 管理，切换会话时只
       // 摘除本页面挂的监听，不再 dispose()——旧会话若仍在跑 _runLoop()，
       // dispose 会导致后续 notifyListeners 命中 ChangeNotifier 的 disposed-assert。
@@ -263,11 +310,18 @@ class _AiChatPageState extends State<AiChatPage>
       setState(() => _controller = newCtrl);
       _controller!.addListener(_onControllerUpdate);
       _restoreDraft(newCtrl);
-      await AiConversationStore.saveLastActiveId(meta.id);
+      final id = newCtrl.conversationId;
+      if (id != null &&
+          _isCurrentConversationLoad(ticket) &&
+          identical(_controller, newCtrl) &&
+          !newCtrl.isDisposed) {
+        await AiConversationStore.saveLastActiveId(id);
+      }
     }
   }
 
   Future<void> _newConversation() async {
+    final ticket = _beginConversationLoad(null);
     _clearPromptPanelState();
     // 15轮03号计划：附件不跨会话带草稿（见计划「不执行的内容」）。
     _pendingAttachments.clear();
@@ -275,16 +329,40 @@ class _AiChatPageState extends State<AiChatPage>
     // 12号计划：先记下旧会话的阅读位置，之后切回它才能恢复。
     _saveScrollOffset();
     final newCtrl = await AiConversationRegistry.instance.getOrCreate(null);
-    if (mounted) {
+    if (_acceptConversationLoad(ticket, newCtrl)) {
       _controller?.removeListener(_onControllerUpdate);
       // Fix B（13号计划）：先置 pending（Opacity=0 遮住首帧），再 setState 触发渲染。
-      _scrollToBottomAfterFrame();
+      _restoreScrollOffsetAfterFrame(newCtrl);
       setState(() => _controller = newCtrl);
       _controller!.addListener(_onControllerUpdate);
       _restoreDraft(newCtrl);
-      if (newCtrl.conversationId != null) {
+      if (newCtrl.conversationId != null &&
+          _isCurrentConversationLoad(ticket) &&
+          identical(_controller, newCtrl) &&
+          !newCtrl.isDisposed) {
         await AiConversationStore.saveLastActiveId(newCtrl.conversationId!);
       }
+    }
+  }
+
+  Future<void> _beforeDeleteConversation(String id) async {
+    final owner = _controller;
+    final current = owner?.conversationId == id;
+    final invalidatesLoad =
+        current || (_conversationLoadPending && _pendingConversationId == id);
+    final ticket = invalidatesLoad
+        ? _invalidateConversationLoad()
+        : _conversationLoadTicket;
+    if (current) {
+      _controller?.removeListener(_onControllerUpdate);
+    }
+    // Invalidate before any disk-delete await: a late tool cannot publish an
+    // attachment or save the removed conversation again.
+    await AiConversationRegistry.instance.removeAndSettle(id);
+    if (current &&
+        _isCurrentConversationLoad(ticket) &&
+        identical(_controller, owner)) {
+      await _newConversation();
     }
   }
 
@@ -302,10 +380,15 @@ class _AiChatPageState extends State<AiChatPage>
   /// （maxScrollExtent 仍为 0 或仍是偏小的估算值）时不会静默跳过。
   /// 15号计划：贴底继续用像素目标（maxScrollExtent 才是真底部），
   /// 同时把首帧锚点重置为 0，避免 State 重建时从历史锚点起跳。
-  void _scrollToBottomAfterFrame() {
+  void _scrollToBottomAfterFrame({int? initialIndex}) {
+    _followLatest = true;
+    _userScrollInProgress = false;
+    _followTimer?.cancel();
     _pendingScrollToBottom = true;
     _pendingScrollIndex = null;
-    _initialScrollIndex = 0;
+    _initialScrollIndex = initialIndex ??
+        math.max(0, _controller == null ? 0 : _itemCountOf(_controller!) - 1);
+    _pendingBottomReanchor = true;
     _resetPendingScrollCounters();
     _schedulePendingScroll();
   }
@@ -314,8 +397,12 @@ class _AiChatPageState extends State<AiChatPage>
   /// 15号计划：index 语义——把该条消息顶到视口顶部，与像素 offset 不同，
   /// 消息高度重算（字体/宽度变化、markdown 重排）后仍指向同一条消息。
   void _scrollToIndexAfterFrame(int index) {
+    _followLatest = false;
+    _userScrollInProgress = false;
+    _followTimer?.cancel();
     _pendingScrollToBottom = false;
     _pendingScrollIndex = index;
+    _pendingBottomReanchor = false;
     // State 全新创建时 ScrollablePositionedList 会直接用它做首帧锚点，
     // 后续 pending 的 jumpTo 落在同一 index 上，用户看不到二次跳动。
     _initialScrollIndex = index;
@@ -335,8 +422,10 @@ class _AiChatPageState extends State<AiChatPage>
     // 必须按新 controller 的消息重算，否则 clamp 用的是旧会话的长度。
     final itemCount = _itemCountOf(ctrl);
     final target = _sanitizeSavedIndex(saved, itemCount);
+    // Restoration belongs to this page, never a stale PageStorage offset.
+    _messagePageStorage = PageStorageBucket();
     if (target == null) {
-      _scrollToBottomAfterFrame();
+      _scrollToBottomAfterFrame(initialIndex: math.max(0, itemCount - 1));
     } else {
       _scrollToIndexAfterFrame(target);
     }
@@ -471,6 +560,12 @@ class _AiChatPageState extends State<AiChatPage>
       _waitForPendingScrollTarget();
       return;
     }
+    if (_pendingBottomReanchor && _itemScrollController.isAttached) {
+      _pendingBottomReanchor = false;
+      _itemScrollController.jumpTo(index: _listItemCount - 1);
+      _schedulePendingScroll();
+      return;
+    }
     if (_scrollController.offset != target) {
       _scrollController.jumpTo(target);
     }
@@ -519,6 +614,7 @@ class _AiChatPageState extends State<AiChatPage>
   }
 
   void _clearPendingScroll() {
+    _pendingBottomReanchor = false;
     _pendingScrollToBottom = false;
     _pendingScrollIndex = null;
     _resetPendingScrollCounters();
@@ -1111,6 +1207,7 @@ class _AiChatPageState extends State<AiChatPage>
   /// 两个 ScrollPosition，随后读 .offset 命中 Flutter 的单 position 断言。
   /// 远距离一律退化成 jumpTo（瞬时落位，无动画，但不会崩）。
   void _jumpToIndexEntry(_IndexEntry entry) {
+    _pauseFollowing();
     if (!_itemScrollController.isAttached || _listItemCount <= 0) {
       _closeIndexPanel();
       return;
@@ -1443,6 +1540,7 @@ class _AiChatPageState extends State<AiChatPage>
 
   @override
   void dispose() {
+    _invalidateConversationLoad();
     _clearPromptPanelState();
     // 15号计划：面板可见时挂着 itemPositions 监听，销毁前摘掉。
     // _itemPositionsListener 是 State 字段，会随 State 一起回收，因此这里不是
@@ -1463,8 +1561,10 @@ class _AiChatPageState extends State<AiChatPage>
     // 之后的 notifyListeners 会命中 ChangeNotifier 的 disposed-assert，
     // 导致该轮对话被中断/丢失。
     _controller?.removeListener(_onControllerUpdate);
+    _followTimer?.cancel();
     _inputController.dispose();
     _scrollController.dispose();
+    _queuedScrollController.dispose();
     _panelScrollController.dispose();
     super.dispose();
   }
@@ -1478,26 +1578,54 @@ class _AiChatPageState extends State<AiChatPage>
     // 作用等同于原来的"补一次落位"：若有 pending 且 postFrame 还没排上，这里
     // 会排一个；若已在途，dedup 直接 return。
     if (_hasPendingScroll) _schedulePendingScroll();
-    // 只有用户接近底部（距底 ≤ 200dp）时才自动跟随新消息，
-    // 避免用户主动翻历史时被新消息强制拉回底部。
-    // pending 期间定位权归 pending 路径，跳过自动跟随，避免"恢复到历史位置"
-    // 刚落位就被这条 animateTo 拉回底部（发新消息的滚底是独立路径：那时
-    // pending 已清，不受影响）。
-    if (!_hasPendingScroll && _scrollController.hasClients) {
-      final pos = _scrollController.position;
-      final nearBottom = pos.maxScrollExtent - pos.pixels <= 200;
-      if (nearBottom) {
-        Future.delayed(const Duration(milliseconds: 100), () {
-          if (mounted && _scrollController.hasClients) {
-            _scrollController.animateTo(
-              _scrollController.position.maxScrollExtent,
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.easeOut,
-            );
-          }
-        });
-      }
+    if (!_followLatest ||
+        _hasPendingScroll ||
+        !_scrollController.hasClients ||
+        (_followTimer?.isActive ?? false)) {
+      return;
     }
+    final owner = _controller;
+    // Coalesce deltas and recheck ownership/follow state when layout is ready.
+    // A user drag cancels this timer immediately, even within 200dp of the end.
+    _followTimer = Timer(const Duration(milliseconds: 100), () {
+      if (!mounted ||
+          !identical(owner, _controller) ||
+          !_followLatest ||
+          _hasPendingScroll ||
+          !_scrollController.hasClients) {
+        return;
+      }
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  void _pauseFollowing() {
+    _followTimer?.cancel();
+    if (!_followLatest) return;
+    setState(() => _followLatest = false);
+  }
+
+  bool _onMessageScroll(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+    if ((notification is ScrollStartNotification &&
+            notification.dragDetails != null) ||
+        (notification is UserScrollNotification &&
+            notification.direction != ScrollDirection.idle)) {
+      _userScrollInProgress = true;
+      _pauseFollowing();
+    }
+    if (notification is ScrollEndNotification &&
+        _userScrollInProgress &&
+        !_hasPendingScroll) {
+      _userScrollInProgress = false;
+      final atBottom = notification.metrics.extentAfter <= 24;
+      if (atBottom != _followLatest) setState(() => _followLatest = atBottom);
+    }
+    return false;
   }
 
   Widget _buildEmptyGuide(BuildContext context) {
@@ -1645,52 +1773,53 @@ class _AiChatPageState extends State<AiChatPage>
     );
   }
 
-  Future<void> _send() async {
-    // 15轮03号计划：_sendInFlight 覆盖整个 _send()（含 isLoading 置位前的
-    // await 窗口），防止压缩落盘期间二次发送。
+  Future<void> _send({bool steer = false}) async {
+    // 防止准备阶段重复提交；接受后的等待队列和模型生成由 controller 管理。
     if (_sendInFlight) return;
-    final text = _inputController.text.trim();
-    final hasPendingSelection = _selectedTagChips.isNotEmpty ||
-        _selectedSourceChips.isNotEmpty ||
-        _selectedLocalOnly ||
-        _selectedSearchByImage;
-    if (text.isEmpty && !hasPendingSelection && _pendingAttachments.isEmpty) {
-      return;
-    }
+    final owner = _controller;
+    if (owner == null || owner.isDisposed) return;
+    final ownerId = owner.conversationId;
+    final inputSnapshot = _inputController.text;
+    final text = inputSnapshot.trim();
+    // Only typed text enables submission here; attachments/tags stay drafts.
+    if (text.isEmpty) return;
+    final submission = ++_composerSubmissionSerial;
+    final resetSourceRestriction = _resetSourceRestriction;
+    final structuredSources = Set<String>.from(_selectedSourceChips);
+    final localOnlyRequested = _selectedLocalOnly;
+    final searchByImageRequested = _selectedSearchByImage;
+    final selectedNames = Set<String>.from(_selectedTagChips);
+    final pendingSnapshot = List<String>.from(_pendingAttachments);
     setState(() => _sendInFlight = true);
+    var preparationReleased = false;
+    void releasePreparation() {
+      if (preparationReleased) return;
+      preparationReleased = true;
+      if (mounted) {
+        setState(() => _sendInFlight = false);
+      } else {
+        _sendInFlight = false;
+      }
+    }
+
     try {
       // initState 中的初始化是异步的；发送前等待同一个 pending future，避免用户
       // 刚进入页面就发送时读到空标签列表或错误的长期生效开关。
       await _promptTagSettings.initialize();
-      if (!mounted || _controller == null) return;
-      final resetSourceRestriction = _resetSourceRestriction;
+      if (owner.isDisposed || owner.conversationId != ownerId) return;
       // 结构化选中集合：面板点选的普通标签/来源/本地限定，与手输文本里的 #标签名
       // 并行合并，由 AiConversationController.send() 内部统一去重（结构化选中 ∪ 文本识别）。
-      final structuredSources = Set<String>.from(_selectedSourceChips);
-      final localOnlyRequested = _selectedLocalOnly;
       // 15轮05号计划：在 _clearPromptPanelState() 之前冻结（照上方冻结惯例）。
-      final searchByImageRequested = _selectedSearchByImage;
       final availableTags = _promptTagSettings.promptTags;
       final selectedPromptTags = availableTags
-          .where((tag) => _selectedTagChips.contains(tag.name))
+          .where((tag) => selectedNames.contains(tag.name))
           .toList();
-      // send() 内部对空文本+无附件会直接 return false；三态桥接语：
-      // 图片桥接优先于标签桥接——turn_context 已承载标签语义，而图片-only
-      // 消息若放任标签桥接语进 parse，模型会收到与图片无关的导向语。
-      // 搜图路径图片给工具用，不用"请查看并结合我发送的图片回答"引导模型。
-      final effectiveText = text.isNotEmpty
-          ? text
-          : (_pendingAttachments.isNotEmpty && !searchByImageRequested)
-              ? aiImageOnlyUserBridge
-              : aiPromptTagOnlyUserBridge;
-
       // 15轮03号计划：先压缩落盘，失败则输入与待发附件均原样保留。
       var attachmentRelativePaths = const <String>[];
-      final pendingSnapshot = List<String>.from(_pendingAttachments);
       if (pendingSnapshot.isNotEmpty) {
         try {
-          attachmentRelativePaths = await persistAiAttachments(
-              _controller!.conversationId ?? '', pendingSnapshot);
+          attachmentRelativePaths =
+              await persistAiAttachments(ownerId ?? '', pendingSnapshot);
         } catch (e) {
           if (mounted) {
             // ⚠️ 严禁 showToast（no-op），见 _pickAttachments 处说明。
@@ -1700,18 +1829,26 @@ class _AiChatPageState extends State<AiChatPage>
           }
           return; // 输入与待发附件均原样保留
         }
-        if (!mounted || _controller == null) {
+        if (owner.isDisposed || owner.conversationId != ownerId) {
           await deleteAiAttachmentFiles(attachmentRelativePaths);
           return;
         }
       }
 
-      _clearPromptPanelState();
-      _inputController.clear();
-      _draftsByConversationId.remove(_controller?.conversationId ?? '');
-      setState(() => _pendingAttachments.clear());
-      final sent = await _controller!.send(
-        effectiveText,
+      final ownsComposer = mounted && identical(_controller, owner);
+      final clearedInput =
+          ownsComposer && _inputController.text == inputSnapshot;
+      if (clearedInput) {
+        _clearPromptPanelState();
+        _inputController.clear();
+        _draftsByConversationId.remove(ownerId ?? '');
+      }
+      if (ownsComposer && listEquals(_pendingAttachments, pendingSnapshot)) {
+        setState(() => _pendingAttachments.clear());
+      }
+      final revisionAtDispatch = _composerDraftRevision;
+      final sending = owner.send(
+        text,
         availablePromptTags: availableTags,
         selectedPromptTags: selectedPromptTags,
         allowedSearchSources:
@@ -1721,15 +1858,39 @@ class _AiChatPageState extends State<AiChatPage>
         localOnly: localOnlyRequested,
         searchByImage: searchByImageRequested,
         attachmentPaths: attachmentRelativePaths,
+        queueIfBusy: !steer,
+        steerIfBusy: steer,
       );
+      // send runs synchronously until its first await and accepts busy work into
+      // its own queue. Its Future can outlive multiple rounds, so preparation
+      // owns this lock only until dispatch, never until model completion.
+      releasePreparation();
+      final sent = await sending;
       if (!sent) {
         // OCR 失败等未入列场景：删除本次落盘文件防重复，恢复输入与附件供重试。
         await deleteAiAttachmentFiles(attachmentRelativePaths);
-        if (mounted) {
+        if (mounted &&
+            identical(_controller, owner) &&
+            !owner.isDisposed &&
+            owner.conversationId == ownerId &&
+            submission == _composerSubmissionSerial &&
+            revisionAtDispatch == _composerDraftRevision &&
+            clearedInput) {
           setState(() {
-            _pendingAttachments
-              ..clear()
-              ..addAll(pendingSnapshot);
+            if (_selectedTagChips.isEmpty &&
+                _selectedSourceChips.isEmpty &&
+                !_selectedLocalOnly &&
+                !_selectedSearchByImage &&
+                !_resetSourceRestriction) {
+              _selectedTagChips.addAll(selectedNames);
+              _selectedSourceChips.addAll(structuredSources);
+              _resetSourceRestriction = resetSourceRestriction;
+              _selectedLocalOnly = localOnlyRequested;
+              _selectedSearchByImage = searchByImageRequested;
+            }
+            if (_pendingAttachments.isEmpty) {
+              _pendingAttachments.addAll(pendingSnapshot);
+            }
             if (_inputController.text.isEmpty && text.isNotEmpty) {
               _inputController.text = text;
               _saveDraft();
@@ -1738,11 +1899,7 @@ class _AiChatPageState extends State<AiChatPage>
         }
       }
     } finally {
-      if (mounted) {
-        setState(() => _sendInFlight = false);
-      } else {
-        _sendInFlight = false;
-      }
+      releasePreparation();
     }
   }
 
@@ -1789,6 +1946,133 @@ class _AiChatPageState extends State<AiChatPage>
     return result;
   }
 
+  Widget _buildSendButton() => ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _inputController,
+        builder: (context, value, _) {
+          final hasText = value.text.trim().isNotEmpty;
+          final active = _controller!.isLoading ||
+              _controller!.pendingDownload != null ||
+              _controller!.queuedCount > 0;
+          final showPause = active && !hasText;
+          return Tooltip(
+            message: showPause ? '停止生成' : (hasText ? '点按发送，长按立即引导' : '发送'),
+            child: FilledButton(
+              key: const ValueKey('ai-message-send'),
+              style: FilledButton.styleFrom(minimumSize: const Size(64, 48)),
+              onPressed: showPause
+                  ? () => _controller?.stopGeneration()
+                  : (hasText && !_sendInFlight ? () => _send() : null),
+              onLongPress:
+                  hasText && !_sendInFlight ? () => _send(steer: true) : null,
+              child: showPause
+                  ? const Icon(Icons.pause_rounded, semanticLabel: '停止生成')
+                  : Text('发送'.tl),
+            ),
+          );
+        },
+      );
+
+  Widget _buildQueuedMessages(BuildContext context, double maxHeight) {
+    final queued = _controller!.queuedMessages;
+    _expandedQueuedIds.retainAll(queued.map((m) => m.pendingId).toSet());
+    if (queued.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: ConstrainedBox(
+        key: const ValueKey('ai-queued-status'),
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: Scrollbar(
+          controller: _queuedScrollController,
+          child: ListView.builder(
+            key: const ValueKey('ai-queued-list'),
+            controller: _queuedScrollController,
+            primary: false,
+            shrinkWrap: true,
+            padding: EdgeInsets.zero,
+            itemCount: queued.length,
+            itemBuilder: (context, index) {
+              final item = queued[index];
+              final expanded = _expandedQueuedIds.contains(item.pendingId);
+              return Column(
+                key: ValueKey('ai-queued-row-${item.pendingId}'),
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Semantics(
+                        label:
+                            '${item.isSteer ? '当前动作结束后优先发送' : '当前轮结束后发送'}：${item.text}',
+                        child: InkWell(
+                          onTap: () => setState(() {
+                            if (expanded) {
+                              _expandedQueuedIds.remove(item.pendingId);
+                            } else {
+                              _expandedQueuedIds.add(item.pendingId);
+                            }
+                          }),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Text(item.text,
+                                maxLines: 1, overflow: TextOverflow.ellipsis),
+                          ),
+                        ),
+                      ),
+                    ),
+                    SizedBox.square(
+                      dimension: 48,
+                      child: IconButton(
+                        key: ValueKey('ai-queued-steer-${item.pendingId}'),
+                        tooltip: item.isSteer ? '已提升为立即引导' : '立即引导这条消息',
+                        onPressed: item.isSteer
+                            ? null
+                            : () =>
+                                _controller?.steerQueuedMessage(item.pendingId),
+                        icon: const Icon(Icons.arrow_upward),
+                      ),
+                    ),
+                  ]),
+                  if (expanded)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SelectableText(item.text),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDownloadQueueButton() => Positioned(
+        right: 12,
+        bottom: 8,
+        child: SizedBox.square(
+          dimension: 48,
+          child: ListenableBuilder(
+            listenable: AiDownloadQueue.instance,
+            builder: (context, _) {
+              final count = AiDownloadQueue.instance.items.length;
+              return Badge(
+                label: count > 0 ? Text('$count') : null,
+                isLabelVisible: count > 0,
+                child: FloatingActionButton.small(
+                  key: const ValueKey('ai-download-queue'),
+                  heroTag: 'ai_download_queue_fab',
+                  elevation: 2,
+                  onPressed: () => Navigator.of(context).push(
+                    AppPageRoute(builder: (_) => const AiDownloadListPage()),
+                  ),
+                  tooltip: 'AI 下载清单',
+                  child: const Icon(Icons.download_outlined, size: 18),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -1796,6 +2080,9 @@ class _AiChatPageState extends State<AiChatPage>
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     final displayItems = _buildDisplayItems(_controller!.displayMessages);
+    final compactComposer = MediaQuery.sizeOf(context).height -
+            MediaQuery.viewInsetsOf(context).bottom <
+        500;
     // 15号计划：把渲染快照与真实 itemCount 暂存到字段，供 pending 落位、
     // 位置保存（末项可见判定）以及后续索引面板复用。
     _displayItems = displayItems;
@@ -1820,6 +2107,7 @@ class _AiChatPageState extends State<AiChatPage>
           onSelect: _switchConversation,
           onNewConversation: _newConversation,
           onRenamed: _onConversationRenamed,
+          onDeleting: _beforeDeleteConversation,
         ),
         appBar: AppBar(
           automaticallyImplyLeading: false,
@@ -1838,424 +2126,448 @@ class _AiChatPageState extends State<AiChatPage>
                 onPressed: _controller!.isLoading
                     ? null
                     : () {
+                        if (_controller!.isDisposed) return;
+                        _invalidateConversationLoad();
+                        _saveScrollOffset();
                         _controller!.clear();
+                        setState(_scrollToBottomAfterFrame);
                       },
               ),
             ],
           ),
         ),
-        body: Stack(
-          children: [
-            Column(
-              children: [
-                // 消息列表
-                Expanded(
-                  child: _controller!.displayMessages.isEmpty &&
-                          _controller!.pendingDownload == null
-                      ? _buildEmptyGuide(context)
-                      // Fix B（13号计划）：pending 期间用 Opacity=0 遮住列表，
-                      // 消除切 tab/切会话时的首帧闪烁。IgnorePointer 同步屏蔽
-                      // 触摸命中，防止不可见时意外触发手势。
-                      : IgnorePointer(
-                          ignoring: _hasPendingScroll,
-                          child: Opacity(
-                            opacity: _hasPendingScroll ? 0.0 : 1.0,
-                            child: Stack(
-                              children: [
-                                GestureDetector(
-                                  behavior: HitTestBehavior.translucent,
-                                  onTap: () => FocusScope.of(context).unfocus(),
-                                  // 15号计划：换成按 index 定位的列表，
-                                  // 为"恢复阅读位置 / 索引面板跳转"提供原生能力。
-                                  // scrollController 仍传 _scrollController（fork 必填），
-                                  // 贴底判定与自动跟随继续走像素路径。
-                                  child: ScrollablePositionedList.builder(
-                                    scrollController: _scrollController,
-                                    itemScrollController: _itemScrollController,
-                                    itemPositionsListener:
-                                        _itemPositionsListener,
-                                    initialScrollIndex: _initialScrollIndex,
-                                    padding: const EdgeInsets.all(8),
-                                    itemCount: listItemCount,
-                                    itemBuilder: (context, index) {
-                                      // 15号计划：itemBuilder 读快照字段而不是 build
-                                      // 局部变量——ScrollablePositionedList 会在过渡帧
-                                      // 用上一帧的 delegate 构建，读闭包捕获的旧 list
-                                      // 可能越界。
-                                      final items = _displayItems;
-                                      // 如果是最后一项且有 pendingDownload，显示确认卡片
-                                      if (index >= items.length) {
-                                        final pending =
-                                            _controller!.pendingDownload;
-                                        if (pending == null) {
-                                          return const SizedBox.shrink();
-                                        }
-                                        return _DownloadConfirmCard(
-                                          pending: pending,
-                                          onConfirm: (confirmed) => _controller!
-                                              .confirmDownload(confirmed),
-                                        );
-                                      }
-                                      final item = items[index];
-                                      if (item is _SingleItem) {
-                                        return _MessageBubble(
-                                          message: item.message,
-                                          streaming: identical(item.message,
-                                              _controller!.streamingMessage),
-                                        );
-                                      } else if (item is _ToolGroup) {
-                                        return _ToolGroupCard(group: item);
-                                      }
-                                      return const SizedBox.shrink();
-                                    },
-                                  ),
-                                ),
-                                // 15号计划：右边缘长按触发条。只放在消息列表区域内，
-                                // 不覆盖输入区与右下 FAB，避免长按发送按钮/FAB 时
-                                // 误开面板。translucent 让命中同时落到下层列表，
-                                // 竖向拖动由列表的 drag 手势在竞技场里胜出，
-                                // 因此不吞滚动；单击也照旧传给收键盘的 onTap。
-                                // 页面右边缘无 endDrawer、无 tab 横滑，
-                                // AppPageRoute 的侧滑返回固定在 left:0 宽 20，
-                                // 与本条无冲突。
-                                // 16号计划：触发条升级——四段手势回调 + 可见胶囊。
-                                // GestureDetector behavior 保持 translucent，
-                                // 视觉胶囊不设手势回调、不拦截命中，
-                                // 竖向拖动仍由下层列表在竞技场里胜出。
-                                // 17号计划修正：命中区从 20dp 扩到 36dp，
-                                // 增加的 16dp 向左（屏幕内侧）延伸，
-                                // 视觉索引条仍贴右边缘，命中区更宽更好打中。
-                                Positioned(
-                                  top: 0,
-                                  bottom: 0,
-                                  right: 0,
-                                  width: 36,
-                                  child: Semantics(
-                                    label: '消息索引，长按打开',
-                                    child: Stack(
-                                      children: [
-                                        // GestureDetector 不暴露 duration 参数；
-                                        // 用 RawGestureDetector + 自定义
-                                        // LongPressGestureRecognizer 把触发时间
-                                        // 从默认 500ms 缩短到 200ms，手感更灵敏。
-                                        RawGestureDetector(
-                                          behavior: HitTestBehavior.translucent,
-                                          gestures: {
-                                            LongPressGestureRecognizer:
-                                                GestureRecognizerFactoryWithHandlers<
-                                                    LongPressGestureRecognizer>(
-                                              () => LongPressGestureRecognizer(
-                                                duration: const Duration(
-                                                  milliseconds: 200,
-                                                ),
-                                                debugOwner: this,
-                                              ),
-                                              (LongPressGestureRecognizer
-                                                  instance) {
-                                                instance.onLongPressStart =
-                                                    (d) {
-                                                  _longPressStartGlobal =
-                                                      d.globalPosition;
-                                                  // 17号计划步骤 3：起点与"当前位置"
-                                                  // 各存一份，前者只喂面板定位。
-                                                  _dragCurrentGlobal =
-                                                      d.globalPosition;
-                                                  _openIndexPanel();
-                                                  // 刚按下未移动时不设 _dragHoverIndex，
-                                                  // 避免打开面板瞬间产生不必要的拖选高亮。
-                                                  // 第一次 MoveUpdate 才开始高亮跟踪；
-                                                  // 若原地松手，End 里当场算坐标。
-                                                };
-                                                instance.onLongPressMoveUpdate =
-                                                    (d) {
-                                                  _dragCurrentGlobal =
-                                                      d.globalPosition;
-                                                  // 用缓存，不重复 build。
-                                                  final hover =
-                                                      _indexFromGlobalY(
-                                                    d.globalPosition.dy,
-                                                    _cachedIndexEntries,
-                                                  );
-                                                  if (hover !=
-                                                      _dragHoverIndex) {
-                                                    setState(
-                                                      () => _dragHoverIndex =
-                                                          hover,
-                                                    );
+        body: LayoutBuilder(builder: (context, bodyConstraints) {
+          return Stack(
+            children: [
+              Column(
+                children: [
+                  // 消息列表
+                  Expanded(
+                    child: _controller!.displayMessages.isEmpty &&
+                            _controller!.pendingDownload == null
+                        ? Stack(children: [
+                            _buildEmptyGuide(context),
+                            _buildDownloadQueueButton(),
+                          ])
+                        // Fix B（13号计划）：pending 期间用 Opacity=0 遮住列表，
+                        // 消除切 tab/切会话时的首帧闪烁。IgnorePointer 同步屏蔽
+                        // 触摸命中，防止不可见时意外触发手势。
+                        : IgnorePointer(
+                            ignoring: _hasPendingScroll,
+                            child: Opacity(
+                              opacity: _hasPendingScroll ? 0.0 : 1.0,
+                              child: Stack(
+                                children: [
+                                  GestureDetector(
+                                    behavior: HitTestBehavior.translucent,
+                                    onTap: () =>
+                                        FocusScope.of(context).unfocus(),
+                                    // 15号计划：换成按 index 定位的列表，
+                                    // 为"恢复阅读位置 / 索引面板跳转"提供原生能力。
+                                    // scrollController 仍传 _scrollController（fork 必填），
+                                    // 贴底判定与自动跟随继续走像素路径。
+                                    child: NotificationListener<
+                                            ScrollNotification>(
+                                        onNotification: _onMessageScroll,
+                                        child: PageStorage(
+                                            bucket: _messagePageStorage,
+                                            child: ScrollablePositionedList
+                                                .builder(
+                                              key: ValueKey(
+                                                  'ai-message-list-${_controller!.conversationId ?? ''}'),
+                                              scrollController:
+                                                  _scrollController,
+                                              itemScrollController:
+                                                  _itemScrollController,
+                                              itemPositionsListener:
+                                                  _itemPositionsListener,
+                                              initialScrollIndex:
+                                                  _initialScrollIndex,
+                                              padding: const EdgeInsets.all(8),
+                                              itemCount: listItemCount,
+                                              itemBuilder: (context, index) {
+                                                // 15号计划：itemBuilder 读快照字段而不是 build
+                                                // 局部变量——ScrollablePositionedList 会在过渡帧
+                                                // 用上一帧的 delegate 构建，读闭包捕获的旧 list
+                                                // 可能越界。
+                                                assert(() {
+                                                  widget
+                                                      .onMessageItemBuiltForTesting
+                                                      ?.call(index);
+                                                  return true;
+                                                }());
+                                                final items = _displayItems;
+                                                // 如果是最后一项且有 pendingDownload，显示确认卡片
+                                                if (index >= items.length) {
+                                                  final pending = _controller!
+                                                      .pendingDownload;
+                                                  if (pending == null) {
+                                                    return const SizedBox
+                                                        .shrink();
                                                   }
-                                                  // 17号计划步骤 7：边缘自动滚动只在这里
-                                                  // 启动/改速。手指停住后不再有回调，
-                                                  // 靠 Ticker 自持续（详见 _onEdgeScrollTick）。
-                                                  _updateEdgeAutoScroll();
-                                                };
-                                                instance.onLongPressEnd = (d) {
-                                                  // 松手先停自动滚动，再读 hover：
-                                                  // 保证跳转目标就是松手瞬间那一行，
-                                                  // 不会被后续 tick 又改掉。
-                                                  _stopEdgeAutoScroll();
-                                                  final entries =
-                                                      _cachedIndexEntries;
-                                                  // 若有移动轨迹则用缓存的 hover index；
-                                                  // 若原地松手（_dragHoverIndex==null）则
-                                                  // 当场用松手坐标换算，保证一律跳转。
-                                                  final idx = _dragHoverIndex ??
-                                                      _indexFromGlobalY(
-                                                        d.globalPosition.dy,
-                                                        entries,
-                                                      );
-                                                  setState(() {
-                                                    _dragHoverIndex = null;
-                                                    _longPressStartGlobal =
-                                                        null;
-                                                    _dragCurrentGlobal = null;
-                                                  });
-                                                  if (entries.isEmpty) {
-                                                    _closeIndexPanel();
-                                                    return;
-                                                  }
-                                                  final target =
-                                                      entries.firstWhere(
-                                                    (e) =>
-                                                        e.index ==
-                                                        (idx ??
-                                                            entries
-                                                                .first.index),
-                                                    orElse: () => entries.first,
+                                                  return _DownloadConfirmCard(
+                                                    pending: pending,
+                                                    onConfirm: (confirmed) =>
+                                                        _controller!
+                                                            .confirmDownload(
+                                                                confirmed),
                                                   );
-                                                  // _jumpToIndexEntry 内含 _closeIndexPanel。
-                                                  _jumpToIndexEntry(target);
-                                                };
-                                                instance.onLongPressCancel =
-                                                    () {
-                                                  _stopEdgeAutoScroll();
-                                                  setState(() {
-                                                    _dragHoverIndex = null;
-                                                    _longPressStartGlobal =
-                                                        null;
-                                                    _dragCurrentGlobal = null;
-                                                  });
-                                                  _closeIndexPanel();
-                                                  // 取消不跳转。
-                                                };
+                                                }
+                                                final item = items[index];
+                                                if (item is _SingleItem) {
+                                                  return _MessageBubble(
+                                                    message: item.message,
+                                                    streaming: identical(
+                                                        item.message,
+                                                        _controller!
+                                                            .streamingMessage),
+                                                  );
+                                                } else if (item is _ToolGroup) {
+                                                  return _ToolGroupCard(
+                                                      group: item);
+                                                }
+                                                return const SizedBox.shrink();
                                               },
-                                            ),
-                                          },
-                                        ),
-                                        // 17号计划步骤 12：细胶囊 → 迷你索引条。
-                                        // 不设手势回调、不拦截命中（IgnorePointer），
-                                        // 命中区仍是上面那个 20dp 宽的
-                                        // GestureDetector，长按照旧触发面板。
-                                        IgnorePointer(
-                                          child: _MiniIndexBar(
-                                            itemPositions:
-                                                _itemPositionsListener
-                                                    .itemPositions,
-                                            userIndices: _userMessageIndices(),
-                                            maxTicks: _indexBarMaxTicks,
-                                            faded: _indexPanelVisible,
+                                            ))),
+                                  ),
+                                  // 15号计划：右边缘长按触发条。只放在消息列表区域内，
+                                  // 不覆盖输入区与右下 FAB，避免长按发送按钮/FAB 时
+                                  // 误开面板。translucent 让命中同时落到下层列表，
+                                  // 竖向拖动由列表的 drag 手势在竞技场里胜出，
+                                  // 因此不吞滚动；单击也照旧传给收键盘的 onTap。
+                                  // 页面右边缘无 endDrawer、无 tab 横滑，
+                                  // AppPageRoute 的侧滑返回固定在 left:0 宽 20，
+                                  // 与本条无冲突。
+                                  // 16号计划：触发条升级——四段手势回调 + 可见胶囊。
+                                  // GestureDetector behavior 保持 translucent，
+                                  // 视觉胶囊不设手势回调、不拦截命中，
+                                  // 竖向拖动仍由下层列表在竞技场里胜出。
+                                  // 17号计划修正：命中区从 20dp 扩到 36dp，
+                                  // 增加的 16dp 向左（屏幕内侧）延伸，
+                                  // 视觉索引条仍贴右边缘，命中区更宽更好打中。
+                                  Positioned(
+                                    top: 0,
+                                    bottom: 0,
+                                    right: 0,
+                                    width: 36,
+                                    child: Semantics(
+                                      label: '消息索引，长按打开',
+                                      child: Stack(
+                                        children: [
+                                          // GestureDetector 不暴露 duration 参数；
+                                          // 用 RawGestureDetector + 自定义
+                                          // LongPressGestureRecognizer 把触发时间
+                                          // 从默认 500ms 缩短到 200ms，手感更灵敏。
+                                          RawGestureDetector(
+                                            behavior:
+                                                HitTestBehavior.translucent,
+                                            gestures: {
+                                              LongPressGestureRecognizer:
+                                                  GestureRecognizerFactoryWithHandlers<
+                                                      LongPressGestureRecognizer>(
+                                                () =>
+                                                    LongPressGestureRecognizer(
+                                                  duration: const Duration(
+                                                    milliseconds: 200,
+                                                  ),
+                                                  debugOwner: this,
+                                                ),
+                                                (LongPressGestureRecognizer
+                                                    instance) {
+                                                  instance.onLongPressStart =
+                                                      (d) {
+                                                    _longPressStartGlobal =
+                                                        d.globalPosition;
+                                                    // 17号计划步骤 3：起点与"当前位置"
+                                                    // 各存一份，前者只喂面板定位。
+                                                    _dragCurrentGlobal =
+                                                        d.globalPosition;
+                                                    _openIndexPanel();
+                                                    // 刚按下未移动时不设 _dragHoverIndex，
+                                                    // 避免打开面板瞬间产生不必要的拖选高亮。
+                                                    // 第一次 MoveUpdate 才开始高亮跟踪；
+                                                    // 若原地松手，End 里当场算坐标。
+                                                  };
+                                                  instance.onLongPressMoveUpdate =
+                                                      (d) {
+                                                    _dragCurrentGlobal =
+                                                        d.globalPosition;
+                                                    // 用缓存，不重复 build。
+                                                    final hover =
+                                                        _indexFromGlobalY(
+                                                      d.globalPosition.dy,
+                                                      _cachedIndexEntries,
+                                                    );
+                                                    if (hover !=
+                                                        _dragHoverIndex) {
+                                                      setState(
+                                                        () => _dragHoverIndex =
+                                                            hover,
+                                                      );
+                                                    }
+                                                    // 17号计划步骤 7：边缘自动滚动只在这里
+                                                    // 启动/改速。手指停住后不再有回调，
+                                                    // 靠 Ticker 自持续（详见 _onEdgeScrollTick）。
+                                                    _updateEdgeAutoScroll();
+                                                  };
+                                                  instance.onLongPressEnd =
+                                                      (d) {
+                                                    // 松手先停自动滚动，再读 hover：
+                                                    // 保证跳转目标就是松手瞬间那一行，
+                                                    // 不会被后续 tick 又改掉。
+                                                    _stopEdgeAutoScroll();
+                                                    final entries =
+                                                        _cachedIndexEntries;
+                                                    // 若有移动轨迹则用缓存的 hover index；
+                                                    // 若原地松手（_dragHoverIndex==null）则
+                                                    // 当场用松手坐标换算，保证一律跳转。
+                                                    final idx =
+                                                        _dragHoverIndex ??
+                                                            _indexFromGlobalY(
+                                                              d.globalPosition
+                                                                  .dy,
+                                                              entries,
+                                                            );
+                                                    setState(() {
+                                                      _dragHoverIndex = null;
+                                                      _longPressStartGlobal =
+                                                          null;
+                                                      _dragCurrentGlobal = null;
+                                                    });
+                                                    if (entries.isEmpty) {
+                                                      _closeIndexPanel();
+                                                      return;
+                                                    }
+                                                    final target =
+                                                        entries.firstWhere(
+                                                      (e) =>
+                                                          e.index ==
+                                                          (idx ??
+                                                              entries
+                                                                  .first.index),
+                                                      orElse: () =>
+                                                          entries.first,
+                                                    );
+                                                    // _jumpToIndexEntry 内含 _closeIndexPanel。
+                                                    _jumpToIndexEntry(target);
+                                                  };
+                                                  instance.onLongPressCancel =
+                                                      () {
+                                                    _stopEdgeAutoScroll();
+                                                    setState(() {
+                                                      _dragHoverIndex = null;
+                                                      _longPressStartGlobal =
+                                                          null;
+                                                      _dragCurrentGlobal = null;
+                                                    });
+                                                    _closeIndexPanel();
+                                                    // 取消不跳转。
+                                                  };
+                                                },
+                                              ),
+                                            },
                                           ),
-                                        ),
-                                      ],
+                                          // 17号计划步骤 12：细胶囊 → 迷你索引条。
+                                          // 不设手势回调、不拦截命中（IgnorePointer），
+                                          // 命中区仍是上面那个 20dp 宽的
+                                          // GestureDetector，长按照旧触发面板。
+                                          IgnorePointer(
+                                            // Create the ticks only once their restored position
+                                            // is known, so their first visible frame cannot
+                                            // animate from the empty-position first tick.
+                                            child: _hasPendingScroll
+                                                ? const SizedBox.shrink()
+                                                : _MiniIndexBar(
+                                                    itemPositions:
+                                                        _itemPositionsListener
+                                                            .itemPositions,
+                                                    userIndices:
+                                                        _userMessageIndices(),
+                                                    maxTicks: _indexBarMaxTicks,
+                                                    faded: _indexPanelVisible,
+                                                  ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                  if (!_followLatest)
+                                    Positioned(
+                                      right: 12,
+                                      bottom: 64,
+                                      child: SizedBox.square(
+                                        dimension: 48,
+                                        child: FloatingActionButton.small(
+                                          key: const ValueKey(
+                                              'ai-scroll-latest'),
+                                          heroTag: 'ai-scroll-latest',
+                                          tooltip: '滚到最新消息',
+                                          onPressed: () => setState(
+                                              _scrollToBottomAfterFrame),
+                                          child:
+                                              const Icon(Icons.arrow_downward),
+                                        ),
+                                      ),
+                                    ),
+                                  _buildDownloadQueueButton(),
+                                ],
+                              ),
+                            ),
+                          ),
+                  ),
+
+                  // 错误提示
+                  if (_controller!.error != null)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(8),
+                      color: Theme.of(context).colorScheme.errorContainer,
+                      child: Text(
+                        _controller!.error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onErrorContainer,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+
+                  _buildQueuedMessages(
+                      context,
+                      math.max(
+                          48, math.min(144, bodyConstraints.maxHeight * .18))),
+
+                  // 输入框
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.surface,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.1),
+                          blurRadius: 4,
+                          offset: const Offset(0, -2),
+                        ),
+                      ],
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        KeyedSubtree(
+                          key: _pendingTagRowKey,
+                          child: ConstrainedBox(
+                            key: const ValueKey('ai-composer-tags'),
+                            constraints: BoxConstraints(
+                                maxHeight: math.max(
+                                    48, bodyConstraints.maxHeight * .18)),
+                            child: SingleChildScrollView(
+                              primary: false,
+                              child: _buildPendingTagRow(context),
                             ),
                           ),
                         ),
-                ),
-
-                // 加载指示器
-                if (_controller!.isLoading)
-                  const Padding(
-                    padding: EdgeInsets.all(8),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                        // 15轮03号计划：待发附件缩略图行。
+                        _buildPendingAttachmentRow(context),
+                        Row(
+                          children: [
+                            if (!_controller!.isLoading)
+                              CompositedTransformTarget(
+                                link: _promptPanelLink,
+                                child: IconButton(
+                                  key: _promptTagButtonKey,
+                                  onPressed: _controller!.isLoading ||
+                                          _controller!.pendingDownload != null
+                                      ? null
+                                      : _togglePromptPanel,
+                                  tooltip: '提示词标签',
+                                  visualDensity: VisualDensity.compact,
+                                  icon: Icon(
+                                    Icons.tag,
+                                    color: _promptPanelEntry != null
+                                        ? Theme.of(context).colorScheme.primary
+                                        : null,
+                                  ),
+                                ),
+                              ),
+                            // 15轮03号计划：选图按钮。
+                            if (!_controller!.isLoading)
+                              IconButton(
+                                onPressed: _controller!.isLoading ||
+                                        _controller!.pendingDownload != null ||
+                                        _sendInFlight
+                                    ? null
+                                    : _pickAttachments,
+                                tooltip: '发送图片'.tl,
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(
+                                  Icons.image_outlined,
+                                  color: _pendingAttachments.isNotEmpty
+                                      ? Theme.of(context).colorScheme.primary
+                                      : null,
+                                ),
+                              ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: TextField(
+                                key: const ValueKey('ai-message-input'),
+                                controller: _inputController,
+                                decoration: InputDecoration(
+                                  hintText: '输入消息...'.tl,
+                                  border: const OutlineInputBorder(),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  isDense: true,
+                                ),
+                                maxLines: compactComposer ? 1 : 3,
+                                minLines: 1,
+                                textInputAction: TextInputAction.send,
+                                onChanged: (_) {
+                                  _composerDraftRevision++;
+                                  _saveDraft();
+                                },
+                                onSubmitted: (_) => _send(),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _buildSendButton(),
+                          ],
                         ),
-                        SizedBox(width: 8),
-                        Text('思考中...', style: TextStyle(fontSize: 12)),
                       ],
                     ),
                   ),
-
-                // 错误提示
-                if (_controller!.error != null)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(8),
-                    color: Theme.of(context).colorScheme.errorContainer,
-                    child: Text(
-                      _controller!.error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onErrorContainer,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-
-                // 输入框
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surface,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.1),
-                        blurRadius: 4,
-                        offset: const Offset(0, -2),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      KeyedSubtree(
-                        key: _pendingTagRowKey,
-                        child: _buildPendingTagRow(context),
-                      ),
-                      // 15轮03号计划：待发附件缩略图行。
-                      _buildPendingAttachmentRow(context),
-                      Row(
-                        children: [
-                          CompositedTransformTarget(
-                            link: _promptPanelLink,
-                            child: IconButton(
-                              key: _promptTagButtonKey,
-                              onPressed: _controller!.isLoading ||
-                                      _controller!.pendingDownload != null
-                                  ? null
-                                  : _togglePromptPanel,
-                              tooltip: '提示词标签',
-                              visualDensity: VisualDensity.compact,
-                              icon: Icon(
-                                Icons.tag,
-                                color: _promptPanelEntry != null
-                                    ? Theme.of(context).colorScheme.primary
-                                    : null,
-                              ),
-                            ),
-                          ),
-                          // 15轮03号计划：选图按钮。
-                          IconButton(
-                            onPressed: _controller!.isLoading ||
-                                    _controller!.pendingDownload != null ||
-                                    _sendInFlight
-                                ? null
-                                : _pickAttachments,
-                            tooltip: '发送图片'.tl,
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(
-                              Icons.image_outlined,
-                              color: _pendingAttachments.isNotEmpty
-                                  ? Theme.of(context).colorScheme.primary
-                                  : null,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: TextField(
-                              controller: _inputController,
-                              decoration: InputDecoration(
-                                hintText: _controller!.pendingDownload != null
-                                    ? '请先处理下载确认'.tl
-                                    : '输入消息...'.tl,
-                                border: const OutlineInputBorder(),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                isDense: true,
-                              ),
-                              maxLines: 3,
-                              minLines: 1,
-                              enabled: !_controller!.isLoading &&
-                                  _controller!.pendingDownload == null,
-                              onChanged: (_) => _saveDraft(),
-                              onSubmitted: (_) => _send(),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          // 15轮07号计划：AI 回复进行中换为「停止」按钮（isLoading == true）；
-                          // 压缩落盘期（_sendInFlight=true, isLoading=false）仍显示禁用「发送」。
-                          if (_controller!.isLoading)
-                            IconButton.filled(
-                              icon: const Icon(Icons.stop_rounded),
-                              tooltip: '停止生成',
-                              onPressed: () => _controller?.stopGeneration(),
-                            )
-                          else
-                            FilledButton(
-                              onPressed: _controller!.isLoading ||
-                                      _controller!.pendingDownload != null ||
-                                      _sendInFlight
-                                  ? null
-                                  : _send,
-                              child: Text('发送'.tl),
-                            ),
-                        ],
-                      ),
-                    ],
+                ],
+              ),
+              // 15号计划：面板可见时铺一层遮罩，点击面板外区域关闭。
+              // 用 opaque 而不是 translucent：translucent 会让这一下点击继续穿到
+              // 下层气泡（结果卡片有 onTap 会跳详情页），"点外面关面板"变成
+              // "点外面关面板并跳走"。与本文件既有提示词面板浮层（用 opaque）一致。
+              // 关闭后恢复消息区的浮动操作。
+              if (_indexPanelVisible)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _closeIndexPanel,
+                    child: const ColoredBox(color: Colors.transparent),
                   ),
                 ),
-              ],
-            ),
-            // 15号计划：面板可见时铺一层遮罩，点击面板外区域关闭。
-            // 用 opaque 而不是 translucent：translucent 会让这一下点击继续穿到
-            // 下层气泡（结果卡片有 onTap 会跳详情页），"点外面关面板"变成
-            // "点外面关面板并跳走"。与本文件既有提示词面板浮层（用 opaque）一致。
-            // 放在 FAB 之前，使 FAB 仍在遮罩之上可点。
-            if (_indexPanelVisible)
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _closeIndexPanel,
-                  child: const ColoredBox(color: Colors.transparent),
-                ),
+              // 15号计划：索引面板本体，永远在最上层。
+              // 条目只在面板可见时才构建；关闭时传空表，淡出那 160ms 由
+              // _ConversationIndexPanel 用自己保留的 _renderEntries 快照继续渲染。
+              _ConversationIndexPanel(
+                visible: _indexPanelVisible,
+                entries: _indexPanelVisible ? _buildIndexEntries() : const [],
+                visibleIndices: _visibleIndices,
+                onSelect: _jumpToIndexEntry,
+                dragHoverIndex: _dragHoverIndex,
+                longPressStartY: _longPressStartGlobal?.dy,
+                panelScrollController: _panelScrollController,
+                panelContentKey: _panelContentKey,
               ),
-            Positioned(
-              right: 12,
-              bottom: 64,
-              child: ListenableBuilder(
-                listenable: AiDownloadQueue.instance,
-                builder: (context, _) {
-                  final count = AiDownloadQueue.instance.items.length;
-                  return Badge(
-                    label: count > 0 ? Text('$count') : null,
-                    isLabelVisible: count > 0,
-                    child: FloatingActionButton.small(
-                      heroTag: 'ai_download_queue_fab',
-                      elevation: 2,
-                      onPressed: () => Navigator.of(context).push(
-                        AppPageRoute(
-                            builder: (_) => const AiDownloadListPage()),
-                      ),
-                      tooltip: 'AI 下载清单',
-                      child: const Icon(Icons.download_outlined, size: 18),
-                    ),
-                  );
-                },
-              ),
-            ),
-            // 15号计划：索引面板本体，永远在最上层。
-            // 条目只在面板可见时才构建；关闭时传空表，淡出那 160ms 由
-            // _ConversationIndexPanel 用自己保留的 _renderEntries 快照继续渲染。
-            _ConversationIndexPanel(
-              visible: _indexPanelVisible,
-              entries: _indexPanelVisible ? _buildIndexEntries() : const [],
-              visibleIndices: _visibleIndices,
-              onSelect: _jumpToIndexEntry,
-              dragHoverIndex: _dragHoverIndex,
-              longPressStartY: _longPressStartGlobal?.dy,
-              panelScrollController: _panelScrollController,
-              panelContentKey: _panelContentKey,
-            ),
-          ],
-        ),
+            ],
+          );
+        }),
       ),
     );
   }
@@ -3236,8 +3548,30 @@ class _MessageBubble extends StatelessWidget {
       case AiChatMessageType.resultList:
         return AiResultListEntryCard(message: message);
 
-      default:
-        return const SizedBox.shrink();
+      case AiChatMessageType.system:
+        final data = message.toolData;
+        if (data is! Map || data['queued_id'] == null) {
+          return const SizedBox.shrink();
+        }
+        final raw = data['queued_text']?.toString() ?? '';
+        return Card(
+          key: ValueKey('ai-pending-${data['queued_id']}'),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text(message.text)),
+                IconButton(
+                    tooltip: '复制待发正文',
+                    onPressed: () =>
+                        Clipboard.setData(ClipboardData(text: raw)),
+                    icon: const Icon(Icons.copy)),
+              ]),
+              SelectableText(raw),
+            ]),
+          ),
+        );
     }
   }
 }
@@ -3853,12 +4187,14 @@ class _ConversationDrawer extends StatefulWidget {
   final Future<void> Function(AiConversationMeta) onSelect;
   final VoidCallback onNewConversation;
   final void Function(String id, String newTitle) onRenamed;
+  final Future<void> Function(String id) onDeleting;
 
   const _ConversationDrawer({
     required this.currentId,
     required this.onSelect,
     required this.onNewConversation,
     required this.onRenamed,
+    required this.onDeleting,
   });
 
   @override
@@ -3895,7 +4231,9 @@ class _ConversationDrawerState extends State<_ConversationDrawer> {
   }
 
   void _refresh() {
-    setState(() => _indexFuture = AiConversationStore.loadIndex());
+    setState(() {
+      _indexFuture = AiConversationStore.loadIndex();
+    });
   }
 
   @override
@@ -4123,23 +4461,12 @@ class _ConversationDrawerState extends State<_ConversationDrawer> {
       ),
     );
     if (confirmed == true) {
+      await widget.onDeleting(meta.id);
       await AiConversationStore.delete(meta.id);
-      // 33号计划：会话被用户显式永久删除时，同步从全局注册表移除并真正
-      // dispose 对应的 controller（若曾被缓存），避免残留一个不会再被
-      // 访问、但仍占内存的对象。放在 UI 层而非 AiConversationStore 内部，
-      // 避免 ai_conversation_store.dart ⇄ ai_conversation.dart 循环 import
-      // （ai_conversation.dart 已 import ai_conversation_store.dart）。
-      //
-      // 例外：若删除的正是当前页面持有的会话（widget.currentId == meta.id），
-      // 不在此处 dispose——_controller 字段仍指向它，页面还在用它渲染消息
-      // 列表/响应用户操作；立即 dispose 会导致后续任何 UI 交互命中
-      // ChangeNotifier 的 disposed-assert。调用方（AiChatPage）在
-      // onSelect/新建会话时才会真正切走该 controller，届时它已不在注册表
-      // 缓存中（本分支跳过了 remove），后续切换不会再复用到已删除的会话。
-      if (meta.id != widget.currentId) {
-        AiConversationRegistry.instance.remove(meta.id);
+      // onDeleting 已先切走并销毁当前/后台 controller，避免删除后晚写复建。
+      if (mounted) {
+        _refresh();
       }
-      _refresh();
     }
   }
 

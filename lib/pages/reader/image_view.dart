@@ -38,16 +38,8 @@ extension ImageExt on ComicReadingPage {
         color: useDarkBackground
             ? Colors.black
             : Theme.of(context).colorScheme.surface);
-    final mode = readerDisplayMode(
-        sourceKey: logic.data.sourceKey,
-        pipelineSetting: appdata.settings[readerImagePipelineSettingIndex]);
-    final viewportKey = logic.readerViewportKey;
+    logic.configureReaderCacheLimits();
     logic.syncContinuousChapterGesture();
-    // Visible children acquire their existing preload lease before the old
-    // window releases it; otherwise every page turn discards the warm frame.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (context.mounted) logic.syncPreviewPreloads(mode, context);
-    });
     final continuousEpisode = logic.order;
 
     BoxFit getFit() => switch (appdata.settings[41]) {
@@ -77,97 +69,56 @@ extension ImageExt on ComicReadingPage {
               ReaderImageReason.sourceChanged);
         }
       }
+
       Future<void> invalidate() {
         verify();
         return data.invalidateImage(episode, imageIndex, url);
       }
-      if (mode == ReaderDisplayMode.previewFirst) {
-        return ReaderPreviewPageImage(
-          key: ValueKey('preview:$resourceKey'),
+
+      return ReaderOriginalPageImage(
+          key: ValueKey('original:$resourceKey'),
           resourceKey: resourceKey,
-          pool: logic.previewImagePool,
+          abortSignal: logic.imageAbortSignal,
           loadProvider: (abort) {
             verify();
-            return data.createImageProvider(episode, imageIndex, url,
+            return data.createOriginalImageProvider(episode, imageIndex, url,
                 abortSignal: abort);
           },
           onInvalidate: invalidate,
-          onUseSafeWhole: () async {
-            final latest = ReaderImagePipelineSettings.tryParse(
-                appdata.settings[readerImagePipelineSettingIndex]) ??
-                const ReaderImagePipelineSettings();
-            appdata.settings[readerImagePipelineSettingIndex] = latest
-                .withMode(readerReadingIsComic(data.sourceKey), ReaderDisplayMode.sharpFirst)
-                .withLargeImagePolicy(ReaderLargeImagePolicy.safeWhole).encode();
-            await appdata.updateSettings();
-            if (context.mounted) logic.update();
-          },
-          sizeHint: continuousWidth == null ? null
+          sizeHint: continuousWidth == null
+              ? null
               : logic.pageSizeHints[resourceKey] ??
-                  logic.data.imageSize(episode, imageIndex, url),
-          onSourceSize: continuousWidth == null ? null
+                  data.imageSize(episode, imageIndex, url),
+          onSourceSize: continuousWidth == null
+              ? null
               : (size) => logic.pageSizeHints[resourceKey] = size,
           failureDiagnostics: logic.failureDiagnosticsSession.page(
-              logicalIdentity: jsonEncode([logic.data.sourceKey, logic.data.id,
-                logic.data.downloadId, episode, imageIndex]),
-              chapter: episode, page: imageIndex + 1,
+              logicalIdentity: jsonEncode([
+                data.sourceKey,
+                data.id,
+                data.downloadId,
+                episode,
+                imageIndex
+              ]),
+              chapter: episode,
+              page: imageIndex + 1,
               readingMode: logic.readingMethod.name),
-          controller: controller, continuousWidth: continuousWidth,
-          fit: fit, alignment: alignment, backgroundDecoration: decoration,
-          nativeScaleChanged: controllerIndex == null ? null : (scale) =>
-              logic.nativePixelScales[controllerIndex] = logic.readingMethod.isTwoPage
-                  ? math.max(logic.nativePixelScales[controllerIndex] ?? 0, scale)
-                  : scale,
-        );
-      }
-      return ReaderPageImage(
-        key: ValueKey(resourceKey),
-        resourceKey: resourceKey,
-        sizeHint:
-            continuousWidth == null ? null : logic.pageSizeHints[resourceKey],
-        onSourceSize: continuousWidth == null
-            ? null
-            : (size) => logic.pageSizeHints[resourceKey] = size,
-        loadSource: () {
-          verify();
-          return data.resolvePageSource(episode, imageIndex, url);
-        },
-        onInvalidate: invalidate,
-        loadCachedPreview: (original) =>
-            data.loadCachedPreview(episode, imageIndex, url, original),
-        viewportKey: viewportKey,
-        sessionRasterCache: logic.sessionRasterCache,
-        failureDiagnostics: logic.failureDiagnosticsSession.page(
-            logicalIdentity: jsonEncode([
-              logic.data.sourceKey,
-              logic.data.id,
-              logic.data.downloadId,
-              episode,
-              imageIndex
-            ]),
-            chapter: episode,
-            page: imageIndex + 1,
-            readingMode: logic.readingMethod.name),
-        transformChanges: logic.viewportChanges,
-        mode: mode,
-        largeImagePolicy: ReaderImagePipelineSettings.tryParse(
-                appdata.settings[readerImagePipelineSettingIndex])
-            ?.largeImagePolicy ?? ReaderLargeImagePolicy.safeWhole,
-        onUseSafeWhole: () async {
-          await appdata.setReaderLargeImagePolicy(ReaderLargeImagePolicy.safeWhole);
-          if (context.mounted) logic.update();
-        },
-        controller: controller,
-        continuousWidth: continuousWidth,
-        fit: fit,
-        alignment: alignment,
-        backgroundDecoration: decoration,
-        nativeScaleChanged: controllerIndex == null
-            ? null
-            : (scale) => logic.nativePixelScales[controllerIndex] = logic
-                    .readingMethod.isTwoPage
-                ? math.max(logic.nativePixelScales[controllerIndex] ?? 0, scale)
-                : scale,
+          controller: controller,
+          continuousWidth: continuousWidth,
+          fit: fit,
+          alignment: alignment,
+          backgroundDecoration: decoration,
+          nativeScaleChanged: controllerIndex == null
+              ? null
+              : (scale) {
+                  logic.probeScale(controllerIndex, scale);
+                  logic.nativePixelScales[controllerIndex] =
+                      logic.readingMethod.isTwoPage
+                          ? math.max(
+                              logic.nativePixelScales[controllerIndex] ?? 0,
+                              scale)
+                          : scale;
+                },
       );
     }
 
@@ -332,27 +283,27 @@ extension ImageExt on ComicReadingPage {
       body = single();
     } else if (logic.readingMethod == ReadingMethod.topToBottomContinuously) {
       body = ReaderPhotoViewOwner(
-        key: ValueKey('continuous:${logic.order}'),
-        controller: logic.ensurePhotoViewController(0),
-        builder: (_, controller, scaleState) => PhotoView.customChild(
-        backgroundDecoration: decoration,
-        key: ValueKey('continuous:${logic.order}'),
-        minScale: 1.0,
-        maxScale: 64.0,
-        strictScale: true,
-        controller: controller,
-        scaleStateController: scaleState,
-        onScaleEnd: (context, detail, value) {
-          final previous = logic.currentScale;
-          logic.currentScale = value.scale ?? 1;
-          if ((previous <= 1.05) != (logic.currentScale <= 1.05)) {
-            logic.update();
-          }
-          return appdata.settings[43] == "1" &&
-              updateLocation(context, logic.photoViewController);
-        },
-        child: continuous(),
-      ));
+          key: ValueKey('continuous:${logic.order}'),
+          controller: logic.ensurePhotoViewController(0),
+          builder: (_, controller, scaleState) => PhotoView.customChild(
+                backgroundDecoration: decoration,
+                key: ValueKey('continuous:${logic.order}'),
+                minScale: 1.0,
+                maxScale: 64.0,
+                strictScale: true,
+                controller: controller,
+                scaleStateController: scaleState,
+                onScaleEnd: (context, detail, value) {
+                  final previous = logic.currentScale;
+                  logic.currentScale = value.scale ?? 1;
+                  if ((previous <= 1.05) != (logic.currentScale <= 1.05)) {
+                    logic.update();
+                  }
+                  return appdata.settings[43] == "1" &&
+                      updateLocation(context, logic.photoViewController);
+                },
+                child: continuous(),
+              ));
     } else {
       body = doublePage();
     }
@@ -382,7 +333,7 @@ extension ImageExt on ComicReadingPage {
     return Positioned.fill(
       top: App.isDesktop ? MediaQuery.of(context).padding.top : 0,
       child: SizedBox(
-        key: viewportKey,
+        key: logic.readerViewportKey,
         child: Listener(
           onPointerSignal: onPointerSignal,
           onPointerPanZoomUpdate: (event) {
@@ -396,7 +347,6 @@ extension ImageExt on ComicReadingPage {
           child: NotificationListener<ScrollUpdateNotification>(
             child: body,
             onNotification: (_) {
-              logic.notifyViewportChanged();
               TapController.lastScrollTime = DateTime.now();
               if (!logic.scrollController.hasClients) return false;
               final position = logic.scrollController.position;
@@ -468,6 +418,4 @@ extension ImageExt on ComicReadingPage {
     return false;
   }
 
-  // Preview uses bounded whole-provider preloading; sharp uses its existing
-  // original-source lifecycle. Neither invents an unverified idle queue.
 }

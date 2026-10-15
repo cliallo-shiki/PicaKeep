@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'local_favorite_actions.dart';
 import 'platform_favorite_panel.dart';
+import 'download_feedback.dart';
 import 'chapter_download_selection.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
@@ -142,27 +144,20 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
   @override
   Future<void> onDownload(BuildContext context, JmComicInfo data) async {
     if (supportsChapterDownloads(data)) {
-      final added = await showOnlineChapterDownloadSelection(context,
+      await showOnlineChapterDownloadSelection(context,
           title: data.title,
           chapterNames: extractEpisodes(data)!,
           sourceKey: sourceKey,
           candidateIds: ['jm${data.id}'],
           onSubmit: (indexes) => OnlineDownloadManager.instance
               .enqueueJm(data, chapterIndexes: indexes));
-      if (added && context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已加入下载队列')));
-      }
+
       return;
     }
     final res = await OnlineDownloadManager.instance
         .enqueueJm(data, chapterIndexes: [0]);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(res.error ? res.errorMessageWithoutNull : '已加入下载队列'),
-      ),
-    );
+    showDownloadEnqueueFeedback(context, res);
   }
 
   @override
@@ -229,7 +224,9 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
           final moveRes =
               await JmNetwork().moveFavoriteToFolder(data.id, folderId);
           if (moveRes.error) {
-            return const PlatformFavoriteSubmitResult.failed('收藏成功，但移入所选收藏夹失败');
+            refreshFavorite(true);
+            return const PlatformFavoriteSubmitResult.partial(
+                '已收藏，但移入所选收藏夹失败；请从网络收藏页重新移夹');
           }
         }
         return const PlatformFavoriteSubmitResult.ok();
@@ -237,23 +234,22 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
     );
 
     if (!context.mounted || result == null) return;
-    switch (result.action) {
-      case PlatformFavoriteAction.platformSubmitted:
-        final nowFavorite = result.favoriteTarget ?? !wasFavorite;
-        refreshFavorite(nowFavorite);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(nowFavorite ? '收藏成功' : '已取消收藏')),
-        );
-      case PlatformFavoriteAction.localSubmitted:
-        final localResult = result.localResult;
-        if (localResult != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(localFavoriteSingleMessage(localResult))),
-          );
-        }
-        // 本地收藏不影响平台图标，但图标语义是「平台 OR 本地」，重算一次。
-        refreshFavorite(wasFavorite || isLocallyFavorited(localItem));
+    final platformNow = result.platformSubmitted
+        ? (result.platformTarget ?? !wasFavorite)
+        : wasFavorite;
+    if (result.platformSubmitted) {
+      showOperationFeedback(
+          context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
+          status: result.partial
+              ? OperationFeedbackStatus.partial
+              : OperationFeedbackStatus.success);
     }
+    final localResult = result.localResult;
+    if (localResult != null) {
+      showLocalFavoriteResultFeedback(context, localResult);
+    }
+    // 图标语义是「平台 OR 本地」：两侧都落定后按真实状态重算一次。
+    refreshFavorite(platformNow || isLocallyFavorited(localItem));
   }
 
   @override

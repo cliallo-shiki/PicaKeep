@@ -10,6 +10,7 @@ import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/background_image_preparer.dart';
 import 'package:picakeep/foundation/cover_thumbnail_cache.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
+import 'package:picakeep/foundation/online_cover_pin_store.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:path/path.dart' as p;
 
@@ -79,7 +80,8 @@ Future<void> eraseCache() async {
       if (App.dataPath != dataRoot || App.cachePath != cacheRoot) return;
       if (entity is! File ||
           DerivedImageStore.isPathLeased(entity.path) ||
-          RemoteLibraryDataSource.isCacheFileProtected(entity.path)) {
+          RemoteLibraryDataSource.isCacheFileProtected(entity.path) ||
+          OnlineCoverPinStore.instance.isPinned(entity.path)) {
         continue;
       }
       final canonical = p.normalize(p.absolute(entity.path));

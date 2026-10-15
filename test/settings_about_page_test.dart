@@ -37,7 +37,7 @@ Widget _aboutPage({
             width: 360,
             child: SettingsPage(
               key: settingsPageKey,
-              initialPage: 9,
+              initialPage: 10,
               packageInfoLoader: packageInfoLoader,
               aboutUrlLauncher: aboutUrlLauncher,
             ),

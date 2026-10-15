@@ -1,8 +1,7 @@
 /// 探索首页「榜单」页签的**关键词屏蔽两态**与**过滤后仍能继续真实 next** 页面级测试。
 ///
 /// 覆盖验收标准 10：
-/// - `settings[83] == '0'`（不隐藏）：命中屏蔽词的条目仍渲染，但必须带上
-///   「已屏蔽：<词>」说明（两态里的"可见态"）；
+/// - `settings[83] == '0'`（不隐藏）：命中屏蔽词只渲染无作品信息的占位；
 /// - `settings[83] == '1'`（完全隐藏）：命中屏蔽词的条目不再渲染（"隐藏态"）；
 /// - 过滤后可见列表为空但仍有 next 时：**不**为了凑可见列表自动翻页（首屏恰好 1 次
 ///   `loadComics`），页尾保留「加载更多」，点它才用真实 cursor 续页。
@@ -15,8 +14,10 @@
 library;
 
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
@@ -27,8 +28,11 @@ import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_provider.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/eh_network/eh_brief_models.dart';
 import 'package:picakeep/pages/explore/explore_page.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
+import 'package:picakeep/tools/tags_translation.dart';
 
 /// 让 `App.init()` 在测试里拿到临时目录（与仓库内其它 widget 测试同款接缝）。
 class _Paths extends PathProviderPlatform {
@@ -59,6 +63,8 @@ class _BlockingComic extends BaseComic {
   List<String> get tags => const <String>[];
   @override
   String get description => '';
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 /// 单页签（榜单）fake 源：按 `continuation` 返回第 1 / 第 2 页，并记录每次请求。
@@ -288,7 +294,7 @@ void main() {
 
   // ── 1. 不隐藏态：条目可见 + 「已屏蔽」标记 ──────────────────────────────────
 
-  testWidgets('1a. settings[83]==0（不隐藏）：3 条都在列表中可见', (tester) async {
+  testWidgets('1a. settings[83]==0：保留两条占位及正常作品', (tester) async {
     setHideBlocked(false);
     final provider = installRankingFixture(page1: _page1Mixed);
     await pumpRanking(tester);
@@ -297,30 +303,24 @@ void main() {
     expect(provider.comicsRequests, hasLength(1));
     expect(provider.comicsRequests.single.continuation, isNull);
 
-    // 三条都在列表里（可见态：屏蔽不是删除）。
-    expect(find.byType(OnlineComicListItem), findsNWidgets(3),
-        reason: '不隐藏时三条都要渲染');
-    expect(find.text(kBlockedTitleA), findsOneWidget);
-    expect(find.text(kBlockedTitleB), findsOneWidget);
+    // Round 19 keeps raw items but paint excludes blocked titles/covers.
+    expect(find.byType(OnlineComicListItem), findsOneWidget);
+    expect(find.byType(BlockedComicPlaceholder), findsNWidgets(2));
+    expect(find.text(kBlockedTitleA), findsNothing);
+    expect(find.text(kBlockedTitleB), findsNothing);
     expect(find.text(kNormalTitle1), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('1b. settings[83]==0（不隐藏）：被屏蔽的两条带「已屏蔽：<词>」标记（验收要求）',
-      (tester) async {
-    // **该断言未通过**：`ExplorePage._buildRankBody` 对命中屏蔽词的条目只传
-    // `highlighted: item.isBlocked`（0.45 透明度），**没有**传 `trailing`；而同一
-    // 个控制器、同一张卡片在 `ExploreResultPage._buildList`
-    // （lib/pages/explore/explore_result_page.dart:322）里是传了
-    // `trailing: Text('已屏蔽：${item.blockedBy}')` 的。于是首页榜单页签上被屏蔽的
-    // 条目只是"变淡"，用户看不到任何原因说明（两态里的"可见态"缺了可解释性）。
-    // 按任务约定：不改断言、不改 lib/ 代码，保持失败并上报。
+  testWidgets('1b. 不隐藏时占位提供管理入口并且不泄露作品文本', (tester) async {
     setHideBlocked(false);
     installRankingFixture(page1: _page1Mixed);
     await pumpRanking(tester);
 
-    expect(find.text('已屏蔽：$kBlockedWord'), findsNWidgets(2),
-        reason: '被屏蔽的两条都要带「已屏蔽：<词>」说明');
+    expect(find.text('已屏蔽'), findsNWidgets(2));
+    expect(find.text('管理屏蔽词'), findsNWidgets(2));
+    expect(find.text(kBlockedTitleA), findsNothing);
+    expect(find.text(kBlockedTitleB), findsNothing);
   });
 
   // ── 2. 完全隐藏态：命中条目不再渲染 ─────────────────────────────────────────
@@ -384,6 +384,55 @@ void main() {
     expect(find.text('加载更多'), findsNothing);
     expect(find.text(kBlockedTitleA), findsNothing);
     expect(find.text(kBlockedTitleB), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('5. 中文屏蔽翻译加载失败可重试且探索不重载漫画', (tester) async {
+    resetTagTranslationsForTesting();
+    appdata.blockingKeyword = ['女译'];
+    setHideBlocked(false);
+    var recovered = false;
+    var reads = 0;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMessageHandler('flutter/assets', (message) async {
+      if (utf8.decode(message!.buffer.asUint8List()) != 'assets/tags.json') {
+        return null;
+      }
+      reads++;
+      if (!recovered) {
+        throw PlatformException(code: 'fixture-asset-failed');
+      }
+      return ByteData.sublistView(Uint8List.fromList(utf8.encode(jsonEncode({
+        'female': {'full color': '女译'}
+      }))));
+    });
+    addTearDown(() {
+      messenger.setMockMessageHandler('flutter/assets', null);
+      resetTagTranslationsForTesting();
+    });
+    final brief = EhGalleryBrief('sample', 'Manga', '', '', '', 0,
+        'https://e-hentai.org/g/1/abcd/', ['female:full color']);
+    final provider = installRankingFixture(page1: [brief]);
+    await pumpRanking(tester);
+    expect(find.byType(TagBlockingPendingPlaceholder), findsOneWidget);
+    expect(find.text('标签屏蔽规则加载失败'), findsOneWidget);
+    expect(find.text('sample'), findsNothing);
+    expect(find.byType(OnlineComicListItem), findsNothing);
+    expect(find.byType(Image), findsNothing);
+    expect(provider.comicsRequests, hasLength(1));
+    final failedReads = reads;
+    await tester.pump(const Duration(seconds: 1));
+    expect(reads, failedReads);
+    recovered = true;
+    await tester.tap(find.text('重试规则'));
+    await tester.pumpAndSettle();
+    expect(tagTranslationsReady, isTrue);
+    expect(reads, failedReads + 1);
+    expect(provider.comicsRequests, hasLength(1));
+    expect(find.byType(BlockedComicPlaceholder), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+    expect(find.text('sample'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

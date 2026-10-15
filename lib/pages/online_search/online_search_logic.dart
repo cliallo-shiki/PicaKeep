@@ -1,52 +1,131 @@
+import 'package:flutter/foundation.dart';
+import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 
 class OnlineSearchLogic {
   OnlineSearchLogic();
-
-  List<ComicSource> get searchableSources => ComicSource.sources
+  static ValueNotifier<int> get historyChanges =>
+      QueryCollections.historyChanges;
+  List<ComicSource> get searchableSources => ComicSource.availableSources
       .where((source) => source.searchPageData != null)
       .toList();
-
-  List<ComicSource> get loggedInSearchableSources => ComicSource.sources
-      .where((source) => source.searchPageData != null && source.isLoggedIn)
-      .toList();
-
+  List<ComicSource> get loggedInSearchableSources =>
+      searchableSources.where((s) => !s.requiresLogin || s.isLoggedIn).toList();
   List<String> get searchHistory => appdata.searchHistory.reversed.toList();
-
-  void addSearchHistory(String keyword) {
-    final trimmed = keyword.trim();
-    if (trimmed.isEmpty) {
-      return;
-    }
-    appdata.searchHistory.remove(trimmed);
-    appdata.searchHistory.add(trimmed);
-    if (appdata.searchHistory.length > 40) {
-      appdata.searchHistory.removeRange(0, appdata.searchHistory.length - 40);
-    }
-    appdata.writeHistory();
+  ComicSource? get defaultSource {
+    final available = loggedInSearchableSources;
+    final key = ComicSourceSettings.fromSettings(appdata.settings)
+        .resolveDefaultSearchSource(available.map((s) => s.key));
+    return available.where((s) => s.key == key).firstOrNull;
   }
 
-  void clearSearchHistory() {
-    appdata.searchHistory.clear();
-    appdata.writeHistory();
-  }
-
-  Future<Res<List<BaseComic>>> search({
-    required ComicSource source,
-    required String keyword,
-    required int page,
-    required String option,
-  }) {
+  SearchQuery initialQuery(ComicSource source, {String keyword = ''}) =>
+      SearchQuery(
+          sourceKey: source.key,
+          inputKeyword: keyword,
+          option: source.key == 'picacg'
+              ? ComicSourceSettings.fromSettings(appdata.settings)
+                  .picacgDefaultSort
+              : source.searchPageData?.defaultOption ?? '');
+  SearchQuery prepare(ComicSource source, SearchQuery query) {
     final data = source.searchPageData;
-    if (data == null) {
-      return Future.value(const Res.error('该在线源不支持搜索'));
+    if (data == null || !source.isEnabled) {
+      throw const FormatException('该源当前不可搜索');
     }
-    if (!source.isLoggedIn) {
-      return Future.value(const Res.error('请先登录该在线源'));
+    if (source.requiresLogin && !source.isLoggedIn) {
+      throw const FormatException('请先登录该在线源');
     }
-    return data.loadPage(keyword, page, option);
+    final raw = query.inputKeyword.trim();
+    if (raw.isEmpty && !data.supportsEmptyKeyword) {
+      throw const FormatException('该源需要输入关键词');
+    }
+    if (data.supportsEhFilters && query.ehFilters.validationError != null) {
+      throw FormatException(query.ehFilters.validationError!);
+    }
+    const nhOptions = {
+      'date': '',
+      'recent': '',
+      'popular-today': '&sort=popular-today',
+      'popular-week': '&sort=popular-week',
+      'popular-month': '&sort=popular-month',
+      'popular': '&sort=popular'
+    };
+    final requestedOption = source.key == 'nhentai'
+        ? nhOptions[query.option] ?? query.option
+        : query.option;
+    var option = data.searchOptions.isEmpty ||
+            data.searchOptions.any((o) => o.value == requestedOption)
+        ? requestedOption
+        : data.defaultOption;
+    var filters =
+        data.supportsEhFilters ? query.ehFilters : const EhSearchFilters();
+    if (data.supportsEhFilters && option.isNotEmpty) {
+      filters = EhSearchFilters(
+          categoryMask: switch (option) {
+            'doujinshi' => 2,
+            'manga' => 4,
+            _ => filters.categoryMask
+          },
+          startPages: filters.startPages,
+          endPages: filters.endPages,
+          minStars: switch (option) {
+            'stars3' => 3,
+            'stars4' => 4,
+            _ => filters.minStars
+          },
+          expunged: filters.expunged);
+      option = '';
+    }
+    final keyword = buildEffectiveSearchKeyword(raw, query.language,
+        supportsLanguage: data.supportsLanguage,
+        defaultLanguageIndex: int.tryParse(
+            appdata.settings.length > 69 ? appdata.settings[69] : '0'));
+    return query.copyWith(
+        sourceKey: source.key,
+        inputKeyword: raw,
+        option: option,
+        language: data.supportsLanguage
+            ? query.language
+            : SearchLanguage.defaultPreference,
+        ehFilters: filters,
+        effectiveKeyword: keyword);
+  }
+
+  Future<void> _changeHistory(void Function(List<String>) edit) =>
+      QueryCollections.editHistory(edit);
+
+  Future<void> addSearchHistory(String keyword) {
+    final raw = keyword.trim();
+    if (raw.isEmpty) return Future.value();
+    return _changeHistory((list) {
+      list
+        ..remove(raw)
+        ..add(raw);
+      if (list.length > 40) list.removeRange(0, list.length - 40);
+    });
+  }
+
+  Future<void> removeSearchHistory(String keyword) =>
+      _changeHistory((l) => l.remove(keyword));
+  Future<void> clearSearchHistory() => _changeHistory((l) => l.clear());
+  Future<Res<List<BaseComic>>> search(
+      {required ComicSource source,
+      required String keyword,
+      required int page,
+      required String option}) async {
+    try {
+      final query = prepare(
+          source,
+          SearchQuery(
+              sourceKey: source.key, inputKeyword: keyword, option: option));
+      return source.searchPageData!
+          .loadPage(query.effectiveKeyword, page, query.option);
+    } on FormatException catch (e) {
+      return Res.error(e.message);
+    }
   }
 }

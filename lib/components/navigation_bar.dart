@@ -156,11 +156,30 @@ class _NaviPaneState extends State<NaviPane>
     final mainState = App.mainNavigatorKey?.currentState;
     if (mainState != null && mainState.canPop()) {
       mainState.pop();
-    } else if (App.navigatorKey.currentState?.canPop() == true) {
+      return;
+    }
+    if (App.navigatorKey.currentState?.canPop() == true) {
       App.navigatorKey.currentState!.pop();
-    } else if (!App.isAndroid) {
+      return;
+    }
+    if (!App.isAndroid) {
       SystemNavigator.pop();
-    } else if (currentPage != 0) {
+      return;
+    }
+    // 让当前页面的 PopScope 优先处理（如收藏页折叠文件夹）。
+    // maybePop 返回 true 表示某个 PopScope 消费了这次返回，不再继续。
+    if (mainState != null) {
+      mainState.maybePop().then((handled) {
+        if (handled) return;
+        _handleBackToHomeOrExit();
+      });
+    } else {
+      _handleBackToHomeOrExit();
+    }
+  }
+
+  void _handleBackToHomeOrExit() {
+    if (currentPage != 0) {
       if (App.isNavigationLocked) return;
       setState(() {
         currentPage = 0;
@@ -172,10 +191,10 @@ class _NaviPaneState extends State<NaviPane>
         SystemNavigator.pop();
       } else {
         _lastBackPressAt = now;
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('要退出应用了喵~'.tl),
-          duration: const Duration(seconds: 2),
-        ));
+        // 主 tab 树里没有 Scaffold，`ScaffoldMessenger.showSnackBar` 会被静默丢弃
+        // （SnackBar 需要 Scaffold 承载）。改用基于 OverlayEntry 的通用轻提示。
+        showOperationFeedback(context, '再按一次返回退出应用'.tl,
+            kind: OperationFeedbackKind.exit);
       }
     }
   }

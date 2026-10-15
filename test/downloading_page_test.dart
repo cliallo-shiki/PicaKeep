@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:picakeep/components/selection_frame_geometry.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'package:picakeep/pages/downloading/downloading_page.dart';
@@ -87,9 +88,27 @@ void main() {
     expect(find.byIcon(Icons.close), findsOneWidget);
     expect(tester.widget<AppBar>(find.byType(AppBar)).backgroundColor,
         theme.colorScheme.primaryContainer);
+    // 007：这里原来断言 `width > 300`（「覆盖层是整卡宽、不是小角标」）。
+    // 选中层现在**内缩 [kSelectionInset] = 3px**（几何修复：不内缩的话
+    // `Border.all(1.6)` 向外的 0.8px 会被外层 `ClipRRect(circular(16))` 裁掉，
+    // 且框与卡片外轮廓零留白）。断言的本意没变，但它原来的表达方式把
+    // 「整卡宽」写成了绝对阈值，会让内缩后的正确实现失败。
+    // 改成**相对卡片宽度只差两侧内缩量**，语义更准也更严（不再是宽泛阈值）。
     final overlay = find.byKey(const ValueKey('download-selection-first'));
     expect(overlay, findsOneWidget);
-    expect(tester.getSize(overlay).width, greaterThan(300));
+    final card = find.ancestor(
+      of: overlay,
+      matching: find.byType(ClipRRect),
+    );
+    expect(card, findsWidgets);
+    final cardWidth = tester.getSize(card.first).width;
+    expect(cardWidth, greaterThan(300),
+        reason: '卡片本身必须仍然是整行宽（列表项，不是小角标）');
+    expect(
+      tester.getSize(overlay).width,
+      moreOrLessEquals(cardWidth - 2 * kSelectionInset, epsilon: 0.01),
+      reason: '选中框必须比卡片外轮廓左右各内缩 $kSelectionInset px，露出留白',
+    );
 
     await tester.tap(find.text('Second queue item'));
     await tester.pumpAndSettle();

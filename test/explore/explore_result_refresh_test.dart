@@ -37,6 +37,8 @@ class _Comic extends BaseComic {
   String get description => '';
   @override
   List<String> get tags => const [];
+  @override
+  Map<String, dynamic> toJson() => {'kind': 'fake', 'id': id};
 }
 
 class _Provider implements ExploreProvider {

@@ -30,6 +30,8 @@ class DownloadedComicTile extends StatelessWidget {
     this.maxTagRows,
     this.cardDisplayConfig,
     this.descriptionLeading,
+    this.authorMaxLines = 1,
+    this.coverMaxWidthFraction,
     this.idColorKey = comicTileDisplayDefaultIdColor,
     required this.type,
     required this.tag,
@@ -87,6 +89,8 @@ class DownloadedComicTile extends StatelessWidget {
   /// 当前主题解析，预先算好的 `Color` 做不到。
   final String idColorKey;
 
+  final int authorMaxLines;
+  final double? coverMaxWidthFraction;
   final String author;
   final String name;
   final void Function() onTap;
@@ -216,6 +220,10 @@ class DownloadedComicTile extends StatelessWidget {
   Widget _buildDetailedMode(BuildContext context) {
     return LayoutBuilder(builder: (context, constrains) {
       final height = constrains.maxHeight - 16;
+      final coverWidth = coverMaxWidthFraction == null
+          ? height * 0.68
+          : math.min(
+              height * 0.68, constrains.maxWidth * coverMaxWidthFraction!);
       return InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: onTap,
@@ -226,7 +234,7 @@ class DownloadedComicTile extends StatelessWidget {
           child: Row(
             children: [
               Container(
-                width: height * 0.68,
+                width: coverWidth,
                 height: double.infinity,
                 decoration: BoxDecoration(
                   color: Theme.of(context).colorScheme.secondaryContainer,
@@ -240,6 +248,7 @@ class DownloadedComicTile extends StatelessWidget {
                 child: _ComicDescription(
                   title: title.replaceAll("\n", ""),
                   user: subTitle,
+                  userMaxLines: authorMaxLines,
                   description: description,
                   subDescription: _buildReadingPosition(),
                   descriptionLeading: descriptionLeading,
@@ -592,6 +601,7 @@ class _ComicDescription extends StatelessWidget {
   const _ComicDescription({
     required this.title,
     required this.user,
+    this.userMaxLines = 1,
     required this.description,
     this.subDescription,
     this.descriptionLeading,
@@ -605,6 +615,7 @@ class _ComicDescription extends StatelessWidget {
 
   final String title;
   final String user;
+  final int userMaxLines;
   final String description;
   final Widget? subDescription;
 
@@ -646,7 +657,10 @@ class _ComicDescription extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
             ),
             if (user.isNotEmpty)
-              Text(user, style: const TextStyle(fontSize: 10.0), maxLines: 1),
+              Text(user,
+                  style: const TextStyle(fontSize: 10.0),
+                  maxLines: userMaxLines,
+                  overflow: TextOverflow.ellipsis),
             const SizedBox(height: 4),
             if (visibleTags != null)
               // 外面套 Align(heightFactor: 1)：Flexible 给的是 loose 约束，但 Wrap
@@ -711,7 +725,7 @@ class _ComicDescription extends StatelessWidget {
               Text(
                 user,
                 style: const TextStyle(fontSize: 10.0),
-                maxLines: 1,
+                maxLines: userMaxLines,
                 overflow: TextOverflow.ellipsis,
               ),
             if (hasTags) ...[

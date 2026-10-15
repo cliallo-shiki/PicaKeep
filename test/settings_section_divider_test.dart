@@ -331,7 +331,7 @@ void main() {
 
     testWidgets('两个分区 → 恰好 2 条线（原来手写在标题前的细线已删掉）',
         (tester) async {
-      await tester.pumpWidget(_settingsPage(page: 7));
+      await tester.pumpWidget(_settingsPage(page: 8));
       await tester.pump();
 
       expect(find.text('禁漫 (jm) 网络'), findsOneWidget);

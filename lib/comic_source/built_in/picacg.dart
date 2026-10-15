@@ -1,3 +1,4 @@
+import 'package:picakeep/pages/accounts/picacg_account_avatar.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/network/base_comic.dart';
@@ -81,6 +82,7 @@ final ComicSource picacg = ComicSource.named(
         return const Res(<AccountInfoItem>[]);
       }
       return Res([
+        AccountInfoItem(title: '头像', builder: (_) => PicacgAccountAvatar(profile: user)),
         AccountInfoItem(title: '账号', value: user.email),
         AccountInfoItem(title: '用户名', value: user.name),
         AccountInfoItem(
@@ -116,9 +118,11 @@ final ComicSource picacg = ComicSource.named(
   // 返回非空 headers 会让封面走 `StreamImageProvider`（`OnlineImageManager`），
   // 因而获得磁盘缓存与 in-flight 去重；此前是裸 `NetworkImage`，既无缓存也
   // 在真机上表现为不加载（用户实测 Pica 卡片无封面）。
-  imageHeadersBuilder: (comic) => const {
+  imageHeadersBuilder: (comic) => {
     'user-agent': 'okhttp/3.8.1',
     'Referer': 'https://picaapi.picacomic.com/',
+    'app-channel': picacg.data['appChannel']?.toString() ?? '3',
+    'image-quality': picacg.data['imageQuality']?.toString() ?? 'original',
   },
   data: <String, dynamic>{
     'appChannel': '3',

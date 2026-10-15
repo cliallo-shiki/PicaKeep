@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 
@@ -22,9 +23,14 @@ import 'package:picakeep/tools/translations.dart';
 // ─────────────────────────────────────────────────────────────────────────────
 
 class NetworkFavoriteWidget extends StatefulWidget {
-  const NetworkFavoriteWidget({super.key, required this.source});
+  const NetworkFavoriteWidget(
+      {super.key, required this.source, required this.onExitSource});
 
   final ComicSource source;
+
+  /// 从「该源的文件夹列表」再返回一级时调用：让父级清掉 `_selectedNetworkSource`，
+  /// 退回网络源列表。本组件无法自行完成——源的选择状态在父级。
+  final VoidCallback onExitSource;
 
   @override
   State<NetworkFavoriteWidget> createState() => _NetworkFavoriteWidgetState();
@@ -87,6 +93,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   Future<void> _loadFolders() async {
     if (_loadingFolders) return;
+    if (!widget.source.isEnabled) {
+      setState(() => _foldersError = '漫画源已停用');
+      return;
+    }
     if (!widget.source.isLoggedIn) {
       setState(() => _foldersError = '请先登录该在线源');
       return;
@@ -105,8 +115,13 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _load(reset: true);
       return;
     }
+    final sourceGeneration = widget.source.onlineGeneration;
     final res = await loader();
-    if (!mounted) return;
+    if (!mounted ||
+        !widget.source.isEnabled ||
+        sourceGeneration != widget.source.onlineGeneration) {
+      return;
+    }
     if (res.error) {
       setState(() {
         _loadingFolders = false;
@@ -130,6 +145,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   Future<void> _load({bool reset = false}) async {
     if (_loading) return;
+    if (!widget.source.isEnabled) {
+      setState(() => _error = '漫画源已停用');
+      return;
+    }
     if (!widget.source.isLoggedIn) {
       setState(() => _error = '请先登录该在线源');
       return;
@@ -148,8 +167,11 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         _totalCount = null;
       }
     });
+    final sourceGeneration = widget.source.onlineGeneration;
     final res = await _favoriteData.loadComic(nextPage, _currentFolderId);
     if (!mounted ||
+        !widget.source.isEnabled ||
+        sourceGeneration != widget.source.onlineGeneration ||
         generation != _generation ||
         (widget.source.key == 'pixiv' &&
             account != pixivDetailAccountIdentity(widget.source))) {
@@ -284,11 +306,31 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
                         type: _favoriteTypeForSource(widget.source.key),
                         tags: comic.tags,
                       );
-                      LocalFavoritesManager().addComic(folder!, item);
-                      Navigator.pop(dialogCtx);
-                      ScaffoldMessenger.of(parentCtx).showSnackBar(
-                        SnackBar(content: Text('已转存本地'.tl)),
-                      );
+                      try {
+                        final existed = LocalFavoritesManager()
+                            .comicExists(folder!, item.target, item.type.key);
+                        LocalFavoritesManager().addComic(folder!, item);
+                        final stored = LocalFavoritesManager()
+                            .comicExists(folder!, item.target, item.type.key);
+                        Navigator.pop(dialogCtx);
+                        showOperationFeedback(
+                            parentCtx,
+                            stored
+                                ? !existed
+                                    ? '已转存本地'
+                                    : '已在本地收藏夹中'
+                                : '转存本地失败',
+                            kind: OperationFeedbackKind.localFavorite,
+                            status: !stored
+                                ? OperationFeedbackStatus.failed
+                                : !existed
+                                    ? OperationFeedbackStatus.success
+                                    : OperationFeedbackStatus.existing);
+                      } catch (_) {
+                        showOperationFeedback(dialogCtx, '转存本地失败，请重试',
+                            kind: OperationFeedbackKind.localFavorite,
+                            status: OperationFeedbackStatus.failed);
+                      }
                     },
               child: Text('确认'.tl),
             ),
@@ -301,6 +343,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   Future<void> _removeFavorite(BaseComic comic) async {
     final del = _favoriteData.addOrDelFavorite;
     if (del == null) return;
+    final source = widget.source;
+    final account = pixivDetailAccountIdentity(source);
+    final generation = _generation;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -319,10 +364,11 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    final source = widget.source;
+    if(source != widget.source || generation != _generation || account != pixivDetailAccountIdentity(source)) {
+      showOperationFeedback(context,'账号或来源已改变，请重新确认',status: OperationFeedbackStatus.failed);
+      return;
+    }
     final pixiv = source.key == 'pixiv';
-    final account = pixivDetailAccountIdentity(source);
-    final generation = _generation;
     final ticket =
         pixiv ? _feedback?.capture(account: account, workId: comic.id) : null;
     if (pixiv &&
@@ -331,28 +377,47 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       HapticFeedback.selectionClick();
     }
     ticket?.startWaiting(target: false);
-    final res = await del(comic, false);
-    if (!mounted) {
+    final generalTicket = pixiv
+        ? null
+        : beginOperationFeedback(context, '正在取消网络收藏…',
+            identityIsCurrent: () =>
+                mounted &&
+                source == widget.source &&
+                generation == _generation &&
+                account == pixivDetailAccountIdentity(source));
+    try {
+      final res = await del(comic, false);
+      if (!mounted) {
+        ticket?.cancelWaiting();
+        return;
+      }
+      if ((source != widget.source ||
+              generation != _generation ||
+              account != pixivDetailAccountIdentity(source))) {
+        ticket?.cancelWaiting();
+        return;
+      }
+      if (res.success) {
+        setState(() => _items.remove(comic));
+        if (pixiv) ticket?.finish(const PixivBookmarkFeedbackMessage.removed());
+        generalTicket?.finish('已取消网络收藏');
+      } else if (pixiv) {
+        ticket?.finish(
+            PixivBookmarkFeedbackMessage.failed(res.errorMessageWithoutNull));
+      } else {
+        generalTicket?.finish('取消网络收藏失败',
+            status: OperationFeedbackStatus.failed);
+      }
+    } catch (_) {
+      if (pixiv) {
+        ticket?.finish(PixivBookmarkFeedbackMessage.failed('未能确认操作结果'));
+      } else {
+        generalTicket?.finish('未能确认取消收藏结果',
+            status: OperationFeedbackStatus.failed);
+      }
+    } finally {
       ticket?.cancelWaiting();
-      return;
-    }
-    if (pixiv &&
-        (source != widget.source ||
-            generation != _generation ||
-            account != pixivDetailAccountIdentity(source))) {
-      ticket?.cancelWaiting();
-      return;
-    }
-    if (res.success) {
-      setState(() => _items.remove(comic));
-      if (pixiv) ticket?.finish(const PixivBookmarkFeedbackMessage.removed());
-    } else if (pixiv) {
-      ticket?.finish(
-          PixivBookmarkFeedbackMessage.failed(res.errorMessageWithoutNull));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('操作失败：${res.errorMessageWithoutNull}')),
-      );
+      generalTicket?.cancel();
     }
   }
 
@@ -360,6 +425,33 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   @override
   Widget build(BuildContext context) {
+    // 网络收藏视图内有两级，系统返回要逐级退出，而不是冒泡到 NaviPane 去
+    // 切主 tab / 退出应用：
+    //   ① 文件夹内的漫画列表 → 收起回该源的文件夹列表
+    //   ② 该源的文件夹列表    → 退回网络源列表（`onExitSource`）
+    //
+    // 本组件只在某个源被选中时挂载，所以这里可以恒定 `canPop: false`，
+    // 由下面的回调自己区分两级。父级 `MainFavoritesPage` 的 PopScope 判据是
+    // `_currentFolder == null`，在网络视图下恒为 true（源选择与本地收藏夹互斥），
+    // 因此不参与竞争，这里就是网络视图唯一的返回消费者。
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_currentFolderId != null && _multiFolder) {
+          _backToFolders();
+          return;
+        }
+        // _multiFolder 为 false 的源没有文件夹列表这一级（initState 直接把
+        // _currentFolderId 置为 allFavoritesId），收起只会回到同一列表，
+        // 所以直接退出该源。
+        widget.onExitSource();
+      },
+      child: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
     if (widget.source.key != 'pixiv') {
       return _multiFolder && _currentFolderId == null
           ? _buildFolderList()
@@ -716,7 +808,13 @@ class _NetworkFavoritesPageState extends State<NetworkFavoritesPage> {
       ),
       body: source == null
           ? const SizedBox.shrink()
-          : NetworkFavoriteWidget(key: ValueKey(source.key), source: source),
+          : NetworkFavoriteWidget(
+              key: ValueKey(source.key),
+              source: source,
+              // 这是独立页（非主 tab 内联）：从该源的文件夹列表再返回一级
+              // 就是退出这一页，交给 Navigator 处理。
+              onExitSource: () => Navigator.of(context).maybePop(),
+            ),
     );
   }
 }
