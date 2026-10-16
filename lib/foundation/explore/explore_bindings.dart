@@ -8,6 +8,7 @@ library;
 
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
@@ -16,6 +17,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
+import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/foundation/explore/providers/eh_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/jm_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/komiic_explore_provider.dart';
@@ -174,6 +176,106 @@ class ExploreBindings {
       _fingerprints = current;
     }
     return changed;
+  }
+
+  // ── 快照判废用的上下文摘要 ─────────────────────────────────────────────────
+
+  /// 快照判废用的**可持久化**上下文摘要（`sourceKey` → sha1 十六进制串）。
+  ///
+  /// 读侧（`_isSnapshotCompatible`）与写侧（`_maybeSaveSnapshotAndPinCovers`）
+  /// **必须**共用本方法，否则两边口径一旦分叉就是"永远摘要不符"的静默失效。
+  /// 所有取值都经过既有接缝：settings 走 [comicSourceSettingsReader]，源数据走
+  /// [ComicSource.find]。不构造任何网络层对象。
+  ///
+  /// 为什么另造一份而不复用 [refreshContext] 的指纹：指纹服务于**会话失效**，
+  /// 它应当灵敏（宁可多失效一次会话）；本摘要服务于**跨进程判废**，它应当保守
+  /// （多判废一次 = 用户白等一次网络 + 丢恢复能力）。两者字段今天相同，明天任何
+  /// 一个源加一个身份维度时，改指纹的人不会想到"这还改动了快照判据"。
+  ///
+  /// 两条硬约束（改这个函数时不得放宽）：
+  /// 1. **只读已落盘数据** —— 输入只允许 `ComicSource.data` 与已持久化的 settings
+  ///    项。`ComicSource.onlineGeneration` 从不落盘、冷启动恒为 0，拿它判废会让
+  ///    每一份跨进程快照都被误判作废（这是它被替换掉的原因）。
+  /// 2. **不构造任何网络层对象、不读实例字段** —— 本函数在 `_load` 的热路径上
+  ///    同步调用；`EhNetwork()` 的构造函数即 `sqlite3.open`，且其 `id`/`igneous`
+  ///    冷启动存在空串窗口。ehentai 一行因此只读 `data['token']` / `data['name']`
+  ///    + `settings[20]`，不读 cookie（`data['token']` 非空与 `isLoggedIn` 同口径）。
+  String contextDigestFor(String sourceKey) {
+    try {
+      final source = ComicSource.find(sourceKey);
+      final data = source?.data ?? const <String, dynamic>{};
+      final parts = <String>[
+        'source=$sourceKey',
+        // 源是否启用：源被停用后快照不该继续顶上来。
+        'enabled=${source?.isEnabled}',
+      ];
+      if (sourceKey == 'picacg') {
+        final user = data['user'];
+        parts.addAll([
+          'picacg.token=${_tokenDigest(data['token'])}',
+          'picacg.user=${user is Map ? user['id']?.toString() ?? '' : ''}',
+          'picacg.imageQuality=${data['imageQuality']}',
+          'picacg.appChannel=${data['appChannel']}',
+        ]);
+      } else if (sourceKey == 'pixiv') {
+        parts.addAll([
+          'pixiv.token=${_tokenDigest(data['token'])}',
+          'pixiv.userId=${data['userId']}',
+          'pixiv.name=${data['name']}',
+        ]);
+      } else if (sourceKey == 'jm') {
+        final account = data['account'];
+        // 账号摘要：`account` 是 [账号, 密码]，只把账号名进 sha1（不带密码）。
+        final accountDigest = account is List && account.isNotEmpty
+            ? sha1.convert(utf8.encode(account.first.toString())).toString()
+            : '';
+        parts.addAll([
+          'jm.token=${_tokenDigest(data['token'])}',
+          'jm.account=$accountDigest',
+          'jm.domainIndex=${_settingsValue(17)}',
+        ]);
+      } else if (sourceKey == 'ehentai') {
+        parts.addAll([
+          'eh.token=${_tokenDigest(data['token'])}',
+          'eh.name=${data['name']}',
+          'eh.site=${_settingsValue(20)}',
+        ]);
+      } else if (sourceKey == 'nhentai') {
+        parts.addAll([
+          'nh.token=${_tokenDigest(data['token'])}',
+          'nh.name=${data['name']}',
+        ]);
+      } else if (sourceKey == 'komiic') {
+        parts.addAll([
+          'komiic.token=${_tokenDigest(data['token'])}',
+          'komiic.name=${data['name']}',
+        ]);
+      } else {
+        // 声明式源：落盘源定义的 revision（源被移除/更新时变化）+ token 摘要。
+        // 不用 `runtime.scope`：它嵌了 installationId 与会话 identity，都不是源身份。
+        final revision =
+            DeclarativeSources.runtimes[sourceKey]?.definition.revision ??
+                'unknown';
+        parts.addAll([
+          'decl.revision=$revision',
+          'decl.token=${_tokenDigest(data['token'])}',
+        ]);
+      }
+      return exploreContextDigest(parts);
+    } catch (_) {
+      // 判废兜底：宁可多走一次网络，也不要让快照逻辑崩掉。
+      return 'error';
+    }
+  }
+
+  /// token 等凭据**只进摘要、不进明文**：摘要会写进磁盘上的 JSON。
+  ///
+  /// 空/缺失一律为 `'none'`（稳定，且与"有 token"区分）。
+  /// 为什么是 sha1 而不是 `hashCode`：`String.hashCode` 不保证跨进程稳定，
+  /// 而本摘要的全部意义就是跨进程守恒；且全表只保留这一种 token 口径。
+  static String _tokenDigest(Object? raw) {
+    final token = raw?.toString() ?? '';
+    return token.isEmpty ? 'none' : sha1.convert(utf8.encode(token)).toString();
   }
 
   // ── 登录态 / 指纹 ─────────────────────────────────────────────────────────

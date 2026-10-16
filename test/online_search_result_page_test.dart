@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -27,7 +28,6 @@ import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart'; // ignore: depend_on_referenced_packages
 import 'package:picakeep/pages/explore/explore_common.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -238,15 +238,6 @@ const List<SearchOption> _betaOptions = <SearchOption>[
   SearchOption(label: 'B1', value: 'b1'),
   SearchOption(label: 'B2', value: 'b2'),
 ];
-
-class _FailSettingsStore extends InMemorySharedPreferencesStore {
-  _FailSettingsStore() : super.empty();
-  @override
-  Future<bool> setValue(String valueType, String key, Object value) async =>
-      key.endsWith('settings')
-          ? false
-          : await super.setValue(valueType, key, value);
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  测试环境
@@ -545,7 +536,8 @@ void main() {
   // ───────────────────────────────────────────────────────────────────────────
 
   group('A03 顶栏自适应', () {
-    testWidgets('400dp 显示两个图标,399dp 与 360dp 折叠为更多菜单', (tester) async {
+    testWidgets('400dp 顶栏只有切源与选项两个图标,399dp 与 360dp 折叠为更多菜单',
+        (tester) async {
       final handle = _Handle('alpha');
       final source = _buildSource(
         key: 'alpha',
@@ -559,6 +551,18 @@ void main() {
       expect(find.byTooltip('切换源'), findsOneWidget);
       expect(find.byTooltip('搜索选项'), findsOneWidget);
       expect(find.byTooltip('更多'), findsNothing);
+      // 撤除页内模式切换与顶栏刷新后(024,对齐上游),宽屏 actions 恰好两个
+      // 图标:切源 + 选项。这里锁数量,防止以后又顺手加回第三个入口。
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byType(IconButton),
+        ),
+        findsNWidgets(3), // 切源 + 选项 + 输入框后缀的搜索按钮
+      );
+      expect(find.byTooltip('刷新搜索'), findsNothing);
+      expect(find.byTooltip('切换分页浏览'), findsNothing);
+      expect(find.byTooltip('切换连续浏览'), findsNothing);
 
       tester.view.physicalSize = const Size(399, 800);
       await tester.pump();
@@ -574,6 +578,11 @@ void main() {
       await settleDialog(tester);
       expect(find.text('切换源'), findsOneWidget);
       expect(find.text('搜索选项'), findsOneWidget);
+      // 菜单只剩这两项:模式与刷新已随 024 撤除。
+      expect(find.byType(PopupMenuItem<int>), findsNWidgets(2));
+      expect(find.text('刷新搜索'), findsNothing);
+      expect(find.text('切换分页浏览'), findsNothing);
+      expect(find.text('切换连续浏览'), findsNothing);
     });
 
     testWidgets('窄屏更多菜单可以打开两个弹窗且不叠开', (tester) async {
@@ -1746,27 +1755,44 @@ void main() {
     list.controller!.jumpTo(8 * 164 + 20);
     await tester.pump();
     final requests = handle.requests.length;
-    await tester.runAsync(() async {
-      tester
-          .widget<IconButton>(find.byWidgetPredicate(
-              (w) => w is IconButton && w.tooltip == '切换分页浏览'))
-          .onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    });
+    // 页内切换按钮已撤除(024):走设置页的真实通路 —— 写 settings[25] 再
+    // 发显示设置通知(设置页 `SelectSetting(settingsIndex: 25)` 的 onChanged)。
+    // 断言本体不变:切模式不得重取已缓存页。
+    appdata.settings[25] = '1';
+    App.notifyDisplaySettingsChanged();
     await tester.pumpAndSettle();
     expect(appdata.settings[25], '1');
-    expect(find.text('comic-2-0'), findsOneWidget);
+    // 分页分支取 `_rawPages[_page]`,而 `_page` 停在切模式前的最后一页(3)。
+    // 024 起页内切换按钮已删,设置页通路(`_displayChanged`)只做
+    // `_captureAnchor` + `_rebuildItems` + `_restoreAnchor`,**不做**原
+    // `_toggleMode` 里"按可见作品反查所属 raw 页"的重算 —— 该能力差是计划
+    // 明确记录并留给后续计划的。这里锁住的是它**没有**变的部分:展示的仍是
+    // 切换前就已加载的缓存 raw 页,且一次请求都没发。
+    expect(find.text('comic-3-0'), findsOneWidget);
     expect(handle.requests.length, requests);
-    await tester.runAsync(() async {
-      tester
-          .widget<IconButton>(find.byWidgetPredicate(
-              (w) => w is IconButton && w.tooltip == '切换连续浏览'))
-          .onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    });
+    appdata.settings[25] = '0';
+    App.notifyDisplaySettingsChanged();
     await tester.pumpAndSettle();
     expect(appdata.settings[25], '0');
+    // 切回连续:raw 页缓存未被清,分段按 rawPages 重新拼回 1..3。
+    // 先把列表拉回顶部,再断言第 2 页的条目仍在渲染 —— ListView.builder 是
+    // 懒构建的,不拉回顶部就只能看见锚点附近那几个。
+    tester.widget<ListView>(find.byType(ListView)).controller!.jumpTo(0);
+    await tester.pump();
+    expect(find.text('comic-1-0'), findsOneWidget);
+    // 分段仍是 1..3:列表项数 = 3 页 × 8 条(没有因为切模式丢 raw 页)。
+    final delegate = tester.widget<ListView>(find.byType(ListView)).childrenDelegate
+        as SliverChildBuilderDelegate;
+    expect(delegate.childCount, 24);
+    // 第 2 页的条目仍在同一分段里(滚到它所在位置即可见)。
+    tester
+        .widget<ListView>(find.byType(ListView))
+        .controller!
+        .jumpTo(8 * 164.0);
+    await tester.pump();
     expect(find.text('comic-2-0'), findsOneWidget);
+    expect(find.text('当前连续内容从第 2 页开始'), findsNothing,
+        reason: 'segment must still start at page 1: no raw page was dropped');
     expect(handle.requests.length, requests);
   });
 
@@ -1843,29 +1869,6 @@ void main() {
     expect(requests.length, before);
     expect((await session(65)).error, isFalse);
     expect(requests.length, before);
-  });
-  testWidgets('Round 19 mode save failure rolls back mode and raw page state',
-      (tester) async {
-    final source = _buildSource(
-        key: 'alpha',
-        name: 'Alpha',
-        handle: _Handle('alpha')
-          ..responder = (_, p, __) async => ok([_FakeComic('$p')], subData: 2));
-    useSources([source]);
-    await pumpPage(tester, source);
-    await tester.pumpAndSettle();
-    SharedPreferencesStorePlatform.instance = _FailSettingsStore();
-    await tester.runAsync(() async {
-      tester
-          .widget<IconButton>(find.byWidgetPredicate(
-              (w) => w is IconButton && w.tooltip == '切换分页浏览'))
-          .onPressed!();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    });
-    await tester.pumpAndSettle();
-    expect(appdata.settings[25], '0');
-    expect(find.text('comic-1'), findsOneWidget);
-    expect(find.text('浏览模式保存失败，已恢复原模式'), findsOneWidget);
   });
   test(
       'Round 19 named namespaces preserve legacy translated blockers and pending gate excludes other sources',
@@ -2005,5 +2008,396 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('comic-old'), findsNothing);
     expect(find.text('comic-new'), findsOneWidget);
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  //  A18 返回重载回归（024 核心）与登录态判废
+  //
+  //  为什么旧用例测不出这个 bug：既有 pop 回归用的是合成源，返回路径中没有任何
+  //  代码去改它的 `data`，身份天然不变 → 必然通过。这里必须**在详情浏览期间主动
+  //  改变被比较的状态**，否则用例只是复述实现假设。
+  // ───────────────────────────────────────────────────────────────────────────
+
+  group('A18 返回重载与账号摘要判废', () {
+    /// 用真实内置 key，才走 `searchSourceLoginDigest` 的账号摘要分支；合成
+    /// key（如 `alpha`）落在 default，仍是整份 data 的哈希，测不到修复。
+    _Handle handleWithPages({int pages = 3, int perPage = 2}) => _Handle('picacg')
+      ..responder = (_, page, __) async => ok(
+          List.generate(perPage, (i) => _FakeComic('$page-$i')), subData: pages);
+
+    testWidgets('甲 详情期间写非登录字段返回后不重搜、已加载页保留', (tester) async {
+      final handle = handleWithPages();
+      final source =
+          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      expect(find.text('comic-1-0'), findsOneWidget);
+      await tester.tap(find.text('继续加载'));
+      await tester.pumpAndSettle();
+      expect(handle.requests.map((r) => r.page), [1, 2]);
+      final requests = handle.requests.length;
+
+      await tester.tap(find.text('comic-1-0'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-1-0'), findsOneWidget);
+      // 详情浏览期间的"顺手补写"：不是账号字段，账号摘要不该变。
+      source.data['someCache'] = 'x';
+      Navigator.of(tester.element(find.text('detail-1-0'))).pop();
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.length, requests,
+          reason: '非登录字段写入不得判废整个查询会话');
+      expect(find.text('comic-1-0'), findsOneWidget);
+      expect(find.text('comic-2-0'), findsOneWidget);
+      expect(find.text('该源已停用或登录状态已改变'), findsNothing);
+    });
+
+    testWidgets('乙 详情期间写登录态字段（换账号）返回后确实重搜且回到第 1 页',
+        (tester) async {
+      final handle = handleWithPages();
+      final source =
+          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('继续加载'));
+      await tester.pumpAndSettle();
+      expect(handle.requests.map((r) => r.page), [1, 2]);
+      final requests = handle.requests.length;
+
+      await tester.tap(find.text('comic-1-0'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-1-0'), findsOneWidget);
+      // 换账号：token 变了，账号摘要必须随之变化。
+      source.data['token'] = 'another-account-token';
+      Navigator.of(tester.element(find.text('detail-1-0'))).pop();
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.length, requests + 1,
+          reason: '真换账号必须判废并重搜，修复不得宽到把这条也放过');
+      expect(handle.requests.last.page, 1);
+      expect(handle.requests.last.keyword, 'kw');
+      expect(find.text('comic-2-0'), findsNothing,
+          reason: '重搜从第 1 页开始，旧的第 2 页不该留在列表里');
+    });
+
+    testWidgets('丙 分页模式第 3 页进详情返回仍在第 3 页且 raw 页缓存未被清',
+        (tester) async {
+      final handle = handleWithPages(pages: 6);
+      final source =
+          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      useSources([source]);
+      appdata.settings[25] = '1';
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-3-0'), findsOneWidget);
+      expect(handle.requests.map((r) => r.page), [1, 2, 3]);
+      final requests = handle.requests.length;
+
+      await tester.tap(find.text('comic-3-0'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-3-0'), findsOneWidget);
+      source.data['someCache'] = 'x';
+      Navigator.of(tester.element(find.text('detail-3-0'))).pop();
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.length, requests, reason: '返回不得重搜');
+      expect(find.text('comic-3-0'), findsOneWidget, reason: '仍在第 3 页');
+      expect(find.text('3 / 6 页'), findsOneWidget);
+      // raw 页缓存未被清：回第 2 页是缓存命中，不发请求。
+      await tester.tap(find.byTooltip('上一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-2-0'), findsOneWidget);
+      expect(handle.requests.length, requests,
+          reason: '第 2 页缓存仍在，不得重取');
+    });
+
+    testWidgets('丁 账号摘要逐项：登录字段变化判废、非登录字段变化不判废',
+        (tester) async {
+      final base = <String, dynamic>{
+        'token': 't0',
+        'user': <String, dynamic>{'id': 'u0', 'name': 'n0'},
+      };
+      final source = ComicSource.named(
+          key: 'picacg', name: 'Pica', data: Map<String, dynamic>.of(base));
+      final baseline = searchSourceLoginDigest(source);
+
+      source.data['someCache'] = 'x';
+      expect(searchSourceLoginDigest(source), baseline,
+          reason: '非账号字段不得进入身份');
+      source.data['user'] = <String, dynamic>{'id': 'u0', 'name': 'renamed'};
+      expect(searchSourceLoginDigest(source), baseline,
+          reason: '昵称改写给进来不算换账号');
+      source.data['user'] = <String, dynamic>{'id': 'u1', 'name': 'n0'};
+      expect(searchSourceLoginDigest(source), isNot(baseline),
+          reason: '换账号换了 user.id 必须判废');
+      source.data['user'] = <String, dynamic>{'id': 'u1', 'name': 'n0'};
+      final afterIdChange = searchSourceLoginDigest(source);
+      source.data['token'] = 't1';
+      expect(searchSourceLoginDigest(source), isNot(afterIdChange),
+          reason: 'token 变化必须判废');
+    });
+
+    testWidgets('戊 认不出的源（声明式）保守保留整份 data 哈希口径',
+        (tester) async {
+      final source = ComicSource.named(
+          key: 'custom-declared',
+          name: 'Custom',
+          data: <String, dynamic>{'token': 't0'});
+      final baseline = searchSourceLoginDigest(source);
+      source.data['anything'] = 'x';
+      expect(searchSourceLoginDigest(source), isNot(baseline),
+          reason: '不知道哪些字段是账号字段时宁可多判废一次，不得闭眼放宽');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  //  A19 悬浮搜索按钮（024 唯一新增语义：同词重跑）
+  // ---------------------------------------------------------------------------
+
+  group('A19 悬浮搜索按钮', () {
+    final submitButton =
+        find.byKey(const ValueKey('online-search-result-submit'));
+
+    /// 按 FAB 会走到 `addSearchHistory` → SharedPreferences 的真实异步写，
+    /// 所以用受控 runAsync 等它落地，再回到假时钟断言（沿用文件内既有约定，
+    /// 仍然**不用** pumpAndSettle）。
+    Future<void> tapSubmit(WidgetTester tester) async {
+      await tester.runAsync(() async {
+        await tester.tap(submitButton);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    testWidgets('存在性：FAB 用专属 key 定位，内含 Icons.search', (tester) async {
+      final handle = _Handle('alpha');
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      expect(submitButton, findsOneWidget);
+      expect(
+        find.descendant(of: submitButton, matching: find.byIcon(Icons.search)),
+        findsOneWidget,
+      );
+      // 宽屏下 tooltip 搜索 会命中两个（FAB + 输入框后缀），这正是必须用
+      // key 定位的原因 —— 这里把这条坑显式锁住。
+      expect(find.byTooltip('搜索'), findsNWidgets(2));
+    });
+
+    testWidgets('同词重跑：不碰输入框直接按 FAB 会重发第 1 页且关键词不变',
+        (tester) async {
+      final handle = _Handle('alpha');
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      expect(handle.requests, hasLength(1));
+      expect(handle.requests.single.page, 1);
+      expect(handle.requests.single.keyword, 'kw');
+      final before = handle.requests.length;
+
+      await tapSubmit(tester);
+
+      expect(handle.requests.length, before + 1,
+          reason: '同词重跑是本计划新增的唯一语义，必须真的再发一次请求');
+      expect(handle.requests.last.page, 1);
+      expect(handle.requests.last.keyword, 'kw');
+      expect(handle.requests.last.option, handle.requests.first.option);
+    });
+
+    testWidgets('改词提交：输入框草稿优先，请求关键词是草稿词', (tester) async {
+      final handle = _Handle('alpha');
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      final before = handle.requests.length;
+      await tester.enterText(find.byType(TextField), 'draft-fab-kw');
+      await tester.pump();
+
+      await tapSubmit(tester);
+
+      expect(handle.requests.length, before + 1);
+      expect(handle.requests.last.keyword, 'draft-fab-kw');
+      expect(handle.requests.last.page, 1);
+      expect(appdata.searchHistory, contains('draft-fab-kw'));
+    });
+
+    testWidgets('显隐：向上滚隐藏、向上回滚显示，程序化 jumpTo 不误触发',
+        (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(40, (i) => _FakeComic('$page-$i')), subData: 1);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      // 页面可能长期 loading，禁 pumpAndSettle；AnimatedScale 的 150ms 动画用
+      // 受控 pump 走完。
+      await tester.pump(const Duration(milliseconds: 400));
+      double fabScale() => tester
+          .widget<AnimatedScale>(find.ancestor(
+              of: submitButton, matching: find.byType(AnimatedScale)))
+          .scale;
+      Future<void> settleFab() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+
+      expect(fabScale(), 1, reason: '初始可见');
+
+      // 程序化滚动不改 userScrollDirection（保持 idle）→ 不得隐藏。
+      tester.widget<ListView>(find.byType(ListView)).controller!.jumpTo(400);
+      await settleFab();
+      expect(fabScale(), 1, reason: 'jumpTo 是程序化滚动，不该触发显隐');
+
+      // 真实手指向上拖：direction = reverse 且未贴边界 → 隐藏。
+      final gesture =
+          await tester.startGesture(tester.getCenter(find.byType(ListView)));
+      await tester.pump();
+      // 第一次 moveBy 会被手势竞技场的 touch slop 吃掉；分两次走，第二次才真正
+      // 产生 `applyUserOffset` → `userScrollDirection = reverse`。
+      await gesture.moveBy(const Offset(0, -40));
+      await tester.pump();
+      await gesture.moveBy(const Offset(0, -200));
+      await settleFab();
+      expect(fabScale(), 0, reason: '向上滚（内容下移）应隐藏 FAB');
+
+      // 反向拖回：direction = forward → 重新显示。
+      await gesture.moveBy(const Offset(0, 120));
+      await settleFab();
+      expect(fabScale(), 1, reason: '向上回滚应显示 FAB');
+      await gesture.up();
+      await tester.pump();
+
+      // 回顶后（贴 minScrollExtent）即使方向是 reverse 也必须显示。
+      tester.widget<ListView>(find.byType(ListView)).controller!.jumpTo(0);
+      await settleFab();
+      expect(fabScale(), 1);
+    });
+
+    testWidgets('可达性：FAB 不与输入框矩形重叠，且可经 Semantics 激活',
+        (tester) async {
+      final handle = _Handle('alpha');
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      final semantics = tester.ensureSemantics();
+      try {
+        await pumpPage(tester, source, size: const Size(400, 800));
+        // 页面可能长期 loading，禁 pumpAndSettle；FAB 的位置和语义与请求
+        // 是否回来无关，固定 pump 即可。
+        await tester.pump(const Duration(milliseconds: 400));
+
+        final fabRect = tester.getRect(submitButton);
+        final inputRect = tester.getRect(find.byType(TextField));
+        expect(inputRect.overlaps(fabRect), isFalse,
+            reason: 'FAB 不得压住输入框');
+        expect(fabRect.width, greaterThanOrEqualTo(48));
+        expect(fabRect.height, greaterThanOrEqualTo(48));
+
+        final before = handle.requests.length;
+        final node = tester.getSemantics(submitButton);
+        expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+        await tester.runAsync(() async {
+          node.owner!.performAction(node.id, SemanticsAction.tap);
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        });
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(handle.requests.length, before + 1,
+            reason: '语义点击必须真的触发一次重跑');
+      } finally {
+        semantics.dispose();
+      }
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  //  A20 设置页改浏览模式后结果页生效（防回归：页内入口撤除后的唯一通路）
+  // ---------------------------------------------------------------------------
+
+  group('A20 设置页改模式生效', () {
+    Future<void> notifyDisplaySettings(WidgetTester tester) async {
+      App.notifyDisplaySettingsChanged();
+      await tester.pump();
+      await tester.pump();
+    }
+
+    testWidgets('分页 → 连续：列表按连续模式重排，且不重取任何页', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+      appdata.settings[25] = '1';
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('下一页'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-2-0'), findsOneWidget);
+      expect(find.text('comic-1-0'), findsNothing,
+          reason: '分页模式只渲染当前页');
+      final requests = handle.requests.map((r) => r.page).toList();
+      expect(requests, [1, 2]);
+
+      appdata.settings[25] = '0';
+      await notifyDisplaySettings(tester);
+
+      expect(appdata.settings[25], '0');
+      // 「不重取」的准确含义：已加载的页**没有被重新请求**。改模式后连续列表在
+      // 页 2 结束而总数是 3，滚动监听会按既有规则顺手续第 3 页 —— 那条是连续
+      // 模式的正常加载，不是"重搜"，所以这里按页号断言而不是按请求总数。
+      final afterSwitch = handle.requests.map((r) => r.page).toList();
+      expect(afterSwitch.take(2).toList(), [1, 2],
+          reason: '已加载的第 1、2 页不得被重新请求');
+      expect(afterSwitch.where((p) => p == 1), hasLength(1));
+      expect(afterSwitch.where((p) => p == 2), hasLength(1));
+
+      tester.widget<ListView>(find.byType(ListView)).controller!.jumpTo(0);
+      await tester.pump();
+      expect(find.text('comic-1-0'), findsOneWidget,
+          reason: '连续模式从第 1 页开始渲染，raw 页缓存未被清');
+    });
+
+    testWidgets('连续 → 分页：只渲染当前页，raw 页缓存保留、不重取', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+      appdata.settings[25] = '0';
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('继续加载'));
+      await tester.pumpAndSettle();
+      expect(find.text('comic-1-0'), findsOneWidget);
+      expect(find.text('comic-2-0'), findsOneWidget);
+      final requests = handle.requests.length;
+
+      appdata.settings[25] = '1';
+      await notifyDisplaySettings(tester);
+
+      expect(appdata.settings[25], '1');
+      // 分页模式只渲染 `_rawPages[_page]`；`_page` 停在切模式前的那一页（2）。
+      expect(find.text('2 / 3 页'), findsOneWidget);
+      expect(find.text('comic-2-0'), findsOneWidget);
+      expect(find.text('comic-1-0'), findsNothing,
+          reason: '分页模式只渲染当前页');
+      expect(handle.requests.length, requests, reason: '改模式不得重取');
+    });
   });
 }

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
+import 'package:picakeep/foundation/app_update.dart';
+import 'package:picakeep/foundation/app_update_version.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 PackageInfo _packageInfo({
@@ -21,6 +23,7 @@ PackageInfo _packageInfo({
 Widget _aboutPage({
   required PackageInfoLoader packageInfoLoader,
   AboutUrlLauncher? aboutUrlLauncher,
+  AppUpdateLoader? updateLoader,
   Key? settingsPageKey,
   double textScale = 1,
 }) {
@@ -40,6 +43,7 @@ Widget _aboutPage({
               initialPage: 10,
               packageInfoLoader: packageInfoLoader,
               aboutUrlLauncher: aboutUrlLauncher,
+              updateLoader: updateLoader,
             ),
           ),
         ),
@@ -106,6 +110,7 @@ void main() {
     expect(find.text('问题反馈 (GitHub)'), findsOneWidget);
 
     await tester.ensureVisible(find.text('项目地址'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('项目地址'));
     await tester.pump();
     await tester.ensureVisible(find.text('问题反馈 (GitHub)'));
@@ -126,6 +131,35 @@ void main() {
         LaunchMode.externalApplication,
       ]),
     );
+  });
+
+  testWidgets(
+      'About exposes a working check-update entry without auto requests',
+      (tester) async {
+    var requests = 0;
+    await tester.pumpWidget(_aboutPage(
+      packageInfoLoader: () async =>
+          _packageInfo(version: '1.9.98', buildNumber: '15'),
+      updateLoader: () async {
+        requests++;
+        return AppUpdateRelease(
+            version: AppUpdateVersion.parse('1.9.99', buildNumber: '16'));
+      },
+    ));
+    await tester.pumpAndSettle();
+    expect(requests, 0);
+    expect(find.text('检查更新'), findsOneWidget);
+    expect(find.text('更新下载渠道'), findsOneWidget);
+    await tester.ensureVisible(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('检查更新'));
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    expect(find.text('发现新版本'), findsOneWidget);
+    expect(find.text('V1.9.99 (16)'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('keeps the version area stable while loading and handles errors',
@@ -167,6 +201,7 @@ void main() {
 
     expect(find.text('版本未知'), findsOneWidget);
     await tester.ensureVisible(find.text('项目地址'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('项目地址'));
     await tester.pump();
     expect(find.text('无法打开项目地址'), findsOneWidget);

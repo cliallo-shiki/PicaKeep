@@ -26,6 +26,9 @@ import 'package:picakeep/components/select.dart' hide AnimatedContainer;
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/reader_large_image_policy_setting.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/app_update.dart';
+import 'package:picakeep/foundation/app_update_service.dart';
+import 'package:picakeep/pages/settings/about_update_section.dart';
 import 'package:picakeep/foundation/appearance_settings.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download.dart';
@@ -154,12 +157,14 @@ class SettingsPage extends StatefulWidget {
     this.initialPage = -1,
     this.packageInfoLoader,
     this.aboutUrlLauncher,
+    this.updateLoader,
     super.key,
   });
 
   final int initialPage;
   final PackageInfoLoader? packageInfoLoader;
   final AboutUrlLauncher? aboutUrlLauncher;
+  final AppUpdateLoader? updateLoader;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -778,6 +783,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
             ),
+          ),
+          AboutUpdateSection(
+            packageInfo: _packageInfoFuture,
+            loadLatest: widget.updateLoader ?? loadLatestAppUpdate,
+            urlLauncher: widget.aboutUrlLauncher,
           ),
           ListTile(
             contentPadding: const EdgeInsets.symmetric(horizontal: 24),

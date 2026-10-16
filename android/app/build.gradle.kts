@@ -39,6 +39,12 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         multiDexEnabled = true
+        ndk {
+            // 只打包 arm64-v8a（v8）原生库。
+            // 必须配合 android/gradle.properties 里的 disable-abi-filtering=true，
+            // 否则 Flutter Gradle 插件会清空并重设这里的 abiFilters。
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildFeatures {

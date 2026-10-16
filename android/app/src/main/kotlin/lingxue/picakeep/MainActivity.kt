@@ -52,6 +52,7 @@ import rikka.shizuku.Shizuku
 class MainActivity : FlutterActivity() {
     private var pendingNotificationPermissionResult: MethodChannel.Result? = null
     private var pendingShizukuPermissionResult: MethodChannel.Result? = null
+    private var appUpdateBrowserBridge: AppUpdateBrowserBridge? = null
     private var cachedRootAccess: Boolean? = null
     private var cachedRootAccessAt: Long = 0L
     private var cachedShizukuPermission: Boolean? = null
@@ -263,6 +264,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        appUpdateBrowserBridge?.close()
+        appUpdateBrowserBridge = null
         originalCopyStates.values.forEach { it.cancel() }
         originalCopyExecutor.shutdownNow()
         DownloadRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
@@ -303,6 +306,9 @@ class MainActivity : FlutterActivity() {
                 }
             }
         DownloadRuntime.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        AppUpdateDownloadBridge.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        appUpdateBrowserBridge?.close()
+        appUpdateBrowserBridge = AppUpdateBrowserBridge.connect(this, flutterEngine.dartExecutor.binaryMessenger)
         Log.i(TAG, "startup configureFlutterEngine +${SystemClock.elapsedRealtime() - launchStartElapsedMs}ms")
         flutterEngine.renderer.addIsDisplayingFlutterUiListener(
             object : FlutterUiDisplayListener {

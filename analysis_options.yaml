@@ -11,6 +11,8 @@ include: package:flutter_lints/flutter.yaml
 
 analyzer:
   exclude:
+    # 构建产物及临时调试副本不属于源码；其相对导入可能失效并误报项目错误。
+    - build/**
     # 验证证据快照：这些 .dart 是某次重构「改造前」的源码存档，只作为交付
     # 证据留档，不是可编译代码（缺私有成员定义、依赖已迁移的符号）。它们一旦
     # 被分析器扫描，就会让 IDE 弹出 "Errors exist in your project." 并拦住

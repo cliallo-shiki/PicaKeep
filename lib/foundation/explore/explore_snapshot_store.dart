@@ -14,7 +14,35 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/foundation/app.dart';
 
-const int _kSnapshotVersion = 1;
+/// 快照格式版本。
+///
+/// `2`：`meta` 由 `onlineGeneration`（内存态、跨进程恒为 0）换成可持久化的
+/// `contextDigest`；同时载荷新增 `nextHandle` / `categoryOptionId`。
+/// 老快照（`1`）在 [ExploreSnapshotStore.load] 的版本号一关就被判废 ——
+/// 这是刻意的：老快照的判废键不可信，宁可多走一次网络。
+const int _kSnapshotVersion = 2;
+
+/// 把"已取好的摘要成分"拼装成 sha1 十六进制串。
+///
+/// 硬约束：本函数**只做归一化 + 排序 + 拼接 + sha1**。
+/// - 不读 `appdata` / `ComicSource` / `DeclarativeSources`（取值一律由
+///   `ExploreBindings.contextDigestFor` 完成后传入）—— 那既是为了守住本目录
+///   「不引 `base.dart`、不引网络」的既有取向（见 `explore_cache_policy.dart:8`），
+///   也是为了不引入任何内存态（`ComicSource.onlineGeneration` 从不落盘、
+///   冷启动恒为 0，用它判废会让每一份跨进程快照都被误判作废）。
+/// - 不构造任何网络层对象（`EhNetwork` / `CookieJarSql` 等）：本函数在
+///   `_isSnapshotCompatible`（读侧）与 `_maybeSaveSnapshotAndPinCovers`
+///   （写侧、`_load` 热路径）里**同步**调用，而 `EhNetwork()` 的构造函数即
+///   `sqlite3.open`（`cookie_jar.dart:10-27`），其 `id`/`igneous` 还是实例字段、
+///   冷启动存在空串窗口（`eh_main_network.dart`：`getCookies(true)` 不 await）。
+///
+/// 入参是调用方已拼好并已脱敏（token 已 sha1）的 `key=value` 文本；
+/// 内部先 `sort()`，因此调用方给出的顺序不影响结果。
+/// 本函数对任意 `List<String>` 都不抛异常。
+String exploreContextDigest(List<String> components) {
+  final joined = (List<String>.of(components)..sort()).join('\n');
+  return sha1.convert(utf8.encode(joined)).toString();
+}
 
 class ExploreSnapshotStore {
   ExploreSnapshotStore._([String? dirOverride]) : _dirOverride = dirOverride;

@@ -768,16 +768,29 @@ void main() {
                   reason: 'cached page must not refetch');
               expect(find.text('Fixture work 1'), findsOneWidget);
 
-              await _resultAction(tester, '切换连续浏览');
+              // 页内模式切换入口已撤除（024）：模式只从设置页改。矩阵实例的
+              // 分页场景在 setUp 里就由 settings[25]='1' 静态构造，这里不再翻
+              // 模式 —— 翻了反而会把下面依赖分页控件的步骤（长按屏蔽、返回、
+              // `_expectTargets`）推离分页分支，所以在分页态把缓存不重取的
+              // 契约就地锁一次，再回设置页往返一次证明往返同样不重取。
+              expect(appdata.settings[25], '1',
+                  reason: 'matrix instance is statically paginated');
+              expect(scenario.requests, hasLength(3));
+              _expectTargets(tester);
+              // 设置页往返（非 opaque 路由）不得让结果页重取：写值 + 通知是
+              // 设置页 `SelectSetting(settingsIndex: 25)` 的生产通路。
+              appdata.settings[25] = '0';
+              App.notifyDisplaySettingsChanged();
+              await tester.pumpAndSettle();
               expect(appdata.settings[25], '0');
-              expect(scenario.requests, hasLength(3));
-              await _resultAction(tester, '切换分页浏览');
+              expect(scenario.requests, hasLength(3),
+                  reason: 'mode change from settings must not refetch');
+              appdata.settings[25] = '1';
+              App.notifyDisplaySettingsChanged();
+              await tester.pumpAndSettle();
               expect(appdata.settings[25], '1');
-              expect(
-                  (await SharedPreferences.getInstance())
-                      .getStringList('settings')![25],
-                  '1');
-              expect(scenario.requests, hasLength(3));
+              expect(scenario.requests, hasLength(3),
+                  reason: 'returning to pagination must not refetch');
               _expectTargets(tester);
 
               // Real production card -> block menu -> persisted matcher -> common

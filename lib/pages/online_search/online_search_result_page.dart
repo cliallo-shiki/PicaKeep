@@ -6,7 +6,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'search_options_form.dart';
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter/rendering.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
@@ -85,6 +85,76 @@ String resolveSearchOptionForSource(ComicSource source, String option) {
     }
   }
   return data.defaultOption;
+}
+
+/// 结果页**会话判废**用的登录态/账号摘要。
+///
+/// 为什么必须只取账号字段、而不能用整份 `source.data` 的哈希（原来的写法是
+/// `jsonEncode(source.data).hashCode`）：详情页浏览期间会有代码**顺手补写源数据**
+/// 的非账号字段，实测写入点至少四处 ——
+///   * `pixiv_network.dart` 的 `_saveUserId` 写 `data['userId']`（收藏列表读不到
+///     uid 时自愈补写，且**静默**不发 `availabilityChanges` 通知）；
+///   * `picacg_network.dart` 的 `updateProfile` 写 `data['user']`（401 重登路径）；
+///   * `jm.dart` 的 `applyJmReloginProfile` 写 token/name/uid（启动预热与手动重登）；
+///   * 声明式源重装会替换实例（那一项由 `identical(...)` 单独负责）。
+/// 这些写入原本会让返回时的身份比对判定"源/账号已变"，进而清空整个查询会话并
+/// 从第 1 页重搜 —— 用户看到的就是"打开作品返回后列表被清空重载"。
+///
+/// 字段按源逐个核对自 `lib/comic_source/built_in/*.dart` 与各网络层的**实际写入点**
+/// （只取登录时写入、退出时清除的字段；`account.first` 只取账号名，绝不取密码）：
+///   * picacg：`token` + `user['id']`（`updateProfile` 会重写 `user`，故只取 id，
+///     不取整份 profile —— 昵称/头像之类改写给进来不算换账号）；
+///   * pixiv：只取 `token`。`userId`/`name` **有意排除**：`userId` 是懒补写的缓存
+///     （`pixiv_login_page.dart` 从 cookie 猜、`_saveUserId` 自愈），且本页进入详情
+///     时的账号身份判据就是 `pixivDetailAccountIdentity(source) => data['token']`
+///     （`online_comic_list_item.dart:390`）。换账号必然换 PHPSESSID，故 token 足够；
+///   * jm：`token` + `account.first`。`name`/`uid` 排除 —— `applyJmReloginProfile`
+///     会在启动预热与手动重登时重写它们，纳入就是回到原 bug；
+///   * ehentai / nhentai / komiic：`token` + `name`（komiic 偶发缺 name，回退到
+///     `account.first`，与会话指纹 `_komiicFingerprint` 同口径）。
+/// 里站/表站切换（`settings[20]`）语义等同换账号，由调用方 `_sourceIdentity` 保留。
+///
+/// **认不出的源（声明式源）保留原行为**：回退到整份 data 的哈希。宁可对这类源
+/// 多判废一次（代价是白等一次网络），也不要在"不知道哪些字段是账号字段"时闭眼
+/// 放宽 —— 放宽成"永不判废"会让换账号后继续展示上一个账号的结果。这条回退只在
+/// 状态变化时命中，不在滚动热路径上。
+///
+/// 返回值只用于 `Object.hash`，不参与日志与公开 ID；超长 token 走 hashCode，
+/// 避免把一个 JWT 原样带进身份串。函数本身**不构造网络层对象**（`EhNetwork()`
+/// 的构造函数即 `sqlite3.open`，不得出现在这里）。
+@visibleForTesting
+String searchSourceLoginDigest(ComicSource source) {
+  String text(Object? value) => value?.toString() ?? '';
+  // 超长凭据只取哈希：身份比较不需要原文，也没必要把整串带进哈希入参。
+  String token(Object? value) {
+    final raw = text(value);
+    return raw.length > 256 ? raw.hashCode.toString() : raw;
+  }
+
+  String listFirst(Object? value) =>
+      value is List && value.isNotEmpty ? text(value.first) : '';
+
+  switch (source.key) {
+    case 'picacg':
+      final user = source.data['user'];
+      final userId = user is Map ? text(user['id']) : '';
+      return 'picacg|${token(source.data['token'])}|$userId'
+          '|${listFirst(source.data['account'])}';
+    case 'pixiv':
+      return 'pixiv|${token(source.data['token'])}';
+    case 'jm':
+      return 'jm|${token(source.data['token'])}'
+          '|${listFirst(source.data['account'])}';
+    case 'ehentai':
+    case 'nhentai':
+      return '${source.key}|${token(source.data['token'])}'
+          '|${text(source.data['name'])}';
+    case 'komiic':
+      return 'komiic|${token(source.data['token'])}'
+          '|${text(source.data['name']).isNotEmpty ? text(source.data['name']) : listFirst(source.data['account'])}';
+    default:
+      return 'unknown|${jsonEncode(source.data).hashCode}';
+  }
 }
 
 class OnlineSearchResultPage extends StatefulWidget {
@@ -174,7 +244,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       identical(ComicSource.find(source.key), source),
       source.onlineGeneration,
       source.isEnabled,
-      jsonEncode(source.data).hashCode,
+      searchSourceLoginDigest(source),
       source.key == 'ehentai' ? appdata.settings[20] : '');
 
   int _page = 1;
@@ -186,7 +256,9 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
   /// 弹窗进行中标记:只用于避免桌面连击叠开,不参与请求串行。
   bool _dialogOpen = false;
-  bool _modeSaving = false;
+
+  /// 悬浮搜索按钮当前是否可见(向下滚隐藏、向上滚或贴边界显示)。
+  bool _showFab = true;
 
   @override
   void initState() {
@@ -198,6 +270,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             sourceKey: _source.key, inputKeyword: _keyword, option: _option);
     _identity = _sourceIdentity(_source);
     _scrollController.addListener(_handleScroll);
+    _scrollController.addListener(_handleFabVisibility);
     QueryCollections.changes.addListener(_displayChanged);
     ComicSource.availabilityChanges.addListener(_availabilityChanged);
     App.displaySettingsVersion.addListener(_displayChanged);
@@ -214,6 +287,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _rawPages.clear();
     _pageOffsets.clear();
     _scrollController.removeListener(_handleScroll);
+    _scrollController.removeListener(_handleFabVisibility);
     _scrollController.dispose();
     _keywordController.dispose();
     super.dispose();
@@ -285,6 +359,26 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     }
   }
 
+  /// 悬浮搜索按钮的滚动显隐。
+  ///
+  /// 用 `ScrollController` 的 `userScrollDirection` 判定(不是上游的
+  /// `NotificationListener` + `scrollDelta!`):`jumpTo` 这类**程序化滚动**会把方向
+  /// 保持为 `idle`,所以翻页、回顶、锚点恢复都不会误触发显隐;而上游那种只看
+  /// `scrollDelta` 符号的写法会被程序化滚动影响,且对可空值强解包会崩。
+  void _handleFabVisibility() {
+    // `_search()` 的 `_resetScrollToTop()` 与 `_items.clear()` 会让
+    // `maxScrollExtent` 瞬间归零并抛出瞬态通知,不保护会越界抛异常。
+    if (!_scrollController.hasClients) return;
+    final position = _scrollController.position;
+    final atEdge = position.pixels <= position.minScrollExtent + 4 ||
+        position.pixels >= position.maxScrollExtent - 4;
+    final newShow = atEdge ||
+        position.userScrollDirection != ScrollDirection.reverse;
+    // 必须早退:滚动通知每帧都来,不早退就是每帧 setState。
+    if (newShow == _showFab) return;
+    setState(() => _showFab = newShow);
+  }
+
   /// 新一次查询回到列表顶部。
   ///
   /// 调用点已经处于 loading 状态、且 items 已清空,滚动监听不会因此触发加载
@@ -350,6 +444,10 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         _items.clear();
         _maxPage = null;
         _page = 1;
+        // 回顶了,显式复位悬浮按钮:不依赖滚动通知兜底(程序化回顶不改
+        // `userScrollDirection`,那条通知根本不会来)。写在这个 setState 里而不是
+        // 外面,是为了让"清空 + 复位"落在同一次重建上。
+        _showFab = true;
       }
     });
     if (!loadMore) {
@@ -514,68 +612,6 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _restoreAnchor(null, fallback: _pageOffsets[page] ?? 0);
   }
 
-  Future<void> _toggleMode() async {
-    if (_loading || _modeSaving) return;
-    _modeSaving = true;
-    final beforeMode = appdata.settings[25];
-    final beforePage = _page;
-    final beforeRaw = Map<int, List<BaseComic>>.of(_rawPages);
-    final beforeOffsets = Map<int, double>.of(_pageOffsets);
-    final wasPaginated = _paginated;
-    final anchor = _captureAnchor();
-    if (wasPaginated && _scrollController.hasClients) {
-      _pageOffsets[_page] = _scrollController.offset;
-    }
-    if (!wasPaginated && anchor != null) {
-      final keys = _rawPages.keys.toList()..sort();
-      for (final p in keys) {
-        if (_rawPages[p]!.any((c) => c.id == anchor.id)) {
-          _page = p;
-          break;
-        }
-      }
-    }
-    appdata.settings[25] = wasPaginated ? '0' : '1';
-    App.notifyDisplaySettingsChanged();
-    setState(() {
-      _rebuildItems();
-      _prunePages();
-    });
-    _restoreAnchor(anchor, fallback: _pageOffsets[_page] ?? 0);
-    try {
-      await appdata.writeData();
-      final stored =
-          (await SharedPreferences.getInstance()).getStringList('settings');
-      if (stored == null ||
-          stored.length <= 25 ||
-          stored[25] != appdata.settings[25]) {
-        throw StateError('浏览模式未保存');
-      }
-    } catch (_) {
-      appdata.settings[25] = beforeMode;
-      try {
-        await appdata.writeData();
-      } catch (_) {}
-      if (mounted) {
-        setState(() {
-          _page = beforePage;
-          _rawPages
-            ..clear()
-            ..addAll(beforeRaw);
-          _pageOffsets
-            ..clear()
-            ..addAll(beforeOffsets);
-          _rebuildItems();
-        });
-        App.notifyDisplaySettingsChanged();
-        _restoreAnchor(anchor);
-        _showMessage('浏览模式保存失败，已恢复原模式');
-      }
-    } finally {
-      _modeSaving = false;
-    }
-  }
-
   Future<void> _jumpPage() async {
     var pageText = '';
     final page = await showDialog<int>(
@@ -601,7 +637,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     if (page != null) await _goPage(page);
   }
 
-  Future<void> _submitSearch(String keyword) async {
+  /// 悬浮按钮的动作:**提交输入框内容**;关键词没变时**重跑当前查询**。
+  ///
+  /// 键盘可能正开着(用户在输入框打完字直接按按钮),先收键盘再提交,
+  /// 否则结果会在一屏被键盘占掉一半的高度里刷新。
+  void _submitFromFab() {
+    FocusScope.of(context).unfocus();
+    unawaited(_submitSearch(_keywordController.text, force: true));
+  }
+
+  Future<void> _submitSearch(String keyword, {bool force = false}) async {
     SearchQuery query;
     try {
       query = _logic.prepare(_source, _query.copyWith(inputKeyword: keyword));
@@ -609,7 +654,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       _showMessage(e.message);
       return;
     }
-    if (query == _query) return;
+    if (!force && query == _query) return;
     try {
       await _logic.addSearchHistory(query.inputKeyword);
     } catch (_) {
@@ -779,20 +824,17 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     );
   }
 
+  /// 顶栏入口:宽屏两个图标(切源 + 选项),窄屏折叠为"更多"菜单。
+  ///
+  /// 形态对齐上游搜索结果页(`search_result_page.dart:174-195`):顶栏**只有**
+  /// 切源与选项。原先页内的「模式切换」与「刷新搜索」两个按钮已撤除 ——
+  /// 模式改由「设置 → 浏览 → 漫画列表显示方式」改动(唯一入口,经
+  /// `App.notifyDisplaySettingsChanged()` 回流到本页 `_displayChanged`),
+  /// 刷新职责由悬浮搜索按钮承担。
   List<Widget> _buildActions(bool wideLayout) {
     final canChangeOption = _canChangeOption;
     if (wideLayout) {
       return [
-        IconButton(
-            icon: Icon(_paginated
-                ? Icons.view_day_outlined
-                : Icons.auto_awesome_motion),
-            tooltip: _paginated ? '切换连续浏览' : '切换分页浏览',
-            onPressed: _toggleMode),
-        IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: '刷新搜索',
-            onPressed: () => _search()),
         IconButton(
           icon: const Icon(Icons.dataset_outlined),
           tooltip: '切换源',
@@ -809,21 +851,17 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       PopupMenuButton<int>(
         icon: const Icon(Icons.more_horiz),
         tooltip: '更多',
+        // 显式分支,不留 `else` 兜底:曾有个"刷新搜索"项没有自己的分支、靠
+        // `else` 兜住,删项时漏改一边就会串功能。这里两项各自闭环。
         onSelected: (value) {
-          if (value == 0) {
-            unawaited(_changeSource());
-          } else if (value == 1) {
-            unawaited(_changeOption());
-          } else if (value == 2) {
-            unawaited(_toggleMode());
-          } else {
-            unawaited(_search());
+          switch (value) {
+            case 0:
+              unawaited(_changeSource());
+            case 1:
+              unawaited(_changeOption());
           }
         },
         itemBuilder: (context) => [
-          PopupMenuItem<int>(
-              value: 2, child: Text(_paginated ? '切换连续浏览' : '切换分页浏览')),
-          const PopupMenuItem<int>(value: 3, child: Text('刷新搜索')),
           const PopupMenuItem<int>(
             value: 0,
             child: Row(
@@ -924,6 +962,21 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
               ),
             ),
             actions: _buildActions(wideLayout),
+          ),
+          // 主行动(提交/重跑搜索)。视觉与「在线搜索」页的提交 FAB 一致:
+          // 不写 backgroundColor/foregroundColor,主行动靠主题默认色区分于
+          // 次级动作;不写 floatingActionButtonLocation,用默认 endFloat。
+          floatingActionButton: AnimatedScale(
+            // 就地缩放而不是整块摘除:后者会让 Scaffold 在滚动中反复增删按钮,
+            // 且 `find.byKey` 在隐藏期会直接找不到 —— 缩放只退出视觉与命中,
+            // 按钮本身始终在树上。
+            scale: _showFab ? 1 : 0,
+            duration: const Duration(milliseconds: 150),
+            child: FloatingActionButton(
+                key: const ValueKey('online-search-result-submit'),
+                tooltip: '搜索',
+                onPressed: _submitFromFab,
+                child: const Icon(Icons.search)),
           ),
           body: Column(
             children: [

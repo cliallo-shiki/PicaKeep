@@ -1165,6 +1165,14 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   ///
   /// 不用 `preserveContent` 代劳：那个参数表达的是"保留可见内容的重载"，
   /// 与"这是不是本次实例的第一次加载"并不等价（下拉刷新也带它）。
+  ///
+  /// 语义是"**已尝试过**"而不是"恢复出内容了"：只有显式声明 `allowRestore: true`
+  /// 的调用方（`initState` 与 options 就位后的 `didUpdateWidget`）才会进恢复分支，
+  /// 且**进分支即置位**（置位点在 `mounted / generation` 检查之后，见 `_load`）。
+  /// 021 原本"命中才置位"，是为了让榜单首帧 options 为空的那一轮不消耗尝试机会；
+  /// 那个保护现由 `_snapshotOptionReady()` 这个独立门承担 —— 首帧根本进不了分支。
+  /// 换成"进分支即置位"顺带修掉了下拉刷新重入恢复分支（刷新会读回自己刚写的快照、
+  /// 零网络请求，用户以为刷新了其实什么都没发生）。
   bool _restoreAttempted = false;
   late final String? _fingerprint = widget.registry
       .providerOf(widget.descriptor.sourceKey)
@@ -1230,19 +1238,33 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     return declared.any((o) => o.id == widget.options.first);
   }
 
-  /// 快照是否仍适用于当前上下文。账号/配置有实质改动时 `onlineGeneration` 会变。
+  /// 当前源的可持久化上下文摘要（快照判废用）。
   ///
-  /// 语义与 [ExplorePage 的 `_verifyContext`] 呼应，但**动作相反**：那边是清 pane
-  /// （保活内容作废），这边是丢快照（不拿过期数据糊在首次加载上）。判定保持同源 ——
-  /// 都看 `ComicSource.onlineGeneration`，不另造一套"登录态 + 域名 + 账号"的比较，
-  /// 否则两处会对同一个变化给出不同结论。
+  /// `ExploreBindings` 未就绪时用字面量 `'unavailable'`，读写两侧**共用本方法**，
+  /// 保证两侧永远得到同一个值（两侧各写一遍是最容易分叉的地方）。
+  /// 实读确认：`_buildPage` 在 `ExploreBindings.instance.registry == null` 时
+  /// 直接返回错误视图，所以 feed 子树根本不会构建，这条降级在实际时序下不可达；
+  /// 保留它只是廉价保险（未来若有人把 feed 挪到 `instance` 之外构建，结果只是
+  /// "摘要恒等 ⇒ 多走一次网络"，而不是崩溃），不要删。
+  String _currentContextDigest() =>
+      ExploreBindings.instance?.contextDigestFor(widget.descriptor.sourceKey) ??
+      'unavailable';
+
+  /// 快照是否仍适用于当前上下文。
+  ///
+  /// **不再看 `ComicSource.onlineGeneration`**：那个值只存在于内存、从不落盘，
+  /// 冷启动恒为 0，而上个进程只要 bump 过一次就恒不等 ⇒ 对绝大多数快照恒判废，
+  /// 把恢复能力整体废掉（bump 通路有账号退出/重登，以及一次全局设置保存）。
+  /// 现在比对的是可持久化的上下文摘要（见 `ExploreBindings.contextDigestFor`），
+  /// 它只由已落盘的身份/站点/启用态决定，跨进程守恒。
+  ///
+  /// 与 ExplorePage 的 `_verifyContext` 取舍不同（那边是清保活 pane）：两者
+  /// 今天字段相近，但那边服务于"会话失效"，应当灵敏；这边服务于"跨进程判废"，
+  /// 应当保守。刻意各写一份，避免改一处连带影响另一处。
   bool _isSnapshotCompatible(Map<String, dynamic> data) {
     final meta = data['meta'];
     if (meta is! Map) return false;
-    final source = ComicSource.find(widget.descriptor.sourceKey);
-    final current = source?.onlineGeneration;
-    if (current == null) return false;
-    return meta['onlineGeneration'] == current;
+    return meta['contextDigest'] == _currentContextDigest();
   }
 
   void _onScroll() {
@@ -1278,7 +1300,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     // Capture identity before the first request, rather than after its completion.
     final identity = _fingerprint;
     assert(identity != null);
-    unawaited(_load());
+    // 本次实例的首次加载：允许读快照。
+    unawaited(_load(allowRestore: true));
   }
 
 
@@ -1301,7 +1324,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     super.didUpdateWidget(oldWidget);
     if (widget.options != oldWidget.options) {
       if (_scroll.hasClients) _scroll.jumpTo(0);
-      unawaited(_load());
+      // 榜单首帧 options 为空时读不中快照（见 `_snapshotOptionReady()`），
+      // options 就位后的这一轮才是真正该恢复的那一轮：仍允许读盘。
+      unawaited(_load(allowRestore: true));
     }
   }
 
@@ -1325,7 +1350,17 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     super.dispose();
   }
 
-  Future<void> _load({bool preserveContent = false}) async {
+  /// 加载当前目标。
+  ///
+  /// [allowRestore] 是**白名单**：只有"本次实例的首次加载"（`initState`，以及
+  /// 榜单首帧 options 就位后的 `didUpdateWidget`）才允许读快照。它默认 false，
+  /// 因为 `_load` 有 7 个调用点，其中「下拉刷新」会读回页面自己刚写的那份快照
+  /// （零网络请求、用户以为刷新了），「详情页返回 / 账号变更重载」则会把**陈旧
+  /// 快照盖在新内容上**。把"允许读盘"从"靠状态推断"变成"靠调用方声明"。
+  Future<void> _load({
+    bool preserveContent = false,
+    bool allowRestore = false,
+  }) async {
     if (!_contextMatches) {
       _contextChanged();
       return;
@@ -1409,25 +1444,39 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     // 若跟着 `keepsAlive` 一起放行，档位 `'1'` 重启后会拿上次进程落盘的快照顶上，
     // 直接违背该档位的契约。
     //
-    // `_restoreAttempted` **只在真正恢复出内容时才置位**，不是"进过这个分支就算"：
-    // 榜单类入口的 options 来自 `_SourceExplorePane` 的 `_restorePixivSelection`，
-    // 首帧可能还是空 —— 那时 `_snapshotId()` 拼出的 `optionId` 与写盘时不同，必然
-    // 命中不了。若在此处就置位，紧随其后的 `didUpdateWidget`（options 就位后重载）
-    // 就再也读不到快照，恢复能力对榜单**恒不生效**。
+    // `_restoreAttempted` 由"命中才置位"改为"**进分支即置位**"，配合两道门：
+    //   - [allowRestore]：只有 `initState` 与 options 就位后的 `didUpdateWidget`
+    //     传 true。刷新/详情页返回/账号变更一律不读盘。
+    //   - `_snapshotOptionReady()`：榜单类入口的 options 来自 `_SourceExplorePane`，
+    //     首帧可能还是空 —— 那时 `_snapshotId()` 拼出的 `optionId` 与写盘时不同、
+    //     必然读不中。**首帧根本进不了这个分支**，所以"options 未就位的轮次不消耗
+    //     尝试机会"这条 021 的核心保护继续成立，不需要靠"命中才置位"来实现。
     var restoredFromSnapshot = false;
-    if (!_restoreAttempted &&
+    if (allowRestore &&
+        !_restoreAttempted &&
         _snapshotPolicyIsPersistent() &&
         _snapshotOptionReady()) {
       final snapshotId = _snapshotId();
       if (snapshotId != null) {
         final data = await ExploreSnapshotStore.instance.load(snapshotId);
         // 恢复是异步的：期间用户可能已切源/切档，`_load` 也可能被重入。
+        //
+        // 置位点**必须在这道检查之后**：若提到分支第一行，则"本轮 load 在磁盘 I/O
+        // 完成前就被下一轮抢先"时，旧轮消耗掉了尝试机会却从未真正恢复，紧随的
+        // 那一轮 `_restoreAttempted` 已为 true，恢复能力白丢一次。被抢说明有更新的
+        // 一轮在处理，应由最新一轮决定是否恢复。
+        //
+        // 已知残窗（不改，写下来）：置位点仍在下面 `_contextMatches` 早退**之前**，
+        // 所以"快照读回来了、但写回 controller 之前上下文就变了"会消耗掉一次尝试
+        // 机会、并以 `_contextChanged()` 收场。这是可接受的：`_contextChanged()`
+        // 本就让这一轮的产物整体作废，下次进这个上下文是新的 `_ExploreFeedState`，
+        // `_restoreAttempted` 归零。
         if (!mounted || generation != _generation) return;
+        _restoreAttempted = true;
         if (data != null && _isSnapshotCompatible(data)) {
           controller.restoreFromSnapshot(data);
           if (controller.state.items.isNotEmpty) {
             restoredFromSnapshot = true;
-            _restoreAttempted = true;
           }
         }
       }
@@ -1476,7 +1525,14 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       _loading = false;
     });
     // 档位 '2'（跨重启持久）时保存快照并 pin 封面。
-    unawaited(_maybeSaveSnapshotAndPinCovers(controller));
+    //
+    // 恢复命中的那一轮**跳过**：盘上那份就是刚读出来的同一份，再序列化原子写一遍
+    // 加一次 O(条目数) 的封面磁盘查表是纯浪费。恢复路径没有产生新条目、也没有新的
+    // 游标语义（重铸出的新 handle 与旧 handle 在下次启动时都要再重铸，两者等价）。
+    // 真正该写盘的下一轮完整 `_load`（刷新 / 从头刷新 / 详情页返回）照常写。
+    if (!restoredFromSnapshot) {
+      unawaited(_maybeSaveSnapshotAndPinCovers(controller));
+    }
   }
 
   /// 若当前缓存档位为持久（`'2'`），把控制器序列化为快照并 pin 封面。
@@ -1491,12 +1547,13 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     final snapshotId = _snapshotId();
     if (snapshotId == null) return;
     // `meta` 写在展开之前，让 `toSnapshot()` 的键保持最后落笔（两者键名不冲突，
-    // 固定一种次序即可读性考虑）。恢复侧靠 `meta.onlineGeneration` 判废。
+    // 固定一种次序即可读性考虑）。恢复侧靠 `meta.contextDigest` 判废。
+    //
+    // 为什么不是 `onlineGeneration`：那个值只存在于内存、从不落盘，冷启动恒为 0，
+    // 上个进程只要 bump 过一次（账号退出/重登、一次全局设置保存）就恒不等，
+    // 等于对绝大多数快照恒判废。摘要只由已落盘的身份/站点/启用态决定。
     await ExploreSnapshotStore.instance.save(snapshotId, {
-      'meta': {
-        'onlineGeneration': ComicSource.find(widget.descriptor.sourceKey)
-            ?.onlineGeneration,
-      },
+      'meta': {'contextDigest': _currentContextDigest()},
       ...snapshot,
     });
     // Pin 封面：对列表里每个 item 的 cover URL 查磁盘缓存，若已缓存则 pin。

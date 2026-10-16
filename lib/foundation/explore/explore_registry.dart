@@ -404,6 +404,48 @@ class ExploreRegistry {
     return raw;
   }
 
+  /// 由**上个子进程**的快照里保存的 raw handle 重铸续页句柄。
+  ///
+  /// 与 [mintContinuation] 的区别只有两处：
+  /// 1. cursor 来自 raw handle 的 `u` 段（`_codec.decode` 取出），不是本次响应；
+  /// 2. 用**新的** sessionId 重新登记（旧 sessionId 在 decode 时被读入但不参与校验
+  ///    —— 见 `_Base64ContinuationCodec.decode`，重铸即换新 id）。
+  ///
+  /// 上下文必须与本入口一致，否则返回 null：校验口径对齐 [resolveContinuation]，
+  /// categoryKey 口径对齐 [_categoryKeyOf]。
+  /// 校验不通过（含 decode 失败 / cursor 为空 / 会话不存在）一律返回 null，
+  /// 调用方**必须**走"从头刷新"出口，不允许静默早退。
+  ///
+  /// 为什么存 raw 而不是裸 cursor：raw 里同时带着 `k/e/o/c` 四个上下文段，
+  /// 重铸时可以就地校验；只存 `u` 的话，一份被改坏或来自别的入口的快照会让
+  /// 续页请求**静默打到错误入口**。两者在快照里一样长，存 raw 严格更安全。
+  String? mintContinuationFromRaw({
+    required String raw,
+    required String sessionId,
+    required String sourceKey,
+    required String entryId,
+    required String? optionId,
+    required ExploreCategoryTarget? category,
+  }) {
+    final decoded = _codec.decode(raw);
+    if (decoded == null) return null;
+    if (decoded.sourceKey != sourceKey ||
+        decoded.entryId != entryId ||
+        decoded.optionKey != (optionId ?? '') ||
+        decoded.categoryKey != _categoryKeyOf(category)) {
+      return null;
+    }
+    // 复用而非复制登记/LRU 逻辑：`mintContinuation` 的第一动作就是空 cursor 判 null。
+    return mintContinuation(
+      sessionId: sessionId,
+      sourceKey: sourceKey,
+      entryId: entryId,
+      optionId: optionId,
+      category: category,
+      cursor: decoded.cursor,
+    );
+  }
+
   static String _categoryKeyOf(ExploreCategoryTarget? target) {
     if (target == null) return '';
     return '${target.kind}|${target.value}|${target.optionId ?? ''}';

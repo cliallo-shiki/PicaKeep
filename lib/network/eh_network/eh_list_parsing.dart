@@ -345,20 +345,32 @@ EhListPageKind classifyEhListPage({
 
 /// 该 `tr` 是否是**表头行**（不是一条画廊，不该计入 [EhParsedGalleryList.failedRowCount]）。
 ///
-/// 真实 compact 表首行是 `<th class="glh1">`-类表头（可能就是被 `.glhide`
-/// 隐藏的列标题行）。旧实现靠"行内没有 `/g/` 链接"让它隐式失败，使
-/// `failedRowCount` **恒定 +1**——那个 +1 会污染诊断日志，也会让
+/// 真实 compact 表头行的原样形态（实测）：
+/// `<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>`
+/// ——它**同时**带 `<th>` 与 `class="glhide"`。旧实现靠"行内没有 `/g/` 链接"让它
+/// 隐式失败，使 `failedRowCount` **恒定 +1**——那个 +1 会污染诊断日志，也会让
 /// "仅 1 行且解析失败"这类边界统计偏移。
 ///
-/// 判据取两者之一（都不依赖具体列文案）：
-/// - 行内存在 `<th>`（表头语义，站点改版时依然如此）；
-/// - 行内有 `.glhide`（站点用它隐藏"页数/上传者"等列标题）。
+/// **`.glhide` 不是表头专属特征**：真实 compact **数据行**的第 4 格就是
+/// `<td class="gl4c glhide">`（站点用它隐藏"上传者"列），而 `querySelector` 查的是
+/// **整行后代**，于是"行内有 `.glhide`"会把**每一行数据**都判成表头——它们随即在
+/// `rawRows++` **之前**被跳过，日志因此同时出现 `rows=0` 与 `failed=0`。
 ///
-/// 数据行不会含 `<th>`，也不会给自身挂 `.glhide`，故不会误跳。
+/// 判据顺序即**证据强度**顺序，不要调换：
+/// 1. 行内存在 `<th>`（表头语义，站点改版时依然如此）→ 表头；
+/// 2. 行内有画廊链接 `a[href*="/g/"]` → **数据行的强证据**，否决第 3 步的兜底；
+/// 3. 行内有 `.glhide` → 表头（启发式兜底）。
+///
+/// 为什么保留 `.glhide` 兜底：extended（`glte`）与 minimal（`gltm`）排版当前站点
+/// 并未发出，其表头真实形态**未实测**；万一它们的表头行没有 `<th>`，兜底仍能拦住。
+/// 而表头行不含 `/g/` 链接，第 2 步的否决不会误伤它——**两条判断互不冲突**。
 bool isEhListHeaderRow(dom.Element row) {
   if (row.querySelector('th') != null) return true;
-  if (row.querySelector('.glhide') != null) return true;
-  return false;
+  // 行内有画廊链接即为数据行的强证据，否决下面的启发式兜底：
+  // 真实数据行第 4 格是 td.gl4c.glhide（站点用它隐藏上传者列），
+  // querySelector('.glhide') 查的是整行后代，会把每一行数据都误判成表头。
+  if (row.querySelector('a[href*="/g/"]') != null) return false;
+  return row.querySelector('.glhide') != null;
 }
 
 /// 解析 compact 表格的一行（按特征，不按列下标）。

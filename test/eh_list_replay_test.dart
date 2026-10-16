@@ -13,6 +13,8 @@
 library;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:html/dom.dart' show Element;
+import 'package:html/parser.dart' as html_parser;
 import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
 
 /// 真实站点特征：`<table class="itg gltc">` 下**直接**是 `<tr>`，没有 `tbody`。
@@ -63,6 +65,61 @@ const detailPageHtml = '''
 </body></html>
 ''';
 
+/// **站点真实形态**（2026-10-16 实测首页与搜索页两处一致）的 compact 列表。
+///
+/// 与上面 [compactNoTbodyHtml] 的关键差别，也是本组用例存在的理由：
+/// **`glhide` 挂在数据行的第 4 格上**（`<td class="gl4c glhide">`，站点用它
+/// 隐藏"上传者"列），而不是只挂在表头 `<th>` 上。旧实现用
+/// `row.querySelector('.glhide')` 查**整行后代**判表头，于是每一行真实数据都
+/// 被判成表头、在 `rawRows++` **之前**被 `continue` 跳过，日志同时出现
+/// `rows=0` 与 `failed=0`——而旧夹具把 `glhide` 只挂在表头，正好复刻了实现里的
+/// 同一个错误假设，所以缺陷一直测试全绿。
+///
+/// 表头行形态：`<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>`。
+/// 表格下**直接**是 `<tr>`，没有 `tbody`。
+///
+/// [dataRowCount] 默认 25（实测条数）；[withAdRow] 默认 true——真实页面第 14 行是
+/// 一条无 `/g/` 链接、无 `th`、无 `.glhide` 的广告行，它合理地进 `rawRowCount`
+/// 又解析失败。
+String compactRealShapeHtml({int dataRowCount = 25, bool withAdRow = true}) {
+  final rows = StringBuffer();
+  for (var i = 0; i < dataRowCount; i++) {
+    final gid = 1000000 + i;
+    final token = (i + 1).toRadixString(16).padLeft(8, '0');
+    rows.write('''
+<tr class="gtr${i % 2}">
+  <td class="gl1c glcat"><div class="cs">Doujinshi</div></td>
+  <td class="gl2c"><div class="glthumb"><div><a href="/g/$gid/$token/"><img src="https://ehgt.org/t/$gid.jpg" data-src="https://ehgt.org/t/$gid.jpg"></a></div></div></td>
+  <td class="gl3c glname"><div><a href="/g/$gid/$token/"><div class="glink">真实形态标题 $i</div><div><div title="artist:foo$i"></div><div title="language:chinese"></div></div></a></div></td>
+  <td class="gl4c glhide"><div><a href="/uploader/xyz">uploader$i</a></div><div>12 pages</div></td>
+  <td class="gl5c"><div class="gltime">2026-10-16 00:15</div><div class="ir" style="background-position:0px -1px;"></div></td>
+</tr>
+''');
+  }
+  final ad = withAdRow
+      ? '''
+<tr><td colspan="5"><script>(adsbyjuicy = window.adsbyjuicy || []).push({'adzone':671616});</script></td></tr>
+'''
+      : '';
+
+  return '''
+<html><body>
+<table class="itg gltc">
+<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>
+$rows$ad</table>
+<a id="dnext" href="/?p=1">Next</a>
+</body></html>
+''';
+}
+
+/// 从一小段 HTML 里取出首个 `tr`，供 [isEhListHeaderRow] 的**直接单元用例**使用。
+///
+/// 直接用 `package:html`（仓库既有依赖，不新增依赖）解析，保证被测的
+/// `dom.Element` 与 `parseEhGalleryList` 内部拿到的是同一套 DOM 语义
+/// （含 html5lib 的隐式 `tbody` 补全），避免测试自己搭假 DOM 而掩盖真实差异。
+Element _firstRow(String html) =>
+    html_parser.parse(html).querySelector('tr')!;
+
 void main() {
   group('EH 列表解析回放（真实形态）', () {
     test('无 tbody 的真实搜索页：后代选择器仍能命中数据行', () {
@@ -89,6 +146,46 @@ void main() {
       // 表头（1 行）不得进入 rawRowCount，也不得进入 failedRowCount。
       expect(parsed.rawRowCount, 1);
       expect(parsed.failedRowCount, 0);
+    });
+
+    test('真实站点形态（glhide 挂在数据行第 4 格）：25 条全部解出，不被当表头跳过', () {
+      // 这是缺陷 022 的**真实形态**回归。实测首页与搜索页各为 27 个 tr：
+      // 1 条表头 + 25 条数据行（第 4 格均带 `class="gl4c glhide"`）+ 1 条广告行。
+      // 旧实现逐行 `querySelector('.glhide')` 命中数据行 → 25 条全被跳过，
+      // 表现为 galleries=0 且 isParseFailure=true。
+      final parsed = parseEhGalleryList(
+        compactRealShapeHtml(),
+        responseUri: 'https://e-hentai.org/?f_search=test',
+      );
+      expect(parsed.galleries, hasLength(25));
+      expect(parsed.isParseFailure, isFalse);
+      // 表头行既不进 rawRowCount 也不进 failedRowCount（004 契约）：
+      // 26 = 25 条数据行 + 1 条广告行。
+      expect(parsed.rawRowCount, 26);
+      // 唯一失败行是那条广告行（无 /g/ 链接、无 th、无 .glhide），属正常。
+      expect(parsed.failedRowCount, 1);
+      expect(parsed.allRowsFailed, isFalse);
+      // 顺带锁住字段取值层没有被行筛除的修法波及。
+      final first = parsed.galleries.first;
+      expect(first.title, '真实形态标题 0');
+      expect(first.link, 'https://e-hentai.org/g/1000000/00000001/');
+      expect(first.uploader, 'uploader0');
+      expect(first.pages, 12);
+      expect(first.time, '2026-10-16 00:15');
+      expect(first.tags, contains('artist:foo0'));
+    });
+
+    test('真实形态去掉广告行：rawRowCount 随夹具内容变为 25、失败 0', () {
+      // 上一条的 `failedRowCount == 1` 来自夹具里那条广告行，不是解析缺陷。
+      // 去掉它即验证"失败计数只反映夹具实际内容"。
+      final parsed = parseEhGalleryList(
+        compactRealShapeHtml(withAdRow: false),
+        responseUri: 'https://e-hentai.org/?f_search=test',
+      );
+      expect(parsed.galleries, hasLength(25));
+      expect(parsed.rawRowCount, 25);
+      expect(parsed.failedRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
     });
 
     test('绝对链接的原样保留（不重复解析成相对地址）', () {
@@ -249,6 +346,62 @@ void main() {
         ),
         EhListPageKind.unexpectedEndpoint,
       );
+    });
+  });
+
+  // 判据本身单独锁一遍：上面所有用例都经由 `parseEhGalleryList` **间接**覆盖
+  // `isEhListHeaderRow`，判据被改错时只能看到"结果不对"，定位不到是行筛除还是
+  // 字段取值。这一组把「th → 画廊链接否决 → .glhide 兜底」三段契约直接钉住。
+  group('isEhListHeaderRow 判据（直接单元）', () {
+    test('真实表头行（有 th、有 glhide、无画廊链接）→ 表头', () {
+      final row = _firstRow(
+        '<table class="itg gltc"><tr>'
+        '<th></th><th>Published</th><th>Title</th>'
+        '<th class="glhide">Uploader</th></tr></table>',
+      );
+      expect(isEhListHeaderRow(row), isTrue);
+    });
+
+    test('真实数据行（第 4 格 td.gl4c.glhide + 画廊链接）→ 不是表头', () {
+      // 022 的核心：`querySelector('.glhide')` 查整行后代，而数据行自带 .glhide。
+      // 画廊链接是数据行的强证据，必须否决兜底分支。
+      final row = _firstRow(
+        '<table class="itg gltc"><tr>'
+        '<td class="gl1c"><div class="cs">Doujinshi</div></td>'
+        '<td class="gl2c"><a href="/g/1/aaaa/"><img src="https://ehgt.org/1.jpg"></a></td>'
+        '<td class="gl3c"><a href="/g/1/aaaa/"><div class="glink">标题</div></a></td>'
+        '<td class="gl4c glhide"><a href="/uploader/x">uploader</a><div>12 pages</div></td>'
+        '</tr></table>',
+      );
+      expect(row.querySelector('.glhide'), isNotNull, reason: '夹具前提：数据行自带 .glhide');
+      expect(isEhListHeaderRow(row), isFalse);
+    });
+
+    test('广告行（无 th、无 glhide、无画廊链接）→ 不是表头', () {
+      // 真实页面第 14 行。它应进 rawRowCount 且解析失败（即 failedRowCount +1），
+      // 不能被这里当成表头静默跳过，否则诊断日志会失真。
+      final row = _firstRow(
+        '<table class="itg gltc"><tr><td colspan="5">'
+        "(adsbyjuicy = window.adsbyjuicy || []).push({'adzone':671616});"
+        '</td></tr></table>',
+      );
+      expect(row.querySelector('th'), isNull);
+      expect(row.querySelector('.glhide'), isNull);
+      expect(row.querySelector('a[href*="/g/"]'), isNull);
+      expect(isEhListHeaderRow(row), isFalse);
+    });
+
+    test('仅带 glhide、无 th 也无画廊链接的行 → 仍视为表头（兜底分支不被误删）', () {
+      // extended(glte)/minimal(gltm) 的表头真实形态**未实测**：万一它们不带
+      // <th>，这条 .glhide 兜底是最后一道防线。该分支被删会让那类页面的表头
+      // 重新计入 failedRowCount。
+      final row = _firstRow(
+        '<table class="itg glte"><tr>'
+        '<td class="glhide">Uploader</td><td>Published</td></tr></table>',
+      );
+      expect(row.querySelector('th'), isNull);
+      expect(row.querySelector('a[href*="/g/"]'), isNull);
+      expect(isEhListHeaderRow(row), isTrue);
     });
   });
 }

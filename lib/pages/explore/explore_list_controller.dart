@@ -201,9 +201,37 @@ class ExploreListController extends ChangeNotifier {
   }
 
   /// 追加下一页。失败时保留旧条目与 token，并把错误放在页尾。
+  ///
+  /// **不变式：`_nextToken == null` ⇒ `hasMore == false`。**
+  /// 凡给 `_nextToken` 赋值处一并维护 `hasMore`（`load`/`loadMore` 成功路径天然
+  /// 满足 —— `ExploreComicPage.hasMore` 就是 `nextToken != null`）；[_failContinuation]
+  /// 是唯一能同时置空 token 与 hasMore 的地方。
+  /// 因此这里**没有**任何"以 `token == null` 为条件的静默 return"：拿不到可用句柄
+  /// 时唯一的走法就是 `_failContinuation`（写 `moreError` 并通知 UI）。
   Future<void> loadMore() async {
+    if (_disposed || _inFlight) return;
+
+    // 先按 `hasMore` 分流，**不按 token 分流** —— 这样下面那个"token 为 null"
+    // 的分支里只有一条路（显式出口），结构上不存在"token 为 null 就 return
+    // 而不写 moreError"的路径。
+    //
+    // `hasMore == false` 表示本来就没有下一页可拿：不发请求，也不写 moreError。
+    // 这不是缺陷 A：页尾的渲染门是 `error != null || state.hasMore`，两者都假时
+    // 页尾渲染的是一个空 `SizedBox` —— **根本没有按钮可点**，不存在"能点但没反应"；
+    // `_onScroll` 同样以 `state.hasMore` 为门，也不会自动续页。
+    // 若在这里硬写 moreError，反倒会把一个正常的"到底了"渲染成红色的"已失效"。
+    // 单页入口的既有用例走的正是这一支。
+    if (!_state.hasMore) return;
+
     final token = _nextToken;
-    if (_disposed || _inFlight || token == null) return;
+    if (token == null) {
+      // 走到这里 hasMore 一定为真 ⇒ 能翻却没有可用的续页句柄
+      // （快照缺 nextHandle / 重铸返回 null / registry 判 expiredContinuation）。
+      // 唯一出口，绝不 return 了事。
+      _failContinuation('上次的续页进度已失效，请从头刷新');
+      return;
+    }
+
     final generation = _generation;
     _inFlight = true;
     _state = _state.copyWith(loadingMore: true, clearMoreError: true);
@@ -304,6 +332,20 @@ class ExploreListController extends ChangeNotifier {
     return items.map((e) => e.id).join(',');
   }
 
+  /// 续页能力失效的**唯一**出口：置 hasMore=false、写 moreError、通知 UI。
+  ///
+  /// 任何"拿不到可用 token"的成因（快照缺 nextHandle / 重铸返回 null /
+  /// registry 判 expiredContinuation）都必须落到这里，不得 return 了事。
+  void _failContinuation(String message) {
+    _nextToken = null;
+    _state = _state.copyWith(
+      loadingMore: false,
+      hasMore: false,
+      moreError: ExploreError(ExploreErrorCode.expiredContinuation, message),
+    );
+    _notify();
+  }
+
   /// 把当前已加载的列表序列化为快照数据。
   ///
   /// 返回可直接传给 [ExploreSnapshotStore.save] 的 Map；
@@ -320,7 +362,14 @@ class ExploreListController extends ChangeNotifier {
       'optionValues': _options.values,
       'categoryKind': _category?.kind,
       'categoryValue': _category?.value,
+      // `optionId` 必须一并存：`_categoryKeyOf` 把它算进 categoryKey，而重建时
+      // 若丢了它，带 optionId 的分类目标一往返 categoryKey 就变了、重铸必失败。
+      'categoryOptionId': _category?.optionId,
       'categoryId': _categoryId,
+      // 续页句柄的 raw 串原样存（不透明字符串，controller 不 decode、不碰 base64）。
+      // null 是合法值，表示"没有下一页"；跨进程后它必然要经 registry 重铸
+      // ——里面带的旧 sessionId 早已过期。
+      'nextHandle': _nextToken,
     };
   }
 
@@ -355,9 +404,17 @@ class ExploreListController extends ChangeNotifier {
       final catKind = data['categoryKind'] as String?;
       final catValue = data['categoryValue'] as String?;
       if (catKind != null && catValue != null) {
-        _category = ExploreCategoryTarget(kind: catKind, value: catValue);
+        _category = ExploreCategoryTarget(
+          kind: catKind,
+          value: catValue,
+          optionId: data['categoryOptionId'] as String?,
+        );
       }
       _categoryId = data['categoryId'] as String?;
+
+      // 防死循环判据必须一并恢复：`loadMore` 比对它检测"有 next 却连续返回同一
+      // 页"。保持 null 会让那段保护恒假 —— 服务端若一直返回同一页就会无限追加。
+      _lastPageSignature = _signatureOf(comics);
 
       _state = ExploreListState(
         items: _mapItems(comics),
@@ -366,6 +423,44 @@ class ExploreListController extends ChangeNotifier {
         loading: false,
       );
       _generation++;
+
+      // ── 续页能力：恢复后**立刻**重铸一次，不做"待铸"中间态 ──────────────
+      //
+      // 为什么必须重铸而不是原样回填：handle 的载荷第一项就是 `s: sessionId`，
+      // 跨重启后旧会话早已不存在。`_load` 每次开头都 `createSession()` 发新 id，
+      // 所以哪怕把整个 raw 原样回填 `_nextToken`，`loadMore` 也必被 registry 判成
+      // `expiredContinuation`。真正与进程无关、需要留存的是里面的游标。
+      //
+      // 此时此刻 `sessionId` 已确定（controller 构造时注入，与页面 `_session` 同源），
+      // registry 侧没有任何窗口 —— 所以不需要 `_tokenNeedsRemint` 这类伴随状态，
+      // 首帧渲染的页尾就是终态：要么「加载更多」真能用，要么「从头刷新」。
+      final raw = data['nextHandle'] as String?;
+
+      // (1) 快照自己就说没有下一页：保持 hasMore=false，静默返回。
+      //     页尾此时渲染的是空 SizedBox，不是死按钮。
+      if (!_state.hasMore) {
+        _nextToken = null;
+        _notify();
+        return;
+      }
+
+      // (2)/(3) hasMore 为真却拿不到可用 handle：缺失 / 空串 / 重铸失败
+      //         —— 全部走唯一出口，绝不静默早退（否则就是"点了没反应"）。
+      final reminted = (raw == null || raw.isEmpty)
+          ? null
+          : registry.mintContinuationFromRaw(
+              raw: raw,
+              sessionId: sessionId,
+              sourceKey: sourceKey,
+              entryId: entryId,
+              optionId: _options.first,
+              category: _category,
+            );
+      if (reminted == null) {
+        _failContinuation('上次的续页进度已失效，请从头刷新');
+        return;
+      }
+      _nextToken = reminted;
       _notify();
     } catch (_) {}
   }

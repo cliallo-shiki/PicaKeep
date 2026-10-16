@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
+import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_mode_controller.dart';
@@ -267,6 +268,10 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
           widget.source.key, () async => await logout(),
           operation: 'logout');
       ComicSource.notifyAvailabilityChanged(widget.source.key);
+      // 身份已变：磁盘上该源的探索快照不再可信。判废由 contextDigest 兜底，
+      // 这里清是为了不让上个账号的大快照无限堆积（磁盘卫生）。
+      unawaited(
+          ExploreSnapshotStore.instance.clearForSource(widget.source.key));
       await ComicSourceCheckIn.instance.synchronize(sourceKey: widget.source.key);
     } catch (error) {
       if (mounted) _showMessage('退出失败：@error'.tlParams({'error': '$error'}));
@@ -286,6 +291,8 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
         if (res.dataOrNull != true) throw StateError('登录未完成，请重试'.tl);
       }, operation: 'relogin');
       ComicSource.notifyAvailabilityChanged(widget.source.key);
+      unawaited(
+          ExploreSnapshotStore.instance.clearForSource(widget.source.key));
       await ComicSourceCheckIn.instance.synchronize(sourceKey: widget.source.key);
       if (mounted) _showMessage('重新登录成功'.tl);
     } catch (error) {

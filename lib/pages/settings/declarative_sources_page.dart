@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/comic_source/declarative/definition.dart';
 import 'package:picakeep/comic_source/declarative/store.dart';
@@ -235,6 +236,11 @@ class _DeclarativeSourcesPageState extends State<DeclarativeSourcesPage> {
                 ]));
     if (confirmed == true) {
       await DeclarativeSources.remove(source.definition.key);
+      // 源已移除：磁盘上它的探索快照不再可信，顺手清掉。
+      // 为什么落在页面层而不是 `comic_source/declarative/bindings.dart` 的
+      // `remove` 里：那会让 `lib/comic_source/` 反向依赖 `lib/foundation/explore/`，
+      // 是新的分层倒置。此处直接 await（本函数已是 async，且不是热路径）。
+      await ExploreSnapshotStore.instance.clearForSource(source.definition.key);
     }
   }
 

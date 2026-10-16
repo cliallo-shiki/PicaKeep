@@ -65,7 +65,14 @@ class _FixedWire implements HttpClientAdapter {
 }
 
 /// 与真实站点同形：`<table class="itg gltc">` 下直接是 `<tr>`（无 tbody），
-/// 首行是被 `.glhide` 标记的表头行。
+/// 首行是表头行，**第 4 格带 `glhide`**。
+///
+/// **表头行与数据行都必须按实测形态摆**（022 的教训）：真实表头是
+/// `<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>`，
+/// 而真实**数据行**的第 4 格同样带 `class="gl4c glhide"`（站点用它隐藏"上传者"列）。
+/// 旧的 `_realShapeListPage` 把 `glhide` 只挂在表头 `<th>` 上、数据行一个都不带，
+/// 于是"用 `querySelector('.glhide')` 判表头"这个缺陷在本文件里**永远测不出来**——
+/// 夹具与实现共享了同一个错误假设。
 ///
 /// **必须超过 `classifyEhListPage` 的正文下限（2048 字节）**：真实搜索页是
 /// 6 万字节量级（零结果页也有 5372 字节），几百字节的响应在分类器看来与
@@ -79,13 +86,13 @@ final String _realShapeListPage = '''
 </div>
 <div id="gd"><div id="gdt">Search results for "test"</div></div>
 <table class="itg gltc">
-<tr><th class="glh1">Type</th><th class="glhide">Pages</th></tr>
+<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>
 <tr class="gtr0">
-  <td><div class="cs">Doujinshi</div></td>
-  <td><div><a href="/g/1/aaaa/"><div><img src="https://ehgt.org/1.jpg"></div></a></div></td>
-  <td><div>2026-01-01 00:00</div><div class="ir" style="background-position:0px -1px;"></div></td>
-  <td><a href="/g/1/aaaa/"><div><div class="glink">回放标题</div></div></a></td>
-  <td><div><a>uploader</a></div><div>12 pages</div></td>
+  <td class="gl1c glcat"><div class="cs">Doujinshi</div></td>
+  <td class="gl2c"><div class="glthumb"><a href="/g/1/aaaa/"><div><img src="https://ehgt.org/1.jpg"></div></a></div></td>
+  <td class="gl3c glname"><a href="/g/1/aaaa/"><div><div class="glink">回放标题</div></div></a></td>
+  <td class="gl4c glhide"><div><a href="/uploader/xyz">uploader</a></div><div>12 pages</div></td>
+  <td class="gl5c"><div>2026-01-01 00:00</div><div class="ir" style="background-position:0px -1px;"></div></td>
 </tr>
 </table>
 <table class="ptt"><tr><td><a href="/?p=1">1</a></td><td><a href="/?p=2">2</a></td></tr></table>
@@ -150,6 +157,9 @@ void main() {
   });
 
   test('真实形态列表页仍正常返回条目（守卫不过度拦截）', () async {
+    // 夹具的数据行带 `td.gl4c.glhide`：若解析器又把"行内有 .glhide"当成表头，
+    // 这一行会在 rawRowCount++ 之前被跳过 → galleries=0 且 isParseFailure=true，
+    // 本用例随即失败。这就是 022 缺陷被本文件漏掉的原因已补上。
     EhNetwork().dioFactoryOverride = (_) => Dio()
       ..httpClientAdapter = _FixedWire(_realShapeListPage);
     final res =
@@ -157,5 +167,10 @@ void main() {
     expect(res.error, isFalse, reason: res.errorMessage ?? '');
     expect(res.data.galleries, hasLength(1));
     expect(res.data.galleries.single.title, '回放标题');
+    // 数据行确实被当作数据行读完——且**字段取自那个带 glhide 的格子**：
+    // 上传者与页数都在 `td.gl4c.glhide` 内部。旧实现把这一格的存在当成
+    // "整行是表头"，该行会被静默丢弃，上面两条断言同时崩。
+    expect(res.data.galleries.single.uploader, 'uploader');
+    expect(res.data.galleries.single.pages, 12);
   });
 }
