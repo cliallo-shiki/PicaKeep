@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
@@ -16,6 +17,7 @@ import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
+import 'package:picakeep/foundation/privileged_storage_access_flutter.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -27,9 +29,11 @@ class _Paths extends PathProviderPlatform {
 }
 
 final class _SourceIO extends IOOverrides {
-  _SourceIO(this.source, {this.denyOpen = false, this.afterPrefix});
+  _SourceIO(this.source,
+      {this.denyOpen = false, this.denyFullRead = false, this.afterPrefix});
   final String source;
   final bool denyOpen;
+  final bool denyFullRead;
   final FutureOr<void> Function()? afterPrefix;
   int fullReads = 0, opens = 0, closes = 0;
   final List<int> prefixLengths = [];
@@ -57,6 +61,9 @@ class _SourceFile implements File {
   @override
   Future<Uint8List> readAsBytes() {
     observer.fullReads++;
+    if (observer.denyFullRead) {
+      throw FileSystemException('Injected direct-read permission failure', path);
+    }
     return file.readAsBytes();
   }
 
@@ -109,6 +116,8 @@ void main() {
   final savedSettings = List<String>.of(appdata.settings);
   final savedQuota = ImageDiskQuota.overrideForTesting;
   final savedPaths = PathProviderPlatform.instance;
+  final savedAndroidOverride = PrivilegedStorageAccess.androidPlatformOverride;
+  const storageChannel = MethodChannel('lingxue.picakeep/storage_access');
   final imageCache = PaintingBinding.instance.imageCache;
   late Directory workspace;
   var serial = 0;
@@ -133,6 +142,9 @@ void main() {
     imageCache.clearLiveImages();
   });
   tearDown(() async {
+    PrivilegedStorageAccess.androidPlatformOverride = savedAndroidOverride;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(storageChannel, null);
     CoverThumbnailCache.beforeProviderPersistenceForTesting = null;
     await CoverThumbnailCache.waitForProviderPersistenceForTesting();
     await CoverThumbnailCache.waitForMaintenanceForTesting();
@@ -259,12 +271,6 @@ void main() {
       expect(await tester.runAsync(file.readAsBytes), bytes);
       final after = (await tester.runAsync(file.stat))!;
       expect((after.size, after.modified), (before.size, before.modified));
-      expect(
-          await tester.runAsync(() => File(p.join(
-                  workspace.path, 'local_library_cache', 'direct_fixture.json'))
-              .exists()),
-          isFalse,
-          reason: 'no external hint is persisted');
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -292,27 +298,44 @@ void main() {
   });
 
   testWidgets(
-      'existing registered managed raw cover remains the preparation source',
+      'readable source takes priority while its old copy remains a fallback',
       (tester) async {
     final file = (await tester.runAsync(() => source()))!;
     final item = itemFor(file);
     final manager = LocalLibraryManager();
-    final internal =
-        (await tester.runAsync(() => manager.resolveCoverPathForItem(item)))!;
+    final internal = (await tester.runAsync(() async =>
+        LocalCoverCache.storeBytes(
+            entryKey: LocalCoverCache.entryKeyFor(
+                sourceId: 'direct_fixture',
+                originalId: item.originalId,
+                sourceRelative: file.path),
+            bytes: await file.readAsBytes(),
+            fingerprint: await LocalCoverCache.fingerprintForAsync(file),
+            extension: '.png')))!;
     expect(p.isWithin(LocalCoverCache.rootDirectory().path, internal), isTrue);
+    final directReads = _SourceIO(file.path);
+    final direct = (await tester.runAsync(() =>
+        IOOverrides.runWithIOOverrides(
+            () => manager.prepareIllustCover(item, 384,
+                canContinue: () => true),
+            directReads)))!;
+    expect((directReads.fullReads, directReads.opens), (0, 1));
+    expect(item.localCoverPath, file.path);
+    expect(await tester.runAsync(() => File(internal).exists()), isTrue);
     final reads = _SourceIO(file.path, denyOpen: true);
     final provider = (await tester.runAsync(() =>
         IOOverrides.runWithIOOverrides(
             () =>
                 manager.prepareIllustCover(item, 384, canContinue: () => true),
             reads)))!;
-    expect((reads.fullReads, reads.opens), (0, 0));
+    expect((reads.fullReads, reads.opens), (0, 1));
     expect(item.localCoverPath, internal);
-    final direct = (await tester.runAsync(() =>
+    final cached = (await tester.runAsync(() =>
         CoverThumbnailCache.prepareProvider(internal, 384,
             canContinue: () => true)))!;
-    expect(provider, direct,
+    expect(provider, cached,
         reason: 'the existing source identity and thumbs survive');
+    expect(provider, isNot(direct));
     await paint(tester, provider);
     await tester.pumpWidget(const SizedBox.shrink());
     await drain(tester);
@@ -366,7 +389,7 @@ void main() {
 
   for (final fallback in ['permission', 'root', 'shizuku']) {
     testWidgets(
-        '$fallback access retains the registered internal staging fallback',
+        '$fallback access stages only when ordinary opening fails',
         (tester) async {
       final file = (await tester.runAsync(() => source()))!;
       final item = itemFor(file);
@@ -383,12 +406,47 @@ void main() {
                   .prepareIllustCover(item, 384, canContinue: () => true),
               reads)))!;
       expect(provider, isNotNull);
-      expect(reads.fullReads, 1);
-      expect(reads.opens, fallback == 'permission' ? 1 : 0);
+      expect(reads.fullReads, fallback == 'permission' ? 1 : 0);
+      expect(reads.opens, 1);
       expect(
           p.isWithin(
               LocalCoverCache.rootDirectory().path, item.localCoverPath!),
-          isTrue);
+          fallback == 'permission');
+      await paint(tester, provider);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await drain(tester);
+    });
+  }
+
+  for (final access in ['Root', 'Shizuku']) {
+    testWidgets('$access reads an inaccessible source through its channel',
+        (tester) async {
+      final file = (await tester.runAsync(() => source()))!;
+      final bytes = (await tester.runAsync(file.readAsBytes))!;
+      final item = itemFor(file);
+      appdata.settings[access == 'Root'
+          ? androidRootModeSettingIndex
+          : androidShizukuModeSettingIndex] = '1';
+      PrivilegedStorageAccess.androidPlatformOverride = true;
+      final methods = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(storageChannel, (call) async {
+        methods.add(call.method);
+        expect(call.arguments['path'], file.path);
+        if (call.method == 'readFileWith$access') return bytes;
+        throw StateError('Unexpected storage call: ${call.method}');
+      });
+      final reads = _SourceIO(file.path, denyOpen: true, denyFullRead: true);
+      final provider = (await tester.runAsync(() =>
+          IOOverrides.runWithIOOverrides(
+              () => LocalLibraryManager()
+                  .prepareIllustCover(item, 384, canContinue: () => true),
+              reads)))!;
+      expect(provider, isNotNull);
+      expect(methods, ['readFileWith$access']);
+      expect((reads.opens, reads.fullReads), (1, 1));
+      expect(p.isWithin(LocalCoverCache.rootDirectory().path,
+          item.localCoverPath!), isTrue);
       await paint(tester, provider);
       await tester.pumpWidget(const SizedBox.shrink());
       await drain(tester);

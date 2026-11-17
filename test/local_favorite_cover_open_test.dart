@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart';
@@ -10,11 +8,8 @@ import 'package:picakeep/pages/online_comic/picacg_comic_page_v2.dart';
 
 // 10 号计划：本地收藏中「网络来源条目」的封面与打开链路。
 //
-// 这组用例只测**纯函数决策层**（resolveOnlineTargetSpec / buildOnlineComicPage
-// / resolveFavoriteCoverSource）。它们正是生产链路里真正做分支的地方：
-// OpenFavoriteComicHelper.resolveOpenTarget 先查本地、未命中再调
-// resolveOnlineTargetSpec + buildOnlineComicPage；LocalFavoriteTile.build 调
-// resolveFavoriteCoverSource 决定封面来源。因此断言的是真实行为而非测试副本。
+// 本文件验证打开目标和标签缓存；封面专有 helper 已删除。
+// 封面来源与字节复用改由 history_cover_resolver_test、cover_cache_integration_test 的真实流程覆盖。
 //
 // 注意：本地命中的分支（打开 LocalComicDetailPage）依赖 LocalLibraryManager /
 // DownloadManager 的真实本地库，属真机用例 M03/M03b 覆盖，不在本文件内伪造。
@@ -109,66 +104,6 @@ void main() {
     });
   });
 
-  group('U01/U01b/U01c/U02 封面三级降级', () {
-    test('U01 无本地封面 + 网络 URL → 用网络封面', () {
-      const url = 'https://cdn-msp.jmapiproxy3.cc/media/albums/1472970_3x4.jpg';
-      final src = resolveFavoriteCoverSource(localCover: null, coverPath: url);
-      expect(src.networkUrl, url);
-      expect(src.file, isNull);
-    });
-
-    test('U01b 已下载但本地封面取不到 → 仍回退网络封面（用户实测场景）', () {
-      // 这条是用户实测「已下载却破图」的直接回归断言：
-      // 本地为 null（_coverFile 落到 File('')）时不得放弃网络兜底。
-      const url = 'https://ehgt.org/w/00/976/62969-kgb1wf02.webp';
-      final src = resolveFavoriteCoverSource(localCover: null, coverPath: url);
-      expect(src.networkUrl, url);
-    });
-
-    test('U02 本地封面存在 → 用本地，不传网络图源', () {
-      final local = File('/tmp/cover.jpg');
-      final src = resolveFavoriteCoverSource(
-        localCover: local,
-        coverPath: 'https://example.com/a.jpg',
-      );
-      expect(src.file, local);
-      expect(src.networkUrl, isNull, reason: '本地已命中时不应再挂网络图源');
-    });
-
-    test('U01c 本地与网络都取不到 → 两者皆空（渲染占位图标）', () {
-      for (final path in const ['', '   ', '/not/exist/cover.jpg']) {
-        final src =
-            resolveFavoriteCoverSource(localCover: null, coverPath: path);
-        expect(src.file, isNull);
-        expect(src.networkUrl, isNull);
-      }
-    });
-
-    test('空路径的本地 File 不会被当成有效封面', () {
-      final src = resolveFavoriteCoverSource(
-        localCover: File(''),
-        coverPath: '',
-      );
-      expect(src.file, isNull);
-      expect(src.networkUrl, isNull);
-    });
-
-    test('http 与 https 都识别为网络封面', () {
-      expect(
-        resolveFavoriteCoverSource(
-                localCover: null, coverPath: 'http://a.com/c.jpg')
-            .networkUrl,
-        'http://a.com/c.jpg',
-      );
-      expect(
-        resolveFavoriteCoverSource(
-                localCover: null, coverPath: 'https://a.com/c.jpg')
-            .networkUrl,
-        'https://a.com/c.jpg',
-      );
-    });
-  });
-
   group('U05d 候选 id 形态（"下载后自动转本地"的前提）', () {
     test('jm 纯数字 target 同时产出不带前缀与带前缀两种候选', () {
       final item = FavoriteItem(
@@ -209,45 +144,6 @@ void main() {
       );
       final candidates = item.candidateDownloadIds();
       expect(candidates, contains('2009163'));
-    });
-  });
-
-  group('网络封面 provider（滚动性能）', () {
-    test('同一 URL 复用同一 provider 实例', () {
-      // 若每次 build 都新建 provider，ImageCache 命中与释放会抖动，
-      // 表现为"每次滚动到该处都卡"。
-      const url = 'https://cdn.example.com/a_3x4.jpg';
-      final a = LocalFavoriteTile.networkCoverProvider(url);
-      final b = LocalFavoriteTile.networkCoverProvider(url);
-      expect(identical(a, b), isTrue);
-    });
-
-    test('不同 URL 得到不同 provider', () {
-      final a = LocalFavoriteTile.networkCoverProvider('https://a.com/1.jpg');
-      final b = LocalFavoriteTile.networkCoverProvider('https://a.com/2.jpg');
-      expect(identical(a, b), isFalse);
-    });
-
-    test('provider 走磁盘缓存设施并缩放解码', () {
-      final p = LocalFavoriteTile.networkCoverProvider('https://a.com/1.jpg');
-      expect(p, isA<LocalFavoriteCoverProvider>());
-      expect(p.targetDecodeWidth, LocalFavoriteCoverProvider.coverDecodeWidth,
-          reason: '必须按封面尺寸缩放解码，否则原图全尺寸解码会拖慢滚动');
-      expect(p.cacheRawBytes, isFalse,
-          reason: '已有磁盘缓存兜底，原始字节不应再驻留堆上');
-      expect(p.key, 'https://a.com/1.jpg', reason: 'key 必须是 URL 才能稳定命中');
-    });
-
-    test('缓存有上限且不抛异常', () {
-      for (var i = 0; i < 200; i++) {
-        LocalFavoriteTile.networkCoverProvider('https://a.com/$i.jpg');
-      }
-      // 未抛异常即通过；清缓存后仍可继续取用
-      LocalFavoriteTile.clearCoverCache();
-      expect(
-        LocalFavoriteTile.networkCoverProvider('https://a.com/0.jpg'),
-        isA<LocalFavoriteCoverProvider>(),
-      );
     });
   });
 

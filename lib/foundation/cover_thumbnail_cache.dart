@@ -24,6 +24,10 @@ import 'package:picakeep/foundation/image_pipeline/reader_viewport.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/illust_cover_diagnostics.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
+import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/cover_cache_guard.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 
 const kCoverThumbnailTargetWidth = 720;
@@ -74,11 +78,17 @@ class _CoverBackfill {
       required this.generation,
       required this.bucket,
       required this.nativeEncodedFit,
+      this.onPublished,
+      this.onPublish,
+      this.quotaExempt = false,
       this.trace});
   final File source, destination;
   final String stamp;
   final int generation, bucket;
   final bool nativeEncodedFit;
+  final Future<void> Function(String path)? onPublished;
+  final Future<void> Function(String path, Future<void> Function() publish)? onPublish;
+  final bool quotaExempt;
   final CoverThumbnailTrace? trace;
 }
 
@@ -137,6 +147,84 @@ class CoverThumbnailCache {
   static int _visibleWorkClaims = 0;
   static int _visibleWorkRevision = 0;
   static Completer<void>? _visibleWorkIdle;
+  static final _legacyAdoptions = <String, Future<void>>{};
+
+  /// 冷启动来源恢复时接管已经存在的确定变体，无需等待卡片第一次显示。
+  /// 只依据当前来源的路径、版本和算法重算键，不从旧哈希文件名反推作品。
+  static Future<void> adoptExistingForSource(CoverIdentity identity,
+      {required String sourceId, required String sourcePath}) async {
+    final cacheKey = '${App.dataPath}|${identity.key}|$sourceId|$sourcePath';
+    final running = _legacyAdoptions[cacheKey];
+    if (running != null) return running;
+    late final Future<void> operation;
+    operation = () async {
+      final source = File(sourcePath);
+      final stat = await source.stat();
+      if (stat.type != FileSystemEntityType.file || stat.size <= 0) return;
+      final stamp = '${stat.size}|${stat.modified.microsecondsSinceEpoch}';
+      final publish = await CoverCache.instance
+          .prepareLocalDerivativePublisher(identity, sourceId: sourceId);
+      final paths = <String>{
+        ...await LocalCoverCache.copiesForVerifiedSource(sourcePath),
+      };
+      for (final bucket in const [384, 768, 1024, 1536, 3072, 4096]) {
+        for (final algorithm in const [
+          derivativeAlgorithm,
+          '$derivativeAlgorithm-native-encoded-png-v1',
+        ]) {
+          final hash = LocalCoverCache.stableHashForFileName(
+              '$sourcePath|$stamp|$bucket|$algorithm');
+          paths.add(p.join(_thumbRoot().path, '$hash.png'));
+        }
+      }
+      final legacyStamp = '${stat.size}|${stat.modified.millisecondsSinceEpoch}';
+      paths.add(p.join(_thumbRoot().path,
+          '${LocalCoverCache.stableHashForFileName('$sourcePath|$legacyStamp|$derivativeAlgorithm')}.png'));
+      for (final path in paths) {
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        final candidate = File(path);
+        final candidateStat = await candidate.stat();
+        if (candidateStat.type != FileSystemEntityType.file ||
+            candidateStat.size <= 0) {
+          continue;
+        }
+        final after = await source.stat();
+        if (after.type != FileSystemEntityType.file ||
+            after.size != stat.size || after.modified != stat.modified) {
+          return;
+        }
+        try {
+          await publish(path, () async {
+            final current = await candidate.stat();
+            final currentSource = await source.stat();
+            if (current.type != FileSystemEntityType.file ||
+                current.size != candidateStat.size ||
+                current.modified != candidateStat.modified ||
+                current.changed != candidateStat.changed ||
+                currentSource.type != FileSystemEntityType.file ||
+                currentSource.size != stat.size ||
+                currentSource.modified != stat.modified) {
+              throw StateError('旧封面在接管期间变化');
+            }
+          });
+        } on FileSystemException {
+          // 文件被外部移除，下一次来源恢复再尝试。
+        } on StateError {
+          // 清理代际或来源已变化，保留未确认的旧文件。
+        }
+      }
+    }().whenComplete(() {
+      // 只去重正在进行的恢复，来源重新核实后的新票据必须仍能接管。
+      if (identical(_legacyAdoptions[cacheKey], operation)) {
+        _legacyAdoptions.remove(cacheKey);
+      }
+    });
+    _legacyAdoptions[cacheKey] = operation;
+    return operation;
+  }
 
   /// A page holds this while visible covers are queued or being prepared.
   /// Optional PNG encoding waits for that work without reserving a job slot.
@@ -208,6 +296,9 @@ class CoverThumbnailCache {
       String coverPath, int requestedWidth,
       {required bool Function() canContinue,
       bool nativeEncodedFit = false,
+      Future<void> Function(String path)? onPublished,
+      Future<void> Function(String path, Future<void> Function() publish)? onPublish,
+      bool quotaExempt = false,
       CoverThumbnailTrace? trace}) async {
     final source = File(coverPath);
     final stat = await _measure(trace, 'sourceStat', source.stat);
@@ -229,6 +320,9 @@ class CoverThumbnailCache {
     final warmProvider = _PreparedCoverProvider(
         null, source, destination, key, bucket,
         nativeEncodedFit: nativeEncodedFit,
+        onPublished: onPublished,
+        onPublish: onPublish,
+        quotaExempt: quotaExempt,
         trace: trace,
         canContinue: canContinue,
         generation: generation,
@@ -248,6 +342,7 @@ class CoverThumbnailCache {
         (completed(memory) || completed(boundedMemory));
     trace?.details.addAll({'bucket': bucket, 'memoryHit': memoryHit});
     if (memoryHit) {
+      _observeOptionalPublication(destination, onPublished);
       IllustCoverDiagnostics.event('thumbnail.memoryHit');
       trace?.event('memoryHit');
       return canContinue() && generation == _publicationGeneration
@@ -256,6 +351,7 @@ class CoverThumbnailCache {
     }
     final retained = _clonePendingRaster(destination, stamp, generation);
     if (retained != null) {
+      _observeOptionalPublication(destination, onPublished);
       if (!canContinue() || generation != _publicationGeneration) {
         retained.dispose();
         return null;
@@ -264,6 +360,9 @@ class CoverThumbnailCache {
       trace?.event('pendingRasterHit');
       IllustCoverDiagnostics.event('thumbnail.pendingRasterHit');
       return _PreparedCoverProvider(retained, source, destination, key, bucket,
+          onPublished: onPublished,
+          onPublish: onPublish,
+          quotaExempt: quotaExempt,
           trace: trace,
           nativeEncodedFit: nativeEncodedFit,
           canContinue: canContinue,
@@ -276,6 +375,7 @@ class CoverThumbnailCache {
     final cached = await _measure(trace, 'cacheStat', destination.stat);
     trace?.details.addAll({'bucket': bucket, 'diskHit': cached.size > 0});
     if (cached.type == FileSystemEntityType.file && cached.size > 0) {
+      await _notifyPublication(destination.path, onPublished);
       return canContinue() && generation == _publicationGeneration
           ? warmProvider
           : null;
@@ -334,8 +434,14 @@ class CoverThumbnailCache {
         taskKey: taskKey,
         trace: trace,
         bucket: bucket,
+        onPublished: onPublished,
+        onPublish: onPublish,
+        quotaExempt: quotaExempt,
         nativeEncodedFit: nativeEncodedFit);
     return _PreparedCoverProvider(image, source, destination, key, bucket,
+        onPublished: onPublished,
+        onPublish: onPublish,
+        quotaExempt: quotaExempt,
         trace: trace,
         nativeEncodedFit: nativeEncodedFit,
         canContinue: canContinue,
@@ -446,11 +552,15 @@ class CoverThumbnailCache {
       required String taskKey,
       required int bucket,
       required bool nativeEncodedFit,
+      Future<void> Function(String path)? onPublished,
+      Future<void> Function(String path, Future<void> Function() publish)? onPublish,
+      bool quotaExempt = false,
       CoverThumbnailTrace? trace}) {
     final persistencePixels = image.width * image.height * 4;
     VoidCallback? consumed = _providerPersistenceConsumption[destination.path];
     final previous = _providerPersistenceImages[destination.path];
     if (previous?.generation == generation && previous?.stamp == stamp) {
+      _observeOptionalPublication(destination, onPublished);
       return consumed;
     }
     if (!_providerPersistence.containsKey(destination.path) &&
@@ -483,6 +593,9 @@ class CoverThumbnailCache {
                 stamp: stamp,
                 generation: generation,
                 bucket: bucket,
+                onPublished: onPublished,
+                onPublish: onPublish,
+                quotaExempt: quotaExempt,
                 nativeEncodedFit: nativeEncodedFit,
                 trace: trace));
           }
@@ -541,6 +654,7 @@ class CoverThumbnailCache {
                         'diskAdmission',
                         () => ImageDiskQuota.shared.admitPublication(
                             destination.path,
+                            quotaExempt: quotaExempt,
                             maximumBytes: bytes.lengthInBytes));
                     temporary = File(
                         '${destination.path}.${DateTime.now().microsecondsSinceEpoch}.part');
@@ -558,9 +672,15 @@ class CoverThumbnailCache {
                             stamp) {
                       return;
                     }
-                    await temporary!.rename(destination.path);
+                    await _publishDestination(destination.path, () async {
+                      if (cancel.isCancelled || generation != _publicationGeneration) {
+                        throw const ImageWorkCancelled();
+                      }
+                      await temporary!.rename(destination.path);
+                    }, onPublish);
                     temporary = null;
                     await diskReservation!.commit([destination.path]);
+                    await _notifyPublication(destination.path, onPublished);
                     _scheduleMaintenance(destination.path);
                   } finally {
                     if (!finished.isCompleted) finished.complete();
@@ -608,12 +728,44 @@ class CoverThumbnailCache {
               stamp: stamp,
               generation: generation,
               bucket: bucket,
+              onPublished: onPublished,
+              onPublish: onPublish,
+              quotaExempt: quotaExempt,
               nativeEncodedFit: nativeEncodedFit,
               trace: trace));
         });
       };
     }
     return consumed;
+  }
+
+  /// 元数据登记失败不能改变已经准备好的图像；回调只拿到正式发布路径。
+  static Future<void> _notifyPublication(String path,
+      Future<void> Function(String path)? onPublished) async {
+    if (onPublished == null) return;
+    try {
+      await onPublished(path);
+    } catch (error) {
+      LogManager.addLog(LogLevel.warning, 'CoverLifecycle',
+          '缩略图关联登记失败：${error.runtimeType}');
+    }
+  }
+
+  static Future<void> _publishDestination(String path,
+      Future<void> Function() publish,
+      Future<void> Function(String, Future<void> Function())? onPublish) =>
+      onPublish == null ? publish() : onPublish(path, publish);
+
+  static void _observeOptionalPublication(File destination,
+      Future<void> Function(String path)? onPublished) {
+    if (onPublished == null) return;
+    final pending = _providerPersistence[destination.path];
+    unawaited(() async {
+      try {
+        if (pending != null) await pending;
+        if (await destination.exists()) await _notifyPublication(destination.path, onPublished);
+      } catch (_) { /* 可选衍生物消失后仍可重新生成。 */ }
+    }());
   }
 
   static ui.Image? _clonePendingRaster(
@@ -751,6 +903,7 @@ class CoverThumbnailCache {
               await entry.destination.parent.create(recursive: true);
               reservation = await ImageDiskQuota.shared.admitPublication(
                   entry.destination.path,
+                  quotaExempt: entry.quotaExempt,
                   maximumBytes: bytes.lengthInBytes);
               temporary = File('${entry.destination.path}.'
                   '${DateTime.now().microsecondsSinceEpoch}.part');
@@ -767,9 +920,13 @@ class CoverThumbnailCache {
                       entry.stamp) {
                 return;
               }
-              await temporary!.rename(entry.destination.path);
+              await _publishDestination(entry.destination.path, () async {
+                if (cancel.isCancelled || !current()) throw const ImageWorkCancelled();
+                await temporary!.rename(entry.destination.path);
+              }, entry.onPublish);
               temporary = null;
               await reservation!.commit([entry.destination.path]);
+              await _notifyPublication(entry.destination.path, entry.onPublished);
               _scheduleMaintenance(entry.destination.path);
               entry.trace?.event('persistBackfillPublished');
             } finally {
@@ -1273,6 +1430,9 @@ class CoverThumbnailCache {
   /// belong here; external privileged sources must first use the manager.
   static Future<String?> prepareDisplay(String coverPath, int requestedWidth,
       {required bool Function() canContinue,
+      Future<void> Function(String path)? onPublished,
+      Future<void> Function(String path, Future<void> Function() publish)? onPublish,
+      bool quotaExempt = false,
       ImageWorkPriority priority = ImageWorkPriority.cover}) async {
     if (!canContinue()) return null;
     final publicationGeneration = _publicationGeneration;
@@ -1291,6 +1451,7 @@ class CoverThumbnailCache {
     if (!canContinue()) return null;
     if (cached.type == FileSystemEntityType.file && cached.size > 0) {
       IllustCoverDiagnostics.event('thumbnail.hit');
+      await _notifyPublication(destination.path, onPublished);
       return destination.path;
     }
     // Include the destination root so a data-directory switch cannot join an
@@ -1300,6 +1461,7 @@ class CoverThumbnailCache {
     if (pending != null) {
       pending.requests.add(canContinue);
       final result = await pending.result;
+      if (result != null) await _notifyPublication(result, onPublished);
       return canContinue() ? result : null;
     }
     final task = _DisplayThumbnailTask()..requests.add(canContinue);
@@ -1339,6 +1501,7 @@ class CoverThumbnailCache {
         await destination.parent.create(recursive: true);
         diskReservation = await ImageDiskQuota.shared.admitPublication(
             destination.path,
+            quotaExempt: quotaExempt,
             maximumBytes: bytes.lengthInBytes);
         temporary = File(
             '${destination.path}.${DateTime.now().microsecondsSinceEpoch}.part');
@@ -1350,7 +1513,12 @@ class CoverThumbnailCache {
             '${after.size}|${after.modified.microsecondsSinceEpoch}' != stamp) {
           return null;
         }
-        await temporary.rename(destination.path);
+        await _publishDestination(destination.path, () async {
+          if (!task.canContinue || publicationGeneration != _publicationGeneration) {
+            throw const ImageWorkCancelled();
+          }
+          await temporary!.rename(destination.path);
+        }, onPublish);
         temporary = null;
         await diskReservation.commit([destination.path]);
         _scheduleMaintenance(destination.path);
@@ -1375,6 +1543,7 @@ class CoverThumbnailCache {
       }
     });
     final result = await task.result;
+    if (result != null) await _notifyPublication(result, onPublished);
     return canContinue() ? result : null;
   }
 
@@ -1593,6 +1762,9 @@ class _PreparedCoverProvider extends ImageProvider<_PreparedCoverProvider>
       required this.sourceSnapshot,
       this.trace,
       this.nativeEncodedFit = false,
+      this.onPublished,
+      this.onPublish,
+      this.quotaExempt = false,
       this.onPreparedImageConsumed})
       : _first = image {
     if (image != null) {
@@ -1614,6 +1786,9 @@ class _PreparedCoverProvider extends ImageProvider<_PreparedCoverProvider>
   final bool nativeEncodedFit;
   final CoverThumbnailTrace? trace;
   final VoidCallback? onPreparedImageConsumed;
+  final Future<void> Function(String path)? onPublished;
+  final Future<void> Function(String path, Future<void> Function() publish)? onPublish;
+  final bool quotaExempt;
   ui.Image? _first;
   Timer? _expiry;
 
@@ -1667,6 +1842,9 @@ class _PreparedCoverProvider extends ImageProvider<_PreparedCoverProvider>
           taskKey: 'provider-reload:$identity:$generation',
           trace: trace,
           bucket: bucket,
+          onPublished: onPublished,
+          onPublish: onPublish,
+          quotaExempt: quotaExempt,
           nativeEncodedFit: nativeEncodedFit);
       consumed?.call();
       final owned = image;
@@ -1828,7 +2006,9 @@ class _PreparedCoverProvider extends ImageProvider<_PreparedCoverProvider>
             current.modified == before.modified &&
             current.changed == before.changed) {
           try {
-            await destination.delete();
+            if (await CoverCacheGuard.delete(destination.path) == null) {
+              await destination.delete();
+            }
           } on FileSystemException {
             // A concurrent cache eviction may already have removed the file.
           }

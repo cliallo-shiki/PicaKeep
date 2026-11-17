@@ -1,11 +1,6 @@
-/// 探索页快照封面 pin 表。
-///
-/// 被 pin 的磁盘路径不会被 [OnlineImageCache.trim] 或 [eraseCache] 删除，
-/// 也不会被 [ImageDiskQuota] 的 LRU 清理掉。
-///
-/// 落盘位置：`App.cachePath/online_images/pinned_covers.json`
-/// 与被 pin 的文件在同一目录，[eraseCache] 扫描该目录时会同时跳过此文件和
-/// 被 pin 的文件，因此不会误删。
+/// 旧版探索封面的路径保护表，仅用于兼容已有缓存。
+/// 新封面通过 CoverCache 的作品关联和分类保留申请管理，不再新增路径 pin。
+/// 无法恢复旧索引时保守保护其目录，只有明确解除旧保护才放弃未知记录。
 library;
 
 import 'dart:convert';
@@ -13,6 +8,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/foundation/app.dart';
+import 'package:path/path.dart' as p;
 
 class OnlineCoverPinStore {
   OnlineCoverPinStore._([String? fileOverride]) : _fileOverride = fileOverride;
@@ -28,11 +24,27 @@ class OnlineCoverPinStore {
 
   /// 内存缓存：已 pin 的路径集合（归一化后的路径）。null 表示尚未从磁盘加载。
   Set<String>? _cache;
+  Future<Set<String>>? _loading;
+  String? _loadedFile;
+  bool _unresolvedIndex = false;
+  int _loadEpoch = 0;
+
+  /// 索引损坏、格式不完整或不可读时，不能把未知记录解释为空表。
+  bool get hasUnresolvedIndex => _unresolvedIndex;
 
   String get _filePath =>
       _fileOverride ??
       '${App.cachePath}${Platform.pathSeparator}online_images'
           '${Platform.pathSeparator}pinned_covers.json';
+
+  String? get _availableFilePath {
+    try {
+      return _filePath;
+    } catch (_) {
+      // 纯文件工具可以在 App 尚未初始化时使用，此时没有应用旧索引可保护。
+      return null;
+    }
+  }
 
   /// 路径归一化：Windows 下转小写并统一斜杠，其余平台保持原样。
   String _key(String path) {
@@ -43,26 +55,52 @@ class OnlineCoverPinStore {
   }
 
   Future<Set<String>> _load() async {
-    if (_cache != null) return _cache!;
-    try {
-      final file = File(_filePath);
-      if (!await file.exists()) {
-        _cache = {};
-        return _cache!;
-      }
-      final raw = jsonDecode(await file.readAsString());
-      if (raw is! List) {
-        _cache = {};
-        return _cache!;
-      }
-      _cache = {for (final e in raw) if (e is String) _key(e)};
-    } catch (_) {
-      _cache = {};
+    final available = _availableFilePath;
+    if (available == null) return const {};
+    final filePath = _key(p.normalize(p.absolute(available)));
+    if (_loadedFile == filePath) {
+      if (_loading != null) return _loading!;
+      if (_cache != null) return _cache!;
     }
-    return _cache!;
+    _loadedFile = filePath;
+    _cache = null;
+    _unresolvedIndex = false;
+    return _loading = _read(filePath, ++_loadEpoch);
+  }
+
+  Future<Set<String>> _read(String filePath, int epoch) async {
+    var paths = <String>{};
+    var unresolved = false;
+    try {
+      var file = File(filePath);
+      var type = await FileSystemEntity.type(file.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) {
+        file = File('$filePath.part');
+        type = await FileSystemEntity.type(file.path, followLinks: false);
+      }
+      if (type != FileSystemEntityType.notFound) {
+        if (type != FileSystemEntityType.file) throw const FormatException();
+        final raw = jsonDecode(await file.readAsString());
+        if (raw is! List) throw const FormatException();
+        unresolved = raw.any((e) => e is! String || !p.isAbsolute(e));
+        paths = {
+          for (final e in raw)
+            if (e is String) _key(e)
+        };
+      }
+    } catch (_) {
+      unresolved = true;
+    }
+    if (_loadEpoch == epoch) {
+      _cache = paths;
+      _unresolvedIndex = unresolved;
+      _loading = null;
+    }
+    return paths;
   }
 
   Future<void> _flush() async {
+    if (_unresolvedIndex) return;
     try {
       final file = File(_filePath);
       await file.parent.create(recursive: true);
@@ -88,6 +126,25 @@ class OnlineCoverPinStore {
   /// 检查 [diskPath] 是否被 pin（使用内存缓存，不走磁盘 IO）。
   bool isPinned(String diskPath) =>
       (_cache ?? const <String>{}).contains(_key(diskPath));
+
+  /// 旧图片和配套网络元数据一起保护，索引本身不进入普通缓存清理。
+  /// 调用方应先 await pinnedPaths；未完成加载前也不授权清理旧目录。
+  bool isProtected(String diskPath) {
+    final available = _availableFilePath;
+    if (available == null) return false;
+    final candidate = _key(p.normalize(p.absolute(diskPath)));
+    final index = _key(p.normalize(p.absolute(available)));
+    if (candidate == index || candidate == '$index.part') return true;
+    final directory = p.dirname(index);
+    if ((_loadedFile != index || _cache == null || _unresolvedIndex) &&
+        p.isWithin(directory, candidate)) {
+      return true;
+    }
+    if (isPinned(diskPath)) return true;
+    return candidate.endsWith('.json') &&
+        (_cache ?? const <String>{}).any((path) =>
+            p.withoutExtension(path) == p.withoutExtension(candidate));
+  }
 
   /// 将 [diskPath] 加入 pin 表。
   Future<void> pin(String diskPath) async {
@@ -121,18 +178,26 @@ class OnlineCoverPinStore {
     if (changed) await _flush();
   }
 
-  /// 清空 pin 表并删除落盘文件。
+  /// 明确解除旧保护并删除旧索引；不删除图片，不影响现有作品关联。
   Future<void> clearAll() async {
+    final file = File(_filePath);
+    if (await file.exists()) await file.delete();
+    final part = File('${file.path}.part');
+    if (await part.exists()) await part.delete();
+    _loadEpoch++;
+    _loading = null;
     _cache = {};
-    try {
-      final file = File(_filePath);
-      if (await file.exists()) await file.delete();
-      final part = File('${file.path}.part');
-      if (await part.exists()) await part.delete();
-    } catch (_) {}
+    _loadedFile = _key(p.normalize(p.absolute(_filePath)));
+    _unresolvedIndex = false;
   }
 
   /// 仅供测试：重置内存缓存，强制下次从磁盘重新读取。
   @visibleForTesting
-  void resetCache() => _cache = null;
+  void resetCache() {
+    _loadEpoch++;
+    _loading = null;
+    _cache = null;
+    _loadedFile = null;
+    _unresolvedIndex = false;
+  }
 }

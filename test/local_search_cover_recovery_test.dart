@@ -15,6 +15,9 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/archive/archive_registry.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/cover_local_owners.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
@@ -33,6 +36,7 @@ import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'support/image_disk_quota_fixture.dart';
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -170,7 +174,10 @@ void main() {
           request.response.statusCode = 404;
         } else {
           request.response.headers.contentType = ContentType('image', 'png');
-          request.response.add(request.uri.path.contains('broken')
+          final firstRecoveryFailure = request.uri.path == '/recover-broken.png' &&
+              requests.where((entry) => entry.path == request.uri.path).length == 1;
+          request.response.add((request.uri.path.contains('broken') &&
+                  request.uri.path != '/recover-broken.png') || firstRecoveryFailure
               ? [1, 2, 3, 4]
               : _png(209, 49, 71));
         }
@@ -227,6 +234,7 @@ void main() {
 
   tearDownAll(() async {
     await server.close(force: true);
+    await closeCoverLifecycleFixture();
     HttpOverrides.global = savedHttp;
     downloadManager.dispose();
     LocalTrashStore.instance.dispose();
@@ -266,14 +274,39 @@ void main() {
             dataSource: _Results(results)))));
   }
 
+  Future<String> staleManagedCoverHint(LocalLibraryManager manager,
+      LocalLibraryComicItem item) async {
+    final path = (await LocalCoverCache.storeBytes(
+        entryKey: LocalCoverCache.entryKeyFor(
+            sourceId: 'current_download',
+            originalId: item.originalId,
+            sourceRelative: item.fileSystemPath!),
+        bytes: await originalCover.readAsBytes(),
+        fingerprint: await LocalCoverCache.fingerprintForAsync(
+            File(item.fileSystemPath!)),
+        extension: '.png'))!;
+    await manager.persistRestoredFileMetadataCache(
+        sourceDbPath: p.join(appdata.settings[22], 'download.db'),
+        sourceDbId: item.originalId,
+        itemDirectory: item.fileSystemPath!,
+        metadata: LocalLibraryRestoredFileMetadata(
+            episodeFiles: item.episodeFiles,
+            coverPath: path,
+            sizeMb: 0,
+            downloadedEps: [0],
+            eps: ['First']));
+    await File(path).delete();
+    return path;
+  }
+
   testWidgets('downloads search repairs missing persisted managed cover',
       (tester) async {
     final manager = LocalLibraryManager();
     final path = (await tester.runAsync(() async {
       final items = await manager.getManagedDownloads(forceRefresh: true);
-      final path = await manager.resolveCoverPathForItem(items.single);
-      expect(p.isWithin(LocalCoverCache.rootDirectory().path, path!), isTrue);
-      await File(path).delete();
+      expect(await manager.resolveCoverPathForItem(items.single),
+          originalCover.path);
+      final path = await staleManagedCoverHint(manager, items.single);
       final reloaded = await manager.getManagedDownloads(forceRefresh: true);
       expect(reloaded.single.localCoverPath, path);
       return path;
@@ -287,7 +320,7 @@ void main() {
             searchType: LocalSearchType.downloadsOnly))));
     await _expectColor(tester, [31, 157, 83, 255]);
     await tester.runAsync(() async {
-      expect(await File(path).readAsBytes(), originalBytes);
+      expect(await File(path).exists(), isFalse);
       expect(await originalCover.readAsBytes(), originalBytes);
     });
     await close(tester);
@@ -328,8 +361,7 @@ void main() {
     final item = (await tester.runAsync(() async {
       final manager = LocalLibraryManager();
       final items = await manager.getManagedDownloads(forceRefresh: true);
-      final derived = await manager.resolveCoverPathForItem(items.single);
-      await File(derived!).delete();
+      await staleManagedCoverHint(manager, items.single);
       return (await manager.getManagedDownloads(forceRefresh: true)).single;
     }))!;
     await openResults(tester, [_download(item)]);
@@ -366,6 +398,42 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('favorite search reuses retained cover after local source disappears',
+      (tester) async {
+    final item = (await tester.runAsync(() =>
+            LocalLibraryManager().getManagedDownloads(forceRefresh: true)))!
+        .single;
+    final identity = downloadedCoverIdentity(item)!;
+    final release = (await tester.runAsync(() async {
+      final store = await CoverLifecycleStore.forCurrentRoot();
+      await store.replaceOwnerScope(
+          kind: CoverOwnerKind.history,
+          scope: 'local-search-retained',
+          references: [
+            CoverReference(identity: identity, ownerId: 'retained')
+          ]);
+        return CoverCache.instance
+          .preserveBeforeDelete(identity, coverPath: originalCover.path);
+    }))!;
+    await tester.runAsync(() async {
+      await originalCover.delete();
+      await File(p.join(originalCover.parent.path, '1.png')).delete();
+    });
+    await tester.runAsync(release);
+    final before = networkReads;
+    await openResults(tester, [
+      _favorite(p.join(workspace.path, 'missing-retained.png'), local: item)
+    ]);
+    await _expectColor(tester, [31, 157, 83, 255]);
+    expect(networkReads, before);
+    await tester.runAsync(() async {
+      await originalCover.writeAsBytes(originalBytes);
+      await File(p.join(originalCover.parent.path, '1.png'))
+          .writeAsBytes(originalBytes);
+    });
+    await close(tester);
+  });
+
   testWidgets(
       'decode failure in associated local cover still falls back to URL',
       (tester) async {
@@ -391,6 +459,16 @@ void main() {
     await _expectColor(tester, [209, 49, 71, 255]);
     expect(networkReads - before, 1);
     expect(await tester.runAsync(broken.readAsBytes), damaged);
+    await close(tester);
+  });
+
+  testWidgets('corrupt network cache retries once and displays recovered pixels',
+      (tester) async {
+    final before = networkReads;
+    final url = coverUrl.replaceFirst('cover.png', 'recover-broken.png');
+    await openResults(tester, [_favorite(url)]);
+    await _expectColor(tester, [209, 49, 71, 255]);
+    expect(networkReads - before, 2);
     await close(tester);
   });
 

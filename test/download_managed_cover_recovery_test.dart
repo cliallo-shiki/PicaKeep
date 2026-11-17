@@ -28,6 +28,7 @@ import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'support/image_disk_quota_fixture.dart';
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -110,6 +111,7 @@ void main() {
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     BaseImageProvider.clearCache();
+    await closeCoverLifecycleFixture();
     ImageDiskQuota.overrideForTesting = savedQuota;
     PathProviderPlatform.instance = savedPaths;
     setManagedDataRootOverride(null);
@@ -139,14 +141,31 @@ void main() {
       'download page repairs deleted persisted managed cover from source',
       (tester) async {
     final manager = LocalLibraryManager();
-    final derivedPath = (await tester.runAsync(() async {
+    final stalePath = (await tester.runAsync(() async {
       final items = await manager.getManagedDownloads(forceRefresh: true);
       expect(items, hasLength(1));
       expect(items.single.isManagedDownloadItem, isTrue);
-      final path = await manager.resolveCoverPathForItem(items.single);
-      expect(path, isNotNull);
-      expect(p.isWithin(LocalCoverCache.rootDirectory().path, path!), isTrue);
-      expect(await File(path).readAsBytes(), originalBytes);
+      final item = items.single;
+      expect(await manager.resolveCoverPathForItem(item), originalCover.path);
+      final path = (await LocalCoverCache.storeBytes(
+          entryKey: LocalCoverCache.entryKeyFor(
+              sourceId: 'current_download',
+              originalId: item.originalId,
+              sourceRelative: item.fileSystemPath!),
+          bytes: await originalCover.readAsBytes(),
+          fingerprint: await LocalCoverCache.fingerprintForAsync(
+              File(item.fileSystemPath!)),
+          extension: '.png'))!;
+      await manager.persistRestoredFileMetadataCache(
+          sourceDbPath: p.join(appdata.settings[22], 'download.db'),
+          sourceDbId: item.originalId,
+          itemDirectory: item.fileSystemPath!,
+          metadata: LocalLibraryRestoredFileMetadata(
+              episodeFiles: item.episodeFiles,
+              coverPath: path,
+              sizeMb: 0,
+              downloadedEps: [0],
+              eps: ['First']));
       await File(path).delete();
 
       // The real metadata loader still supplies the persisted missing path.
@@ -191,7 +210,8 @@ void main() {
     await tester.pump();
     expect(logic.coverImageProviderFor(item), same(provider));
     await tester.runAsync(() async {
-      expect(await File(derivedPath).readAsBytes(), originalBytes);
+      expect(await File(stalePath).exists(), isFalse);
+      expect((item as LocalLibraryComicItem).localCoverPath, originalCover.path);
       expect(await originalCover.readAsBytes(), originalBytes);
     });
     final pixels = tester.renderObject<RenderImage>(coverPixels()).image!;
@@ -236,9 +256,7 @@ void main() {
     expect(restoredBytes.buffer.asUint8List().take(4), [31, 157, 83, 255]);
     expect(find.byIcon(Icons.image_not_supported), findsNothing);
 
-    // Clearing caches while this page survives must also recover on reload.
-    // A new managed source generation replaces its old resolver closure/key.
-    await tester.runAsync(() => File(derivedPath).delete());
+    // 清除内存图后重进仍直读原封面，不为了验证缓存恢复而删除下载原件。
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
     BaseImageProvider.clearCache();
@@ -254,7 +272,7 @@ void main() {
             !identical(
                 tester.renderObject<RenderImage>(coverPixels()).image, pixels));
     await tester.runAsync(() async {
-      expect(await File(derivedPath).readAsBytes(), originalBytes);
+      expect(await File(stalePath).exists(), isFalse);
       expect(await originalCover.readAsBytes(), originalBytes);
     });
     expect(find.byIcon(Icons.image_not_supported), findsNothing);

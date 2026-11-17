@@ -87,6 +87,10 @@ class _ObservedFile implements File {
   }
 
   @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) =>
+      delegate.open(mode: mode);
+
+  @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw StateError('Unexpected observed file IO: ${invocation.memberName}');
 }
@@ -115,7 +119,7 @@ void main() {
     await workspace.delete(recursive: true);
   });
 
-  LocalLibraryComicItem itemFor(String path) {
+  LocalLibraryComicItem itemFor(String path, {String? hint}) {
     final id = 'fixture_${serial++}';
     return LocalLibraryComicItem(
         itemId: 'local_download::pixiv_fixture::$id',
@@ -129,14 +133,14 @@ void main() {
         episodeFiles: {},
         downloadedEps: [0],
         eps: ['single'],
-        localCoverPath: null,
+        localCoverPath: hint,
         localStorageExists: true,
         canDelete: false,
         aliases: []);
   }
 
   for (final extension in ['jpg', 'png']) {
-    test('$extension artifact skips child probes and reads source once',
+    test('$extension artifact is read directly without a removable raw copy',
         () async {
       final image = img.Image(width: 16, height: 24);
       img.fill(image, color: img.ColorRgba8(47, 131, 209, 255));
@@ -147,13 +151,14 @@ void main() {
       final item = itemFor(source.path);
       final observed = _CoverIO(source.path);
       final manager = LocalLibraryManager();
+      final registered = await LocalCoverCache.registeredReproduciblePaths();
       final path = await IOOverrides.runWithIOOverrides(
           () => manager.resolveCoverPathForItem(item), observed);
       expect(path, isNotNull);
-      expect(p.isWithin(LocalCoverCache.rootDirectory().path, path!), isTrue);
+      expect(path, source.path);
       expect(observed.childCoverProbes, 0);
-      expect(observed.reads, 1);
-      expect(await File(path).readAsBytes(), bytes);
+      expect(observed.reads, 0);
+      expect(await File(path!).readAsBytes(), bytes);
       expect(await source.readAsBytes(), bytes);
 
       final warm = _CoverIO(source.path);
@@ -164,14 +169,16 @@ void main() {
       expect(warm.childCoverProbes, 0);
       expect(warm.reads, 0);
 
-      await File(path).delete();
+      final stale = itemFor(source.path,
+          hint: p.join(LocalCoverCache.rootDirectory().path, 'missing.png'));
       final recovery = _CoverIO(source.path);
       expect(
           await IOOverrides.runWithIOOverrides(
-              () => manager.resolveCoverPathForItem(item), recovery),
+              () => manager.resolveCoverPathForItem(stale), recovery),
           path);
       expect(recovery.childCoverProbes, 0);
-      expect(recovery.reads, 1);
+      expect(recovery.reads, 0);
+      expect(await LocalCoverCache.registeredReproduciblePaths(), registered);
       expect(await File(path).readAsBytes(), bytes);
       expect(await source.readAsBytes(), bytes);
     });
@@ -189,8 +196,8 @@ void main() {
             .resolveCoverPathForItem(itemFor(directory.path)),
         observed);
     expect(path, isNotNull);
-    // Three named-cover candidates plus the byte reader's existence check.
-    expect(observed.childCoverProbes, 4);
+    expect(observed.childCoverProbes, 3);
+    expect(path, source.path);
     expect(await File(path!).readAsBytes(), bytes);
     expect(await source.readAsBytes(), bytes);
   });
@@ -206,9 +213,10 @@ void main() {
             LocalLibraryManager().resolveCoverPathForItem(itemFor(source.path)),
         observed);
     expect(path, isNotNull);
-    expect(observed.sourceStats, 2);
+    expect(observed.sourceStats, 4);
     expect(observed.childCoverProbes, 0);
-    expect(observed.reads, 1);
+    expect(observed.reads, 0);
+    expect(path, source.path);
     expect(await File(path!).readAsBytes(), bytes);
     expect(await source.readAsBytes(), bytes);
   });

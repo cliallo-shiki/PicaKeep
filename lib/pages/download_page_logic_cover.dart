@@ -83,7 +83,11 @@ extension DownloadPageLogicCover on DownloadPageLogic {
         item.id.trim().isNotEmpty)) {
       return const <String, bool>{};
     }
-    await LocalFavoritesManager().init();
+    // 收藏徽标是**只读**入口：进页/每次刷新都无条件 `init()` 会把已打开的
+    // legacy 两库关掉再开一遍（storageGeneration 抖动、封面属主重扫、滚动中
+    // 句柄短暂不可用）。`ensureReady()` 已 ready 时只等一次上下文租约，未 ready
+    // 时才真正初始化，并发刷新共享同一个 in-flight Future。
+    await LocalFavoritesManager().ensureReady();
     return _queryFavoriteById(items);
   }
 
@@ -274,6 +278,25 @@ extension DownloadPageLogicCover on DownloadPageLogic {
   }
 
   ImageProvider<Object>? coverImageProviderFor(DownloadedItem item) {
+    final provider = _resolveCoverImageProvider(item);
+    if (CoverObservation.enabled) {
+      // 只观察本地 managed 封面的 StreamImageProvider key（其余 provider 无
+      // 可配对的版本段）；不改变任何解析/复用决定。
+      final source = provider is StreamImageProvider ? provider.imageKey : null;
+      final versions =
+          source == null ? null : CoverObservation.managedVersions(source);
+      CoverObservation.record(
+        'download-page',
+        'provider',
+        subject: CoverObservation.digest(item.id),
+        detail: source == null ? 'none' : CoverObservation.summarizeKey(source),
+        versions: versions?.join(','),
+      );
+    }
+    return provider;
+  }
+
+  ImageProvider<Object>? _resolveCoverImageProvider(DownloadedItem item) {
     if (_useDirectMobileLocalCoverPath(item) &&
         item is! LocalLibraryComicItem) {
       return null;

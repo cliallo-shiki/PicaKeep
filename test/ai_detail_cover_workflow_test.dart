@@ -25,6 +25,8 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
+
+import 'support/cover_lifecycle_fixture.dart';
 import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'package:picakeep/pages/ai/ai_chat_page.dart';
 
@@ -211,6 +213,7 @@ void main() {
   final serialized = <List<Map<String, dynamic>>>[];
 
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     root = Directory.systemTemp.createTempSync('ai_detail_cover_');
     App.dataPath = root.path;
     SharedPreferences.setMockInitialValues({});
@@ -282,6 +285,7 @@ void main() {
       ..addAll(savedSources);
     HttpOverrides.global = savedHttp;
     await LogFileService.instance.dispose();
+    await closeCoverLifecycleFixture();
     for (var attempt = 0; root.existsSync(); attempt++) {
       try {
         await root.delete(recursive: true);

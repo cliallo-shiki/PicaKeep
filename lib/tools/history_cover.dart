@@ -1,15 +1,7 @@
-/// 历史记录封面的鉴权头解析。
+/// 历史记录的在线源与封面鉴权头解析。
 ///
-/// ## 为什么需要它
-///
-/// 真机反馈：历史记录里 **Pixiv 的封面只有占位图**，而 Komiic 的正常。
-/// 原因是历史页与「我」页面加载网络封面时走的是**裸 `NetworkImage`**：
-/// 不带任何请求头，也不走磁盘缓存。
-///
-/// Pixiv 的 `i.pximg.net` 有严格防盗链 —— 缺 `Referer` 直接 403，
-/// 所以封面永远加载不出来；Komiic 校验宽松，因此看起来"没问题"。
-/// 在线列表（搜索页 / 探索页）早就通过 `ComicSource.imageHeadersBuilder`
-/// 解决了这件事，历史记录一直没接上这条通道。
+/// Pixiv 等来源要求 Referer；历史与「我」页通过共享 resolver 补齐源鉴权头，
+/// 并统一交给 OnlineImageManager 加载，不能退回裸 NetworkImage。
 library;
 
 import 'package:picakeep/comic_source/comic_source.dart';
@@ -62,7 +54,7 @@ ComicSource? comicSourceForHistory(History item) {
   return null;
 }
 
-/// 历史条目的网络封面鉴权头；源未提供钩子时返回空表（调用方回退裸加载）。
+/// 历史条目的网络封面鉴权头；源未提供钩子时返回空表，仍使用统一磁盘缓存。
 Map<String, String> historyCoverHeaders(History item) {
   final source = comicSourceForHistory(item);
   final builder = source?.imageHeadersBuilder;

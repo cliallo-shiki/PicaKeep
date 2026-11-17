@@ -17,6 +17,23 @@ class CoverDecodeTarget extends ImageProvider<CoverDecodeKey> {
   final int frameWidth, frameHeight, maximumEdge, maximumPixels;
   final BoxFit fit;
 
+  // 父级同参数重建时保留 Image 的现有 stream，避免异步取 key 期间闪回占位。
+  // 直接比较底层 provider 的完整身份，保留它已有的源版本和缓存失效语义。
+  @override
+  bool operator ==(Object other) =>
+      other.runtimeType == runtimeType &&
+      other is CoverDecodeTarget &&
+      imageProvider == other.imageProvider &&
+      frameWidth == other.frameWidth &&
+      frameHeight == other.frameHeight &&
+      fit == other.fit &&
+      maximumEdge == other.maximumEdge &&
+      maximumPixels == other.maximumPixels;
+
+  @override
+  int get hashCode => Object.hash(runtimeType, imageProvider, frameWidth,
+      frameHeight, fit, maximumEdge, maximumPixels);
+
   static const _boundedMaximumEdge = 4096;
   static const _boundedMaximumPixels = 4 * 1024 * 1024;
 

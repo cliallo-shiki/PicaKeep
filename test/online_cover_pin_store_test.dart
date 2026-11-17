@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/online_cover_pin_store.dart';
@@ -48,7 +49,10 @@ void main() {
   test('pinnedPaths 返回已 pin 的路径集合', () async {
     await store.pinAll(['/cache/x.jpg', '/cache/y.jpg']);
     final paths = await store.pinnedPaths();
-    expect(paths, containsAll([store.isPinned('/cache/x.jpg') ? '/cache/x.jpg' : null].whereType<String>()));
+    expect(
+        paths,
+        containsAll([store.isPinned('/cache/x.jpg') ? '/cache/x.jpg' : null]
+            .whereType<String>()));
     // 用 store 检查来绕过路径归一化差异
     expect(store.isPinned('/cache/x.jpg'), isTrue);
     expect(store.isPinned('/cache/y.jpg'), isTrue);
@@ -79,8 +83,8 @@ void main() {
   test('clearAll 删除落盘文件', () async {
     await store.pin('/cache/del.jpg');
     // 确认文件存在
-    final file = File(
-        '${tmpDir.path}${Platform.pathSeparator}pinned_covers.json');
+    final file =
+        File('${tmpDir.path}${Platform.pathSeparator}pinned_covers.json');
     expect(await file.exists(), isTrue);
     await store.clearAll();
     expect(await file.exists(), isFalse);
@@ -92,5 +96,32 @@ void main() {
     expect(store.isPinned('/a.jpg'), isFalse);
     expect(store.isPinned('/b.jpg'), isTrue);
     expect(store.isPinned('/c.jpg'), isFalse);
+  });
+
+  test('旧索引仅剩part时仍可恢复保护，不重写兼容索引', () async {
+    final body = '${tmpDir.path}${Platform.pathSeparator}legacy.png';
+    final part =
+        File('${tmpDir.path}${Platform.pathSeparator}pinned_covers.json.part');
+    await part.writeAsString(jsonEncode([body]));
+    await store.pinnedPaths();
+    expect(store.isPinned(body), isTrue);
+    expect(store.isProtected(body.replaceFirst('.png', '.json')), isTrue);
+    expect(await part.exists(), isTrue);
+  });
+
+  test('旧索引局部格式错误保留已知路径并保护未知目录，普通写入不覆盖原索引', () async {
+    final file =
+        File('${tmpDir.path}${Platform.pathSeparator}pinned_covers.json');
+    final body = '${tmpDir.path}${Platform.pathSeparator}known.png';
+    final contents = jsonEncode([body, 42]);
+    await file.writeAsString(contents);
+    await store.pinnedPaths();
+    expect(store.hasUnresolvedIndex, isTrue);
+    expect(store.isPinned(body), isTrue);
+    expect(
+        store.isProtected('${tmpDir.path}${Platform.pathSeparator}unknown.png'),
+        isTrue);
+    await store.pin('${tmpDir.path}${Platform.pathSeparator}new.png');
+    expect(await file.readAsString(), contents);
   });
 }

@@ -25,6 +25,7 @@ import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/foundation/pixiv_library.dart';
 import 'package:picakeep/foundation/pixiv_library_locations.dart';
 import 'package:sqlite3/open.dart';
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -106,6 +107,7 @@ void main() {
     LocalTrashStore.instance.dispose();
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
+    await closeCoverLifecycleFixture();
     await workspace.delete(recursive: true);
   });
   tearDown(() async {
@@ -166,7 +168,7 @@ void main() {
   }
 
   for (final shape in ['directory', 'single', 'zip']) {
-    test('$shape: registered folder -> scan -> real resized cover -> app cache',
+    test('$shape: registered folder -> scan -> real resized readable cover',
         () async {
       final folder = await library.createFolder(shape);
       final id = 'pixiv_$shape';
@@ -183,13 +185,10 @@ void main() {
       expect(
           p.isWithin(
               LocalCoverCache.rootDirectory().path, item.localCoverPath!),
-          isTrue);
-      final json = jsonDecode(await File(
-              p.join(App.dataPath, 'local_library_cache', 'covers_index.json'))
-          .readAsString()) as Map;
-      expect(
-          (json['entries'] as Map).keys.any((k) => k.toString().contains(id)),
-          isTrue);
+          shape == 'zip');
+      if (shape != 'zip') {
+        expect(p.isWithin(folder.path, item.localCoverPath!), isTrue);
+      }
     });
   }
   test('copy keeps two independently addressable scanned instances', () async {
@@ -265,9 +264,7 @@ void main() {
         canDelete: false,
         aliases: []);
     expect(await manager.resolveCoverPathForItem(item), isNotNull);
-    expect(
-        p.isWithin(LocalCoverCache.rootDirectory().path, item.localCoverPath!),
-        isTrue);
+    expect(item.localCoverPath, record.path);
   });
   test('provider construction does no disk probes; prepared identity is stable',
       () async {
@@ -404,7 +401,7 @@ void main() {
     final next = (await manager.prepareIllustCover(item, 2000,
         canContinue: () => true))!;
     expect(item.localCoverPath, coverPath,
-        reason: 'the registered internal source copy remains addressable');
+        reason: 'the original path remains stable across content replacement');
     expect(next, isNot(first));
     final newFrame = await _decode(next);
     expect((newFrame.image.width, newFrame.image.height), (90, 40));
@@ -449,7 +446,7 @@ void main() {
           manager.prepareIllustCover(item, 384, canContinue: () => firstActive);
       await reads.started.future;
       final second = manager.prepareIllustCover(item, 384, canContinue: () {
-        if (++secondChecks >= 5 && !secondStaging.isCompleted) {
+        if (++secondChecks >= 11 && !secondStaging.isCompleted) {
           secondStaging.complete();
         }
         return true;
@@ -541,8 +538,13 @@ class _ObservedFile implements File {
   @override
   Future<bool> exists() => file.exists();
   @override
-  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) =>
-      file.open(mode: mode);
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) {
+    // 带读取门闩的用例模拟真实不可直读来源，不能靠开启总开关强制中转。
+    if (beforeRead != null) {
+      throw FileSystemException('Injected direct-open permission failure', path);
+    }
+    return file.open(mode: mode);
+  }
   @override
   Future<Uint8List> readAsBytes() async {
     onRead();

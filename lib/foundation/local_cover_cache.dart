@@ -1,38 +1,17 @@
-/// 统一本地封面缓存（plan/12）。
+/// 应用内本地封面副本和提取产物的兼容索引。
 ///
-/// ## 为什么需要它
+/// 普通可读下载封面由 LocalLibraryManager 直接使用原文件，不进入此索引。
+/// 需要中转或提取的文件写在 `<App.dataPath>/local_library_cache/covers`，
+/// 不改写下载原件。旧键仍包含存储来源、条目 ID 和路径，不是统一作品身份。
 ///
-/// 在这之前，本地封面在这一处落盘、那一处落盘，谁都不是"唯一真相"：
-///
-/// - `LocalLibraryManager._localCacheRoot()` 用 `getApplicationSupportDirectory()`，
-///   而应用数据可能被 `dataPathOverride` 切到别处（测试、桌面自定义数据目录），
-///   两者**不保证同一目录**；
-/// - `ArchiveReadingService._archiveCoverCacheDir()` 默认落在
-///   `Directory.systemTemp`（Android 上是 `<pkg>/cache`），**不是应用数据目录**；
-/// - `CoverThumbnailCache.thumbnailPathForCover()` 直接把 `cover_thumb_720.png`
-///   写在**原封面旁边** —— 原封面在用户下载目录时，就往用户目录里写文件；
-/// - `__no_cover__` 这类"永久失败标记"一旦落下就不再重试。
-///
-/// 本模块把这些收敛成**一个写入位置 + 一份版本化索引 + 一套可重试规则**。
-///
-/// ## 契约（改这里之前先读）
-///
-/// 1. **唯一写入位置**：`<App.dataPath>/local_library_cache/covers`。
-///    下载目录、压缩包、单图**只作为来源**，永不写入。
-/// 2. **条目键**：`sourceId::originalId::<源相对标识>`，由 [entryKeyFor] 生成。
-///    必须能区分"同一作品 id 出现在多个下载根"的情况，**不得只用标题或裸 id**。
-/// 3. **指纹**：源路径 + 长度 + 修改时间（[fingerprintFor]）。指纹变了要生成
-///    新缓存文件，且**旧文件要被清掉**，否则会一直显示旧图。
-/// 4. **原子写入**：先写 `<name>.part` 再 rename；中断只会留下 `.part`，
-///    由 [sweepPartFiles] 在下次启动清理。
-/// 5. **读侧自愈**：索引指向的文件不存在 → 视为无缓存并**顺手修索引**，
-///    绝不把"索引说有、磁盘说没有"这种状态留给上层。
-/// 6. **失败不永久化**：失败只记 [negativeTtl] 范围内的短期负缓存；
-///    过期后照常重试。这是对 `__no_cover__` 永久短路的替换。
+/// 保留原子发布、来源指纹验证、缺失文件的索引修复和有限负缓存。
+/// 已确认的副本由统一账本接管；未确认的旧生成文件保守保护，不从哈希
+/// 文件名猜测作品。损坏或未知版本索引原样保留，不能以空索引覆盖。
 library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'cover_cache_guard.dart';
 import 'image_pipeline/derived_image_store.dart';
 import 'image_pipeline/image_disk_quota.dart';
 import 'dart:typed_data';
@@ -42,8 +21,7 @@ import 'package:path/path.dart' as p;
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 
-/// 索引格式版本。**改动索引结构时必须递增** —— 旧版本会被整体丢弃重建，
-/// 而不是尝试兼容解析（缓存是可再生的，兼容旧格式不值得）。
+/// 当前兼容索引版本；修改格式时必须先设计旧数据接管，不能靠升版本全量删图。
 const int kLocalCoverCacheIndexVersion = 1;
 
 /// 负缓存有效期。
@@ -102,18 +80,42 @@ class LocalCoverCacheEntry {
 
 /// 统一本地封面缓存。
 ///
-/// 全部是静态方法：它是**无状态的服务**，状态只有磁盘上的索引与文件。
-/// 这样调用方（页面、扫描器、压缩包服务）不需要持有实例，也就不会出现
-/// "两个实例各有一份索引"的分裂。
+/// 静态服务共用按数据根隔离的内存索引、负缓存和发布队列。
 class LocalCoverCache {
   LocalCoverCache._();
 
   /// 索引内存副本（按根目录缓存，根目录变化时失效）。
   static Map<String, LocalCoverCacheEntry>? _entries;
+  // 仅派生定位，不缓存文件指纹或可用性。与条目表一起加载、增删和失效，
+  // 避免滚动时每张新卡片都遍历完整 covers_index。
+  static final Map<String, Set<String>> _entriesBySource = {};
   static Map<String, _NegativeRecord>? _negatives;
   static String? _loadedRoot;
   static Future<void>? _loading;
   static int _publicationGeneration = 0;
+  static bool _indexWritable = true;
+  static String? _protectionRoot;
+
+  /// 在任何旧 LRU 扫描之前安装同步边界，不要求先加载或改写旧索引。
+  static void installLegacyProtection() {
+    final dataRoot = p.normalize(p.absolute(App.dataPath));
+    if (_protectionRoot == dataRoot) return;
+    _protectionRoot = dataRoot;
+    CoverCacheGuard.legacyLocalRoots
+      ..clear()
+      ..addAll([
+        p.join(dataRoot, 'local_library_cache', 'covers'),
+        p.join(dataRoot, 'local_library_cache', 'managed_download_covers'),
+        p.join(dataRoot, 'local_library_cache', 'archive_covers'),
+        p.join(Directory.systemTemp.path, 'picakeep', 'local_library_cache',
+            'archive_covers'),
+      ].map(CoverCacheGuard.key));
+    final index =
+        p.join(dataRoot, 'local_library_cache', kLocalCoverCacheIndexName);
+    CoverCacheGuard.legacyLocalIndexes
+      ..clear()
+      ..addAll([index, '$index.part'].map(CoverCacheGuard.key));
+  }
 
   static void invalidatePendingPublications() {
     _publicationGeneration++;
@@ -123,18 +125,84 @@ class LocalCoverCache {
   static Future<Set<String>> registeredReproduciblePaths() async {
     await _ensureLoaded();
     final root = rootDirectory().path;
-    return {
-      for (final entry in (_entries ?? <String, LocalCoverCacheEntry>{}).values)
-        if (p.isWithin(root, p.join(root, entry.relativePath)))
-          p.normalize(p.absolute(p.join(root, entry.relativePath)))
-    };
+    final result = <String>{};
+    for (final entry in (_entries ?? <String, LocalCoverCacheEntry>{}).values) {
+      final path = p.normalize(p.absolute(p.join(root, entry.relativePath)));
+      if (_isKnownLegacyPath(path)) result.add(path);
+    }
+    return result;
   }
+
+  /// 旧索引同时保留完整来源路径和当前文件指纹时才允许绑定作品。
+  /// 下载目录时间戳、哈希文件名及 legacy 占位键都不足以证明图片版本。
+  static Future<List<String>> copiesForVerifiedSource(String sourcePath) async {
+    await _ensureLoaded();
+    final source = p.normalize(p.absolute(sourcePath));
+    final fingerprint = await fingerprintForAsync(File(source));
+    final result = <String>[];
+    final normalizedSource = source.replaceAll('\\', '/');
+    final sourceKey = _sourceIndexKey(normalizedSource);
+    // 文件检查会让出执行权；冻结候选键，再读取当前条目，避免索引增删竞态。
+    final candidates = List<String>.of(_entriesBySource[sourceKey] ?? const {});
+    for (final key in candidates) {
+      final entry = _entries?[key];
+      if (entry == null || entry.fingerprint != fingerprint) continue;
+      final path = p.normalize(
+          p.absolute(p.join(rootDirectory().path, entry.relativePath)));
+      if (!_isKnownLegacyPath(path) ||
+          path.endsWith('.part') ||
+          !await _isUsableFile(entry.relativePath) ||
+          !identical(_entries?[key], entry)) {
+        continue;
+      }
+      result.add(path);
+    }
+    return result;
+  }
+
+  static String _sourceIndexKey(String source) =>
+      Platform.isWindows ? source.toLowerCase() : source;
+
+  static Iterable<String> _entrySources(String entryKey) sync* {
+    var separator = entryKey.indexOf('::');
+    while (separator >= 0) {
+      final suffix = entryKey.substring(separator + 2);
+      // 只接收原键中已有的绝对来源后缀，不从 legacy/hash 键猜来源。
+      // 路径自身可以含 ::，因此不能仅取最后一段。
+      if (p.isAbsolute(suffix)) yield _sourceIndexKey(suffix);
+      separator = entryKey.indexOf('::', separator + 2);
+    }
+  }
+
+  static void _setEntry(String key, LocalCoverCacheEntry entry) {
+    final added = !_entries!.containsKey(key);
+    _entries![key] = entry;
+    if (added) {
+      for (final source in _entrySources(key)) {
+        (_entriesBySource[source] ??= <String>{}).add(key);
+      }
+    }
+  }
+
+  static void _removeEntry(String key) {
+    if (_entries?.remove(key) == null) return;
+    for (final source in _entrySources(key)) {
+      final candidates = _entriesBySource[source];
+      candidates?.remove(key);
+      if (candidates?.isEmpty == true) _entriesBySource.remove(source);
+    }
+  }
+
+  static bool _isKnownLegacyPath(String path) =>
+      CoverCacheGuard.legacyLocalRoots
+          .any((root) => p.isWithin(root, CoverCacheGuard.key(path)));
 
   /// 缓存根：`<App.dataPath>/local_library_cache/covers`。
   ///
   /// **延迟解析**：`App.dataPath` 在 `App.init` 之前不可读，所以这里绝不能在
   /// 静态初始化阶段调用（计划风险第 1 条）。
   static Directory rootDirectory() {
+    installLegacyProtection();
     return Directory(
       p.join(App.dataPath, 'local_library_cache', kLocalCoverCacheDirName),
     );
@@ -191,13 +259,14 @@ class LocalCoverCache {
   /// 读取（必要时加载）索引。
   static Future<void> _ensureLoaded() async {
     final root = rootDirectory().path;
-    if (_loadedRoot == root && _entries != null && _negatives != null) {
-      return;
-    }
     // 并发去重：同一次页面加载会并发问很多条，不能各读一遍索引。
+    // 先等待在飞加载，不能读取 _load 已初始化但尚未填完的条目和来源表。
     final inflight = _loading;
     if (inflight != null && _loadedRoot == root) {
       await inflight;
+      return;
+    }
+    if (_loadedRoot == root && _entries != null && _negatives != null) {
       return;
     }
     late final Future<void> task;
@@ -214,29 +283,40 @@ class LocalCoverCache {
     final file = _indexFile();
     _loadedRoot = rootDirectory().path;
     _entries = <String, LocalCoverCacheEntry>{};
+    _entriesBySource.clear();
     _negatives = <String, _NegativeRecord>{};
+    _indexWritable = true;
     try {
-      if (!await file.exists()) {
-        return;
+      final part = File('${file.path}.part');
+      final hasFinal = await file.exists();
+      final input = hasFinal ? file : part;
+      final decoded =
+          await input.exists() ? jsonDecode(await input.readAsString()) : null;
+      if (await input.exists() && decoded == null) {
+        throw const FormatException('本地封面索引为空值');
       }
-      final decoded = jsonDecode(await file.readAsString());
-      if (decoded is! Map) {
-        return;
+      if (decoded != null &&
+          (decoded is! Map ||
+              decoded['version'] != kLocalCoverCacheIndexVersion)) {
+        _indexWritable = false;
+        throw const FormatException('未知本地封面索引格式，保留原文件');
       }
-      if (decoded['version'] != kLocalCoverCacheIndexVersion) {
-        // 版本不符：整体丢弃重建（缓存可再生，兼容旧格式不值得）。
-        return;
+      final data = decoded is Map ? decoded : const {};
+      final rawEntries = data['entries'];
+      if (decoded != null && rawEntries is! Map) {
+        throw const FormatException('本地封面索引缺少完整条目表');
       }
-      final rawEntries = decoded['entries'];
       if (rawEntries is Map) {
         for (final e in rawEntries.entries) {
           final parsed = LocalCoverCacheEntry.fromJson(e.value);
           if (parsed != null) {
-            _entries![e.key.toString()] = parsed;
+            _setEntry(e.key.toString(), parsed);
+          } else {
+            _indexWritable = false;
           }
         }
       }
-      final rawNegatives = decoded['missing'];
+      final rawNegatives = data['missing'];
       if (rawNegatives is Map) {
         for (final e in rawNegatives.entries) {
           final rec = _NegativeRecord.fromJson(e.value);
@@ -245,12 +325,15 @@ class LocalCoverCache {
           }
         }
       }
+      if (!hasFinal && decoded != null && _indexWritable) {
+        await part.rename(file.path);
+      }
     } catch (e) {
-      // 索引坏了不影响使用：当作空索引，后续会自然重建。
+      _indexWritable = false;
       LogManager.addLog(
         LogLevel.warning,
         'LocalCoverCache',
-        '索引解析失败，按空索引继续：$e',
+        '旧索引无法确认，原索引和生成文件继续兼容保护：${e.runtimeType}',
       );
     }
     // **索引读完再接管旧缓存**：顺序反了会把旧条目当成"已登记"而跳过。
@@ -273,6 +356,7 @@ class LocalCoverCache {
   }
 
   static Future<void> _saveNow() async {
+    if (!_indexWritable) return;
     final file = _indexFile();
     ImageDiskReservation? disk;
     File? temp;
@@ -342,8 +426,10 @@ class LocalCoverCache {
     }
     if (!await _isUsableFile(entry.relativePath)) {
       // 索引说有、磁盘说没有 —— 顺手修掉，别把不一致留给上层。
-      _entries?.remove(entryKey);
-      await _save();
+      if (identical(_entries?[entryKey], entry)) {
+        _removeEntry(entryKey);
+        await _save();
+      }
       return null;
     }
     return p.join(rootDirectory().path, entry.relativePath);
@@ -401,15 +487,31 @@ class LocalCoverCache {
       return null;
     }
     await _ensureLoaded();
+    final existing = await lookup(entryKey, fingerprint: fingerprint);
+    if (existing != null) return existing;
     final root = rootDirectory();
     final ext = _normalizeExtension(extension);
-    final name = '${_stableHash(entryKey)}$ext';
+    // 来源变化写入新正式名，不能覆盖仍被历史或在用卡片持有的旧实体。
+    final name = '${_stableHash(jsonEncode([entryKey, fingerprint]))}$ext';
     final generation = _publicationGeneration;
     ImageDiskReservation? disk;
     File? staged;
     try {
       await root.create(recursive: true);
       final target = File(p.join(root.path, name));
+      if (CoverCacheGuard.isManaged(target.path) && await target.exists()) {
+        final current = await target.readAsBytes();
+        var matches = current.length == bytes.length;
+        for (var i = 0; matches && i < bytes.length; i++) {
+          matches = current[i] == bytes[i];
+        }
+        if (!matches) {
+          throw StateError('已有封面实体内容不同，不能直接覆盖');
+        }
+        // 重扫只丢索引。字节相同可重建定位，不改写仍受保护的正式实体。
+        await _indexStoredCover(entryKey, name, fingerprint, root);
+        return target.path;
+      }
       final temp = File('${target.path}.part');
       staged = temp;
       disk = await ImageDiskQuota.shared
@@ -421,6 +523,9 @@ class LocalCoverCache {
         return null;
       }
       if (await target.exists()) {
+        if (CoverCacheGuard.isManaged(target.path)) {
+          throw StateError('已有封面实体仍由生命周期服务管理，不能直接覆盖');
+        }
         await target.delete();
       }
       if (generation != _publicationGeneration ||
@@ -433,21 +538,7 @@ class LocalCoverCache {
       if (!await target.exists() || await target.length() == 0) {
         return null;
       }
-      // 文件名只由条目键决定：指纹变化时是**原地覆盖**同一个文件，
-      // 不会随刷新在磁盘上堆垃圾，也不会出现"新旧两份哪份才对"的问题。
-      // （因此这里只在"文件名确实变了"时清理旧引用 —— 那条分支留给
-      //  未来若改成"键含指纹"的实现，属防御性代码。）
-      final previous = _entries?[entryKey];
-      _entries?[entryKey] = LocalCoverCacheEntry(
-        relativePath: name,
-        fingerprint: fingerprint,
-        updatedAt: DateTime.now(),
-      );
-      _negatives?.remove(entryKey);
-      await _save();
-      if (previous != null && previous.relativePath != name) {
-        await _deleteQuietly(p.join(root.path, previous.relativePath));
-      }
+      await _indexStoredCover(entryKey, name, fingerprint, root);
       await disk.commit([target.path]);
       return target.path;
     } catch (e) {
@@ -460,6 +551,24 @@ class LocalCoverCache {
     } finally {
       if (staged != null) await _deleteQuietly(staged.path);
       await disk?.abort();
+    }
+  }
+
+  static Future<void> _indexStoredCover(
+      String entryKey, String name, String fingerprint, Directory root) async {
+    // 索引只指向当前版本；旧受管文件交回生命周期服务，未接管副本沿用清理。
+    final previous = _entries?[entryKey];
+    _setEntry(
+        entryKey,
+        LocalCoverCacheEntry(
+          relativePath: name,
+          fingerprint: fingerprint,
+          updatedAt: DateTime.now(),
+        ));
+    _negatives?.remove(entryKey);
+    await _save();
+    if (previous != null && previous.relativePath != name) {
+      await _deleteQuietly(p.join(root.path, previous.relativePath));
     }
   }
 
@@ -521,6 +630,7 @@ class LocalCoverCache {
   static Future<void> revalidateSources() async {
     await _ensureLoaded();
     _entries?.clear();
+    _entriesBySource.clear();
     _negatives?.clear();
     await _save();
   }
@@ -538,6 +648,7 @@ class LocalCoverCache {
 
   /// 清理中断留下的 `.part` 文件（启动时调一次即可）。
   static Future<int> sweepPartFiles() async {
+    await _ensureLoaded();
     final root = rootDirectory();
     var removed = 0;
     try {
@@ -551,7 +662,7 @@ class LocalCoverCache {
         }
       }
       final indexPart = File('${_indexFile().path}.part');
-      if (await indexPart.exists()) {
+      if (_indexWritable && await indexPart.exists()) {
         await _deleteQuietly(indexPart.path);
         removed++;
       }
@@ -625,11 +736,13 @@ class LocalCoverCache {
           if (entries.containsKey(key)) {
             continue;
           }
-          entries[key] = LocalCoverCacheEntry(
-            relativePath: _relativeToRootOrAbsolute(entity.path),
-            fingerprint: fingerprintFor(entity),
-            updatedAt: DateTime.now(),
-          );
+          _setEntry(
+              key,
+              LocalCoverCacheEntry(
+                relativePath: _relativeToRootOrAbsolute(entity.path),
+                fingerprint: fingerprintFor(entity),
+                updatedAt: DateTime.now(),
+              ));
           adopted++;
         }
       } catch (_) {
@@ -656,6 +769,8 @@ class LocalCoverCache {
   /// 所以旧缓存（绝对路径）不需要特殊分支。
   static Future<void> _deleteQuietly(String path) async {
     try {
+      final guarded = await CoverCacheGuard.delete(path);
+      if (guarded != null) return;
       final file = File(path);
       if (await file.exists()) {
         await file.delete();
@@ -698,9 +813,12 @@ class LocalCoverCache {
   /// 仅供测试：丢弃内存索引，强制下次重新读盘。
   static void debugResetForTest() {
     _entries = null;
+    _entriesBySource.clear();
     _negatives = null;
     _loadedRoot = null;
     _loading = null;
+    _indexWritable = true;
+    _protectionRoot = null;
   }
 }
 

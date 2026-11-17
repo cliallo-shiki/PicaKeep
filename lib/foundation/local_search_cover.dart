@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
@@ -10,6 +11,8 @@ import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
 
 import 'app.dart';
+import 'cover_owner_bindings.dart';
+import 'cover_local_owners.dart';
 import 'download.dart';
 import 'image_loader/stream_image_provider.dart';
 import 'image_pipeline/cover_decode_target.dart';
@@ -18,9 +21,17 @@ import 'local_favorites.dart';
 import 'local_library.dart';
 import 'local_search_data_source.dart';
 import 'remote_library_data_source.dart';
+import 'work_cover_resolver.dart';
 
-typedef _CoverBufferLoader = Future<ui.ImmutableBuffer> Function(
+typedef _CoverBufferLoader = Future<_CoverBuffer> Function(
     StreamImageAbortSignal signal, StreamController<ImageChunkEvent> chunks);
+
+class _CoverBuffer {
+  const _CoverBuffer(this.buffer, {this.onDecodeFailure});
+
+  final ui.ImmutableBuffer buffer;
+  final Future<bool> Function()? onDecodeFailure;
+}
 
 String _digest(Object value) =>
     sha256.convert(utf8.encode(jsonEncode(value))).toString();
@@ -127,8 +138,8 @@ class LocalSearchCoverResolver {
     }
     final loaders = <_CoverBufferLoader>[];
     if (localFavorite != null) {
-      loaders.add((signal, chunks) => _localBuffer(
-          manager.imageProviderForLocalPath(localFavorite), signal, chunks));
+      loaders.add((signal, chunks) async => _CoverBuffer(await _localBuffer(
+          manager.imageProviderForLocalPath(localFavorite), signal, chunks)));
     }
     if (local is LocalLibraryComicItem &&
         local.localStorageExists &&
@@ -139,8 +150,8 @@ class LocalSearchCoverResolver {
         if (path == null || path.isEmpty) {
           throw StateError('No local search cover');
         }
-        return _localBuffer(
-            manager.imageProviderForLocalPath(path), signal, chunks);
+        return _CoverBuffer(await _localBuffer(
+            manager.imageProviderForLocalPath(path), signal, chunks));
       });
       if (local.isArchiveItem) {
         // A missing extracted file can leave an archive:// member metadata hint.
@@ -152,31 +163,58 @@ class LocalSearchCoverResolver {
           if (path == null || path.isEmpty || path.contains('://')) {
             throw StateError('No materialized archive search cover');
           }
-          return _localBuffer(
-              manager.imageProviderForLocalPath(path), signal, chunks);
+          return _CoverBuffer(await _localBuffer(
+              manager.imageProviderForLocalPath(path), signal, chunks));
         });
       }
     } else if (local != null &&
         local is! LocalLibraryComicItem &&
         local is! RemoteLibraryComicItem) {
-      loaders.add((signal, chunks) => _localBuffer(
+      loaders.add((signal, chunks) async => _CoverBuffer(await _localBuffer(
           manager.imageProviderForLocalPath(
               DownloadManager().getCover(local.id).path),
           signal,
-          chunks));
+          chunks)));
     }
-    if (network != null) {
+    final coverIdentity = local is LocalLibraryComicItem
+        ? downloadedCoverIdentity(local)
+        : favorite == null
+            ? null
+            : favoriteCoverOwnerIdentity(favorite.type.key, favorite.target);
+    final resolverCandidates = <String>[
+      if (favorite != null) favorite.target,
+      if (local != null) local.id,
+      if (local is LocalLibraryComicItem) local.originalId,
+    ];
+    if (coverIdentity != null || network != null || localFavorite != null) {
       loaders.add((signal, chunks) async {
-        final provider = StreamImageProvider.withProgress(
-            () => _onlineImages.getImage(network,
-                headers: headerSnapshot,
-                cacheIdentity: 'local-search::$identity',
-                abortSignal: signal),
-            'local-search-network::$identity',
-            abortSignal: signal);
-        final bytes = await provider.load(chunks);
         if (signal.isAborted) throw StateError('Search cover cancelled');
-        return ui.ImmutableBuffer.fromUint8List(bytes);
+        final provider = await resolveWorkCover(
+          identity: coverIdentity,
+          candidates: resolverCandidates,
+          exactLocalId: local?.id,
+          fallbackCover: localFavorite ?? network ?? '',
+          headersBuilder: (_) => headerSnapshot,
+          imageManager: _onlineImages,
+          abortSignal: signal,
+        );
+        if (provider == null) throw StateError('No resolved search cover');
+        final result = await loadWorkCoverProvider(provider);
+        try {
+          final bytes = BytesBuilder(copy: false);
+          await for (final chunk in result.stream) {
+            if (signal.isAborted) throw StateError('Search cover cancelled');
+            bytes.add(chunk);
+            chunks.add(ImageChunkEvent(
+                cumulativeBytesLoaded: bytes.length,
+                expectedTotalBytes: result.expectedTotalBytes));
+          }
+          return _CoverBuffer(
+              await ui.ImmutableBuffer.fromUint8List(bytes.takeBytes()),
+              onDecodeFailure: result.onDecodeFailure);
+        } finally {
+          await result.cancel?.call();
+        }
       });
     }
     if (loaders.isEmpty) return null;
@@ -327,33 +365,51 @@ class _SearchCoverProvider extends StreamImageProvider
     StackTrace lastStack = StackTrace.current;
     try {
       for (final load in _loaders) {
-        ui.ImmutableBuffer? buffer;
-        ui.Codec? codec;
-        ui.FrameInfo? firstFrame;
-        try {
-          check();
-          buffer = await load(signal, chunks);
-          check();
-          final handedToDecoder = buffer;
-          buffer = null; // The Flutter decoder owns the buffer from this call.
-          codec = await decode(handedToDecoder);
-          check();
-          // A valid header can instantiate a Codec whose pixels are damaged.
-          // Select the source only after its real first frame decodes.
-          firstFrame = await codec.getNextFrame();
-          check();
-          final validated = _FirstFrameCodec(codec, firstFrame);
-          codec = null;
-          firstFrame = null; // Ownership transfers to the replay codec.
-          return validated;
-        } catch (error, stack) {
-          check(); // Cancellation is never an excuse to start another source.
-          lastError = error;
-          lastStack = stack;
-        } finally {
-          buffer?.dispose();
-          firstFrame?.image.dispose();
-          codec?.dispose();
+        var retried = false;
+        while (true) {
+          ui.ImmutableBuffer? buffer;
+          ui.Codec? codec;
+          ui.FrameInfo? firstFrame;
+          _CoverBuffer? loaded;
+          try {
+            check();
+            loaded = await load(signal, chunks);
+            buffer = loaded.buffer;
+            check();
+            final handedToDecoder = buffer;
+            buffer = null; // The Flutter decoder owns the buffer from this call.
+            codec = await decode(handedToDecoder);
+            check();
+            // A valid header can instantiate a Codec whose pixels are damaged.
+            // Select the source only after its real first frame decodes.
+            firstFrame = await codec.getNextFrame();
+            check();
+            final validated = _FirstFrameCodec(codec, firstFrame);
+            codec = null;
+            firstFrame = null; // Ownership transfers to the replay codec.
+            return validated;
+          } catch (error, stack) {
+            check(); // Cancellation is never an excuse to start another source.
+            if (!retried && loaded?.onDecodeFailure != null) {
+              retried = true;
+              try {
+                if (await loaded!.onDecodeFailure!()) {
+                  continue;
+                }
+              } catch (recoveryError, recoveryStack) {
+                lastError = recoveryError;
+                lastStack = recoveryStack;
+                break;
+              }
+            }
+            lastError = error;
+            lastStack = stack;
+            break;
+          } finally {
+            buffer?.dispose();
+            firstFrame?.image.dispose();
+            codec?.dispose();
+          }
         }
       }
       Error.throwWithStackTrace(lastError, lastStack);

@@ -20,6 +20,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/cover_thumbnail_cache.dart';
+import 'package:picakeep/foundation/cover_cache_guard.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'support/image_disk_quota_fixture.dart';
@@ -137,7 +138,28 @@ void main() {
       expect(await LocalCoverCache.lookup('empty'), isNull);
     });
 
-    test('指纹变化 → 不复用旧缓存，并原地覆盖（不显示旧图、不堆垃圾）', () async {
+    test('重扫后复用字节相同的受管正式文件，不覆盖内容不同的同名文件', () async {
+      const key = 'managed-revalidation';
+      final bytes = bytesOf('同一份封面');
+      final path = (await LocalCoverCache.storeBytes(
+          entryKey: key, bytes: bytes, fingerprint: 'same', extension: '.png'))!;
+      CoverCacheGuard.managedPaths.add(CoverCacheGuard.key(path));
+      try {
+        await LocalCoverCache.revalidateSources();
+        expect(await LocalCoverCache.storeBytes(entryKey: key, bytes: bytes,
+            fingerprint: 'same', extension: '.png'), path);
+        expect(await LocalCoverCache.lookup(key, fingerprint: 'same'), path);
+        await LocalCoverCache.revalidateSources();
+        expect(await LocalCoverCache.storeBytes(entryKey: key,
+            bytes: bytesOf('其它内容'), fingerprint: 'same', extension: '.png'),
+            isNull);
+        expect(await File(path).readAsBytes(), bytes);
+      } finally {
+        CoverCacheGuard.managedPaths.remove(CoverCacheGuard.key(path));
+      }
+    });
+
+    test('指纹变化使用新路径，当前索引只命中新版本', () async {
       const key = 'fp-change';
       final first = await LocalCoverCache.storeBytes(
         entryKey: key,
@@ -157,8 +179,8 @@ void main() {
         extension: '.jpg',
       );
       expect(second, isNotNull);
-      // 文件名只由条目键决定：指纹变化是**原地覆盖**，磁盘不会随刷新堆垃圾。
-      expect(second, first);
+      // 原路径可能仍被在用卡片持有，来源版本变化不能原地覆盖其字节。
+      expect(second, isNot(first));
       // 内容确实换成了新的（否则就是"源变了仍显示旧图"）。
       expect(await File(second!).readAsString(), 'v2-longer');
       expect(await LocalCoverCache.lookup(key, fingerprint: 'fp-v2'), second);

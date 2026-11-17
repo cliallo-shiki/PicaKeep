@@ -17,6 +17,8 @@ import 'package:picakeep/foundation/local_cover_cache.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/image_loader/reader_resolved_original.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 class _UnresolvedProvider extends ImageProvider<_UnresolvedProvider> {
   int decodes = 0;
   @override
@@ -39,6 +41,7 @@ void main() {
   var sequence = 0;
 
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     final parent = Platform.isWindows
         ? Directory(r'D:\picakeep-image-pipeline-022-work')
         : Directory.systemTemp;
@@ -65,6 +68,7 @@ void main() {
     cache.clearLiveImages();
   });
   tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     ImageDiskQuota.overrideForTesting = savedQuota;
     await workspace.delete(recursive: true);
   });
@@ -284,7 +288,7 @@ void main() {
       final data =
           selected.createLocalReadingData(cachedCoverPreview: provider);
       final resolved =
-          (await tester.runAsync(() => original(file, selected.id)))!;
+          (await tester.runAsync(() => original(file, data.id)))!;
       expect(await clone(tester, provider, file), isNull,
           reason: 'a cached copy needs a manager-validated relationship');
       final preview = (await tester
@@ -293,7 +297,7 @@ void main() {
       await tester
           .runAsync(() => file.writeAsBytes([0], mode: FileMode.append));
       final updated =
-          (await tester.runAsync(() => original(file, selected.id)))!;
+          (await tester.runAsync(() => original(file, data.id)))!;
       expect(
           await tester
               .runAsync(() => data.loadCachedPreview(0, 0, file.path, updated)),

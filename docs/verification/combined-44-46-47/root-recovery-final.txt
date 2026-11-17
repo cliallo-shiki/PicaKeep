@@ -1,5 +1,5 @@
 Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure you trust this source!
-00:00 +0: loading C:/Users/tanad/.codex/worktrees/500c/PicaKeep/test/pixiv_root_recovery_test.dart
+00:00 +0: loading C:/Users/<user>/.codex/worktrees/500c/PicaKeep/test/pixiv_root_recovery_test.dart
 00:00 +0: (setUpAll)
 00:00 +0: root relocation resumes after preparing without losing identity or files
 00:00 +1: root relocation resumes after copy without losing identity or files

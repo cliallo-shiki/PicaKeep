@@ -20,7 +20,7 @@ that the same cleanup step caused every failed packaging attempt.
 
 Recovery used new empty physical directories, with one junction per directory:
 
-- Snapshot: `C:/Users/tanad/.codex/tmp/picakeep-022-flutter-build`.
+- Snapshot: `C:/Users/<user>/.codex/tmp/picakeep-022-flutter-build`.
 - `build` -> `D:/picakeep-image-pipeline-022-work/flutter-build-v2`.
 - `.dart_tool/flutter_build` ->
   `D:/picakeep-image-pipeline-022-work/flutter-compiler-cache-v2`.
