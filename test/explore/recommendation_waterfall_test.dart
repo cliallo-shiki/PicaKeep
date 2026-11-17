@@ -612,8 +612,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-      'Pixiv ranking detail return restores deep scroll and loaded pages in a fresh session',
+  testWidgets('Pixiv ranking detail return keeps deep scroll and loaded pages',
       (tester) async {
     provider = _Provider(rankingOptions: _pixivRankingOptions)..paged = true;
     provider.rankingFirst['day'] =
@@ -657,40 +656,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('榜单详情'), findsOneWidget);
 
-    provider.pendingComics = Completer<ExploreResult<ExploreComicPage>>();
-    provider.pendingContinuation = Completer<ExploreResult<ExploreComicPage>>();
     await tester.pageBack();
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('explore-recommend-scroll')), findsOneWidget);
     expect(scroll.offset, closeTo(offset, .01));
     final rankingRequests = provider.requests
         .where((r) => r.entryId == provider.rankingId)
         .toList();
-    expect(rankingRequests, hasLength(3));
-    expect(rankingRequests.last.options.first, 'day');
-    expect(rankingRequests.last.continuation, isNull);
-    expect(rankingRequests.last.sessionId, isNot(oldSession));
-
-    provider.pendingComics!.complete(ExploreSuccess(ExploreComicPage(
-        sourceKey: 'pixiv',
-        entryId: provider.rankingId,
-        items: provider.rankingFirst['day']!,
-        nextToken: 'fresh-rank-next')));
-    await tester.pump();
-    final restoredContinuation = provider.requests.last;
-    expect(restoredContinuation.entryId, provider.rankingId);
-    expect(restoredContinuation.options.first, 'day');
-    expect(restoredContinuation.continuation, 'fresh-rank-next');
-    expect(restoredContinuation.sessionId, rankingRequests.last.sessionId);
+    expect(rankingRequests, hasLength(2));
+    expect(rankingRequests.last.sessionId, oldSession);
     expect(scroll.offset, closeTo(offset, .01));
-    provider.pendingContinuation!.complete(ExploreSuccess(ExploreComicPage(
-        sourceKey: 'pixiv',
-        entryId: provider.rankingId,
-        items: provider.rankingNext['day']!)));
-    await tester.pumpAndSettle();
-    expect(scroll.offset, closeTo(offset, .01));
-    expect(provider.requests.last.sessionId, rankingRequests.last.sessionId);
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pumpAndSettle();
     expect(find.text('作品day-63'), findsOneWidget);
@@ -740,7 +715,7 @@ void main() {
 
   for (final paged in [false, true]) {
     testWidgets(
-        '${paged ? 'ranking' : 'overview'} refresh preserves confirmed hearts when new briefs omit bookmark data',
+        '${paged ? 'ranking' : 'overview'} detail return preserves confirmed hearts without feed refresh',
         (tester) async {
       PixivComicBrief unknown(String id) =>
           (_comic(id) as PixivComicBrief).copyWith(bookmarkStateKnown: false);
@@ -774,40 +749,19 @@ void main() {
               .widgetList<OnlineWaterfallCard>(find.byType(OnlineWaterfallCard))
               .every((card) => card.isFavorited),
           isTrue);
+      final overviews = provider.overviews;
+      final lists = provider.lists;
       await tester.tap(find.text('作品first'));
       await tester.pumpAndSettle();
-      provider.pendingOverview = Completer<ExploreResult<ExploreOverview>>();
-      provider.pendingComics = Completer<ExploreResult<ExploreComicPage>>();
       await tester.pageBack();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
       expect(
           tester
               .widgetList<OnlineWaterfallCard>(find.byType(OnlineWaterfallCard))
-              .every((card) =>
-                  card.isFavorited &&
-                  !card.favoriteBusy &&
-                  !card.favoriteEnabled),
+              .every((card) => card.isFavorited && !card.favoriteBusy),
           isTrue);
-      final refreshed = [unknown('first'), unknown('second')];
-      if (paged) {
-        provider.pendingComics!.complete(ExploreSuccess(ExploreComicPage(
-            sourceKey: 'pixiv',
-            entryId: provider.rankingId,
-            items: refreshed)));
-      } else {
-        provider.pendingOverview!.complete(ExploreSuccess(ExploreOverview(
-            sourceKey: 'pixiv',
-            entryId: provider.recommendId,
-            sections: [
-              ExploreSection(
-                  id: 's',
-                  title: '推荐区',
-                  entryId: provider.recommendId,
-                  items: refreshed)
-            ])));
-      }
-      await tester.pumpAndSettle();
+      expect(provider.overviews, overviews);
+      expect(provider.lists, lists);
       expect(
           tester
               .widgetList<OnlineWaterfallCard>(find.byType(OnlineWaterfallCard))
@@ -818,7 +772,7 @@ void main() {
     });
 
     testWidgets(
-        '${paged ? 'paged' : 'overview'} detail return refresh keeps deep scroll with the real route observer',
+        '${paged ? 'paged' : 'overview'} detail return keeps deep scroll without feed refresh',
         (tester) async {
       provider.paged = paged;
       provider.first = List.generate(64, (i) => _comic('$i'));
@@ -843,6 +797,8 @@ void main() {
       scroll.jumpTo(1200);
       await tester.pumpAndSettle();
       final offset = scroll.offset;
+      final overviews = provider.overviews;
+      final lists = provider.lists;
       final visibleTitle = find
           .descendant(
             of: find.byType(OnlineRecommendationCard),
@@ -854,103 +810,63 @@ void main() {
       await tester.tap(visibleTitle);
       await tester.pumpAndSettle();
       expect(find.text('实际详情'), findsOneWidget);
-      provider.pendingOverview = Completer<ExploreResult<ExploreOverview>>();
-      provider.pendingComics = Completer<ExploreResult<ExploreComicPage>>();
       await tester.pageBack();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('explore-recommend-scroll')), findsOneWidget);
       expect(scroll.offset, closeTo(offset, .01));
-      // The observer performs a context check; the card performs exactly one
-      // authoritative feed refresh for bookmark changes made in the detail.
-      expect(provider.overviews, 2);
-      if (paged) {
-        expect(provider.lists, 2);
-        provider.pendingComics!.complete(ExploreSuccess(ExploreComicPage(
-            sourceKey: 'pixiv',
-            entryId: 'pixiv.home',
-            items: provider.first,
-            nextToken: 'next')));
-      } else {
-        provider.pendingOverview!.complete(ExploreSuccess(ExploreOverview(
-            sourceKey: 'pixiv',
-            entryId: 'pixiv.home',
-            sections: provider.sections)));
-      }
-      await tester.pumpAndSettle();
-      expect(scroll.offset, closeTo(offset, .01));
-      expect(provider.overviews, 2);
+      // 上下文恢复仍会执行，但账号和来源未变时不能替换已加载 feed 或分页会话。
+      expect(provider.overviews, overviews);
+      expect(provider.lists, lists);
       expect(tester.takeException(), isNull);
     });
   }
 
-  for (final fail in [false, true]) {
-    testWidgets(
-        'two loaded pages ${fail ? 'keep old content on refresh failure' : 'restore with a fresh session'} at a deep offset',
-        (tester) async {
-      provider.paged = true;
-      provider.first = List.generate(6, (i) => _comic('$i'));
-      provider.next = List.generate(58, (i) => _comic('${i + 6}'));
-      ComicSource.sources[0] = ComicSource.named(
-          key: 'pixiv',
-          name: '测试Pixiv',
-          data: {'token': 'fixture'},
-          comicPageBuilder: (_) =>
-              Scaffold(appBar: AppBar(), body: const Text('实际详情')));
-      await pump(tester);
-      final scroll = tester
-          .widget<CustomScrollView>(
-              find.byKey(const Key('explore-recommend-scroll')))
-          .controller!;
-      scroll.jumpTo(scroll.position.maxScrollExtent);
-      await tester.pumpAndSettle();
-      expect(provider.lists, 2);
-      final oldSession = provider.requests.first.sessionId;
-      scroll.jumpTo(4000);
-      await tester.pumpAndSettle();
-      final offset = scroll.offset;
-      final visibleTitle = find
-          .descendant(
-            of: find.byType(OnlineRecommendationCard),
-            matching: find.byWidgetPredicate((widget) =>
-                widget is Text && (widget.data?.startsWith('作品') ?? false)),
-          )
-          .hitTestable()
-          .first;
-      await tester.tap(visibleTitle);
-      await tester.pumpAndSettle();
-      provider.pendingComics = Completer<ExploreResult<ExploreComicPage>>();
-      provider.pendingContinuation =
-          Completer<ExploreResult<ExploreComicPage>>();
-      await tester.pageBack();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
-      expect(scroll.offset, closeTo(offset, .01));
-      expect(provider.lists, 3);
-      provider.pendingComics!.complete(ExploreSuccess(ExploreComicPage(
-          sourceKey: 'pixiv',
-          entryId: 'pixiv.home',
-          items: provider.first,
-          nextToken: 'fresh-next')));
-      await tester.pump();
-      expect(provider.lists, 4);
-      expect(provider.requests.last.continuation, 'fresh-next');
-      expect(provider.requests.last.sessionId, isNot(oldSession));
-      expect(scroll.offset, closeTo(offset, .01));
-      provider.pendingContinuation!.complete(fail
-          ? const ExploreFailure(
-              ExploreError(ExploreErrorCode.network, '第二页暂时不可用'))
-          : ExploreSuccess(ExploreComicPage(
-              sourceKey: 'pixiv',
-              entryId: 'pixiv.home',
-              items: provider.next)));
-      await tester.pumpAndSettle();
-      expect(scroll.offset, closeTo(offset, .01));
-      expect(provider.lists, 4);
-      if (fail) expect(find.text('刷新失败：第二页暂时不可用'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
-  }
+  testWidgets('two loaded pages remain intact after detail return',
+      (tester) async {
+    provider.paged = true;
+    provider.first = List.generate(6, (i) => _comic('$i'));
+    provider.next = List.generate(58, (i) => _comic('${i + 6}'));
+    ComicSource.sources[0] = ComicSource.named(
+        key: 'pixiv',
+        name: '测试Pixiv',
+        data: {'token': 'fixture'},
+        comicPageBuilder: (_) =>
+            Scaffold(appBar: AppBar(), body: const Text('实际详情')));
+    await pump(tester);
+    final scroll = tester
+        .widget<CustomScrollView>(
+            find.byKey(const Key('explore-recommend-scroll')))
+        .controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(provider.lists, 2);
+    final oldSession = provider.requests.first.sessionId;
+    scroll.jumpTo(4000);
+    await tester.pumpAndSettle();
+    final offset = scroll.offset;
+    final visibleTitle = find
+        .descendant(
+          of: find.byType(OnlineRecommendationCard),
+          matching: find.byWidgetPredicate((widget) =>
+              widget is Text && (widget.data?.startsWith('作品') ?? false)),
+        )
+        .hitTestable()
+        .first;
+    await tester.tap(visibleTitle);
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(scroll.offset, closeTo(offset, .01));
+    // 详情返回不能丢弃已加载的续页，也不能创建新的分页会话。
+    expect(provider.lists, 2);
+    expect(
+        provider.requests.every((request) => request.sessionId == oldSession),
+        isTrue);
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('作品58'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   for (final sourceKey in _listSourceKeys) {
     for (final paged in [false, true]) {

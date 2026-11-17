@@ -267,7 +267,16 @@ void main() {
     expect(find.byType(Image), findsNWidgets(2));
     final fallbackImage = tester.widgetList<Image>(find.byType(Image)).last;
     final provider = (fallbackImage.image as ResizeImage).imageProvider;
-    expect((provider as NetworkImage).url, 'https://example.invalid/api.jpg');
+    final expected =
+        onlineCoverProvider(url: 'https://example.invalid/api.jpg');
+    // 实际封面使用带磁盘缓存的 stream provider，按其完整缓存身份核对回退地址。
+    expect(await provider.obtainKey(ImageConfiguration.empty),
+        await expected.obtainKey(ImageConfiguration.empty));
+    expect(
+        await provider.obtainKey(ImageConfiguration.empty),
+        isNot(await onlineCoverProvider(
+                url: 'https://example.invalid/derived.jpg')
+            .obtainKey(ImageConfiguration.empty)));
     expect(
         tester.getSize(find.byType(OnlineWaterfallCard)).height, initialHeight);
     expect(tester.takeException(), isNull);

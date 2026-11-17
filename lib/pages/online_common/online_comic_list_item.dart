@@ -7,6 +7,8 @@ library;
 
 import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/network/eh_network/eh_brief_models.dart';
 import 'package:picakeep/network/nhentai_network/models.dart';
@@ -16,14 +18,22 @@ import 'package:picakeep/components/tag_actions.dart';
 import 'blocked_comic_placeholder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/work_cover_provider.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/pixiv_detail_preview.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
+import 'package:picakeep/network/app_dio.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_parsing.dart';
@@ -41,11 +51,9 @@ double onlineComicHeight(BuildContext context, BaseComic comic) => comic
 
 /// 封面 provider 实例缓存。
 ///
-/// **必须复用同一实例**：`ImageCache` 以 provider 的 `obtainKey()` 为键，实例抖动
-/// 会让缓存命中与释放都不稳定，表现为滚动时反复重新下载与解码 —— 无异常、无日志，
-/// 只有体感（这是项目在本地收藏页已经确立的契约，见 `local_favorites.dart` 的
-/// `networkCoverProvider`）。键里带 headers 摘要：同一 URL 用不同鉴权头请求在语义上
-/// 是不同资源（EH 的表站/里站、不同账号 Cookie 不能互相命中）。
+/// 复用实例减少列表构建时的小对象分配；图片是否命中由 obtainKey 的相等性决定。
+/// 实例表和 StreamImageProvider 的图片键必须包含同一份 headers 摘要，避免相同
+/// URL 在不同账号下误用解码结果或原始字节（磁盘层也按鉴权头隔离）。
 final Map<String, ImageProvider> _coverProviderCache =
     <String, ImageProvider>{};
 
@@ -58,10 +66,10 @@ void clearOnlineCoverProviderCache() => _coverProviderCache.clear();
 String _headersKey(Map<String, String> headers) {
   final entries = headers.entries.toList()
     ..sort((a, b) => a.key.compareTo(b.key));
-  return entries
-      .map((entry) => '${entry.key}=${entry.value}')
-      .join('&')
-      .hashCode
+  return sha256
+      .convert(utf8.encode(jsonEncode([
+        for (final entry in entries) [entry.key, entry.value],
+      ])))
       .toString();
 }
 
@@ -77,53 +85,107 @@ ImageProvider _cachedCoverProvider(String key, ImageProvider Function() build) {
   return provider;
 }
 
-/// 按 URL + 鉴权头构造封面 imageProvider（带实例缓存）。
+/// 列表封面失败上报的有界去重集合（同一 `source|id|url` 只记一条）。
+final Set<String> _reportedCoverFailures = <String>{};
+
+/// 测试用：清空列表封面上报去重。
+@visibleForTesting
+void clearReportedOnlineCoverFailures() => _reportedCoverFailures.clear();
+
+/// 记录一次网络封面失败；只写 source/id/url/type/error，不写 headers/Cookie。
 ///
-/// - [headers] 为空 → 裸 `NetworkImage`；
-/// - [headers] 非空 → 带 header 的 `StreamImageProvider`（走 `OnlineImageManager`
-///   的**磁盘缓存**与 in-flight 去重）。
-///
-/// 单独抽出来是给"手上只有一个封面 URL 和一组鉴权头"的调用方用的，
-/// 例如历史记录页：「我」页面的历史卡片与 `HistoryPage` 都只有 `History` 条目，
-/// 拿不到 `BaseComic`，但同样需要 Pixiv 这类有防盗链的源的 headers ——
-/// 否则封面会直接 403，只剩占位图。
-ImageProvider onlineCoverProvider({
-  required String url,
-  Map<String, String> headers = const <String, String>{},
-}) {
-  if (headers.isEmpty) {
-    return _cachedCoverProvider('plain|$url', () => NetworkImage(url));
+/// 日志标题固定为 `OnlineCover`，与应用内「设置 → 日志」的过滤词一致。
+void reportOnlineCoverFailure(
+    ComicSource source, BaseComic comic, Object error) {
+  final url = comic.cover;
+  final key = '${source.key}|${comic.id}|$url';
+  if (!_reportedCoverFailures.add(key)) return;
+  if (_reportedCoverFailures.length > 64) {
+    _reportedCoverFailures.remove(_reportedCoverFailures.first);
   }
-  final key = 'auth|$url|${_headersKey(headers)}';
-  return _cachedCoverProvider(
-    key,
-    () => StreamImageProvider.withProgress(
-      () => OnlineImageManager.instance.getImage(url, headers: headers),
-      url,
-    ),
+  final detail = NetworkLogRedactor.redactText(error.toString());
+  LogManager.addLog(
+    LogLevel.warning,
+    'OnlineCover',
+    'source=${source.key} id=${comic.id} url=$url '
+        'type=${error.runtimeType} error=$detail',
   );
 }
 
-/// 封面 imageProvider 构造（带实例缓存）。
-///
-/// - 源未提供 [ComicSource.imageHeadersBuilder] → 裸 `NetworkImage`；
-/// - 钩子返回 `null` 或空 header → 同样回退 `NetworkImage`；
-/// - 钩子返回非空 header → 带 header 的 `StreamImageProvider`（走
-///   `OnlineImageManager` 的磁盘缓存与 in-flight 去重）。
-///
-/// 鉴权按**条目自身**构造（EH 用图片链接生成的 headers），不按页面当前源配置
-/// 覆盖旧条目的域名。
+/// 构造带请求头身份的图片 provider；作品身份明确时优先查找本地封面。
+/// 头像和正文等无作品身份调用仍复用通用网络缓存，不登记为封面实体。
+ImageProvider onlineCoverProvider({
+  required String url,
+  Map<String, String> headers = const <String, String>{},
+  CoverIdentity? identity,
+  CoverOwnerKind? requestCategory,
+}) {
+  // 身份和异步请求共享同一快照，调用方后续修改 Map 不能改变已创建的请求。
+  final requestHeaders = Map<String, String>.unmodifiable(headers);
+  final key =
+      'cover|${identity?.key}|$url|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.localDataVersion.value}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
+  return _cachedCoverProvider(
+    key,
+    () => identity == null
+        ? StreamImageProvider.withProgress(
+            () => OnlineImageManager.instance
+                .getImage(url, headers: requestHeaders),
+            key)
+        : WorkCoverProvider(
+            key: key,
+            identity: identity,
+            url: url,
+            requestCategory: requestCategory,
+            headersBuilder: (_) => requestHeaders),
+  );
+}
+
+/// 在线列表与详情共用作品入口，声明式源继续使用受限 transport。
+/// 其他源的自定义 provider 保留原能力；普通源按同一份请求头快照请求和去重。
 ImageProvider onlineComicCoverProvider({
   required ComicSource source,
   required BaseComic comic,
+  Map<String, String>? headers,
+  CoverOwnerKind? requestCategory,
+  ValueChanged<String>? observeBranch,
 }) {
   final url = comic.cover;
-  if (source.imageProviderBuilder != null) {
-    return source.imageProviderBuilder!(url);
+  final runtime = DeclarativeSources.runtimes[source.key];
+  final builder = source.imageProviderBuilder;
+  if (builder != null && runtime == null) {
+    try {
+      final provider = builder(url);
+      if (CoverObservation.enabled) observeBranch?.call('custom-builder');
+      return provider;
+    } catch (error) {
+      LogManager.addLog(
+        LogLevel.warning,
+        'OnlineCoverBuilder',
+        'source=${source.key} url=$url type=${error.runtimeType}',
+      );
+    }
   }
-  final builder = source.imageHeadersBuilder;
-  final headers = builder?.call(comic) ?? const <String, String>{};
-  return onlineCoverProvider(url: url, headers: headers);
+  final effectiveHeaders = headers ??
+      source.imageHeadersBuilder?.call(comic) ??
+      const <String, String>{};
+  final identity = CoverIdentity.fromSource(source.key, comic.id,
+      installationId: runtime?.installationId);
+  final requestHeaders = Map<String, String>.unmodifiable(effectiveHeaders);
+  final key =
+      'work|${identity?.key}|$url|${runtime?.scope}|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.localDataVersion.value}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
+  final provider = _cachedCoverProvider(
+      key,
+      () => WorkCoverProvider(
+          key: key,
+          identity: identity,
+          url: url,
+          candidates: [comic.id],
+          requestCategory: requestCategory,
+          headersBuilder: (_) => requestHeaders));
+  if (CoverObservation.enabled) {
+    observeBranch?.call(runtime == null ? 'shared-key' : 'declarative');
+  }
+  return provider;
 }
 
 /// Carries the exact first-frame provider when available; cold entries request
@@ -150,11 +212,23 @@ PixivDetailPreview? onlinePixivDetailPreview(
   return PixivDetailPreview(
     workId: comic.id,
     provider: ready ??
-        ResizeImage(onlineCoverProvider(url: urls.first, headers: headers),
-            width: 360, height: 360, policy: ResizeImagePolicy.fit),
+        ResizeImage(
+            onlineCoverProvider(
+                url: urls.first,
+                headers: headers,
+                identity: CoverIdentity.fromSource(source.key, comic.id)),
+            width: 360,
+            height: 360,
+            policy: ResizeImagePolicy.fit),
     fallbackProvider: urls.length > 1
-        ? ResizeImage(onlineCoverProvider(url: urls.last, headers: headers),
-            width: 360, height: 360, policy: ResizeImagePolicy.fit)
+        ? ResizeImage(
+            onlineCoverProvider(
+                url: urls.last,
+                headers: headers,
+                identity: CoverIdentity.fromSource(source.key, comic.id)),
+            width: 360,
+            height: 360,
+            policy: ResizeImagePolicy.fit)
         : null,
     aspectRatio: dimensionsKnown ? width / height : .75,
     aspectRatioKnown: dimensionsKnown,
@@ -165,6 +239,14 @@ PixivDetailPreview? onlinePixivDetailPreview(
   );
 }
 
+/// 诊断沿用现有作品 canonical 身份；不可归一化时保留明确来源与原 ID 的摘要。
+String onlineCoverObservationId(ComicSource source, BaseComic comic) =>
+    CoverIdentity.fromSource(source.key, comic.id,
+            installationId:
+                DeclarativeSources.runtimes[source.key]?.installationId)
+        ?.key ??
+    jsonEncode([source.key, comic.id]);
+
 /// 在线列表条目卡片。搜索页与探索页共用同一实现，保证两处观感与跳转一致。
 class OnlineComicListItem extends StatelessWidget {
   const OnlineComicListItem({
@@ -174,6 +256,7 @@ class OnlineComicListItem extends StatelessWidget {
     this.onTap,
     this.trailing,
     this.highlighted = false,
+    this.requestCategory,
   });
 
   final ComicSource source;
@@ -187,6 +270,7 @@ class OnlineComicListItem extends StatelessWidget {
 
   /// 是否处于高亮态（探索页用于"已屏蔽"占位）。
   final bool highlighted;
+  final CoverOwnerKind? requestCategory;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
@@ -263,9 +347,34 @@ class OnlineComicListItem extends StatelessWidget {
     final coverAccount = pixivDetailAccountIdentity(source);
     final coverId = comic.id;
     final coverUrl = comic.cover;
-    final coverHeaders = Map<String, String>.unmodifiable(
-        source.imageHeadersBuilder?.call(comic) ?? const <String, String>{});
+    // 只有 Pixiv 为了写 registry 需要预计算 headers；其他源交给 helper 调一次，
+    // 避免声明式/自定义源的 imageProviderBuilder 已优先时仍无谓调用
+    // imageHeadersBuilder。
+    final coverHeaders = source.key == 'pixiv'
+        ? Map<String, String>.unmodifiable(
+            source.imageHeadersBuilder?.call(comic) ?? const <String, String>{})
+        : const <String, String>{};
+    String? observedBranch;
+    final observationId = CoverObservation.enabled
+        ? onlineCoverObservationId(source, comic)
+        : null;
+    final coverProvider = onlineComicCoverProvider(
+      source: source,
+      comic: comic,
+      headers: source.key == 'pixiv' ? coverHeaders : null,
+      requestCategory: requestCategory,
+      observeBranch:
+          CoverObservation.enabled ? (branch) => observedBranch = branch : null,
+    );
+    if (CoverObservation.enabled) {
+      CoverObservation.observeProvider(context, coverProvider,
+          action: 'online-list',
+          phase: 'provider',
+          canonicalId: observationId,
+          detail: observedBranch ?? 'unknown');
+    }
     final tile = DownloadedComicTile(
+      coverObservationId: observationId,
       favoriteTarget: comic.id,
       favoriteType: switch (source.key) {
         'picacg' => FavoriteType.picacg,
@@ -291,7 +400,9 @@ class OnlineComicListItem extends StatelessWidget {
             ].join('\n')
           : authors,
       imagePath: File(''),
-      imageProvider: onlineCoverProvider(url: coverUrl, headers: coverHeaders),
+      imageProvider: coverProvider,
+      onCoverError: (error, _) =>
+          reportOnlineCoverFailure(source, comic, error),
       onCoverReady: source.key != 'pixiv'
           ? null
           : (provider) {

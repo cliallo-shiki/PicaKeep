@@ -4,6 +4,7 @@ import 'package:picakeep/foundation/archive/archive_models.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/cover_local_owners.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 
@@ -151,12 +152,23 @@ Future<void> ensureHistoryBeforeRead(DownloadedItem comic,
       }
     } catch (_) {}
   }
+  final target = localCoverReferenceForItem(comic);
+  final identity = target.startsWith('local_work::')
+      ? localCoverIdentityForAlias(target)
+      : null;
+  final verifiedLegacyTargets = identity == null
+      ? legacyTargets
+      : {
+          comic.id,
+          if (comic is LocalLibraryComicItem) ...comic.aliases,
+          ...legacyTargets,
+        }.where((alias) => localCoverIdentityForAlias(alias) == identity);
   await History.ensureForLocalRead(
-    target: comic.id,
+    target: target,
     type: _historyTypeForDownload(comic),
     title: comic.name,
     subtitle: comic.subTitle,
     cover: cover,
-    legacyTargets: legacyTargets,
+    legacyTargets: verifiedLegacyTargets,
   );
 }

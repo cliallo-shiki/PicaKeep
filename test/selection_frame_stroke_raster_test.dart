@@ -1,34 +1,30 @@
-/// 007：选中框「包住卡片 / 有内边距」的**逐像素**证据（替代真机对照截图）。
+/// 065 · 下载管理器选中框的**逐像素**证据（取代 007 的「3px 内缩」栅格对照）。
 ///
-/// ## 为什么要用像素数代替截图
+/// ## 为什么要改成 pump 真实页面
 ///
-/// 用户抱怨的是**观感**（"感觉没包住、没有内边距"），而本轮按 harness 铁律
-/// 不跑 `flutter build`（构建由最后统一的门禁 agent 负责），因此出不了真机
-/// 对照截图。退而求其次、但**可证伪**的办法：把与真实卡片几何等价的微缩结构
-/// 真实光栅化（`RepaintBoundary.toImage()`），然后**数像素**。
+/// 007 的旧版把一段**合成**的 `DecoratedBox` 栅格化来比较「`Positioned.fill` vs
+/// 内缩 3px」，那只证明了合成结构的绘制，证明不了**真实卡片的层叠顺序**：
+/// 框是否真的贴在卡片外沿、框与卡片之间有没有再生出白环、卡片内容有没有把
+/// 描边盖住。065 把框移到了卡片外面（`ComicSelectionFrame` 的 `DecoratedBox`
+/// 是 `ClipRRect` 的**祖先**），这些只有 pump 真实 `DownloadingPage` 才能验。
 ///
-/// ## 实测出来的结论（比预期更具体）
+/// ## 立论换成「层叠顺序 / 贴卡边」，不再说「描边被裁」
 ///
-/// 在 3x 光栅下量同一张卡片（`ClipRRect(circular(16))`，160×160 逻辑像素：
-/// 栅格 480×480），取**竖直中线**那一行（`y = 240`）：
+/// `BorderSide` 默认 `strokeAlignInside`（Flutter SDK `borders.dart`），描边整条
+/// 都在装饰层矩形**内侧**，根本不存在"外侧半线被 `ClipRRect` 裁掉"这回事。
+/// 007 的"被裁掉一半"是错误立论，本文件不再引用。
 ///
-/// | 写法 | 卡片左边界起、到第一个描边像素之间的底色像素数 | 该行描边"墨量" |
-/// |---|---|---|
-/// | `Positioned.fill`（改动前） | **0** | 9.59 |
-/// | 内缩 3px（改动后） | **9**（= 3 逻辑像素） | 9.96 |
+/// ## 三条可测事实（pixelRatio 3）
 ///
-/// 两条读法：
+/// 1. **框贴卡边**：卡片左边缘中线处，从图像里卡片左边界起，第一个非卡片底色
+///    的像素是描边色（primary@75% 与卡片底色混合后的颜色），gap = 0 —— 没有
+///    007 那样的 3 逻辑像素白环；
+/// 2. **框外无描边**：卡片左边界再往左 4 个**栅格**像素内不存在描边像素
+///    （框不会画到 `margin` 区域里）；
+/// 3. **框内无白环**：卡片左边界往右 3 个逻辑像素内先出现的是描边/填充，而不是
+///    "先露出卡片底色再出现描边"的旧形态。
 ///
-/// 1. **「没包住」的真实含义**：描边**贴着卡片外轮廓**，框与卡片之间一个像素的
-///    间隔都没有（gap = 0）。内缩后框离开卡片 3 逻辑像素，卡片底色在框外露出
-///    —— 这才叫"有内边距"。
-/// 2. **「被裁掉一半」不像直觉那样体现为"变细"**：直边处改动前后墨量几乎相同
-///    （9.59 vs 9.96），因为 `Border.all` 以路径中线为准、外侧 0.8px 被裁掉之后
-///    剩下的内侧 0.8px 仍然**满覆盖**地画在同一位置的像素上。所以"变细"这个
-///    直觉判据是**测不出来**的 —— 这一点是本文件踩过的坑，别再用它当断言。
-///    真正能测的是**位置**（描边起点是否离开卡片边界）与"整条框是否都在裁切区内"。
-///
-/// 本文件因此只断言**位置**这一条可测事实，并把墨量作为辅助信息打印出来。
+/// 参数与 `test/downloading_page_test.dart` 共用同一套 fake 队列。
 library;
 
 import 'dart:typed_data';
@@ -37,150 +33,155 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:picakeep/components/selection_frame_geometry.dart';
+import 'package:picakeep/foundation/online_download_manager.dart';
+import 'package:picakeep/network/picacg_network/picacg_network.dart';
+import 'package:picakeep/pages/downloading/downloading_page.dart';
 
-/// 描边色（蓝）判定：抗锯齿边缘是混合色，一律算"可见"。
-bool _isStroke(int r, int g, int b) => b > 150 && b - r > 60 && b - g > 60;
+/// 与 `downloading_page_test.dart` 同构的 fake 队列（只提供固定任务列表）。
+class _RasterQueue extends OnlineDownloadManager {
+  _RasterQueue(this.items) : super.forTesting(downloadRoot: '');
 
-/// 光栅化一次；`inset` 决定用「内缩」还是「`Positioned.fill`」写法。
-Future<({Uint8List bytes, int width, int height})> _rasterize(
-  WidgetTester tester, {
-  required bool inset,
-}) async {
-  const cardSide = 160.0;
-  final key = GlobalKey();
+  final List<OnlineDownloadTask> items;
 
-  final overlay = DecoratedBox(
-    decoration: BoxDecoration(
-      // 填充用纯白（非描边色），把"描边像素"与"填充像素"分开
-      color: const Color(0xFFFFFFFF),
-      border: Border.all(color: const Color(0xFF0B57D0), width: 1.6),
-      borderRadius: BorderRadius.circular(
-        inset ? kSelectionRadius : kSelectionOuterRadius,
-      ),
-    ),
-  );
-
-  await tester.pumpWidget(
-    Directionality(
-      textDirection: TextDirection.ltr,
-      child: Center(
-        child: RepaintBoundary(
-          key: key,
-          child: SizedBox(
-            width: cardSide,
-            height: cardSide,
-            child: ClipRRect(
-              // 卡片外轮廓：与真实页面同值 16
-              borderRadius: BorderRadius.circular(kSelectionOuterRadius),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  const DecoratedBox(
-                    // 卡片底色：与描边/填充都不同色，它露出来就是"留白"
-                    decoration: BoxDecoration(color: Color(0xFF202124)),
-                  ),
-                  if (inset)
-                    Positioned(
-                      top: kSelectionInset,
-                      left: kSelectionInset,
-                      right: kSelectionInset,
-                      bottom: kSelectionInset,
-                      child: overlay,
-                    )
-                  else
-                    Positioned.fill(child: overlay),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-  await tester.pump();
-
-  final boundary =
-      key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  // 两个必须点：
-  // 1. `toImage()` 走真实光栅线程，在 flutter_test 的假时钟下不会推进 ——
-  //    必须放进 `runAsync`，否则测试会一直挂到超时（本文件第一版就这么挂过）。
-  // 2. `pixelRatio: 3` —— 默认 1x 时 1 设备像素 = 1 逻辑像素，1.6px 的描边只剩
-  //    2 个像素，亚像素级的差异会被抗锯齿吸收掉（第一版就是因此在 1x 下量出
-  //    "两者都是 2 像素"的假结论）。
-  final ui.Image image =
-      (await tester.runAsync(() => boundary.toImage(pixelRatio: 3)))!;
-  addTearDown(image.dispose);
-  final data = (await tester.runAsync<ByteData?>(
-      () => image.toByteData(format: ui.ImageByteFormat.rawRgba)))!;
-
-  return (
-    bytes: data.buffer.asUint8List(),
-    width: image.width,
-    height: image.height,
-  );
+  @override
+  List<OnlineDownloadTask> get tasks => List.of(items);
 }
 
-/// 量一条扫描线：从卡片左边界起、到第一个描边像素之间的底色像素数，
-/// 以及整行的描边"墨量"（按蓝通道偏离底色的程度加权，抗锯齿边缘按覆盖计）。
-({int gap, double ink}) _scanRow(
-    ({Uint8List bytes, int width, int height}) img, int y) {
-  var gap = 0;
-  var sawStroke = false;
-  var ink = 0.0;
-  for (var x = 0; x < img.width; x++) {
-    final o = (y * img.width + x) * 4;
-    final r = img.bytes[o];
-    final g = img.bytes[o + 1];
-    final b = img.bytes[o + 2];
-    if (!sawStroke) {
-      if (_isStroke(r, g, b)) {
-        sawStroke = true;
-      } else {
-        gap++;
-      }
-    }
-    // 以蓝通道偏离的归一化程度计墨量（描边蓝 b=208/r=11，底色 r=b 时贡献 0）
-    ink += (b - r).clamp(0, 197) / (208 - 11);
-  }
-  return (gap: gap, ink: ink);
+OnlineDownloadTask _task(String id, String title) {
+  return OnlineDownloadTask.picacg(
+    comic: PicacgComicItem.fromApi(
+      json: {'_id': id, 'title': title},
+      eps: List.generate(44, (index) => '${index + 1}'),
+      recommendation: const [],
+    ),
+  )
+    ..totalEps = 44
+    ..chapterIndexes = List.generate(12, (index) => index)
+    ..currentEp = 2
+    ..currentEpName = '02'
+    ..totalPages = 10
+    ..currentPage = 3;
+}
+
+/// 描边判定：`primary@75%` 叠在卡片白底上后是明显的紫色调。
+///
+/// 判据不写死具体通道值，而是"蓝/红显著高于绿"（紫），且饱和度足够 ——
+/// `ColorScheme.fromSeed(purple)` 的 primary 是 `#65558F` 一族。
+bool _isStroke(int r, int g, int b) {
+  final maxRB = r > b ? r : b;
+  return maxRB - g > 12 && b > 60 && maxRB > 80;
 }
 
 void main() {
-  testWidgets('内缩后框与卡片外轮廓之间露出留白；改动前是零间隔', (tester) async {
-    const ratio = 3;
-    final fill = await _rasterize(tester, inset: false);
-    final inset = await _rasterize(tester, inset: true);
+  const double ratio = 3;
 
-    final midY = fill.height ~/ 2;
-    final fillRow = _scanRow(fill, midY);
-    final insetRow = _scanRow(inset, midY);
+  testWidgets('管理器选中框贴卡片外沿：边缘像素出描边、框外无描边、框内无白环',
+      (tester) async {
+    tester.view.physicalSize = const Size(390 * ratio, 400 * ratio);
+    tester.view.devicePixelRatio = ratio;
+    addTearDown(tester.view.reset);
 
+    final manager = _RasterQueue([
+      _task('raster-first', 'Raster queue item'),
+    ]);
+    addTearDown(manager.version.dispose);
+
+    final boundaryKey = GlobalKey();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          useMaterial3: true,
+          colorSchemeSeed: const Color(0xFF6750A4),
+        ),
+        home: RepaintBoundary(
+          key: boundaryKey,
+          child: ColoredBox(
+            color: const Color(0xFFFFFFFF),
+            child: DownloadingPage(manager: manager),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 真实长按进入多选并选中这张卡（走用户路径，不手工拼装饰）。
+    await tester.longPress(find.text('Raster queue item'));
+    await tester.pumpAndSettle();
+    // `ComicSelectionFrame` 的 160ms 过渡必须走完，否则描边还是透明的中间态。
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('已选择 1 个项目'), findsOneWidget);
+
+    final cardFinder = find.byKey(const ValueKey('download-card-raster-first'));
+    expect(cardFinder, findsOneWidget);
+    final cardRect = tester.getRect(cardFinder);
+    final frameRect =
+        tester.getRect(find.byKey(const ValueKey('download-selection-raster-first')));
+    expect(frameRect, cardRect,
+        reason: '框必须与卡片矩形完全一致（贴卡边、零内缝）');
+
+    // `RepaintBoundary` 的局部坐标 → 整图坐标：取卡片左边缘中线。
+    final boundary =
+        boundaryKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+    final cardTopLeftInBoundary = cardRect.topLeft;
+    expect(boundary.size.width, moreOrLessEquals(390, epsilon: 0.5));
+
+    final ui.Image image =
+        (await tester.runAsync(() => boundary.toImage(pixelRatio: ratio)))!;
+    addTearDown(image.dispose);
+    final data = (await tester.runAsync<ByteData?>(
+        () => image.toByteData(format: ui.ImageByteFormat.rawRgba)))!;
+    final bytes = data.buffer.asUint8List();
+    final width = image.width;
+    final height = image.height;
+
+    // 卡片左边缘中线一行（整图坐标）。
+    final y = ((cardRect.top + cardRect.height / 2) * ratio).round();
+    final cardLeftPx = (cardTopLeftInBoundary.dx * ratio).round();
+    expect(cardLeftPx, greaterThan(0));
+    expect(y, greaterThan(0));
+    expect(y, lessThan(height));
+
+    int rAt(int x) => bytes[(y * width + x) * 4];
+    int gAt(int x) => bytes[(y * width + x) * 4 + 1];
+    int bAt(int x) => bytes[(y * width + x) * 4 + 2];
+
+    var strokeAt = -1;
+    for (var x = cardLeftPx; x < width; x++) {
+      if (_isStroke(rAt(x), gAt(x), bAt(x))) {
+        strokeAt = x;
+        break;
+      }
+    }
     // ignore: avoid_print
-    print('[007] raster=${fill.width}x${fill.height} midY=$midY '
-        'fill(gap=${fillRow.gap}, ink=${fillRow.ink.toStringAsFixed(2)}) '
-        'inset(gap=${insetRow.gap}, ink=${insetRow.ink.toStringAsFixed(2)})');
+    print('[065] raster=${width}x$height cardLeftPx=$cardLeftPx y=$y '
+        'strokeAt=$strokeAt gapPx=${strokeAt - cardLeftPx}');
 
-    // ── 核心断言：留白 ──
-    // 改动前：描边像素直接落在卡片左边界（gap = 0）。
-    expect(fillRow.gap, 0,
-        reason: '基线自检：`Positioned.fill` 写法下描边贴着卡片外轮廓，'
-            '这正是用户抱怨的"没包住 / 零内边距"');
-    // 改动后：卡片底色先露出 kSelectionInset 逻辑像素，才轮到描边。
-    expect(
-      insetRow.gap,
-      (kSelectionInset * ratio).round(),
-      reason: '框左边必须离开卡片外轮廓 $kSelectionInset 逻辑像素'
-          '（3 × $ratio 栅格像素）；这是"有内边距"的可测量定义',
-    );
+    // ── 事实 1：框贴卡边（gap = 0，容 1 个抗锯齿像素）──
+    expect(strokeAt, isNot(-1), reason: '卡片左边缘中线必须扫到描边像素');
+    expect(strokeAt - cardLeftPx, lessThanOrEqualTo(1),
+        reason: '描边必须紧贴卡片外沿（007 的 3 逻辑像素 = 9 栅格像素白环已废弃）');
 
-    // ── 辅助：描边墨量不应因为内缩而减少 ──
-    // 直边处改动前后墨量本来就接近（外侧半个被裁后，内侧半个仍满覆盖），
-    // 所以这条只保证"没有把描边搞淡/搞丢"，不作为修复的判据。
-    expect(
-      insetRow.ink,
-      greaterThanOrEqualTo(fillRow.ink * 0.95),
-      reason: '内缩不应让描边变淡（否则是把线画丢了，不是把框挪进来了）',
-    );
+    // ── 事实 2：框外（margin 区）没有描边 ──
+    for (var x = cardLeftPx - 4; x < cardLeftPx; x++) {
+      expect(_isStroke(rAt(x), gAt(x), bAt(x)), isFalse,
+          reason: '框外 4 栅格像素内不得出现描边（框不能画进 margin）');
+    }
+
+    // ── 事实 3：框内（卡片最左 3 逻辑像素）先出现描边而不是"白环 + 描边"──
+    // 旧形态是：卡片底色露出 3px → 才轮到描边。新形态里描边就在边界上。
+    const threeLogicalPx = 3 * ratio;
+    expect(strokeAt - cardLeftPx, lessThan(threeLogicalPx),
+        reason: '卡片边界起 3 逻辑像素内必须已经出现描边，不存在 007 的内缩白环');
+
+    // ── 事实 4：描边不与卡片底色同色（证明真的画出来了）──
+    final strokeR = rAt(strokeAt);
+    final strokeG = gAt(strokeAt);
+    final strokeB = bAt(strokeAt);
+    expect(strokeR != 255 || strokeG != 255 || strokeB != 255, isTrue,
+        reason: '描边像素不能是纯白（否则只是卡片底色，等于没画）');
+
+    expect(tester.takeException(), isNull);
   });
 }

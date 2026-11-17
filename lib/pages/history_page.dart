@@ -1,24 +1,14 @@
 import 'dart:io';
-import 'package:picakeep/comic_source/declarative/bindings.dart';
-import 'package:picakeep/pages/online_comic/declarative_comic_page.dart';
-import 'package:picakeep/pages/reader/comic_reading_page.dart';
 
 import 'package:flutter/material.dart';
 import 'package:picakeep/components/comic_tile.dart';
+import 'package:picakeep/components/history_cover.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/scrollable.dart';
-import 'package:picakeep/foundation/app.dart';
-import 'package:picakeep/foundation/download.dart';
-import 'package:picakeep/foundation/download_author_resolver.dart';
-import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/history.dart';
-import 'package:picakeep/foundation/local_library.dart';
-import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/trash.dart';
-import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
-import 'package:picakeep/tools/history_cover.dart';
-import 'package:picakeep/tools/read_history_helper.dart';
+import 'package:picakeep/pages/history_open.dart';
 import 'package:picakeep/tools/translations.dart';
 
 class _HistoryDownloadedComicTile extends DownloadedComicTile {
@@ -34,7 +24,7 @@ class _HistoryDownloadedComicTile extends DownloadedComicTile {
     required super.onTap,
     required super.onLongTap,
     required super.onSecondaryTap,
-  });
+  }) : super(optimizeCoverDecode: true);
 
   final String comicId;
 
@@ -57,7 +47,6 @@ class HistoryPage extends StatefulWidget {
 
 class _HistoryPageState extends State<HistoryPage> {
   final comics = <History>[];
-  final _coverCache = <String, File>{};
   bool searchInit = false;
   bool searchMode = false;
   String keyword = "";
@@ -79,16 +68,6 @@ class _HistoryPageState extends State<HistoryPage> {
   void initState() {
     super.initState();
     _loadHistoryItems();
-    final localLibraryManager = LocalLibraryManager();
-    () async {
-      if (await localLibraryManager.shouldUseDirectCurrentDownloadManager()) {
-        await DownloadManager().init();
-      }
-      await localLibraryManager.ensureLoaded();
-      if (mounted) {
-        setState(() {});
-      }
-    }();
   }
 
   Future<void> _loadHistoryItems() async {
@@ -105,8 +84,6 @@ class _HistoryPageState extends State<HistoryPage> {
         ..addAll(manager.getAll());
     });
   }
-
-  String _cacheKey(History item) => '${item.type.value}|${item.target}';
 
   String _typeLabel(History item) {
     if (item.type == HistoryType.localAlbum ||
@@ -149,73 +126,6 @@ class _HistoryPageState extends State<HistoryPage> {
         }
       }
     }
-  }
-
-  ImageProvider<Object>? _coverImageProvider(History item) {
-    final cover = item.cover.trim();
-    if (cover.startsWith('http://') || cover.startsWith('https://')) {
-      // 必须按源补鉴权头并走 OnlineImageManager 缓存：Pixiv 的 i.pximg.net
-      // 缺 Referer 会直接 403（真机表现为只有占位图），而裸 NetworkImage
-      // 既没有请求头也没有磁盘缓存。见 tools/history_cover.dart。
-      return onlineCoverProvider(
-        url: cover,
-        headers: historyCoverHeaders(item),
-      );
-    }
-    if (cover.isNotEmpty && (cover.startsWith('/') || cover.contains(':\\'))) {
-      return FileImage(File(cover));
-    }
-    final localComic = LocalLibraryManager()
-        .findCachedByCandidates(item.candidateDownloadIds());
-    if (localComic != null) {
-      final coverPath = resolveLocalComicCoverPath(
-        localComic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      if (coverPath.isNotEmpty) {
-        return FileImage(File(coverPath));
-      }
-    }
-    return null;
-  }
-
-  File _coverFile(History item) {
-    final key = _cacheKey(item);
-    final cached = _coverCache[key];
-    if (cached != null) {
-      return cached;
-    }
-
-    final c = item.cover.trim();
-    if (c.isNotEmpty && (c.startsWith('/') || c.contains(':\\'))) {
-      final f = File(c);
-      _coverCache[key] = f;
-      return f;
-    }
-    try {
-      final file =
-          DownloadManager().getCoverFromCandidates(item.candidateDownloadIds());
-      if (file.existsSync()) {
-        _coverCache[key] = file;
-        return file;
-      }
-    } catch (_) {}
-
-    final localComic = LocalLibraryManager()
-        .findCachedByCandidates(item.candidateDownloadIds());
-    if (localComic != null) {
-      final coverPath = resolveLocalComicCoverPath(
-        localComic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      if (coverPath.isNotEmpty) {
-        final file = File(coverPath);
-        _coverCache[key] = file;
-        return file;
-      }
-    }
-
-    return File('');
   }
 
   String _formatTime(DateTime time) {
@@ -291,11 +201,11 @@ class _HistoryPageState extends State<HistoryPage> {
   ///
   /// 为什么要展开候选而不只删界面上那个 `target`：
   /// `History.candidateDownloadIds()` 会额外产出历史遗留形态（`jm<id>` /
-  /// `<sourceKey>-<id>` / e-hentai 的 `/g/<id>` 等）。`_openComic` 走
-  /// `ensureHistoryBeforeRead` → `History.ensureForLocalRead` 时，只要目标
-  /// 已存在就直接返回、**不做迁移**，于是库里可能同时留着「界面 target 行」
-  /// 与「legacy 行」。只删前者会在某些来源模式下让这条记录换个 id 复活。
-  /// 全部候选一起删，语义与用户看到的「这条记录没了」一致。
+  /// `<sourceKey>-<id>` / e-hentai 的 `/g/<id>` 等）。历史 target 与遗留形态
+  /// 可能长期并存：旧版本读库时按本地下载 id 插入/迁移过记录，于是库里可能
+  /// 同时留着「界面 target 行」与「legacy 行」。只删前者会在某些来源模式下
+  /// 让这条记录换个 id 复活。全部候选一起删，语义与用户看到的「这条记录没了」
+  /// 一致。
   void _removeSelected() {
     if (_selectedTargets.isEmpty) {
       return;
@@ -326,10 +236,9 @@ class _HistoryPageState extends State<HistoryPage> {
   /// 历史页**不监听** `App.localDataVersion`，也不监听 `me_page` 的
   /// `SimpleController`（`_notifyHistoryChanged` 只更新 `me_page`），所以
   /// 这里必须由页面自己重查 —— 否则界面还留着已删条目。
-  /// 直接走 `_loadHistoryItems()` 重查 db：`_openComic` 会在内存里改写
-  /// `item.target`，纯内存移除会留下与 db 不一致的残留。
+  /// 直接走 `_loadHistoryItems()` 重查 db，避免纯内存移除与 db 不一致；
+  /// 打开历史条目返回后同样走它刷新排序（阅读会更新 time/ep）。
   void _refreshAfterDelete() {
-    _coverCache.clear();
     _loadHistoryItems();
   }
 
@@ -396,9 +305,8 @@ class _HistoryPageState extends State<HistoryPage> {
               ),
               IconButton(
                 tooltip: '删除选中'.tl,
-                onPressed: _selectedTargets.isEmpty
-                    ? null
-                    : _showRemoveSelectedDialog,
+                onPressed:
+                    _selectedTargets.isEmpty ? null : _showRemoveSelectedDialog,
                 icon: const Icon(Icons.delete_forever_outlined),
               ),
             ],
@@ -409,66 +317,10 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 
   Future<void> _openComic(History item) async {
-    final localLibraryManager = LocalLibraryManager();
-    DownloadedItem? comic =
-        await localLibraryManager.findByCandidates(item.candidateDownloadIds());
-    if (comic == null &&
-        await localLibraryManager.shouldUseDirectCurrentDownloadManager()) {
-      final dm = DownloadManager();
-      await dm.init();
-      comic =
-          await dm.getComicOrNullFromCandidates(item.candidateDownloadIds());
-    }
-    comic ??= await const RemoteLibraryDataSource()
-        .findByCandidates(item.candidateDownloadIds());
-    if (comic != null) {
-      if (!mounted) return;
-      await ensureHistoryBeforeRead(
-        comic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      final coverPath = resolveLocalComicCoverPath(
-        comic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      final remoteCover =
-          comic is RemoteLibraryComicItem ? comic.coverUrl.trim() : '';
-      if (!mounted) return;
-      setState(() {
-        item.target = comic!.id;
-        item.title = comic.name;
-        item.subtitle = resolveDownloadedAuthors(comic).join(', ');
-        if (comic is RemoteLibraryComicItem && comic.isCustomLibraryRoot) {
-          item.type = HistoryType.localAlbum;
-        }
-        if (remoteCover.isNotEmpty) {
-          item.cover = remoteCover;
-        } else if (coverPath.isNotEmpty) {
-          item.cover = coverPath;
-        }
-      });
-      await App.pushInner(
-          () => comic!.createReadingPage(ep: item.ep, page: item.page));
-    } else {
-      if(item.target.startsWith('declarative:')) {
-        final parts=item.target.split(':');
-        if(parts.length>=3) {
-          final runtime=DeclarativeSources.runtimes.values.where((r)=>r.installationId==parts[1]).firstOrNull;
-          if(runtime!=null) {
-            try {
-              final detail=await runtime.detail(parts.skip(2).join(':'));
-              if(!mounted)return;
-              await App.pushInner(()=>ComicReadingPage(DeclarativeReadingData(runtime,detail),item.page>0?item.page:1,item.ep>0?item.ep:1));
-              return;
-            }catch(_){ /* Show the ordinary unavailable state below. */ }
-          }
-        }
-      }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text("未找到该漫画".tl)),
-      );
-    }
+    await openHistoryTarget(context, item);
+    if (!mounted) return;
+    // 返回后按 db 重查：阅读会更新 time/ep，列表顺序需刷新。
+    await _loadHistoryItems();
   }
 
   @override
@@ -541,36 +393,40 @@ class _HistoryPageState extends State<HistoryPage> {
                 childCount: list.length,
                 (context, i) {
                   final comic = list[i];
-                  final cover = _coverFile(comic);
                   final selected = _selectedTargets.contains(comic.target);
                   final tile = Padding(
                     padding: const EdgeInsets.all(2),
-                    child: _HistoryDownloadedComicTile(
-                      comicId: comic.target,
-                      name: comic.title,
-                      author: comic.subtitle,
-                      imagePath: cover,
-                      imageProvider: _coverImageProvider(comic),
-                      type: _typeLabel(comic),
-                      tag: const [],
-                      size: _formatTime(comic.time),
-                      onTap: () {
-                        if (_toggleSelected(comic)) {
-                          return;
-                        }
-                        _openComic(comic);
-                      },
-                      // 长按：已在多选态 = 切换选中；不在多选态 = 进入多选
-                      // 并把该条选中。状态机照 `local_favorites.dart` 的
-                      // `if (_selecting) _toggleSelected else _enterSelectMode`。
-                      onLongTap: () {
-                        if (_selecting) {
-                          _toggleSelected(comic);
-                          return;
-                        }
-                        _enterSelectMode(comic);
-                      },
-                      onSecondaryTap: (_) {},
+                    child: HistoryCoverBuilder(
+                      key: ValueKey(comic.target),
+                      item: comic,
+                      builder: (context, provider) =>
+                          _HistoryDownloadedComicTile(
+                        comicId: comic.target,
+                        name: comic.title,
+                        author: comic.subtitle,
+                        imagePath: File(''),
+                        imageProvider: provider,
+                        type: _typeLabel(comic),
+                        tag: const [],
+                        size: _formatTime(comic.time),
+                        onTap: () {
+                          if (_toggleSelected(comic)) {
+                            return;
+                          }
+                          _openComic(comic);
+                        },
+                        // 长按：已在多选态 = 切换选中；不在多选态 = 进入多选
+                        // 并把该条选中。状态机照 `local_favorites.dart` 的
+                        // `if (_selecting) _toggleSelected else _enterSelectMode`。
+                        onLongTap: () {
+                          if (_selecting) {
+                            _toggleSelected(comic);
+                            return;
+                          }
+                          _enterSelectMode(comic);
+                        },
+                        onSecondaryTap: (_) {},
+                      ),
                     ),
                   );
                   // 选中态视觉照搬 `local_favorites.dart` 的

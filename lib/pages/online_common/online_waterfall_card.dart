@@ -12,10 +12,16 @@
 /// 用户看到的是同一个设计语言，而不是两套"长得像"的东西。
 library;
 
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/pixiv_bookmark_button.dart';
 import 'package:picakeep/components/comic_tag_wrap.dart';
+import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
 
 import 'package:picakeep/foundation/illust_card_info_config.dart'
     show illustCardInfoPageText;
@@ -25,10 +31,47 @@ import 'package:picakeep/pages/local_library_illust_card.dart'
     show illustCardGap;
 
 import 'online_comic_list_item.dart' show onlineCoverProvider;
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/components/comic_tile.dart' show CoverObservation;
 
 /// 解码宽度的冗余系数（与 `IllustCard` 同口径）。
 const double _decodeQualityScale = 1.35;
 const double onlineWaterfallImageRadius = 8;
+
+// 只记住成功使用的地址，不持有图片或卡片。屏外卡片重建时不必再从已失败的
+// 派生地址开始；账号、候选或解码尺寸变化后仍按新条件选择。
+final _readyCoverRenditions = <String, String>{};
+const _readyCoverRenditionLimit = 128;
+
+/// 测试隔离用：清除成功地址记录，不影响磁盘或解码缓存。
+@visibleForTesting
+void clearOnlineWaterfallCoverRenditions() => _readyCoverRenditions.clear();
+
+String _renditionIdentity(
+    List<String> urls, Map<String, String> headers, int? cacheWidth) {
+  final sortedHeaders = headers.entries.toList()
+    ..sort((a, b) => a.key.compareTo(b.key));
+  return sha256
+      .convert(utf8.encode(jsonEncode([
+        urls,
+        cacheWidth,
+        [
+          for (final header in sortedHeaders) [header.key, header.value]
+        ],
+      ])))
+      .toString();
+}
+
+void _rememberReadyRendition(
+    Map<String, String> records, String identity, String url) {
+  records.remove(identity);
+  records[identity] = url;
+  if (identical(records, _readyCoverRenditions) &&
+      records.length > _readyCoverRenditionLimit) {
+    records.remove(records.keys.first);
+  }
+}
 
 /// 在线作品的瀑布流卡片：**近无边框大图 + 底部标题/作者/页数**。
 ///
@@ -37,11 +80,14 @@ const double onlineWaterfallImageRadius = 8;
 /// 就能排好版，不会出现"先按占位比例渲染、图到位后再跳一下"。
 class OnlineWaterfallCard extends StatelessWidget {
   const OnlineWaterfallCard({
+    this.coverIdentity,
+    this.requestCategory,
     super.key,
     required this.title,
     required this.cover,
     this.fallbackCover,
     this.coverCandidatesBuilder,
+    this.coverRenditions,
     this.onCoverReady,
     required this.imageHeaders,
     required this.onTap,
@@ -69,6 +115,8 @@ class OnlineWaterfallCard extends StatelessWidget {
   });
 
   final String title;
+  final CoverIdentity? coverIdentity;
+  final CoverOwnerKind? requestCategory;
 
   /// 封面 URL。**调用方应已用 `pixivProportionalThumbUrl` 换成保持比例的版本**，
   /// 否则方图会被 `contain` 缩在格子中间（四周留白）。
@@ -81,7 +129,11 @@ class OnlineWaterfallCard extends StatelessWidget {
   /// Non-Pixiv callers keep the original cover plus single API fallback.
   final List<String> Function(double targetLongestEdge)? coverCandidatesBuilder;
 
-  /// Reports only a painted first frame, preserving the exact decoded key.
+  /// 可由列表持有成功候选地址，寿命随当前已加载条目；只保存摘要与 URL。
+  /// 调用方负责刷新、换账号/文件夹时替换 Map。未传入时使用全局 128 项记录。
+  final Map<String, String>? coverRenditions;
+
+  /// frameBuilder 取得帧时报告；是否上屏由渲染采样另判。
   final ValueChanged<ImageProvider<Object>>? onCoverReady;
 
   /// 防盗链头（Pixiv 的 `i.pximg.net` 缺 Referer 会直接 403）。
@@ -384,28 +436,52 @@ class OnlineWaterfallCard extends StatelessWidget {
             .take(3)
             .toList();
         if (urls.isEmpty) return _placeholder(context);
+        final primary = urls.first;
+        final records = coverRenditions ?? _readyCoverRenditions;
+        final identity = _renditionIdentity(urls, imageHeaders, cacheWidth);
+        // 同作品切换解码尺寸时保留当前帧；作品、账号/服务或清理范围变化
+        // 则卸载旧 Image，不能让 gaplessPlayback 带入其它范围的像素。
+        final displayScope = (
+          coverIdentity,
+          coverRenditions,
+          _renditionIdentity([cover], imageHeaders, null),
+          requestCategory,
+          App.serviceConfigVersion.value,
+          App.serviceRuntimeVersion.value,
+          ComicSource.availabilityChanges.value,
+          CoverCache.instance.viewRevision,
+        );
+        final ready = records[identity];
+        if (ready != null && urls.remove(ready)) urls.insert(0, ready);
         Widget imageFor(int index) {
-          final provider =
-              onlineCoverProvider(url: urls[index], headers: imageHeaders);
+          final provider = onlineCoverProvider(
+              url: urls[index],
+              headers: imageHeaders,
+              identity: coverIdentity,
+              requestCategory: requestCategory);
           final displayProvider = cacheWidth == null
               ? provider
               : ResizeImage.resizeIfNeeded(cacheWidth, null, provider);
-          return Image(
-            image: displayProvider,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-            filterQuality: FilterQuality.medium,
-            frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-              if (frame != null || wasSynchronouslyLoaded) {
-                onCoverReady?.call(displayProvider);
-                return child;
+          return _WaterfallCoverImage(
+            key: ValueKey((displayScope, index)),
+            provider: displayProvider,
+            observationId: CoverObservation.enabled ? coverIdentity?.key : null,
+            onReady: () {
+              if (urls[index] != primary) {
+                _rememberReadyRendition(records, identity, urls[index]);
               }
-              return _placeholder(context, loading: true);
+              onCoverReady?.call(displayProvider);
             },
-            errorBuilder: (context, error, stackTrace) =>
-                index + 1 < urls.length
-                    ? imageFor(index + 1)
-                    : _placeholder(context),
+            placeholderBuilder: (context) =>
+                _placeholder(context, loading: true),
+            errorBuilder: (context) {
+              if (records[identity] == urls[index]) {
+                records.remove(identity);
+              }
+              return index + 1 < urls.length
+                  ? imageFor(index + 1)
+                  : _placeholder(context);
+            },
           );
         }
 
@@ -428,4 +504,69 @@ class OnlineWaterfallCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 仅保留当前 Image 自己的已解码帧，不保活屏外卡片或另存像素。
+class _WaterfallCoverImage extends StatefulWidget {
+  const _WaterfallCoverImage({
+    super.key,
+    required this.provider,
+    this.observationId,
+    required this.onReady,
+    required this.placeholderBuilder,
+    required this.errorBuilder,
+  });
+
+  final ImageProvider<Object> provider;
+  final String? observationId;
+  final VoidCallback onReady;
+  final WidgetBuilder placeholderBuilder, errorBuilder;
+
+  @override
+  State<_WaterfallCoverImage> createState() => _WaterfallCoverImageState();
+}
+
+class _WaterfallCoverImageState extends State<_WaterfallCoverImage> {
+  bool _hasFrame = false;
+
+  void _observe(String phase, {String? detail, int? count}) {
+    if (!CoverObservation.enabled) return;
+    CoverObservation.observeProvider(context, widget.provider,
+        action: 'online-waterfall',
+        phase: phase,
+        canonicalId: widget.observationId,
+        detail: detail,
+        count: count);
+  }
+
+  @override
+  Widget build(BuildContext context) => Image(
+        image: widget.provider,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+        frameBuilder: (context, child, frame, synchronous) {
+          if (frame != null || synchronous) {
+            if (CoverObservation.enabled) {
+              CoverObservation.observeFrame(context, widget.provider,
+                  action: 'online-waterfall',
+                  frame: frame,
+                  canonicalId: widget.observationId);
+            }
+            _hasFrame = true;
+            widget.onReady();
+          }
+          // 切换 stream 时 frame 暂时归零，child 仍持有 gaplessPlayback
+          // 保留的旧图；首次加载才需要用占位覆盖它。
+          return _hasFrame ? child : widget.placeholderBuilder(context);
+        },
+        errorBuilder: (context, error, stackTrace) {
+          _hasFrame = false;
+          if (CoverObservation.enabled) {
+            _observe('error',
+                detail: CoverObservation.digest(error.runtimeType));
+          }
+          return widget.errorBuilder(context);
+        },
+      );
 }

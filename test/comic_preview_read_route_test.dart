@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -12,6 +13,8 @@ import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/nhentai_comic_page_v2.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:sqlite3/open.dart';
+
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.path);
@@ -48,6 +51,7 @@ void main() {
   });
   tearDownAll(() async {
     HistoryManager().dispose();
+    await closeCoverLifecycleFixture();
     PathProviderPlatform.instance = paths;
     await root.delete(recursive: true);
   });

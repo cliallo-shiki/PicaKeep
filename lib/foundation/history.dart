@@ -1,6 +1,8 @@
 // ignore_for_file: no_leading_underscores_for_local_identifiers
 
+import 'dart:async';
 import 'dart:io';
+import 'cover_owner_bindings.dart';
 import 'declarative_identity.dart';
 import 'package:flutter/foundation.dart';
 
@@ -66,8 +68,11 @@ void _addCustomHistoryCandidates(Set<String> candidates, String target,
 
 List<String> _buildHistoryDownloadIdCandidates(String target, int type) {
   final candidates = <String>{};
-  final declared=parseDeclarativeReference(target);
-  if(declared!=null)candidates.add(declarativeLocalId(declared.installationId,declared.comicId));
+  final declared = parseDeclarativeReference(target);
+  if (declared != null) {
+    candidates
+        .add(declarativeLocalId(declared.installationId, declared.comicId));
+  }
   _addCandidate(candidates, target);
 
   switch (type) {
@@ -276,6 +281,7 @@ class HistoryManager {
     _configureDatabase(primary);
     if (secondary != null) _configureDatabase(secondary);
     _initialized = true;
+    unawaited(_synchronizeCoverOwners());
   }
 
   @visibleForTesting
@@ -290,6 +296,10 @@ class HistoryManager {
 
   bool get isInitialized => _initialized;
 
+  Future<void> _synchronizeCoverOwners() => _initialized
+      ? synchronizeHistoryCoverOwners(databases)
+      : Future<void>.value();
+
   int get length => count();
 
   /// Primary writable DB handle.
@@ -302,6 +312,7 @@ class HistoryManager {
       ];
 
   Future<void> init() async {
+    unawaited(_synchronizeCoverOwners());
     final roots = await getManagedDataRoots();
     final primaryPath = managedDataFilePath(roots.first, 'history.db');
     File(primaryPath).parent.createSync(recursive: true);
@@ -331,6 +342,7 @@ class HistoryManager {
     _secondaryDb = nextSecondaryDb;
     _reconcileManagedHistoryStorage();
     _initialized = true;
+    await _synchronizeCoverOwners();
 
     if (!identical(previousDb, nextDb)) {
       try {
@@ -345,6 +357,7 @@ class HistoryManager {
   }
 
   void dispose() {
+    unawaited(_synchronizeCoverOwners());
     try {
       _db.dispose();
     } catch (_) {}
@@ -548,6 +561,7 @@ class HistoryManager {
     );
     if (res.isEmpty) {
       _upsertHistoryInDb(db, newItem);
+      unawaited(_synchronizeCoverOwners());
     } else {
       db.execute("""
         update history
@@ -608,6 +622,7 @@ class HistoryManager {
         delete from history
         where target == ?;
       """, [legacyTarget]);
+      unawaited(_synchronizeCoverOwners());
       return findSync(newTarget);
     }
     return null;
@@ -657,6 +672,7 @@ class HistoryManager {
     for (final db in databases) {
       db.execute("delete from history;");
     }
+    unawaited(_synchronizeCoverOwners());
     _notifyHistoryChanged();
   }
 
@@ -667,6 +683,7 @@ class HistoryManager {
         where target == ?;
       """, [id]);
     }
+    unawaited(_synchronizeCoverOwners());
     _notifyHistoryChanged();
   }
 
@@ -696,6 +713,7 @@ class HistoryManager {
         """, [target]);
       }
     }
+    unawaited(_synchronizeCoverOwners());
     _notifyHistoryChanged();
   }
 

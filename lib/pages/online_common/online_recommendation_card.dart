@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:picakeep/foundation/cover_identity.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,7 @@ import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/foundation/pixiv_detail_preview.dart';
 import 'package:picakeep/foundation/pixiv_bookmark_state.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/network/base_comic.dart';
@@ -349,6 +351,7 @@ class OnlineRecommendationCard extends StatefulWidget {
     this.isAuthorPage = false,
     this.compactPreview = false,
     this.compactImageFit = BoxFit.cover,
+    this.requestCategory,
   });
 
   final ComicSource source;
@@ -377,6 +380,7 @@ class OnlineRecommendationCard extends StatefulWidget {
   /// Unknown bookmark state resolves on tap, avoiding per-preview startup GETs.
   final bool compactPreview;
   final BoxFit compactImageFit;
+  final CoverOwnerKind? requestCategory;
 
   @override
   State<OnlineRecommendationCard> createState() =>
@@ -587,9 +591,8 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
     if (!isCurrent() || comic == null || _pixiv?.id != comic.id || !_loggedIn) {
       return;
     }
-    // A parent refresh temporarily disables actions, invalidating write UI
-    // feedback. It must not invalidate this detail-return read for the same
-    // account and work. The controller separately guards newer state changes.
+    // feed 刷新可能暂时禁用操作；详情返回后的权威读态必须继续受原账号、
+    // 工作代次和作品身份保护，避免迟到响应更新到新卡片。
     await widget.bookmarks.refreshConfirmedState(
       account: account,
       comic: comic,
@@ -632,6 +635,8 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
     final coverGeneration = _generation;
     final coverSource = widget.source;
     final card = OnlineWaterfallCard(
+      coverIdentity: CoverIdentity.fromSource(widget.source.key, comic.id),
+      requestCategory: widget.requestCategory,
       title: comic.title,
       cover:
           pixiv == null ? comic.cover : pixivProportionalThumbUrl(comic.cover),
@@ -802,7 +807,9 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
               ? (constraints.maxWidth * ratio * 1.35).round()
               : null;
       Widget imageFor(String url, {bool allowFallback = false}) {
-        final provider = onlineCoverProvider(url: url, headers: headers);
+        final provider = onlineCoverProvider(url: url, headers: headers,
+            identity: CoverIdentity.fromSource(widget.source.key, widget.comic.id),
+            requestCategory: widget.requestCategory);
         return Image(
           key: ValueKey(('compact-preview-cover', url)),
           image: ResizeImage.resizeIfNeeded(cacheWidth, null, provider),

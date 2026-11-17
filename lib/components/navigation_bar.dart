@@ -152,12 +152,45 @@ class _NaviPaneState extends State<NaviPane>
 
   DateTime? _lastBackPressAt;
 
+  /// 系统返回 / 返回手势的统一落地。
+  ///
+  /// ## 为什么**先** maybePop 而不是先 `canPop() + pop()`
+  ///
+  /// 早先这里是「`mainState.canPop()` 为真就直接 `pop()`」，于是：
+  /// - **收藏页**（在 MainPage 的 tab 里，不是 push 进去的）`canPop() == false`
+  ///   ⇒ 落到最后那步 `maybePop()` ⇒ 页面自己的 `PopScope` 能拦住返回 ✅
+  /// - **已下载页**（`Navigator.push(DownloadPage())`）`canPop() == true`
+  ///   ⇒ **第一步就 pop 掉了** ⇒ 它的 `PopScope(canPop: false)` 连同
+  ///   `onPopInvokedWithResult` 完全没机会执行 ❌
+  ///   （用户真机：已下载页多选着按返回，直接退出整页而不是退出多选。）
+  ///
+  /// 现在统一先 `maybePop()`，让**当前路由的 PopScope 先表态**：
+  ///
+  /// 1. 页面 `canPop: true` 且无拦截 → `maybePop` 自己 pop 并返回 true ⇒ 这里
+  ///    什么都不做（**不会重复 pop 两层**）；
+  /// 2. 页面 `canPop: false`（多选态要多选、收藏页要折叠夹…）→ 不 pop、只调
+  ///    PopEntry 回调、返回 true ⇒ 同样什么都不做；
+  /// 3. 没有可 pop 的路由 → 返回 false ⇒ 继续"回首页 / 再按一次退出"。
+  ///
+  /// 两条闸照旧尊重：`App.temporaryDisablePopGesture`（临时禁用）与
+  /// `App.isNavigationLocked`（导航锁）在此直接短路，与 `_NaviPopScope` 一致。
   void _handleBackAction() {
+    if (App.temporaryDisablePopGesture || App.isNavigationLocked) return;
     final mainState = App.mainNavigatorKey?.currentState;
-    if (mainState != null && mainState.canPop()) {
-      mainState.pop();
+    if (mainState == null) {
+      // 没有 tab Navigator：退回根 Navigator，语义与旧逻辑一致。
+      _handleBackActionOnRootNavigator();
       return;
     }
+    // 先问当前路由：它的 PopScope 可能要消费这次返回（多选态 / 折叠文件夹）。
+    mainState.maybePop().then((handled) {
+      if (handled) return;
+      _handleBackActionOnRootNavigator();
+    });
+  }
+
+  /// tab Navigator 已明确不处理返回（没有可 pop 的页、也没有 PopScope 拦下）。
+  void _handleBackActionOnRootNavigator() {
     if (App.navigatorKey.currentState?.canPop() == true) {
       App.navigatorKey.currentState!.pop();
       return;
@@ -166,16 +199,7 @@ class _NaviPaneState extends State<NaviPane>
       SystemNavigator.pop();
       return;
     }
-    // 让当前页面的 PopScope 优先处理（如收藏页折叠文件夹）。
-    // maybePop 返回 true 表示某个 PopScope 消费了这次返回，不再继续。
-    if (mainState != null) {
-      mainState.maybePop().then((handled) {
-        if (handled) return;
-        _handleBackToHomeOrExit();
-      });
-    } else {
-      _handleBackToHomeOrExit();
-    }
+    _handleBackToHomeOrExit();
   }
 
   void _handleBackToHomeOrExit() {

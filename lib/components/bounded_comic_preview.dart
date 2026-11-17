@@ -258,7 +258,7 @@ class _PreviewImageState extends State<_PreviewImage> {
       } else {
         info.dispose();
       }
-    }, onError: (Object _, StackTrace? __) {
+    }, onError: (Object error, StackTrace? __) {
       if (mounted) setState(() => _failed = true);
     });
     _stream!.addListener(_listener!);
@@ -294,13 +294,38 @@ class _PreviewImageState extends State<_PreviewImage> {
               height: 20,
               child: CircularProgressIndicator(strokeWidth: 2)));
     }
-    final crop = widget.entry.crop;
-    final scaleX = image.width / (crop?.backgroundWidth ?? image.width);
-    final scaleY = image.height / (crop?.backgroundHeight ?? image.height);
-    final rect = crop == null
-        ? Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble())
-        : Rect.fromLTWH(crop.x * scaleX, crop.y * scaleY, crop.width * scaleX,
-            crop.height * scaleY);
+    final entry = widget.entry;
+    final crop = entry.crop;
+    if (crop == null) {
+      if (entry.sharedSheet && image.width > image.height * 4) {
+        return const Center(child: Text('预览裁切不可用'));
+      }
+      return CustomPaint(
+          painter: _PreviewPainter(
+              image,
+              Rect.fromLTWH(
+                  0, 0, image.width.toDouble(), image.height.toDouble())));
+    }
+    if (crop.width <= 0 || crop.height <= 0) {
+      return const Center(child: Text('预览裁切不可用'));
+    }
+    final aspect = crop.width / crop.height;
+    if (aspect < .2 || aspect > 5) {
+      return const Center(child: Text('预览裁切不可用'));
+    }
+    final bgW = crop.backgroundWidth;
+    final bgH = crop.backgroundHeight;
+    if ((bgW != null && bgW <= 0) || (bgH != null && bgH <= 0)) {
+      return const Center(child: Text('预览裁切不可用'));
+    }
+    final sx = bgW == null ? null : image.width / bgW;
+    final sy = bgH == null ? null : image.height / bgH;
+    if (sx != null && sy != null && (sx / sy - 1).abs() > .02) {
+      return const Center(child: Text('预览裁切不可用'));
+    }
+    final scale = sx ?? sy ?? 1.0;
+    final rect = Rect.fromLTWH(crop.x * scale, crop.y * scale,
+        crop.width * scale, crop.height * scale);
     if (rect.left < 0 ||
         rect.top < 0 ||
         rect.right > image.width ||

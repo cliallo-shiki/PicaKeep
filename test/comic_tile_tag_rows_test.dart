@@ -476,6 +476,92 @@ void main() {
       });
     }
   });
+  // 070：底部整行"有内容才占高"的组件级契约。
+  //
+  // 管理器的单章任务靠 `description: ''` + `type: null` 把重复的「已下载 x/y」
+  // 整行去掉；这条契约属于 `DownloadedComicTile` 自己（所有调用方共享），所以
+  // 必须在组件层守，而不是只靠页面测试间接覆盖。
+  group('070 底部信息为空时整行不占高', () {
+    // 用 `footer` 槽塞一个已知高度的探针，量"探针底边 → 卡片底边"的距离：
+    // 有底部行时 = 8（卡片下 padding）+ 2（间隔）+ 行高；
+    // 无底部行时 = 8（只剩 padding）。这就是"整行占不占高"的直接证据。
+    const probeKey = ValueKey('bottom-probe');
+    const probe = SizedBox(key: probeKey, height: 10, width: 10);
+
+    double gapUnderProbe(WidgetTester tester) {
+      final card = tester.getRect(find.byType(DownloadedComicTile));
+      return card.bottom - tester.getRect(find.byKey(probeKey)).bottom;
+    }
+
+    for (final maxTagRows in <int?>[null, 2]) {
+      testWidgets(
+          'tagRows=${maxTagRows ?? '不限'}：description 空 + type null → 底部整行消失',
+          (tester) async {
+        // 基线：有 description 时底部行存在（探针下方还有行高 + 2dp）。
+        await tester.pumpWidget(_tile(
+          width: 411,
+          title: 'Short title',
+          tags: const [],
+          maxTagRows: maxTagRows,
+          size: '128 MB',
+          footer: probe,
+        ));
+        final withFooter = gapUnderProbe(tester);
+        expect(withFooter, greaterThan(10),
+            reason: '有 description 时底部行必须占高（基线），实测 $withFooter');
+        expect(find.text('128 MB'), findsOneWidget);
+
+        // 空底部：`description: ''` + `type: null`。
+        await tester.pumpWidget(_tile(
+          width: 411,
+          title: 'Short title',
+          tags: const [],
+          maxTagRows: maxTagRows,
+          size: '',
+          type: null,
+          footer: probe,
+        ));
+        final emptyFooter = gapUnderProbe(tester);
+        expect(emptyFooter, closeTo(8, 0.01),
+            reason: '070：底部空时整行（含 2dp 间隔）都不占高，只剩卡片下 padding 8；'
+                '实测 $emptyFooter（有底部行时为 $withFooter）');
+
+        // 关键：不能有"空 Text 占位"。空 description 不该再建一个 Text。
+        expect(find.text(''), findsNothing,
+            reason: '070：空 description 不得渲染空 Text');
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets(
+          'tagRows=${maxTagRows ?? '不限'}：description 空但 type 非空 → 角标仍在',
+          (tester) async {
+        await tester.pumpWidget(_tile(
+          width: 411,
+          title: 'Short title',
+          tags: const [],
+          maxTagRows: maxTagRows,
+          size: '',
+          type: badge,
+          footer: probe,
+        ));
+        expect(find.text(badge), findsOneWidget,
+            reason: '070：description 为空不影响右侧角标');
+        final card = tester.getRect(find.byType(DownloadedComicTile));
+        final badgeRect = tester.getRect(find.byWidgetPredicate(
+          (widget) =>
+              widget is Container &&
+              widget.child is Text &&
+              (widget.child! as Text).data == badge,
+        ));
+        expect(card.bottom - badgeRect.bottom, closeTo(8, 0.01),
+            reason: '角标仍贴卡片底部（与其它调用方同款）');
+        // 角标非空 → 底部行必须占高（不能被"空 description"顺手一起省掉）。
+        expect(gapUnderProbe(tester), greaterThan(10),
+            reason: '070：只要角标还在，底部行就必须占高');
+        expect(tester.takeException(), isNull);
+      });
+    }
+  });
 }
 
 Widget _tile({
@@ -487,9 +573,11 @@ Widget _tile({
   String title = 'Downloaded comic',
   String author = 'Always visible author',
   String size = '128 MB',
+  String? type = 'EH',
   bool? isFavorite = false,
   ComicTileDisplayConfig? cardDisplayConfig,
   Widget? descriptionLeading,
+  Widget? footer,
   History? readingHistory,
 }) {
   return MaterialApp(
@@ -506,12 +594,13 @@ Widget _tile({
               author: author,
               imagePath: File(''),
               isFavoriteOverride: isFavorite,
-              type: 'EH',
+              type: type,
               tag: tags,
               size: size,
               maxTagRows: maxTagRows,
               cardDisplayConfig: cardDisplayConfig,
               descriptionLeading: descriptionLeading,
+              footer: footer,
               readingHistoryOverride: readingHistory,
               onTap: () {},
               onLongTap: () {},

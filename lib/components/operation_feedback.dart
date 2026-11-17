@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 
+import 'favorite_fill_glyph.dart';
+
 enum OperationFeedbackKind { favorite, localFavorite, download, tag, exit }
 
 enum OperationFeedbackStatus { waiting, success, existing, partial, failed }
@@ -38,21 +40,25 @@ OperationFeedbackTicket beginOperationFeedback(
     BuildContext context, String waiting,
     {OperationFeedbackKind kind = OperationFeedbackKind.favorite,
     String? identity,
-    bool Function()? identityIsCurrent}) {
+    bool Function()? identityIsCurrent,
+    bool? favoriteTarget}) {
   final route = ModalRoute.of(context);
   final overlay = Overlay.of(context);
   final host = _hosts[route] ??= _FeedbackHost(context, overlay, route);
   final id = ++_nextOperation;
   final ticket = OperationFeedbackTicket._(host, id, identityIsCurrent);
-  host.add(_FeedbackItem(id, waiting, kind, OperationFeedbackStatus.waiting));
+  host.add(_FeedbackItem(id, waiting, kind, OperationFeedbackStatus.waiting,
+      favoriteTarget: favoriteTarget));
   return ticket;
 }
 
 void showOperationFeedback(BuildContext context, String text,
     {OperationFeedbackKind kind = OperationFeedbackKind.favorite,
-    OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
+    OperationFeedbackStatus status = OperationFeedbackStatus.success,
+    bool? favoriteTarget}) {
   if (!context.mounted) return;
-  final ticket = beginOperationFeedback(context, text, kind: kind);
+  final ticket = beginOperationFeedback(context, text,
+      kind: kind, favoriteTarget: favoriteTarget);
   ticket.finish(text, status: status);
 }
 
@@ -60,11 +66,16 @@ final _hosts = <ModalRoute<dynamic>?, _FeedbackHost>{};
 int _nextOperation = 0;
 
 class _FeedbackItem {
-  _FeedbackItem(this.id, this.text, this.kind, this.status);
+  _FeedbackItem(this.id, this.text, this.kind, this.status,
+      {this.favoriteTarget});
   final int id;
   String text;
   final OperationFeedbackKind kind;
   OperationFeedbackStatus status;
+
+  /// 041：本次操作的目标收藏方向。`null` 表示不播图标填充动效（老路径）；
+  /// `true` 表示"目标 = 已收藏"（播 D 方案），`false` 表示"目标 = 未收藏"（只淡出）。
+  final bool? favoriteTarget;
   Timer? retention;
 
   /// Exiting entries still hold their visible slot until the exit plays out.
@@ -209,18 +220,7 @@ class _FeedbackHost {
                   liveRegion: true,
                   label: items.map((i) => i.text).join('；'),
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    for (final item in visible)
-                      Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: _FeedbackCapsule(
-                              key: ValueKey(item.id),
-                              text: item.text,
-                              icon: _icon(item),
-                              failed: item.status ==
-                                  OperationFeedbackStatus.failed,
-                              reducedMotion: _reducedMotion,
-                              exiting: item.exiting,
-                              onExited: () => finishExit(item))),
+                    for (final item in visible) _capsuleFor(item),
                     if (items.length > visible.length)
                       Text('另有 ${items.length - visible.length} 项操作',
                           style: TextStyle(color: cs.onSurface)),
@@ -228,25 +228,60 @@ class _FeedbackHost {
                 ))));
   }
 
+  Widget _capsuleFor(_FeedbackItem item) {
+    final glyph = _glyph(item);
+    return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: _FeedbackCapsule(
+            key: ValueKey(item.id),
+            text: item.text,
+            icon: glyph.empty,
+            filledIcon: glyph.filled,
+            favoriteTarget: item.favoriteTarget,
+            // 042：两种收藏用各自的实心色，在线玫红 / 本地珊瑚橙。
+            glyphFillColor:
+                item.kind == OperationFeedbackKind.localFavorite
+                    ? localFavoriteFillColor
+                    : favoriteFillColor,
+            failed: item.status == OperationFeedbackStatus.failed,
+            reducedMotion: _reducedMotion,
+            exiting: item.exiting,
+            onExited: () => finishExit(item)));
+  }
+
   double mathBottom(MediaQueryData media) =>
       media.viewInsets.bottom > 0 ? media.viewInsets.bottom + 12 : 92;
-  IconData _icon(_FeedbackItem item) {
-    if (item.status == OperationFeedbackStatus.waiting) return Icons.more_horiz;
+  /// 041：图标呈现。`filled == null` 的老路径与 041 之前逐字一致；
+  /// 收藏语义返回"空心态 + 实心态"的图标对，交给 [FavoriteFillGlyph] 交叉淡入。
+  ({IconData empty, IconData? filled}) _glyph(_FeedbackItem item) {
+    if (item.status == OperationFeedbackStatus.waiting) {
+      return (empty: Icons.more_horiz, filled: null);
+    }
     if (item.status == OperationFeedbackStatus.failed) {
-      return Icons.error_outline;
+      return (empty: Icons.error_outline, filled: null);
     }
     if (item.status == OperationFeedbackStatus.partial) {
-      return Icons.warning_amber_rounded;
+      return (empty: Icons.warning_amber_rounded, filled: null);
     }
     if (item.status == OperationFeedbackStatus.existing) {
-      return Icons.info_outline;
+      // 041：existing 对收藏有两种相反语义——「已收藏过」（静态实心书签）与
+      // 「当前未收藏，无需取消」（必须留信息图标）。靠调用方显式声明的方向
+      // 区分，不拿 status 猜；不声明的保持 041 之前的信息图标。
+      // 实心态用 filled: null 的单图标，绕开填充动效（existing 不该播）。
+      return item.kind == OperationFeedbackKind.favorite &&
+              item.favoriteTarget == true
+          ? (empty: Icons.bookmark, filled: null)
+          : (empty: Icons.info_outline, filled: null);
     }
     return switch (item.kind) {
-      OperationFeedbackKind.download => Icons.download_done,
-      OperationFeedbackKind.localFavorite => Icons.folder_outlined,
-      OperationFeedbackKind.favorite => Icons.favorite_outline,
-      OperationFeedbackKind.tag => Icons.label_outline,
-      OperationFeedbackKind.exit => Icons.exit_to_app
+      OperationFeedbackKind.download =>
+        (empty: Icons.download_done, filled: null),
+      OperationFeedbackKind.localFavorite =>
+        (empty: Icons.folder_outlined, filled: Icons.folder),
+      OperationFeedbackKind.favorite =>
+        (empty: Icons.bookmark_border, filled: Icons.bookmark),
+      OperationFeedbackKind.tag => (empty: Icons.label_outline, filled: null),
+      OperationFeedbackKind.exit => (empty: Icons.exit_to_app, filled: null),
     };
   }
 }
@@ -278,6 +313,9 @@ class _FeedbackCapsule extends StatefulWidget {
   const _FeedbackCapsule({
     required this.text,
     required this.icon,
+    required this.filledIcon,
+    required this.favoriteTarget,
+    required this.glyphFillColor,
     required this.failed,
     required this.reducedMotion,
     required this.exiting,
@@ -286,7 +324,19 @@ class _FeedbackCapsule extends StatefulWidget {
   });
 
   final String text;
+
+  /// 空心态图标（也是非收藏 kind 的唯一图标）。
   final IconData icon;
+
+  /// 041：实心态图标；`null` 表示这条提示不参与收藏填充动效。
+  final IconData? filledIcon;
+
+  /// 041：收藏方向，决定动效分支（见 [FavoriteFillGlyph] 与 `_favoriteMotion`）。
+  final bool? favoriteTarget;
+
+  /// 042：实心态色。在线收藏玫红、本地收藏珊瑚橙。
+  final Color glyphFillColor;
+
   final bool failed;
   final bool reducedMotion;
   final bool exiting;
@@ -307,7 +357,8 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
   );
   late final _completion = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 160),
+    // 043：与详情页按钮共用同一时长，用户在真机反馈 160ms 太快。
+    duration: favoriteFillDuration,
   );
   late final _exit = AnimationController(
     vsync: this,
@@ -328,7 +379,20 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
     super.initState();
     // A capsule that mounts already settled (e.g. a rebuilt list) must not
     // replay the completion pulse.
-    _completion.value = 1;
+    //
+    // 042 例外：带收藏方向的条目在**一次性**路径（`showOperationFeedback` 同步
+    // begin+finish）首次挂载时就已是终态，`didUpdateWidget` 永远不会触发。
+    // 若不在首帧主动播一次，「点收藏」的轻提示就永远只是静态图标——生产上
+    // 绝大多数收藏提示正是这条路。判据天然排除其它情形：等待态、failed、
+    // partial、existing 静态实心都没有实心态（`filledIcon == null`）。
+    if (!widget.reducedMotion &&
+        widget.favoriteTarget != null &&
+        widget.filledIcon != null) {
+      _completion.value = 0;
+      _completion.forward();
+    } else {
+      _completion.value = 1;
+    }
     _exit.addStatusListener(_onExitStatus);
     if (widget.reducedMotion) {
       _entrance.value = 1;
@@ -369,7 +433,10 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
       _completion.value = 1;
     } else if (oldWidget.text != widget.text ||
         oldWidget.icon != widget.icon ||
+        oldWidget.filledIcon != widget.filledIcon ||
+        oldWidget.favoriteTarget != widget.favoriteTarget ||
         oldWidget.failed != widget.failed) {
+      // 041：「同文案但收藏方向变了」也必须重播，否则取消收藏只是图标硬切。
       _completion.forward(from: 0);
     }
     _syncExit();
@@ -389,17 +456,31 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bg = widget.failed ? cs.errorContainer : cs.inverseSurface;
-    final fg = widget.failed ? cs.onErrorContainer : cs.onInverseSurface;
+    // 039:配色跟随模式而不是反色。`inverseSurface` 是"与 surface 相反"的语义，
+    // 浅色主题下反而给深灰胶囊（实测 #2E3135），深色主题下反而给近白胶囊
+    // （#E1E2E8）——这正是"想要白色却是深色"的来源。改用 pixiv 轻提示
+    // （pixiv_bookmark_queue.dart:145-147）同一口径：
+    // 浅色 surfaceContainerLowest（纯白）/ 深色 surfaceContainerHigh（深灰）。
+    final dark = cs.brightness == Brightness.dark;
+    final bg = widget.failed
+        ? cs.errorContainer
+        : dark
+            ? cs.surfaceContainerHigh
+            : cs.surfaceContainerLowest;
+    final fg = widget.failed ? cs.onErrorContainer : cs.onSurface;
     // Nesting order mirrors the Pixiv queue: horizontal size collapse -> exit
     // fade -> exit slide -> entrance fade -> entrance slide -> completion pulse.
     return AnimatedBuilder(
       animation: Listenable.merge([_entrance, _completion, _exit]),
-      builder: (context, _) => SizeTransition(
+      // 045 第八轮：不能用 `SizeTransition`——它内部包了一层 `ClipRect`，
+      // 会把胶囊外溢出的阴影（以及 1.05 的完成脉冲）按矩形裁掉，
+      // 这才是"阴影露出方角"的真正原因，与 blur / Impeller 无关。
+      // `Align(widthFactor:)` 做同样的水平收缩但不裁剪。
+      builder: (context, _) => Align(
         key: const ValueKey('operation-feedback-exit-size'),
-        axis: Axis.horizontal,
-        axisAlignment: -1,
-        sizeFactor: _exitSize,
+        alignment: AlignmentDirectional.centerStart,
+        widthFactor: _exitSize.value.clamp(0.0, 1.0),
+        heightFactor: 1,
         child: FadeTransition(
           key: const ValueKey('operation-feedback-exit-opacity'),
           opacity: _exitSize,
@@ -415,22 +496,42 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
                 child: Transform.scale(
                   key: const ValueKey('operation-feedback-completion-scale'),
                   scale: widget.reducedMotion ? 1.0 : _completionScale,
-                  child: Material(
-                    color: bg,
-                    shape: const StadiumBorder(),
-                    elevation: 3,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 18, vertical: 12),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(widget.icon, size: 20, color: fg),
-                          const SizedBox(width: 10),
-                          Flexible(
-                              child: Text(widget.text,
-                                  style: TextStyle(color: fg))),
-                        ],
+                  // 045 第八轮：阴影与 Pixiv 轻提示同参（pixiv_bookmark_queue.dart:156-161）。
+                  // 前几轮"方角"并非 blur/Impeller 问题，而是外层 SizeTransition 的
+                  // ClipRect 把溢出胶囊的阴影按矩形裁掉了；去掉裁剪后正常 blur 即可。
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shadows: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: dark ? .18 : .10),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                      shape: const StadiumBorder(),
+                    ),
+                    child: Material(
+                      // 边框仍由 shape 的 side 画（`_ShapeBorderPaint`），
+                      // elevation 归零后不再产生 drawShadow。
+                      // surfaceTintColor 保留：防止主题带 tint 时把纯白压灰。
+                      surfaceTintColor: Colors.transparent,
+                      color: bg,
+                      shape: StadiumBorder(
+                          side: BorderSide(color: cs.outlineVariant)),
+                      elevation: 0,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 12),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _glyphLayer(fg),
+                            const SizedBox(width: 10),
+                            Flexible(
+                                child: Text(widget.text,
+                                    style: TextStyle(color: fg))),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -443,6 +544,43 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
     );
   }
 
-  double get _completionScale =>
-      1 + .1 * (1 - (2 * _completion.value - 1).abs());
+  /// 041：有图标对时走 [FavoriteFillGlyph]（收藏填充动效），
+  /// 其余 kind 仍是单个 `Icon`——老路径的尺寸、颜色、位置与 041 之前一致。
+  Widget _glyphLayer(Color fg) {
+    final filled = widget.filledIcon;
+    if (filled == null) {
+      return Icon(widget.icon, size: 20, color: fg);
+    }
+    final progress = widget.reducedMotion ? 1.0 : _completion.value;
+    return FavoriteFillGlyph(
+      motion: _favoriteMotion(progress),
+      emptyIcon: widget.icon,
+      filledIcon: filled,
+      size: 20,
+      color: fg,
+      fillColor: widget.glyphFillColor,
+    );
+  }
+
+  /// 041 · 收藏填充动效的三条分支（D 方案见 `favoriteFillMotion`）：
+  /// - `true`：收缩 → 过冲 → 回落 + 圆环；
+  /// - `false`：只淡出（取消收藏不该有庆祝感）；
+  /// - `null`：不播，直接给"空心态"（`existing` 的空心态本身就是实心书签）。
+  ({double fill, double iconScale, double ring}) _favoriteMotion(double t) {
+    final target = widget.favoriteTarget;
+    if (target == null) {
+      return (fill: 0, iconScale: 1, ring: -1);
+    }
+    if (target == false) {
+      return (fill: 1 - t, iconScale: 1, ring: -1);
+    }
+    return favoriteFillMotion(t);
+  }
+
+  /// 041：收藏路径的胶囊峰值降到 1.05，避免与图标动作叠加过重；
+  /// 老路径仍是 012 定的 1.1。
+  double get _completionScale {
+    final peak = widget.favoriteTarget != null ? .05 : .1;
+    return 1 + peak * (1 - (2 * _completion.value - 1).abs());
+  }
 }
