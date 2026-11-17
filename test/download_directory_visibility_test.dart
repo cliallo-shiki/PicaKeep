@@ -540,6 +540,35 @@ void main() {
         expect(orphan?.eps, ['1']);
       });
     }
+
+    test('后台重扫尊重回收站索引且不关闭主 isolate 的连接', () async {
+      final orphan = await readableContent('Hidden orphan');
+      final trashId = 'rescan_hidden_$fixture';
+      Future<void> setTrashState(String state) =>
+          LocalTrashStore.instance.upsert(LocalTrashRecordData(
+            id: trashId,
+            state: state,
+            itemKind: 'managed_download',
+            itemId: trashId,
+            title: 'Hidden orphan',
+            subtitle: '',
+            cover: '',
+            sourceLabel: '',
+            originalPath: orphan,
+            trashedPath: '',
+            deletedAtMillis: 0,
+            sizeBytes: 0,
+            snapshotJson: '{}',
+          ));
+
+      await setTrashState(localTrashStateTrashed);
+      expect(await manager.rescan(), 0);
+      expect(rows(), isEmpty);
+
+      await setTrashState(localTrashStatePurged);
+      expect(await manager.rescan(), 1);
+      expect(rows().single['directory'], 'Hidden orphan');
+    });
   });
 
   group('Pixiv 产物形态：压缩包 / 单图（settings[154]）', () {
