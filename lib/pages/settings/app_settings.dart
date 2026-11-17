@@ -39,6 +39,13 @@ OverlayEntry? _managedDataModeHintEntry;
 Timer? _managedDataModeHintTimer;
 bool _suppressNextManagedDataSourceBusyMessage = false;
 
+/// 082 P0：空间不足 / 未知时的统一提示。
+///
+/// 只提示，**不拒绝迁移**：rename 不需要空间，禁令只作用在「rename 失败后复制」
+/// 这条回退路径上（真正的闸门在 `migrateDownloadEntries` 入口）。
+const String _downloadMigrationSpaceHint = '剩余空间不足，本次迁移不会使用「复制」兜底：'
+    'rename 失败的条目会报错并保留源文件。';
+
 void _showManagedDataModeHint(BuildContext context, String message) {
   print('[PicaKeep][ManagedDataSourceMode] show hint: $message');
   final contexts = <BuildContext>[
@@ -147,14 +154,65 @@ void _notifyManagedDataViews() {
   }
 }
 
-Future<int?> _reloadManagedDataManagers(
-    {bool rescanLocalComics = false}) async {
+/// 一次"周边数据重载"的逐段结果。
+///
+/// 为什么不是 `bool`：用户需要知道**哪一段**没成功。历史库重开失败与封面属主
+/// 扫描失败对用户的意义完全不同，一句"周边重载失败"既不能指导重试，也会把
+/// "只有封面没刷新"夸大成"整个切换失败"。
+class _ManagedDataReloadReport {
+  _ManagedDataReloadReport({required this.rescanLocalComics});
+
+  final bool rescanLocalComics;
+
+  /// 重扫返回的条目数；未重扫或该段失败时为 null。
+  int? scanCount;
+
+  /// 失败段的中文名，按执行顺序排列（用户可见）。
+  final List<String> failedSteps = <String>[];
+
+  bool get isComplete => failedSteps.isEmpty;
+
+  String get failedSummary => failedSteps.join('、');
+}
+
+/// 重扫/重开"收藏之外"的受管数据（历史、下载、本地库、封面属主）。
+///
+/// **失败语义（06 §5.3 修订）**：逐段执行、逐段收集，任何一段失败都记入
+/// [report.failedSteps]，**不中断后面几段**，也**不向上抛**。原因：
+/// - 收藏上下文已由根租约提交，不能因为周边重载失败就回滚（回滚只会制造
+///   "盘上新档位、内存旧档位"的第二重分裂）；
+/// - 但也不能像旧实现那样在最外层 catch 住只剩一句"失败"：历史/下载/本地库/
+///   封面是四条独立链路，必须让调用方把**具体哪条**没成功显示给用户。
+///
+/// 唯一的"整体失败"是调用方自己加的 `timeout`（见档位切换入口）：那属于未知
+/// 状态，由调用方按超时提示处理。
+Future<_ManagedDataReloadReport> _reloadManagedDataManagers({
+  bool rescanLocalComics = false,
+  bool favoritesAlreadyReopened = false,
+}) async {
+  final report = _ManagedDataReloadReport(rescanLocalComics: rescanLocalComics);
   LogManager.addLog(
     LogLevel.info,
     'ManagedDataReload',
     'start rescan=$rescanLocalComics',
   );
-  refreshLocalDataCaches();
+
+  Future<void> step(String label, Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (e, s) {
+      report.failedSteps.add(label);
+      LogManager.addLog(
+        LogLevel.error,
+        'ManagedDataReload',
+        '$label failed: $e\n$s',
+      );
+    }
+  }
+
+  await step('本地缓存索引', () async {
+    refreshLocalDataCaches();
+  });
 
   // 43 号续：顺手清掉本地库的"无封面"标记。
   //
@@ -166,146 +224,213 @@ Future<int?> _reloadManagedDataManagers(
   // `_LocalLibrarySourceCache.clearNoCoverSentinels` 本来就是为这件事写的
   //（注释原文："用于用户主动刷新/重扫——可能手动添加了封面文件"），
   // 但此前**全项目没有任何调用方**，是死代码。
-  await LocalLibraryManager().clearAllNoCoverSentinels();
+  await step('本地封面标记', () async {
+    await LocalLibraryManager().clearAllNoCoverSentinels();
+  });
 
-  LogManager.addLog(
-      LogLevel.info, 'ManagedDataReload', 'appdata.readData:start');
-  await appdata.readData().timeout(const Duration(seconds: 5));
-  LogManager.addLog(LogLevel.info, 'ManagedDataReload', 'appdata.readData:ok');
+  await step('本地设置', () async {
+    LogManager.addLog(
+        LogLevel.info, 'ManagedDataReload', 'appdata.readData:start');
+    await appdata.readData().timeout(const Duration(seconds: 5));
+    LogManager.addLog(
+        LogLevel.info, 'ManagedDataReload', 'appdata.readData:ok');
+  });
 
-  LogManager.addLog(
-    LogLevel.info,
-    'ManagedDataReload',
-    'HistoryManager.init:start',
-  );
-  await HistoryManager().init().timeout(const Duration(seconds: 10));
-  LogManager.addLog(
-      LogLevel.info, 'ManagedDataReload', 'HistoryManager.init:ok');
+  await step('历史记录', () async {
+    LogManager.addLog(
+      LogLevel.info,
+      'ManagedDataReload',
+      'HistoryManager.init:start',
+    );
+    await HistoryManager().init().timeout(const Duration(seconds: 10));
+    LogManager.addLog(
+        LogLevel.info, 'ManagedDataReload', 'HistoryManager.init:ok');
+  });
 
-  LogManager.addLog(
-    LogLevel.info,
-    'ManagedDataReload',
-    'prepare current download access:start',
-  );
   final localLibraryManager = LocalLibraryManager();
-  final mode = normalizeManagedDataSourceMode(
-    appdata.settings[managedDataSourceModeSettingIndex],
-  );
-  final currentDownloadParticipates = mode != managedDataSourceModeOriginalOnly;
-  final bypassDirectDownloadManager = await localLibraryManager
-      .shouldBypassDirectDownloadManagerForCurrentDownloads();
-  if (!currentDownloadParticipates) {
-    DownloadManager().dispose();
+  // 下面"本地漫画库"这一段要用它们决定走哪条扫描路径。下载段失败时保留默认值
+  // （按"当前下载目录参与"处理），让本地库仍能独立刷新 —— 两段互不连坐。
+  var currentDownloadParticipates = true;
+  var bypassDirectDownloadManager = false;
+
+  await step('下载记录', () async {
     LogManager.addLog(
       LogLevel.info,
       'ManagedDataReload',
-      'prepare current download access:skip DownloadManager because mode=original_only',
+      'prepare current download access:start',
     );
-  } else if (bypassDirectDownloadManager) {
-    DownloadManager().dispose();
-    LogManager.addLog(
-      LogLevel.info,
-      'ManagedDataReload',
-      'prepare current download access:skip DownloadManager for privileged fallback',
+    final mode = normalizeManagedDataSourceMode(
+      appdata.settings[managedDataSourceModeSettingIndex],
     );
-  } else {
+    currentDownloadParticipates = mode != managedDataSourceModeOriginalOnly;
+    if (!currentDownloadParticipates) {
+      DownloadManager().dispose();
+      LogManager.addLog(
+        LogLevel.info,
+        'ManagedDataReload',
+        'prepare current download access:skip DownloadManager because mode=original_only',
+      );
+      return;
+    }
+    bypassDirectDownloadManager = await localLibraryManager
+        .shouldBypassDirectDownloadManagerForCurrentDownloads();
+    if (bypassDirectDownloadManager) {
+      DownloadManager().dispose();
+      LogManager.addLog(
+        LogLevel.info,
+        'ManagedDataReload',
+        'prepare current download access:skip DownloadManager for privileged fallback',
+      );
+      return;
+    }
     await DownloadManager().init().timeout(const Duration(seconds: 10));
     LogManager.addLog(
       LogLevel.info,
       'ManagedDataReload',
       'prepare current download access:DownloadManager.init:ok',
     );
-  }
+  });
 
-  int? scanCount;
-  final privilegedManagedHandling =
-      await localLibraryManager.shouldUsePrivilegedManagedDownloadHandling();
-  if (rescanLocalComics) {
-    if (currentDownloadParticipates && bypassDirectDownloadManager) {
-      LogManager.addLog(
-        LogLevel.info,
-        'ManagedDataReload',
-        'LocalLibraryManager.refresh:start (privileged fallback rescan)',
-      );
-      await localLibraryManager.refresh();
-      scanCount = await localLibraryManager
-          .refreshCurrentDownloadsWithShizukuFallback();
-      LogManager.addLog(
-        LogLevel.info,
-        'ManagedDataReload',
-        'LocalLibraryManager.refresh:ok count=$scanCount (privileged fallback)',
-      );
-    } else if (privilegedManagedHandling) {
-      LogManager.addLog(
-        LogLevel.info,
-        'ManagedDataReload',
-        'LocalLibraryManager.refresh:start (managed privileged refresh)',
-      );
-      await localLibraryManager.refresh();
-      scanCount = (await localLibraryManager.getManagedDownloads()).length;
-      LogManager.addLog(
-        LogLevel.info,
-        'ManagedDataReload',
-        'LocalLibraryManager.refresh:ok count=$scanCount (managed privileged refresh)',
-      );
+  await step('本地漫画库', () async {
+    if (rescanLocalComics) {
+      final privilegedManagedHandling = await localLibraryManager
+          .shouldUsePrivilegedManagedDownloadHandling();
+      if (currentDownloadParticipates && bypassDirectDownloadManager) {
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.refresh:start (privileged fallback rescan)',
+        );
+        await localLibraryManager.refresh();
+        report.scanCount = await localLibraryManager
+            .refreshCurrentDownloadsWithShizukuFallback();
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.refresh:ok count=${report.scanCount} '
+              '(privileged fallback)',
+        );
+      } else if (privilegedManagedHandling) {
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.refresh:start (managed privileged refresh)',
+        );
+        await localLibraryManager.refresh();
+        report.scanCount =
+            (await localLibraryManager.getManagedDownloads()).length;
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.refresh:ok count=${report.scanCount} '
+              '(managed privileged refresh)',
+        );
+      } else {
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.rescan:start',
+        );
+        report.scanCount = await localLibraryManager.rescan();
+        LogManager.addLog(
+          LogLevel.info,
+          'ManagedDataReload',
+          'LocalLibraryManager.rescan:ok count=${report.scanCount}',
+        );
+      }
     } else {
       LogManager.addLog(
         LogLevel.info,
         'ManagedDataReload',
-        'LocalLibraryManager.rescan:start',
+        'LocalLibraryManager.refresh:start',
       );
-      scanCount = await localLibraryManager.rescan();
+      await localLibraryManager.refresh();
       LogManager.addLog(
         LogLevel.info,
         'ManagedDataReload',
-        'LocalLibraryManager.rescan:ok count=$scanCount',
+        'LocalLibraryManager.refresh:ok',
       );
     }
+  });
+
+  if (favoritesAlreadyReopened) {
+    // 根/模式切换已经由组服务的租约完成：`_finishRootSwitch` 内部执行了
+    // `manager.init()` + sidecar 重开，并且是在**同一冻结窗口**里做的。
+    // 这里再 init 一次只会把刚打开的句柄关掉再开一遍（storageGeneration 抖动、
+    // 封面属主重扫），不会带来任何新状态。
+    LogManager.addLog(
+      LogLevel.info,
+      'ManagedDataReload',
+      'LocalFavoritesManager.init:skip (root switch lease already reopened)',
+    );
   } else {
-    LogManager.addLog(
-      LogLevel.info,
-      'ManagedDataReload',
-      'LocalLibraryManager.refresh:start',
-    );
-    await localLibraryManager.refresh();
-    LogManager.addLog(
-      LogLevel.info,
-      'ManagedDataReload',
-      'LocalLibraryManager.refresh:ok',
-    );
+    await step('收藏夹', () async {
+      LogManager.addLog(
+        LogLevel.info,
+        'ManagedDataReload',
+        'LocalFavoritesManager.init:start',
+      );
+      await LocalFavoritesManager().init().timeout(const Duration(seconds: 15));
+      LogManager.addLog(
+        LogLevel.info,
+        'ManagedDataReload',
+        'LocalFavoritesManager.init:ok',
+      );
+    });
   }
 
-  LogManager.addLog(
-    LogLevel.info,
-    'ManagedDataReload',
-    'LocalFavoritesManager.init:start',
-  );
-  await LocalFavoritesManager().init().timeout(const Duration(seconds: 15));
-  LogManager.addLog(
-    LogLevel.info,
-    'ManagedDataReload',
-    'LocalFavoritesManager.init:ok',
-  );
-
+  // UI 通知本身不参与成败：`_notifyManagedDataViews` 内部逐步 catch 并记日志，
+  // 刷不刷新得动界面不该让"数据是否重载成功"变成失败。
   _notifyManagedDataViews();
-  LogManager.addLog(LogLevel.info, 'ManagedDataReload', 'notifyViews:ok');
-  return scanCount;
+
+  // 本地权限/根目录恢复后，重试失败的封面属主扫描；缺权限时恢复函数
+  // 保持屏障关闭，不能把暂时不可读解释为空。
+  await step('封面关联', () async {
+    await retryCoverLifecycleAfterSourceRecovery();
+  });
+  LogManager.addLog(
+    LogLevel.info,
+    'ManagedDataReload',
+    report.isComplete
+        ? 'notifyViews:ok'
+        : 'notifyViews:ok failed=${report.failedSummary}',
+  );
+  return report;
 }
 
 Future<void> _refreshLocalComics(BuildContext context) async {
   _showSettingMessage(context, '正在刷新本地漫画'.tl);
-  await _reloadManagedDataManagers();
+  // 不再只弹"已刷新"：重载是分段的，历史/下载/本地库/封面任何一段没成功都要
+  // 让用户看见（以前这些失败会一路抛到上层，用户只得到一句无信息的失败）。
+  final report = await _reloadManagedDataManagers();
   if (context.mounted) {
-    _showSettingMessage(context, '已刷新本地漫画'.tl);
+    _showSettingMessage(
+      context,
+      report.isComplete ? '已刷新本地漫画'.tl : '已刷新，但${report.failedSummary}未完成'.tl,
+    );
   }
 }
 
+/// 切换受管数据源档位（settings[75]）。
+///
+/// ## 顺序是硬约束（06 §5.3）
+///
+/// **先**由组服务拿根租约：冻结新结构操作 → 等已 prepare 的操作 settle/恢复 →
+/// 冲突就直接抛（此刻一个字节配置都没写）→ 才在租约内持久化 settings[75] →
+/// 服务应用新 runtime 并重开 sidecar → 解冻。
+///
+/// 改动前这里是"先改 live 数组 + 先 `setManagedDataSourceMode` + 先落盘，最后才
+/// 重开 manager"：旧根上未完成的收藏夹操作会在配置已经变成新值之后才被发现，
+/// 于是"设置里显示新档位、磁盘上还是旧库"这种分裂状态无法自愈。现在旧实现那条
+/// 前置写入被整段删除，配置只能由 `persistConfiguration` 在 settle 之后提交。
 Future<void> _changeManagedDataSourceMode(
   BuildContext context,
   String value,
 ) async {
   final nextValue = normalizeManagedDataSourceMode(value);
-  final previousValue = appdata.settings[managedDataSourceModeSettingIndex];
+  final previousValue = normalizeManagedDataSourceMode(
+    appdata.settings[managedDataSourceModeSettingIndex],
+  );
   LogManager.addLog(
     LogLevel.info,
     'ManagedDataSourceMode',
@@ -315,19 +440,51 @@ Future<void> _changeManagedDataSourceMode(
     return;
   }
   _showSettingMessage(context, '正在切换数据库路径'.tl);
-  appdata.settings[managedDataSourceModeSettingIndex] = nextValue;
-  setManagedDataSourceMode(nextValue);
-  await appdata.updateSettings().timeout(const Duration(seconds: 5));
   try {
-    await _reloadManagedDataManagers().timeout(const Duration(seconds: 20));
+    // 这里**不加**人为超时：`requestManagedDataRootSwitch` 的等待时间由真实
+    // settle 决定（可能是一整夹复制的时长）。给它套 `timeout` 只会在配置已经
+    // 写下去之后回头报"失败"，用户重试就变成第二次切换 —— 那才是真正的分裂。
+    await LocalFavoriteGroupService.instance.requestManagedDataRootSwitch(
+      nextMode: nextValue,
+      // 设置页只切档位，**不**碰受管根：显式声明"不改 override"，
+      // 这样既不会把用户的数据源清掉，也不依赖调用方回读当前值。
+      updateOverride: false,
+      nextOverridePath: null,
+      // 纯持久化：只提交 settings[75] 这一个槽。这里**不得**再请求一次根
+      // 切换、也不得调用同步 setter —— 那会在租约内自我死锁/触发忙拒绝。
+      // 锁顺序固定为"根租约 → 设置提交"，与导入侧一致。
+      persistConfiguration: () => appdata.settingsCommit.commitPatch(
+        {managedDataSourceModeSettingIndex: nextValue},
+        reason: 'managedDataRootSwitch',
+      ),
+    );
+  } on LocalFavoriteGroupBusyException catch (e, s) {
+    // 冲突：旧根上还有未完成的收藏夹操作。**配置未写**，盘面仍是旧档位。
     LogManager.addLog(
-      LogLevel.info,
+      LogLevel.warning,
       'ManagedDataSourceMode',
-      'switch success $previousValue -> $nextValue',
+      'switch rejected $previousValue -> $nextValue: ${e.code} ${e.message}\n$s',
     );
     if (context.mounted) {
-      _showSettingMessage(context, '已切换数据库路径'.tl);
+      _showSettingMessage(context, '有未完成的收藏夹操作，请稍后重试'.tl);
     }
+    return;
+  } on SettingsCommitException catch (e, s) {
+    // 持久化失败：协调器已把本次槽回滚（除非 recoveryRequired）。
+    // 只有回滚确认成功时才能说"设置未保存"；恢复未完成的要如实提示。
+    LogManager.addLog(
+      LogLevel.error,
+      'ManagedDataSourceMode',
+      'switch persist failed $previousValue -> $nextValue '
+          'recoveryRequired=${e.recoveryRequired}: $e\n$s',
+    );
+    if (context.mounted) {
+      _showSettingMessage(
+        context,
+        (e.recoveryRequired ? '设置写入失败且回滚未完成，请重试恢复' : '切换失败，设置未保存').tl,
+      );
+    }
+    return;
   } catch (e, s) {
     LogManager.addLog(
       LogLevel.error,
@@ -335,9 +492,74 @@ Future<void> _changeManagedDataSourceMode(
       'Failed to switch managed data source mode from $previousValue to $nextValue: $e\n$s',
     );
     if (context.mounted) {
-      _showSettingMessage(context, '切换失败，已恢复原设置'.tl);
+      // 不承诺"已恢复原设置"：配置可能已经落盘成功而 runtime 应用失败，
+      // 那种情况只有重启/再次切换才能自愈，谎报恢复会让用户以为盘面没变。
+      _showSettingMessage(context, '切换失败，请重试'.tl);
     }
     return;
+  }
+
+  // 收藏侧已由租约重开：这里只重扫其它受管数据（历史/下载/本地库/封面属主），
+  // 不再把刚打开的收藏句柄关掉重开。
+  //
+  // 这里的失败**不能**回滚已确定的收藏切换：mode/override 与收藏句柄已经由租约
+  // 提交，回滚只会制造"盘上是新档位、内存是旧档位"的第二重分裂。但也不能像以前
+  // 那样只写日志再弹"已切换"——用户看到的必须与真实状态一致。
+  //
+  // 两层信息都要保留：`report.failedSteps` 说明**哪几段**没成功（用户能据此重试
+  // 具体功能），`timeout`/未捕获异常说明"连分段结果都拿不到"（未知状态）。
+  _ManagedDataReloadReport? report;
+  Object? reloadError;
+  try {
+    report = await _reloadManagedDataManagers(favoritesAlreadyReopened: true)
+        .timeout(const Duration(seconds: 20));
+  } catch (e, s) {
+    reloadError = e;
+    LogManager.addLog(
+      LogLevel.error,
+      'ManagedDataSourceMode',
+      'switch applied but surroundings reload did not finish '
+          '$previousValue -> $nextValue: $e\n$s',
+    );
+  }
+  if (report == null) {
+    LogManager.addLog(
+      LogLevel.warning,
+      'ManagedDataSourceMode',
+      'switch partially applied (favorites switched, surroundings reload unknown) '
+          '$previousValue -> $nextValue: ${reloadError?.runtimeType}',
+    );
+  } else if (!report.isComplete) {
+    LogManager.addLog(
+      LogLevel.warning,
+      'ManagedDataSourceMode',
+      'switch partially applied (favorites switched, failed=${report.failedSummary}) '
+          '$previousValue -> $nextValue',
+    );
+  } else {
+    LogManager.addLog(
+      LogLevel.info,
+      'ManagedDataSourceMode',
+      'switch success $previousValue -> $nextValue',
+    );
+  }
+  if (context.mounted) {
+    // 提示必须与真实状态一致，且**指明失败段**：
+    // - 全部成功：旧文案不变（有既有 UI/文档引用）；
+    // - 部分段失败：说出段名，用户知道要重试的是历史/下载/本地库/封面中的哪一个；
+    // - 超时/未知：不谎称"周边已重载"，也不谎称"设置未保存"（配置已提交）。
+    //
+    // 用显式 if/else 而不是 `switch` + when 守卫：可空局部变量在守卫里的类型提升
+    // 依赖分析器版本，这里不能冒险；分支本身也只有三种。
+    final String message;
+    if (report == null) {
+      message = '收藏已切换，但周边数据未能全部重载，请稍后重试'.tl;
+    } else if (report.isComplete) {
+      message = '已切换数据库路径'.tl;
+    } else {
+      message = '收藏已切换，${report.failedSummary}未能重载'.tl;
+    }
+    _showSettingMessage(context, message);
   }
 }
 
@@ -367,10 +589,25 @@ Future<void> _rescanLocalComics(BuildContext context) async {
 
 Future<void> _runRescanLocalComics(BuildContext context) async {
   _showSettingMessage(context, '正在扫描...'.tl);
-  final count = await _reloadManagedDataManagers(rescanLocalComics: true) ?? 0;
-  if (context.mounted) {
-    _showSettingMessage(context, '扫描完成，当前共 $count 个本地项目'.tl);
+  final report = await _reloadManagedDataManagers(rescanLocalComics: true);
+  if (!context.mounted) {
+    return;
   }
+  if (!report.isComplete) {
+    // 扫描段失败时不能说"当前共 N 个"：那会把上一次的结果冒充成本次扫描结果。
+    // 其余段（历史/下载/封面）失败也不影响本句的主语（扫描），但一并列出。
+    _showSettingMessage(
+      context,
+      report.rescanLocalComics && report.scanCount == null
+          ? '扫描未完成：${report.failedSummary}'.tl
+          : '扫描已完成，但${report.failedSummary}未完成'.tl,
+    );
+    return;
+  }
+  _showSettingMessage(
+    context,
+    '扫描完成，当前共 ${report.scanCount ?? 0} 个本地项目'.tl,
+  );
 }
 
 class _AndroidShizukuStatus {
@@ -385,6 +622,98 @@ class _AndroidShizukuStatus {
   final bool permissionGranted;
 }
 
+/// 安卓共享存储权限模式。
+///
+/// - [legacy]：Android 10 及以下，依赖 `READ/WRITE_EXTERNAL_STORAGE` +
+///   `requestLegacyExternalStorage`；
+/// - [manageAllFiles]：Android 11+，依赖 `MANAGE_EXTERNAL_STORAGE`；
+/// - [unavailable]：无法确认（channel 异常/字段缺失），一律按 blocked 处理。
+enum AndroidStorageAccessMode { legacy, manageAllFiles, unavailable }
+
+/// 原生 `getStorageAccessStatus` 的 Dart 侧快照。
+///
+/// `granted` 与 `isLegacy` 是**两个独立维度**：API 29 上可能权限已授予但系统
+/// 没启用 legacy（`granted=true, isLegacy=false`），此时裸路径仍会被 scoped
+/// storage 拦截，门禁必须 blocked。
+class AndroidStorageAccessStatus {
+  const AndroidStorageAccessStatus({
+    required this.sdkInt,
+    required this.mode,
+    required this.granted,
+    required this.isLegacy,
+    required this.canRequest,
+    this.externalStorageRoot = kAndroidDefaultSharedStorageRoot,
+  });
+
+  final int sdkInt;
+  final AndroidStorageAccessMode mode;
+  final bool granted;
+  final bool isLegacy;
+  final bool canRequest;
+  final String externalStorageRoot;
+
+  bool get available => mode != AndroidStorageAccessMode.unavailable;
+
+  /// channel 异常/字段缺失时的状态：不可用且不可申请。
+  ///
+  /// 不能回退成 `legacy + canRequest:true` —— 那会弹一个根本不起作用的系统
+  /// 权限框，用户点完还是失败。
+  static const AndroidStorageAccessStatus unavailable =
+      AndroidStorageAccessStatus(
+    sdkInt: 0,
+    mode: AndroidStorageAccessMode.unavailable,
+    granted: false,
+    isLegacy: false,
+    canRequest: false,
+  );
+
+  factory AndroidStorageAccessStatus.fromChannel(Object? result) {
+    if (result is! Map) {
+      return unavailable;
+    }
+    final map = result.cast<Object?, Object?>();
+    // 六个字段必须齐全且类型正确；缺任一都视为“无法确认”，绝不能构造出一个
+    // 看似合法的 legacy 状态 —— 否则门禁会判成 blockedLegacyNotActive 而不是
+    // blockedUnavailable，用户拿到的修复指引是错的。
+    final sdkIntValue = map['sdkInt'];
+    final grantedValue = map['granted'];
+    final isLegacyValue = map['isLegacy'];
+    final canRequestValue = map['canRequest'];
+    final rootValue = map['externalStorageRoot'];
+    if (sdkIntValue is! num ||
+        grantedValue is! bool ||
+        isLegacyValue is! bool ||
+        canRequestValue is! bool ||
+        rootValue is! String) {
+      return unavailable;
+    }
+    final mode = switch (map['mode']) {
+      'legacy' => AndroidStorageAccessMode.legacy,
+      'manageAllFiles' => AndroidStorageAccessMode.manageAllFiles,
+      _ => AndroidStorageAccessMode.unavailable,
+    };
+    if (mode == AndroidStorageAccessMode.unavailable) {
+      return unavailable;
+    }
+    final root = rootValue.trim();
+    if (root.isEmpty) {
+      return unavailable;
+    }
+    return AndroidStorageAccessStatus(
+      sdkInt: sdkIntValue.toInt(),
+      mode: mode,
+      granted: grantedValue,
+      isLegacy: isLegacyValue,
+      canRequest: canRequestValue,
+      externalStorageRoot: root,
+    );
+  }
+}
+
+/// 本应用私有数据目录；非 Android 返回 null（避免桌面单测里读未初始化的
+/// `App.dataPath`）。
+String? _androidAppPrivateRoot() => App.isAndroid ? App.dataPath : null;
+
 class _AndroidStorageAccessController {
   _AndroidStorageAccessController._();
 
@@ -394,26 +723,74 @@ class _AndroidStorageAccessController {
   static const MethodChannel _channel =
       MethodChannel('lingxue.picakeep/storage_access');
 
-  Future<bool> hasManageAllFilesAccess() async {
+  /// 读取当前共享存储权限状态。
+  ///
+  /// 非 Android 返回字段完整的“全部可用”状态（桌面不进入 Android 目录
+  /// 浏览器，该状态只用于类型完整）；channel 异常返回 [unavailable]。
+  Future<AndroidStorageAccessStatus> getStorageAccessStatus() async {
     if (!App.isAndroid) {
-      return true;
+      return const AndroidStorageAccessStatus(
+        sdkInt: 0,
+        mode: AndroidStorageAccessMode.manageAllFiles,
+        granted: true,
+        isLegacy: true,
+        canRequest: false,
+      );
     }
     try {
-      return await _channel.invokeMethod<bool>('hasManageAllFilesAccess') ??
-          false;
+      final result = await _channel.invokeMethod<Object>(
+        'getStorageAccessStatus',
+      );
+      return AndroidStorageAccessStatus.fromChannel(result);
     } catch (_) {
-      return false;
+      return AndroidStorageAccessStatus.unavailable;
     }
   }
 
-  Future<void> openManageAllFilesAccessSettings() async {
+  /// 申请 Android 10 及以下的 `READ/WRITE_EXTERNAL_STORAGE`。
+  Future<({bool granted, bool permanentlyDenied})>
+      requestLegacyStoragePermission() async {
+    if (!App.isAndroid) {
+      return (granted: false, permanentlyDenied: false);
+    }
+    try {
+      final result = await _channel.invokeMethod<Object>(
+        'requestLegacyStoragePermission',
+      );
+      final map = (result as Map?)?.cast<Object?, Object?>();
+      return (
+        granted: map?['granted'] == true,
+        permanentlyDenied: map?['permanentlyDenied'] == true,
+      );
+    } catch (_) {
+      return (granted: false, permanentlyDenied: false);
+    }
+  }
+
+  /// 打开系统存储权限设置页（pre-R 走应用详情页，R+ 走所有文件访问页）。
+  Future<void> openStorageAccessSettings() async {
     if (!App.isAndroid) {
       return;
     }
     try {
-      await _channel.invokeMethod<void>('openManageAllFilesAccessSettings');
+      await _channel.invokeMethod<void>('openStorageAccessSettings');
     } catch (_) {}
   }
+
+  /// 兼容旧调用点；新代码应使用 [getStorageAccessStatus]。
+  @Deprecated('use getStorageAccessStatus')
+  Future<bool> hasManageAllFilesAccess() async {
+    final status = await getStorageAccessStatus();
+    return status.available &&
+        status.granted &&
+        (status.mode == AndroidStorageAccessMode.manageAllFiles ||
+            status.isLegacy);
+  }
+
+  /// 兼容旧调用点；新代码应使用 [openStorageAccessSettings]。
+  @Deprecated('use openStorageAccessSettings')
+  Future<void> openManageAllFilesAccessSettings() =>
+      openStorageAccessSettings();
 
   Future<_AndroidShizukuStatus> getShizukuStatus({
     bool forceRefresh = false,
@@ -727,7 +1104,9 @@ class _AndroidManageAllFilesAccessTile extends StatefulWidget {
 class _AndroidManageAllFilesAccessTileState
     extends State<_AndroidManageAllFilesAccessTile>
     with WidgetsBindingObserver {
-  bool? _granted;
+  AndroidStorageAccessStatus? _status;
+  bool _permanentlyDenied = false;
+  bool _busy = false;
 
   @override
   void initState() {
@@ -755,42 +1134,165 @@ class _AndroidManageAllFilesAccessTileState
   }
 
   Future<void> _load() async {
-    final granted = await _AndroidStorageAccessController.instance
-        .hasManageAllFilesAccess();
+    // `permanentlyDenied` 只能从一次拒绝结果里得知，原生状态里没有该字段；
+    // 进程重启后本页会退回“未授权/点击申请”，再次点击会重新请求（系统可能
+    // 直接拒绝）。这是已知的跨重启限制，不做本地持久化，避免把“上次永久拒绝”
+    // 当成当前事实。
+    final status =
+        await _AndroidStorageAccessController.instance.getStorageAccessStatus();
     if (!mounted) {
       return;
     }
     setState(() {
-      _granted = granted;
+      _status = status;
+      if (!status.available || status.granted) {
+        _permanentlyDenied = false;
+      }
     });
   }
 
   Future<void> _openSettings() async {
-    await _AndroidStorageAccessController.instance
-        .openManageAllFilesAccessSettings();
+    await _AndroidStorageAccessController.instance.openStorageAccessSettings();
     await _load();
+  }
+
+  Future<void> _requestLegacyPermission() async {
+    if (_busy) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final result = await _AndroidStorageAccessController.instance
+          .requestLegacyStoragePermission();
+      if (!mounted) {
+        return;
+      }
+      setState(() => _permanentlyDenied = result.permanentlyDenied);
+      await _load();
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _showLegacyNotActiveDialog() async {
+    // 只有装了 Shizuku 才给“去 Shizuku 设置”，否则按钮点了也打不开。
+    final shizukuAvailable =
+        await _AndroidStorageAccessController.instance.isShizukuAvailable();
+    if (!mounted) {
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('系统未启用兼容存储（legacy）'.tl),
+        content: Text(
+          '即使已授予存储权限，系统仍可能没有启用兼容存储（legacy），'
+                  '裸路径会被 scoped storage 拦截。\n\n'
+                  'Root/Shizuku 只能提供只读浏览，不能替代下载写入权限；'
+                  '如需写入，请改用系统 SAF 目录选择器、换 ROM 或换设备。'
+              .tl,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text('知道了'.tl),
+          ),
+          if (shizukuAvailable)
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                unawaited(
+                  _AndroidStorageAccessController.instance.openShizukuApp(),
+                );
+              },
+              child: Text('去 Shizuku 设置'.tl),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _titleFor(AndroidStorageAccessStatus status) {
+    if (!status.available) {
+      return '安卓存储权限'.tl;
+    }
+    return (status.mode == AndroidStorageAccessMode.manageAllFiles
+            ? '安卓全部文件访问权限'
+            : '安卓存储权限')
+        .tl;
+  }
+
+  String _subtitleFor(AndroidStorageAccessStatus status) {
+    if (!status.available) {
+      return '无法确认存储权限状态；点击重试'.tl;
+    }
+    if (status.mode == AndroidStorageAccessMode.legacy && !status.isLegacy) {
+      return '系统未启用兼容存储（legacy）；内置浏览与下载写入不可用，'
+              '请用 Shizuku/Root 只读或改用 SAF'
+          .tl;
+    }
+    if (status.mode == AndroidStorageAccessMode.legacy && !status.granted) {
+      return (_permanentlyDenied ? '权限被永久拒绝；点击去系统设置' : '未授权；点击申请存储权限').tl;
+    }
+    if (status.mode == AndroidStorageAccessMode.manageAllFiles &&
+        !status.granted) {
+      return '未授权；点击这里跳转系统设置页申请权限'.tl;
+    }
+    return '已授权；长按“浏览”可进入内置文件夹浏览页'.tl;
+  }
+
+  Future<void> _handleTap(AndroidStorageAccessStatus status) async {
+    if (!status.available) {
+      await _load();
+      return;
+    }
+    if (status.mode == AndroidStorageAccessMode.legacy) {
+      if (!status.isLegacy) {
+        await _showLegacyNotActiveDialog();
+        return;
+      }
+      if (!status.granted) {
+        if (_permanentlyDenied) {
+          await _openSettings();
+        } else {
+          await _requestLegacyPermission();
+        }
+        return;
+      }
+      await _openSettings();
+      return;
+    }
+    await _openSettings();
   }
 
   @override
   Widget build(BuildContext context) {
-    final granted = _granted;
+    final status = _status;
+    final granted = status != null &&
+        status.available &&
+        status.granted &&
+        (status.mode == AndroidStorageAccessMode.manageAllFiles ||
+            status.isLegacy);
     return ListTile(
       leading: const Icon(Icons.folder_copy_outlined),
-      title: Text('安卓全部文件访问权限'.tl),
+      title: Text(
+        status == null ? '安卓存储权限'.tl : _titleFor(status),
+      ),
       subtitle: Text(
-        granted == null
-            ? '正在检测权限状态'.tl
-            : granted
-                ? '已授权；长按“浏览”可进入内置文件夹浏览页'.tl
-                : '未授权；点击这里跳转系统设置页申请权限'.tl,
+        status == null ? '正在检测权限状态'.tl : _subtitleFor(status),
       ),
       trailing: Icon(
-        granted == true ? Icons.check_circle_outline : Icons.chevron_right,
+        granted ? Icons.check_circle_outline : Icons.chevron_right,
       ),
-      onTap: _openSettings,
+      onTap: status == null ? null : () => _handleTap(status),
     );
   }
 }
+
+const _privilegedCoverCacheNotice = '封面仅在需要特权读取时按需转存到应用内，普通可读封面直接使用。'
+    '特权读取保留兼容支持，后续封面维护集中到统一缓存。';
 
 class _AndroidShizukuModeTile extends StatefulWidget {
   const _AndroidShizukuModeTile();
@@ -976,7 +1478,7 @@ class _AndroidShizukuModeTileState extends State<_AndroidShizukuModeTile>
     return buildResponsiveSettingTile(
       leading: const Icon(Icons.verified_user_outlined),
       title: Text('Shizuku 授权'.tl),
-      subtitle: Text(subtitle),
+      subtitle: Text('$subtitle\n${_privilegedCoverCacheNotice.tl}'),
       trailingWidth: 60,
       trailing: Switch(
         value: enabled,
@@ -1095,14 +1597,13 @@ class _AndroidRootModeTileState extends State<_AndroidRootModeTile>
   @override
   Widget build(BuildContext context) {
     final enabled = _enabled;
+    final subtitle = enabled
+        ? 'Root 模式已开启；仅在访问受限目录时使用已授权的 su 权限'.tl
+        : '关闭状态；只有手动开启这个开关时才会尝试申请 su 权限'.tl;
     return buildResponsiveSettingTile(
       leading: const Icon(Icons.admin_panel_settings_outlined),
       title: Text('Root 模式'.tl),
-      subtitle: Text(
-        enabled
-            ? 'Root 模式已开启；仅在访问受限目录时使用已授权的 su 权限'.tl
-            : '关闭状态；只有手动开启这个开关时才会尝试申请 su 权限'.tl,
-      ),
+      subtitle: Text('$subtitle\n${_privilegedCoverCacheNotice.tl}'),
       trailingWidth: 60,
       trailing: Switch(
         value: enabled,
@@ -1187,7 +1688,14 @@ Widget buildAppSettings(double width, BuildContext context) {
       page: UntranslatedTagsPage(),
     ),
     SettingsTitle('存储位置'.tl),
+    // 079 P0-6：M4（漫画换下载目录）的入口就在这个分区。与「下载」分区顶部
+    // （download_settings.dart 的 `_buildDownloadSettings` 第一项）同构：点
+    // 「后台运行」关掉对话框后，用户仍能在这里看到当前任务进度与「查看」，
+    // 不必回弹窗或换页。无任务时它返回 `SizedBox.shrink()`，不占高度。
+    const MigrationTaskPanel(),
     const _DownloadDirTile(),
+    // 080 P2-2：下载根与系统相册的隔离开关（默认关）。
+    const _DownloadRootMediaVisibleTile(),
     const _LowStorageMigrationTile(),
     const _PendingDownloadMigrationTile(),
     const _OriginalDownloadDirTile(),
@@ -1410,8 +1918,8 @@ class _LocalLibraryShowAllDatabaseRecordsTileState
     });
     try {
       await appdata.updateSettings();
-      await _reloadManagedDataManagers();
     } catch (e, s) {
+      // 只有"设置本身没写下去"才回滚内存值：盘面没变，内存也不该变。
       LogManager.addLog(
         LogLevel.error,
         'LocalLibraryShowAllDatabaseRecords',
@@ -1422,12 +1930,19 @@ class _LocalLibraryShowAllDatabaseRecordsTileState
       if (mounted) {
         _showSettingMessage(context, '切换失败，已恢复原设置'.tl);
       }
+      return;
     } finally {
       if (mounted) {
         setState(() {
           _busy = false;
         });
       }
+    }
+    // 设置已经落盘：后面重载失败**不能**把内存值改回去（那会让界面与盘面不一致，
+    // 下次冷读又跳回来）。这里只如实提示"哪一段没重载"，用户可再点一次刷新。
+    final report = await _reloadManagedDataManagers();
+    if (mounted && !report.isComplete) {
+      _showSettingMessage(context, '设置已保存，但${report.failedSummary}未重载'.tl);
     }
   }
 
@@ -1524,7 +2039,11 @@ class _ManagedDataSourceModeTileState
       _pendingValue = value;
     });
     try {
-      await widget.onChanged(value).timeout(const Duration(seconds: 20));
+      // 这里**不设**超时：真正的等待量是"旧根上未完成操作 settle 完"的时长，
+      // 可能是一整夹复制。改动前套的 20s 会在切换其实已经成功之后回头报失败，
+      // 用户再点一次就变成第二次切换。忙态由租约本身串行化（重复点击会走
+      // `LocalFavoriteGroupBusyException` 分支并给出明确提示），不需要靠超时兜底。
+      await widget.onChanged(value);
       if (mounted && hintMessage != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
@@ -1533,12 +2052,13 @@ class _ManagedDataSourceModeTileState
         });
       }
     } catch (e, s) {
+      // 用户可见的失败提示已经在切换入口内按失败类型给过（冲突/持久化失败/
+      // 其它），这里只留日志：再 rethrow 会让 tap 回调产生未处理异步错误。
       LogManager.addLog(
         LogLevel.error,
         'ManagedDataSourceMode',
         'selectValue failed for target=$value: $e\n$s',
       );
-      rethrow;
     } finally {
       if (mounted) {
         setState(() {
@@ -1961,11 +2481,15 @@ class _DirectoryPathDialogState extends State<_DirectoryPathDialog> {
   }
 }
 
-/// 进度文案里的阶段名。
-String _migrationPhaseLabel(DownloadMigrationPhase phase) => switch (phase) {
-      DownloadMigrationPhase.copying => '正在复制'.tl,
-      DownloadMigrationPhase.cleaningUp => '正在清理旧目录'.tl,
-      DownloadMigrationPhase.moving => '正在转移'.tl,
+/// 进度文案里的阶段名（M4 的 `phase.name` → 中文）。
+String _migrationStageLabel(String stage) => switch (stage) {
+      // 079 P0-7：迁移前的元数据预扫（只统计字节，不动文件）。
+      'scanning' => '正在统计大小'.tl,
+      'preparing' => '正在准备复制'.tl,
+      'copying' => '正在复制'.tl,
+      'cleaningUp' => '正在清理旧目录'.tl,
+      'moving' => '正在转移'.tl,
+      _ => '正在迁移'.tl,
     };
 
 /// 迁移进度弹窗：显示"一本本搬"的进度，可退到后台继续。
@@ -1976,7 +2500,9 @@ class _MigrationProgressDialog extends StatefulWidget {
   const _MigrationProgressDialog({
     required this.task,
     this.title = '正在转移下载数据',
-    this.hint = '新目录已经可以使用，没搬完的部分之后可以继续。',
+    // 088 收官：下载根要等这一轮搬完、库到位之后才切，过程中下载仍用原目录。
+    // 旧文案"新目录已经可以使用"在新顺序下是错的（那时 settings[22] 还没动）。
+    this.hint = '下载目录会在全部搬完之后才切换；没搬完的部分之后可以继续。',
   });
 
   /// 正在跑的迁移任务；null 表示已有任务在跑（不会并发搬同一批文件）。
@@ -2011,6 +2537,8 @@ class _MigrationProgressDialogState extends State<_MigrationProgressDialog> {
     return PopScope(
       canPop: false,
       child: AlertDialog(
+        insetPadding: migrationDialogInsetPadding(context),
+        contentPadding: kMigrationDialogContentPaddingInsets,
         title: Row(
           children: [
             Icon(
@@ -2021,52 +2549,65 @@ class _MigrationProgressDialogState extends State<_MigrationProgressDialog> {
             Expanded(child: Text(widget.title.tl)),
           ],
         ),
-        content: AnimatedBuilder(
-          animation: DownloadMigrationController.instance,
-          builder: (context, _) {
-            final progress = DownloadMigrationController.instance.progress;
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: LinearProgressIndicator(
-                    value: progress?.fraction,
-                    minHeight: 8,
-                    backgroundColor: theme.colorScheme.surfaceContainerHighest,
+        content: migrationDialogContent(
+          context,
+          AnimatedBuilder(
+            animation: MigrationTaskController.instance,
+            builder: (context, _) {
+              // 077：优先读壳里 M4 adapter 的映射；壳里没有时退回
+              // `DownloadMigrationController` 的原始进度（例如 startCopy 刚起步）。
+              final shell = MigrationTaskController.instance;
+              MigrationProgress? progress;
+              if (shell.current?.kind == kDownloadMigrationTaskKind) {
+                progress = shell.progress;
+              }
+              final raw = DownloadMigrationController.instance.progress;
+              progress ??= raw == null
+                  ? null
+                  : MigrationProgress(
+                      stage: raw.phase.name,
+                      completed: raw.completed,
+                      total: raw.total,
+                      currentEntry: raw.currentEntry,
+                      // M4 的 total/completed 单位是**文件数**（迁移引擎口径），
+                      // 文案必须写「个文件」。
+                      unit: MigrationUnit.files,
+                      processedBytes: raw.processedBytes,
+                      totalBytes: raw.totalBytes,
+                      currentEntryBytes: raw.currentEntryBytes,
+                      currentEntryTotalBytes: raw.currentEntryTotalBytes,
+                      // total<=0 时 raw.fraction 旧行为返回 1，必须守卫。
+                      overallFraction: raw.total > 0 ? raw.fraction : null,
+                    );
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  MigrationProgressView(
+                    progress: progress,
+                    value: progress?.displayFraction,
+                    stageLabel: progress == null
+                        ? '正在准备...'.tl
+                        : _migrationStageLabel(progress.stage),
+                    // 133：M4 改为 TwinTrack 同款两行（剩余项 + 速度）。
+                    // `showRemainingTotals` 为真时视图只渲染这两行，`showByteTotals`
+                    // 不参与；这里显式传 true 是为了让"字节总量"语义保持开启 ——
+                    // 万一今后关掉两行开关，退回的也是「已处理 / 总量」而不是空白。
+                    showByteTotals: true,
+                    showRemainingTotals: true,
+                    notice: MigrationNotificationController.instance.notice,
                   ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  progress == null
-                      ? '正在准备...'.tl
-                      : '${_migrationPhaseLabel(progress.phase)} '
-                          '${progress.completed} / ${progress.total} 项 · '
-                          '${(progress.fraction * 100).round()}%',
-                  style: theme.textTheme.bodyMedium,
-                ),
-                if (progress != null && progress.currentEntry.isNotEmpty) ...[
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 12),
                   Text(
-                    progress.currentEntry,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    widget.hint.tl,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ],
-                const SizedBox(height: 12),
-                Text(
-                  widget.hint.tl,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            );
-          },
+              );
+            },
+          ),
         ),
         actions: [
           TextButton(
@@ -2079,17 +2620,489 @@ class _MigrationProgressDialogState extends State<_MigrationProgressDialog> {
   }
 }
 
+/// 迁移重开判据使用的根路径归一：先做 Android 别名规范化，再统一分隔符并去掉
+/// 尾部分隔符。只用于比较，不写回设置。
+String _normalizedDownloadRootForSettings(String path) {
+  final normalized = normalizeDownloadDestinationPath(
+    path,
+    appPrivateRoot: _androidAppPrivateRoot(),
+  );
+  var result = normalized.replaceAll('\\', '/');
+  while (result.length > 1 && result.endsWith('/')) {
+    result = result.substring(0, result.length - 1);
+  }
+  return result;
+}
+
+/// 日志用的根标记（080 R6）：只出目录 basename，绝不出完整用户路径。
+///
+/// 空路径 / 根目录没有可辨识的 basename，用固定占位符，避免把 `/` 或空串
+/// 原样写进日志后被误读成"路径丢了"。
+/// 设置页日志里的下载根标签；规则与迁移内部完全一致（最后两段路径）。
+///
+/// 直接复用 `downloadRootLogLabel` 而不是各写一份：事故排查时同一轮日志里
+/// 会混着两边打的根名字，两份规则一旦漂移就会出现"设置页说 `p`、
+/// 迁移说 `picakeep/p`"，反而更难对。
+String _logDownloadRootLabel(String path) => downloadRootLogLabel(path);
+
+/// 写 `settings[22]` 并把活动库切到 [newPath]；失败回滚设置并提示。
+///
+/// 与 `_setDownloadPath` 的区别：**不碰 UI**（不 `setState`、不重扫）。迁移
+/// prelude 在顶层函数里也要用，拿不到 `_DownloadDirTileState` 的 `setState`。
+///
+/// [forceReopen] 为 true 时，即使 `settings[22]` 已经等于 [newPath]，也先
+/// `dispose()` 再 `init()`。用于 seed 刚把 `to/download.db` 换成新 inode 的
+/// 场景：`DownloadManager.init()` 只看路径字符串，不重开就会继续读旧 inode。
+///
+/// 统一判据（088 第四轮）：
+/// `forceReopen || 规范化(lifecycle.path) != 规范化(newPath)` ⇒ dispose → init；
+/// 否则保持原来的单次 `init()`，避免每次切根都无谓关开库。
+Future<bool> _activateDownloadRoot(
+  BuildContext context,
+  String newPath, {
+  bool alreadyVerified = false,
+  bool forceReopen = false,
+}) async {
+  final normalized = normalizeDownloadDestinationPath(
+    newPath,
+    appPrivateRoot: _androidAppPrivateRoot(),
+  );
+  if (!alreadyVerified &&
+      !await ensureWritableDownloadDestination(context, normalized)) {
+    return false;
+  }
+  if (!context.mounted) {
+    return false;
+  }
+  final previousPath = appdata.settings[22];
+  appdata.settings[22] = normalized;
+  try {
+    await appdata.updateSettings();
+  } catch (e) {
+    appdata.settings[22] = previousPath;
+    LogManager.addLog(
+      LogLevel.error,
+      'DownloadMigration',
+      '切换下载根失败：设置写入异常（newRoot=${_logDownloadRootLabel(normalized)}）：$e',
+    );
+    if (context.mounted) {
+      _showSettingMessage(context, '下载目录不可用，已恢复原设置'.tl);
+    }
+    return false;
+  }
+
+  final lifecycle = downloadManagerLifecycle;
+  final activeRoot = _normalizedDownloadRootForSettings(
+    lifecycle?.path ?? downloadManager.path ?? '',
+  );
+  final shouldReopen = forceReopen ||
+      activeRoot != _normalizedDownloadRootForSettings(normalized);
+  try {
+    if (shouldReopen) {
+      if (lifecycle != null) {
+        // `dispose()` 是同步 `void`，必须在 `init()` 之前执行完。
+        lifecycle.dispose();
+      } else {
+        downloadManager.dispose();
+      }
+    }
+    if (lifecycle != null) {
+      await lifecycle.init();
+    } else {
+      await downloadManager.init();
+    }
+  } catch (e) {
+    LogManager.addLog(
+      LogLevel.error,
+      'DownloadMigration',
+      '切换下载根失败：重开活动库异常（newRoot='
+          '${_logDownloadRootLabel(normalized)} forceReopen=$forceReopen）：$e',
+    );
+    // 新目录打不开就退回原设置，别让应用停在一个不可用的下载目录上。
+    appdata.settings[22] = previousPath;
+    try {
+      await appdata.updateSettings();
+    } catch (rollbackError) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '切换下载根失败：回滚设置写入异常（previousRoot='
+            '${_logDownloadRootLabel(previousPath)}）：'
+            '$rollbackError',
+      );
+    }
+    try {
+      if (lifecycle != null) {
+        await lifecycle.init();
+      } else {
+        await downloadManager.init();
+      }
+    } catch (rollbackError) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '切换下载根失败：回滚活动库也失败（previousRoot='
+            '${_logDownloadRootLabel(previousPath)}）：'
+            '$rollbackError',
+      );
+    }
+    if (context.mounted) {
+      _showSettingMessage(context, '下载目录不可用，已恢复原设置'.tl);
+    }
+    return false;
+  }
+  return true;
+}
+
+/// 单测 seam：直接跑迁移 prelude（跳过目录可写探针，使用临时目录夹具）。
+///
+/// ⚠️ 生产路径已不再调用对应的 prelude（见 [_prepareDownloadMigration] 文档），
+/// 保留只为覆盖「seed 前关库 / seed 后强制重开」这套库句柄语义。
+@visibleForTesting
+Future<bool> debugPrepareDownloadMigrationForTest(
+  BuildContext context, {
+  required String from,
+  required String to,
+}) =>
+    _prepareDownloadMigration(
+      context,
+      from: from,
+      to: to,
+      destinationVerified: true,
+    );
+
+/// 单测 seam：直接跑「搬完之后才切根」的判定（跳过可写探针）。
+@visibleForTesting
+Future<bool> debugCommitDownloadMigrationRootForTest(
+  BuildContext context, {
+  required DownloadMigrationResult result,
+  required String from,
+  required String to,
+}) =>
+    _commitDownloadMigrationRoot(context, result, from: from, to: to);
+
+/// 单测 seam：直接跑迁移结果的**用户提示**（跳过 controller 与切根）。
+///
+/// 存在的理由：`_reportDownloadMigrationResult` 的文案分支（含
+/// `completionCaveat` 的接出）是纯 UI 决定，只有断言屏幕上真出现的文本才能
+/// 证明用户看得到；直接经 `_startDownloadMigration` 走一遍要拉起整条迁移。
+@visibleForTesting
+Future<void> debugReportDownloadMigrationResultForTest(
+  BuildContext context, {
+  required DownloadMigrationResult result,
+  required String from,
+  required String to,
+  bool rootSwitched = true,
+}) =>
+    _reportDownloadMigrationResult(
+      context,
+      result,
+      from: from,
+      to: to,
+      rootSwitched: rootSwitched,
+    );
+
+/// 迁移前置：确保目标库到位、`settings[22]` 指向目标、活动库已打开。
+///
+/// 返回 false 表示前置失败（已向用户提示），调用方直接 return。
+///
+/// 088 步骤 6：入口 3/4（`_startDownloadMigrationTask`）此前既不 seed 也不切
+/// 设置，入口 1/2 的 seed 返回值还被丢弃 —— 源库缺失时流程照样切目录，
+/// `_initDb()` 在目标建出空库，列表变 0 本。这里统一收口。
+///
+/// ⚠️ **088 收官后生产路径不再调用本函数**。它的顺序是 seed → 写
+/// `settings[22]` → 重开库，也就是"内容还没搬完就切配置"，与用户规则
+/// 「搬完才切」相反。现在设置页与任务面板都改走「引擎搬完 → 结果
+/// `databaseSettled` → `_commitDownloadMigrationRoot` 切根」，库的复制由
+/// `DownloadMigrationController.start` 自己负责。
+///
+/// 保留它只为 [debugPrepareDownloadMigrationForTest]：那两条 widget 测试覆盖
+/// 的是「seed 前必须关库 / seed 后必须强制重开」这套库句柄语义，仍然有效。
+/// 新增调用点请用 [_commitDownloadMigrationRoot]，不要再用这里。
+Future<bool> _prepareDownloadMigration(
+  BuildContext context, {
+  required String from,
+  required String to,
+  bool destinationVerified = false,
+}) async {
+  // 1. 进行中下载任务守卫（整目录快路径会短暂关闭活动库）。
+  if (OnlineDownloadManager.instance.tasks
+      .any((t) => !t.completed && !t.cancelled)) {
+    if (context.mounted) {
+      await _showMessageDialog(
+        context,
+        '有未完成的下载任务',
+        '迁移下载目录期间会短暂关闭下载数据库，正在下载的任务会写入失败。\n\n'
+            '请等待当前下载任务结束（或取消）后再迁移。',
+      );
+    }
+    return false;
+  }
+
+  // 2. seed：**必须接收返回值**。false 且源库确实有记录时，说明记录没搬过去，
+  //    此时切目录会让目标直接开一个空库 —— 正是真机事故的入口。
+  //
+  // 088 复查 P1-1：`sourceDownloadDatabaseHasRecords` 的 `null` 表示"读不了"
+  // （损坏 / 无 download 表 / 打不开），不是"没有记录"。旧代码只在 `== true`
+  // 时中止，`null` 会放行；必须在 seed 之前就拦住，否则会把损坏的源库复制到
+  // 目标、再在目标上开出一个不可用的活动库。
+  //
+  // 088 第五轮：`seedDownloadDatabase` 会把 `to/download.db` **改名**成
+  // `.bak-*` 再复制源库。若活动库正开着这个文件，Windows 上 rename 会因共享
+  // 冲突失败，Android 上旧 inode 仍被持有、留下孤儿句柄 —— 必须在 seed
+  // **之前**先关库（第四轮只在 seed 之后重开，覆盖不到 rename 本身）。
+  final seedLifecycle = downloadManagerLifecycle;
+  final seedTargetRoot = _normalizedDownloadRootForSettings(to);
+  final seedActiveRoot = _normalizedDownloadRootForSettings(
+    seedLifecycle?.path ?? downloadManager.path ?? '',
+  );
+  // 只在活动库确实指向 `to` 时关：指向 `from`（或别的根）时关库没有收益，
+  // 只会制造一次无谓的"无库窗口"。
+  final closeBeforeSeed =
+      seedTargetRoot.isNotEmpty && seedActiveRoot == seedTargetRoot;
+
+  /// 关过库就必须负责开回来：seed 失败/异常时不能让应用停在"无库"状态。
+  /// 幂等：同一个前置里最多重开一次（`_activateDownloadRoot` 自己也会 init）。
+  var seedReopened = false;
+  Future<void> reopenAfterFailedSeed() async {
+    if (!closeBeforeSeed || seedReopened) {
+      return;
+    }
+    seedReopened = true;
+    try {
+      if (seedLifecycle != null) {
+        await seedLifecycle.init();
+      } else {
+        await downloadManager.init();
+      }
+    } catch (e) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '迁移前置失败：seed 失败后重开活动库也失败'
+            '（toRoot=${_logDownloadRootLabel(to)}）：$e',
+      );
+    }
+  }
+
+  if (closeBeforeSeed) {
+    try {
+      // `dispose()` 是同步 `void`，不能 `await`；必须在 seed 的 rename 之前完成。
+      if (seedLifecycle != null) {
+        seedLifecycle.dispose();
+      } else {
+        downloadManager.dispose();
+      }
+    } catch (e) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '迁移前置失败：seed 前关闭活动库失败，已中止'
+            '（toRoot=${_logDownloadRootLabel(to)}）：$e',
+      );
+      if (context.mounted) {
+        await _showMessageDialog(
+          context,
+          '无法转移下载记录',
+          '关闭当前下载记录库失败，下载目录保持不变。\n\n${_describeError(e)}',
+        );
+      }
+      return false;
+    }
+  }
+
+  try {
+    final hasRecords = await sourceDownloadDatabaseHasRecords(from);
+    if (hasRecords == null) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '迁移前置失败：源库无法读取，已中止'
+            '（fromRoot=${_logDownloadRootLabel(from)}）',
+      );
+      if (context.mounted) {
+        await _showMessageDialog(
+          context,
+          '无法读取下载记录',
+          '旧目录里的下载记录无法读取（可能已损坏或没有访问权限），'
+              '下载目录保持不变。\n\n请先恢复旧目录/旧库后再试。',
+        );
+      }
+      await reopenAfterFailedSeed();
+      return false;
+    }
+    final seeded = await seedDownloadDatabase(from: from, to: to);
+    if (!seeded && hasRecords) {
+      LogManager.addLog(
+        LogLevel.error,
+        'DownloadMigration',
+        '迁移前置失败：目标库未到位，已中止'
+            '（fromRoot=${_logDownloadRootLabel(from)} '
+            'toRoot=${_logDownloadRootLabel(to)}）',
+      );
+      if (context.mounted) {
+        await _showMessageDialog(
+          context,
+          '无法转移下载记录',
+          '旧目录里的下载记录没有复制到新目录，下载目录保持不变。\n\n'
+              '请确认旧目录仍然可访问后重试。',
+        );
+      }
+      // seed 前关过库 ⇒ 这里必须开回来，否则应用停在"无库"状态。
+      await reopenAfterFailedSeed();
+      return false;
+    }
+  } catch (e) {
+    LogManager.addLog(
+      LogLevel.error,
+      'DownloadMigration',
+      '迁移前置失败：复制下载记录异常，已中止'
+          '（fromRoot=${_logDownloadRootLabel(from)} '
+          'toRoot=${_logDownloadRootLabel(to)}）：$e',
+    );
+    if (context.mounted) {
+      await _showMessageDialog(
+        context,
+        '无法转移下载记录',
+        '复制下载记录到新目录失败，下载目录保持不变。\n\n${_describeError(e)}',
+      );
+    }
+    await reopenAfterFailedSeed();
+    return false;
+  }
+
+  // 3. 切 settings[22] 并打开活动库；失败直接返回。
+  if (!context.mounted) {
+    // seed 前关过库、seed 已成功但页面没了 ⇒ 不能把库留在关闭状态。
+    // 不写设置、不切根，只按原配置重开（下次进设置页会重新走一遍 prelude）。
+    await reopenAfterFailedSeed();
+    return false;
+  }
+  // 088 第四轮：seed 之后必须强制重开。settings[22] 可能本来就等于 `to`，
+  // 而 seed 已经把 `to/download.db` 改名备份并用源库替换 —— 只调 init()
+  // 会命中“路径字符串没变”的快速返回，活动库仍握着旧 inode。
+  final activated = await _activateDownloadRoot(
+    context,
+    to,
+    alreadyVerified: destinationVerified,
+    forceReopen: true,
+  );
+  // 切根失败时 `_activateDownloadRoot` 会回滚设置并尝试重开；但它也可能在
+  // 写设置之前就返回 false（可写探针失败）。seed 前关过库就必须兜底开回来，
+  // 否则应用停在"无库"状态。
+  if (!activated && closeBeforeSeed) {
+    await reopenAfterFailedSeed();
+  }
+  return activated;
+}
+
+String _describeError(Object error) {
+  if (error is DownloadMigrationException) {
+    return error.message;
+  }
+  return error.toString().trim();
+}
+
+// （088 收官）原先的 `_downloadMigrationPreludeNeeded` 已删除：它只用来决定
+// "这一次要不要重放 prelude（seed + 切设置）"。现在生产路径不再跑 prelude，
+// 库的补齐由 `DownloadMigrationController.start` 内部按需执行 —— 那里已经在
+// 同一个地方读源库、比行数、决定要不要 seed，再在外面判一次只会重复 IO。
+
 /// 打开进度框并等待这一轮搬完；点「后台运行」只是关掉 UI，任务继续跑。
 ///
 /// 抽成顶层函数是为了让「继续转移」入口（设置页里的独立条目）也能复用，
 /// 而不必把整套对话框逻辑挂在某一个 tile 的 State 上。
-Future<void> _startDownloadMigrationTask(
+///
+/// **切换顺序（088 收官）**：先让引擎搬完（库由引擎内部 seed），结果里
+/// `databaseSettled == true` 才写 `settings[22]`。以前是「先切设置再搬」，
+/// 中途失败会把用户留在一个"配置指向新根、内容还在旧根"的半成品状态：
+/// 列表按新根扫、库却是空的，看起来像下载全丢了。搬完才切让失败时配置
+/// 原封不动，用户看到的仍是**能用**的旧目录。
+///
+/// 返回这一轮的结果：null 表示没开始 / 前置失败（已向用户提示）。
+Future<DownloadMigrationResult?> _startDownloadMigrationTask(
   BuildContext context, {
   required String from,
   required String to,
+  // 082 复查：主入口 `_runDownloadMigration` 传 false —— runner 只会在 move 模式
+  // 的逐条目回退里算空间，UI 再算一次就是重复的 6.4 s 递归扫描。只有「继续转移」
+  // 这类没有上文的入口保留兜底。
+  bool checkSpace = true,
 }) async {
+  // 081 §5.1-10：这是「继续转移」入口，与 `_runDownloadMigration` 共用同一条
+  // 守卫（整目录快路径会短暂关闭活动库，下载器并发写库会失败）。
+  if (OnlineDownloadManager.instance.tasks
+      .any((t) => !t.completed && !t.cancelled)) {
+    if (context.mounted) {
+      await _showMessageDialog(
+        context,
+        '有未完成的下载任务',
+        '迁移下载目录期间会短暂关闭下载数据库，正在下载的任务会写入失败。\n\n'
+            '请等待当前下载任务结束（或取消）后再迁移。',
+      );
+    }
+    return null;
+  }
+  // 077 §4.2.7/R14：先 touch 壳单例，确保 M4 adapter 已挂监听，
+  // 否则 `controller.start` 的首次 notify 会被漏掉。
+  final shell = MigrationTaskController.instance;
+  if (shell.isRunning) {
+    await showMigrationProgressDialog(
+      context: context,
+      title: '迁移进行中',
+      kind: shell.current!.kind,
+      stageLabelBuilder: (p) => _migrationStageLabel(p.stage),
+    );
+    return null;
+  }
   final controller = DownloadMigrationController.instance;
-  final task = controller.start(from: from, to: to);
+  // 082 复查：只有 **move 模式**（rename 失败后复制）才有"空间不足 ⇒ 禁用回退"
+  // 这回事。默认 copy 模式全程 `_copyEntity`、一次 rename 都不调，预检与
+  // 「不会使用复制兜底」的提示都是空转，还会白付一次 6.4 s 递归扫描。
+  if (checkSpace) {
+    if (!controller.preferencesLoaded) {
+      try {
+        await controller.loadPreferences();
+      } catch (_) {}
+    }
+    if (controller.lowStorageMode) {
+      DownloadMigrationSpaceCheck? spaceCheck;
+      try {
+        spaceCheck = await checkDownloadMigrationSpace(from: from, to: to);
+      } catch (_) {
+        spaceCheck = null;
+      }
+      if (spaceCheck != null && spaceCheck.reason != 'ok' && context.mounted) {
+        _showSettingMessage(context, _downloadMigrationSpaceHint);
+      }
+    }
+  }
+  // 上面可能 await 了偏好/空间预检：进对话框前必须确认页面还在。
+  if (!context.mounted) {
+    return null;
+  }
+  // 088 收官：这里**不再**跑 `_prepareDownloadMigration`（seed + 切设置）。
+  // 库的复制已由 `DownloadMigrationController.start` 内部完成（先关库、再
+  // seed、再按需重开），下载根在 controller 的写入冻结窗口内、完全搬完之后
+  // 通过 `_commitDownloadMigrationRoot` 切换。prelude 若留着，就会在内容搬完之前
+  // 把 settings[22] 指向新根 —— 正是用户明确否掉的那一步。
+  var switched = false;
+  final task = controller.start(
+    from: from,
+    to: to,
+    activateTarget: (result) async {
+      switched = await _commitDownloadMigrationRoot(
+        context,
+        result,
+        from: from,
+        to: to,
+      );
+      return switched;
+    },
+  );
+  // 079 P1-4：M4 入口同样申请/读取一次通知权限（不阻塞迁移）。
+  unawaited(
+      MigrationNotificationController.instance.ensureNotificationNotice());
   await showDialog<void>(
     context: context,
     barrierDismissible: false,
@@ -2110,7 +3123,7 @@ Future<void> _startDownloadMigrationTask(
     failure = e;
   }
   if (!context.mounted) {
-    return;
+    return null;
   }
   if (failure != null) {
     final reason =
@@ -2121,7 +3134,7 @@ Future<void> _startDownloadMigrationTask(
         title: Text('迁移没能开始'.tl),
         content: Text(
           '$reason\n\n旧目录：$from\n新目录：$to\n\n'
-          '内容没有被移动，修好上面这个问题后可以再点一次「继续转移下载数据」。'
+                  '内容没有被移动，修好上面这个问题后可以再点一次「继续转移下载数据」。'
               .tl,
         ),
         actions: <Widget>[
@@ -2132,17 +3145,99 @@ Future<void> _startDownloadMigrationTask(
         ],
       ),
     );
-    return;
+    return null;
   }
   if (result == null) {
-    return;
+    // 088 收官：`start` 返回 null 有两种语义（真在跑 / 前置失败）。以前前置
+    // 检查在 UI 层（`_prepareDownloadMigration`），失败会自己弹窗；现在前置
+    // 搬进了 controller，这里必须补上反馈，否则用户点了"继续转移"什么也
+    // 看不到。设置保持原值 —— 前置失败本来就不该改配置。
+    if (controller.isRunning) {
+      _showSettingMessage(context, '下载目录迁移正在进行，请稍后再试'.tl);
+    } else {
+      await _showMessageDialog(
+        context,
+        '迁移没有开始',
+        '下载记录的前置检查没通过（旧目录的下载记录可能读不了，或目标目录'
+            '暂时不可用）。\n\n下载目录保持不变，修好后再点一次即可。',
+      );
+    }
+    return null;
   }
-  // 漫画是这一轮才落到新目录里的，重扫一次下载页才能立刻看到。
+  // 切换成功时，漫画与库都在新根，重扫读的是新目录；没切时重扫的仍是旧根，
+  // 只是把这一轮在源侧留下的变化同步进列表，不会误导。
   await _runRescanLocalComics(context);
   if (!context.mounted) {
-    return;
+    return result;
   }
-  await _reportDownloadMigrationResult(context, result, from: from, to: to);
+  await _reportDownloadMigrationResult(
+    context,
+    result,
+    from: from,
+    to: to,
+    rootSwitched: switched,
+  );
+  return result;
+}
+
+/// 迁移结果落定后把 `settings[22]` 切到 [to]（088 收官：搬完才切）。
+///
+/// 返回是否真的完成了切换：
+/// - 结果里 `databaseSettled == false` ⇒ **不切**。库没到位时切过去，活动库
+///   会在新根开到一份不完整的记录上，用户看到的是"下载列表少了一大截"，
+///   而旧根其实完好无损。
+/// - 设置已经等于 [to]（续跑场景）⇒ 视为已切换，不重复写。
+/// - 其余情况走 `_activateDownloadRoot`：它负责可写探针、写设置、失败回滚，
+///   并按"活动库根是否已经等于新根"决定要不要重开库。
+///
+/// 刻意**不做** UI 收尾（不 `setState`、不重扫）：调用方可能拿不到 `State`，
+/// 而且重扫要统一在切换之后做一次，避免扫两遍。
+Future<bool> _commitDownloadMigrationRoot(
+  BuildContext context,
+  DownloadMigrationResult result, {
+  required String from,
+  required String to,
+}) async {
+  if (!result.databaseSettled) {
+    LogManager.addLog(
+      LogLevel.warning,
+      'DownloadMigration',
+      '迁移结束但下载记录未到位，保留原目录'
+          '（fromRoot=${_logDownloadRootLabel(from)} '
+          'toRoot=${_logDownloadRootLabel(to)} '
+          'databaseStatus=${result.databaseStatus.name}）',
+    );
+    return false;
+  }
+  final normalizedTo = normalizeDownloadDestinationPath(
+    to,
+    appPrivateRoot: _androidAppPrivateRoot(),
+  );
+  final configured = normalizeDownloadDestinationPath(
+    appdata.settings[22],
+    appPrivateRoot: _androidAppPrivateRoot(),
+  );
+  if (configured == normalizedTo) {
+    return true;
+  }
+  if (!context.mounted) {
+    // 内容已就位但页面没了：补一条待续记录，否则下次启动没有任何入口
+    // 告诉用户"内容在新目录、配置还在旧目录"。
+    await DownloadMigrationController.instance
+        .retainPendingRootSwitch(from: from, to: normalizedTo);
+    return false;
+  }
+  // `destinationVerified: true`：迁移本身已经在 [to] 里写入了大量文件，
+  // 可写性在这里已经是既成事实，再探一次只是多付一次 IO。
+  final switched =
+      await _activateDownloadRoot(context, normalizedTo, alreadyVerified: true);
+  if (!switched) {
+    // 切根失败（设置写入异常 / 重开库失败并已回滚）。内容与库都在新根，配置
+    // 却回到旧根 —— 这条待续记录是用户唯一能重试的抓手。
+    await DownloadMigrationController.instance
+        .retainPendingRootSwitch(from: from, to: normalizedTo);
+  }
+  return switched;
 }
 
 Future<void> _reportDownloadMigrationResult(
@@ -2150,6 +3245,7 @@ Future<void> _reportDownloadMigrationResult(
   DownloadMigrationResult result, {
   required String from,
   required String to,
+  bool rootSwitched = true,
 }) async {
   // 以文件系统的实际状态为准：旧目录还有东西就是没搬完。
   // 传 `to` 才能排除"通往目标的那条路径"（目标在源目录内部时它会永远留在源里，
@@ -2158,16 +3254,39 @@ Future<void> _reportDownloadMigrationResult(
   if (!context.mounted) {
     return;
   }
-  if (!remaining) {
+  // 088：目录空不等于迁移成功 —— 库没到位（databaseSettled == false）或仍有
+  // 条目失败时，必须走"未完成"对话框，不能报"已全部在新目录"。
+  //
+  // 088 收官：还要看下载根有没有真的切过去。`rootSwitched == false` 时
+  // 目录与库都**仍在旧根**，"已全部在新目录"是错的 —— 必须走未完成弹窗
+  // 并说明"已保留原目录"。
+  if (!remaining &&
+      result.databaseSettled &&
+      result.failures.isEmpty &&
+      rootSwitched) {
+    // 114：`databaseSettled` 只说明**新根**的记录到位了，它不等于"旧目录可以
+    // 随手删"—— copy 模式与「move 逐条目」都不搬也不删源 `download.db`，旧目录
+    // 里那份是迁移前的记录副本。三态判定按设计忽略 `download.db`（T9），不会替
+    // 用户报警，所以这句必须由这里说出去：否则用户删掉旧目录，那批迁移前的记录
+    // 就永久没了（`DownloadMigrationResult.completionCaveat` 是唯一出处）。
+    final caveat = result.completionCaveat;
+    final banner = result.movedEntries > 0
+        ? '已转移 ${result.movedEntries} 项数据到新目录'
+        : '下载数据已全部在新目录';
     _showSettingMessage(
       context,
-      result.movedEntries > 0
-          ? '已转移 ${result.movedEntries} 项数据到新目录'
-          : '下载数据已全部在新目录',
+      caveat == null ? banner : '$banner\n$caveat',
     );
     return;
   }
-  await _showDownloadMigrationIncomplete(context, result, from: from, to: to);
+  await _showDownloadMigrationIncomplete(
+    context,
+    result,
+    from: from,
+    to: to,
+    sourceRemaining: remaining,
+    rootSwitched: rootSwitched,
+  );
 }
 
 Future<void> _showDownloadMigrationIncomplete(
@@ -2175,8 +3294,18 @@ Future<void> _showDownloadMigrationIncomplete(
   DownloadMigrationResult result, {
   required String from,
   required String to,
+  bool sourceRemaining = true,
+  bool rootSwitched = true,
 }) async {
-  final lines = <String>['旧目录里还有未转移的内容。'];
+  final lines = <String>[
+    // 088 收官：`rootSwitched == false` 说明设置与活动库都还留在旧根，此时
+    // 别说"下载记录没到位"（那是切到新根之后的说法），要说清楚"仍在原目录"。
+    !rootSwitched
+        ? '下载记录没有到位，下载目录已保留在原来的位置。'
+        : sourceRemaining
+            ? '旧目录里还有未转移的内容。'
+            : '旧目录里的文件已经搬完，但下载记录还没到位。',
+  ];
   if (result.movedEntries > 0) {
     lines.add('本次已转移 ${result.movedEntries} 项。');
   }
@@ -2185,7 +3314,9 @@ Future<void> _showDownloadMigrationIncomplete(
   }
   if (result.failures.isNotEmpty) {
     lines.add('');
-    lines.add('以下条目转移失败（仍保留在旧目录）：');
+    // 088 复查 P3：copy 模式在终局闸门之前就删掉了源目录，实际只保住源库；
+    // 旧文案"旧目录/旧库已保留"会说谎。
+    lines.add('以下项目没有完成（旧库已保留）：');
     for (final failure in result.failures.take(5)) {
       lines.add('· $failure');
     }
@@ -2194,7 +3325,12 @@ Future<void> _showDownloadMigrationIncomplete(
     }
   }
   lines.add('');
-  lines.add('新目录已经在用，可以稍后继续搬剩下的部分。');
+  lines.add(!rootSwitched
+      // 没切就别说"新目录已经在用"：配置与活动库都还在旧根。
+      ? '下载仍使用原目录，内容可以稍后继续转移。'
+      : sourceRemaining
+          ? '新目录已经在用，可以稍后继续搬剩下的部分。'
+          : '目录已经在新位置；下载记录补齐前列表可能显示不全，可以稍后继续。');
 
   final again = await showDialog<bool>(
     context: context,
@@ -2249,6 +3385,110 @@ class _LowStorageMigrationTileState extends State<_LowStorageMigrationTile> {
         ),
         value: controller.lowStorageMode,
         onChanged: controller.setLowStorageMode,
+      ),
+    );
+  }
+}
+
+/// 「允许系统相册索引下载内容」（080 P2-2）。
+///
+/// ## 产品语义
+///
+/// 下载内容是 App 自己的本地库，**默认不该进系统相册**。关：下载根写
+/// `.nomedia`，MediaScanner 跳过整棵下载树；开：删掉标记并批量 `scanFile`
+/// 让图库重新看到（`.nomedia` 只挡后续扫描，已索引的旧行要靠
+/// `forgetPaths`/`scanFiles` 通知）。
+///
+/// ## 落点
+///
+/// `SharedPreferences`（`download_root_media_visible`，默认 false），**不新增
+/// settings 索引**（0–179 已满、177 不可复用）。开关状态只以它为准，
+/// `.nomedia` 存在性只做结果校验。
+///
+/// ## 失败提示
+///
+/// 任何根应用失败都会弹 SnackBar（`_showSettingMessage`），不静默。
+class _DownloadRootMediaVisibleTile extends StatefulWidget {
+  const _DownloadRootMediaVisibleTile();
+
+  @override
+  State<_DownloadRootMediaVisibleTile> createState() =>
+      _DownloadRootMediaVisibleTileState();
+}
+
+/// 测试 seam：`_DownloadRootMediaVisibleTile` 解析"本次要应用开关的根"。
+///
+/// 生产为 null → 走真实解析（`DownloadManager` 的当前根 + Pixiv 根）。widget
+/// 测试里 `DownloadManager.init()` 会开 sqlite、`Directory.list` 是真实 IO，
+/// 都会把 `pumpAndSettle` 卡死，所以只注入一个临时目录。
+@visibleForTesting
+Future<List<String>> Function()? debugDownloadMediaRootsResolver;
+
+class _DownloadRootMediaVisibleTileState
+    extends State<_DownloadRootMediaVisibleTile> {
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(DownloadMediaVisibility.instance.load());
+  }
+
+  String _basename(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    final index = normalized.lastIndexOf('/');
+    return index < 0 ? normalized : normalized.substring(index + 1);
+  }
+
+  Future<List<String>> _resolveRoots() async {
+    final override = debugDownloadMediaRootsResolver;
+    if (override != null) return override();
+    final roots = <String>[];
+    final current = await _resolveCurrentDownloadRoot();
+    if (current != null && current.trim().isNotEmpty) {
+      roots.add(current.trim());
+    }
+    final pixiv = effectivePixivDownloadRoot().trim();
+    if (pixiv.isNotEmpty && !roots.contains(pixiv)) {
+      roots.add(pixiv);
+    }
+    return roots;
+  }
+
+  Future<void> _toggle(bool value) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final visibility = DownloadMediaVisibility.instance;
+    final roots = await _resolveRoots();
+    // 只对**存在**的根写/删标记：不存在的根没有可隐藏/可显示的内容。
+    final existing =
+        roots.where((root) => Directory(root).existsSync()).toList();
+    final failed = await visibility.setVisible(value, roots: existing);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (failed.isNotEmpty) {
+      _showSettingMessage(
+        context,
+        '相册索引开关未完全生效：${failed.map(_basename).join('、')}',
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visibility = DownloadMediaVisibility.instance;
+    return AnimatedBuilder(
+      animation: visibility,
+      builder: (context, _) => SwitchListTile(
+        secondary: const Icon(Icons.photo_library_outlined),
+        title: Text('允许系统相册索引下载内容'.tl),
+        subtitle: Text(
+          visibility.visible
+              ? '下载内容会出现在系统相册；迁移后相册/媒体进程可能反复扫描'.tl
+              : '下载内容不进系统相册，相册/媒体进程不会扫描下载目录'.tl,
+        ),
+        value: visibility.visible,
+        onChanged: _busy ? null : _toggle,
       ),
     );
   }
@@ -2468,7 +3708,37 @@ class _PendingDownloadMigrationTileState
     if (!mounted) {
       return;
     }
-    setState(() => _pending = stillPending ? pending : null);
+    // 088 收官：配置已经等于 `to` 且源目录确实空了 ⇒ 这条记录只是"上次切根
+    // 没写成"的残留（`retainPendingRootSwitch`）。再做一次迁移没有意义，
+    // 留着只会让入口一直显示。清掉它（内容与库都在 `to`，配置也指向 `to`）。
+    if (!stillPending &&
+        _normalizedDownloadRootForSettings(pending.to) ==
+            _normalizedDownloadRootForSettings(appdata.settings[22])) {
+      await controller.retainPendingRootSwitchDone();
+      if (mounted) {
+        setState(() => _pending = null);
+      }
+      return;
+    }
+    // 088 步骤 7：源目录空了不等于迁移完成 —— 库没到位时 pending 仍在，
+    // 入口必须继续显示（否则用户失去唯一的"继续转移"提示）。
+    //
+    // 088 收尾 P2-2：旧记录可能没有 `databasePending` 字段（缺省 false），
+    // 而且 `fromJson` 只能从"旧 gate 写进来的 download.db"推断库状态。
+    // 两者都没有时，这里再按文件系统补一条判据：**源空 + 目标无库（或目标
+    // 落后于源库）⇒ 显示**。只在"本来要隐藏"时才读库，不给正常路径加开销。
+    var databasePending = pending.databasePending;
+    if (!stillPending && !databasePending) {
+      final targetRows = await downloadDatabaseRowCount(pending.to);
+      final sourceRows = await downloadDatabaseRowCount(pending.from);
+      if (!mounted) {
+        return;
+      }
+      databasePending = targetRows == null ||
+          (sourceRows != null && sourceRows > 0 && targetRows < sourceRows);
+    }
+    setState(
+        () => _pending = (stillPending || databasePending) ? pending : null);
   }
 
   @override
@@ -2483,8 +3753,11 @@ class _PendingDownloadMigrationTileState
         color: Theme.of(context).colorScheme.primary,
       ),
       title: Text('继续转移下载数据'.tl),
+      // 088 收官：`databasePending` 现在也覆盖"内容已搬完、但下载根还没切"
+      // （`retainPendingRootSwitch`）—— 两者对用户都是"还没收尾，再点一次"，
+      // 所以副标题不再断言"下载记录没到位"，只说"上次没做完"。
       subtitle: Text(
-        '上次没搬完，旧目录：${pending.from}'.tl,
+        ('上次没做完，仍在使用原目录：${pending.from}').tl,
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
       ),
@@ -2534,6 +3807,26 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
 
   Future<void> _showBrowseDialog() async {
     final configuredPath = appdata.settings[22];
+    // 历史数据可能把挂载父目录（`/storage/emulated` 等）存进了 settings[22]。
+    // 只提示 + 预填规范化根，用户点“确定”时才真正改写，不做启动静默迁移。
+    final normalizedConfigured = normalizeDownloadDestinationPath(
+      configuredPath,
+      appPrivateRoot: _androidAppPrivateRoot(),
+    );
+    final needsRepair = App.isAndroid &&
+        configuredPath.trim().isNotEmpty &&
+        normalizedConfigured != configuredPath.trim();
+    if (needsRepair) {
+      await _showMessageDialog(
+        context,
+        '下载目录需要修正',
+        '当前保存的是“${configuredPath.trim()}”，它不是可访问的共享存储根。\n\n'
+            '已为你预填为“$normalizedConfigured”；只有点“确定”后才会保存。',
+      );
+      if (!mounted) {
+        return;
+      }
+    }
     final currentRoot = await _resolveCurrentDownloadRoot();
     final hasExistingDownloads = currentRoot == null
         ? false
@@ -2541,7 +3834,9 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
     if (!mounted) {
       return;
     }
-    final controller = TextEditingController(text: configuredPath);
+    final controller = TextEditingController(
+      text: needsRepair ? normalizedConfigured : configuredPath,
+    );
     await showDialog<void>(
       context: context,
       builder: (ctx) => _DirectoryPathDialog(
@@ -2551,7 +3846,7 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
             '提示：点按“浏览”调用系统目录选择；长按“浏览”打开内置文件夹浏览，支持安卓全部文件访问权限、Shizuku 授权或 Root 模式。'
                 .tl,
         controller: controller,
-        initialPath: configuredPath,
+        initialPath: needsRepair ? normalizedConfigured : configuredPath,
         hasExistingDownloads: hasExistingDownloads,
         onBrowse: () async {
           final picked = await _pickFolder();
@@ -2564,6 +3859,7 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
           final browsed = await openInternalDirectoryBrowser(
             context,
             title: '选择本应用下载目录'.tl,
+            purpose: DirectoryBrowserPurpose.downloadDestination,
             initialPath: controller.text,
           );
           if (!mounted || browsed == null) {
@@ -2600,11 +3896,37 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
     required bool hasExistingDownloads,
     required bool migrateDownloads,
   }) async {
-    if (newConfiguredPath == appdata.settings[22].trim()) {
+    final normalized = normalizeDownloadDestinationPath(
+      newConfiguredPath,
+      appPrivateRoot: _androidAppPrivateRoot(),
+    );
+    if (normalized == appdata.settings[22].trim()) {
       // 路径没变，直接关掉；不重扫、不动数据。
       if (dialogContext.mounted) {
         Navigator.of(dialogContext).pop();
       }
+      return;
+    }
+    if (normalized.isEmpty) {
+      // 空串表示应用内默认目录：没有可迁移的目标目录，勾选“转移已下载的数据”
+      // 也没有意义，直接切换，避免先切目录再迁移失败。
+      if (dialogContext.mounted) {
+        Navigator.of(dialogContext).pop();
+      }
+      if (hasExistingDownloads) {
+        final proceed = await _confirmSwitchWithoutMigration();
+        if (!proceed || !mounted) {
+          return;
+        }
+      }
+      await _setDownloadPath('');
+      return;
+    }
+    // 迁移会向目标写 download.db 与漫画，必须先确认目标可写。
+    if (!await ensureWritableDownloadDestination(context, normalized)) {
+      return;
+    }
+    if (!mounted) {
       return;
     }
 
@@ -2612,7 +3934,11 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
       if (dialogContext.mounted) {
         Navigator.of(dialogContext).pop();
       }
-      await _runDownloadMigration(from: currentRoot, to: newConfiguredPath);
+      await _runDownloadMigration(
+        from: currentRoot,
+        to: normalized,
+        destinationVerified: true,
+      );
       return;
     }
 
@@ -2626,7 +3952,7 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
     if (dialogContext.mounted) {
       Navigator.of(dialogContext).pop();
     }
-    await _setDownloadPath(newConfiguredPath);
+    await _setDownloadPath(normalized, alreadyVerified: true);
   }
 
   /// 长按浏览选完目录后的应用逻辑，与勾选框路径保持一致。
@@ -2635,8 +3961,17 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
     required String? currentRoot,
     required bool hasExistingDownloads,
   }) async {
-    final newPath = browsedPath.trim();
+    final newPath = normalizeDownloadDestinationPath(
+      browsedPath,
+      appPrivateRoot: _androidAppPrivateRoot(),
+    );
     if (newPath.isEmpty || newPath == appdata.settings[22].trim()) {
+      return;
+    }
+    if (!await ensureWritableDownloadDestination(context, newPath)) {
+      return;
+    }
+    if (!mounted) {
       return;
     }
     if (hasExistingDownloads && currentRoot != null) {
@@ -2645,11 +3980,15 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
         return;
       }
       if (migrate) {
-        await _runDownloadMigration(from: currentRoot, to: newPath);
+        await _runDownloadMigration(
+          from: currentRoot,
+          to: newPath,
+          destinationVerified: true,
+        );
         return;
       }
     }
-    await _setDownloadPath(newPath);
+    await _setDownloadPath(newPath, alreadyVerified: true);
   }
 
   /// 长按浏览时的三选一：转移 / 不转移 / 取消。返回 null 表示取消。
@@ -2718,52 +4057,86 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
   Future<void> _runDownloadMigration({
     required String from,
     required String to,
+    bool destinationVerified = false,
   }) async {
-    try {
-      await seedDownloadDatabase(from: from, to: to);
-    } catch (e) {
+    // 081 §5.1-10（085 D1：必须在 082 的空间预检与 seed 之前）：整目录快路径
+    // 会短暂关闭活动库。下载器并发写库会直接失败，所以迁移入口先拦住。
+    if (OnlineDownloadManager.instance.tasks
+        .any((t) => !t.completed && !t.cancelled)) {
       if (!mounted) {
         return;
       }
       await _showMessageDialog(
         context,
-        '无法转移下载记录',
-        '复制下载记录到新目录失败，下载目录保持不变。\n\n${_describeError(e)}',
+        '有未完成的下载任务',
+        '迁移下载目录期间会短暂关闭下载数据库，正在下载的任务会写入失败。\n\n'
+            '请等待当前下载任务结束（或取消）后再迁移。',
       );
       return;
     }
-    final switched = await _setDownloadPath(to);
-    if (!switched || !mounted) {
+    // 081 §5.5（085 B2）：源**磁盘上没内容**且**源库也没记录**时，不需要迁移，
+    // 直接切路径。只判前者会漏掉「源已搬空、只剩 470 条记录的库」—— 那时
+    // seed 会把目标真库改名备份、再复制一个空库过去，470 条记录全部孤儿化。
+    try {
+      final hasEntries = await hasPendingDownloadEntries(from, to: to);
+      final dbHasRecords = await sourceDownloadDatabaseHasRecords(from);
+      if (!hasEntries && dbHasRecords == false) {
+        final switched = await _setDownloadPath(
+          to,
+          alreadyVerified: destinationVerified,
+        );
+        if (switched && mounted) {
+          _showSettingMessage(
+            context,
+            '下载目录已切换（原目录没有可转移的内容）'.tl,
+          );
+        }
+        return;
+      }
+    } catch (_) {
+      // 判定失败就走原路径：宁可按"有内容"处理，也不能误清记录。
+    }
+    // 082 复查：这里**不做**空间预检。空间闸门只在 runner 的 move 模式逐条目
+    // 回退里需要；整目录成功路径与默认 copy 模式都没有"回退复制"。UI 预扫一次
+    // 只会让正常入口多付 6.4 s（Android 上还要逐 directory 递归数文件），而且
+    // copy 模式下提示文案本身就是错的。
+    //
+    // 088 收官：**先搬完、再切**。这里不再跑 `_prepareDownloadMigration`
+    // （它的顺序是 seed → 写 settings[22] → 重开库，也就是"内容还没搬就把
+    // 配置指向新根"）。库的复制由 `DownloadMigrationController.start` 内部
+    // 完成（关库 → seed → 按需重开），切根放在这一轮返回之后由
+    // `_startDownloadMigrationTask` 统一处理 —— 只有 `databaseSettled` 才切。
+    if (!mounted) {
       return;
     }
-    await _startDownloadMigrationTask(context, from: from, to: to);
+    await _startDownloadMigrationTask(
+      context,
+      from: from,
+      to: to,
+      checkSpace: false,
+    );
   }
 
-  String _describeError(Object error) {
-    if (error is DownloadMigrationException) {
-      return error.message;
-    }
-    return error.toString().trim();
-  }
-
-  /// 切换下载目录：先更新配置，再让下载库切到新目录，最后重扫。
+  /// 切换下载目录：先校验可写，再更新配置，最后让下载库切到新目录并重扫。
   /// 顺序不能反 —— 反了会拿旧库去扫新目录。返回是否切换成功。
-  Future<bool> _setDownloadPath(String newPath) async {
-    final previousPath = appdata.settings[22];
-    appdata.settings[22] = newPath;
-    await appdata.updateSettings();
-    try {
-      await downloadManager.init();
-    } catch (_) {
-      // 新目录打不开就退回原设置，别让应用停在一个不可用的下载目录上。
-      appdata.settings[22] = previousPath;
-      await appdata.updateSettings();
-      try {
-        await downloadManager.init();
-      } catch (_) {}
+  ///
+  /// [alreadyVerified] 表示调用方刚刚已经跑过
+  /// [ensureWritableDownloadDestination]，避免同一目标连做两次写探针。
+  Future<bool> _setDownloadPath(
+    String newPath, {
+    bool alreadyVerified = false,
+  }) async {
+    if (!mounted) {
+      return false;
+    }
+    final switched = await _activateDownloadRoot(
+      context,
+      newPath,
+      alreadyVerified: alreadyVerified,
+    );
+    if (!switched) {
       if (mounted) {
         setState(() {});
-        _showSettingMessage(context, '下载目录不可用，已恢复原设置'.tl);
       }
       return false;
     }
@@ -2824,9 +4197,8 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
   /// 使用方式：`true` = 复制一份到本应用，`false` = 直接原地读取（默认）。
   ///
   /// 弹窗是独立路由，这份状态由本 State 持有，弹窗内靠 `setSectionState` 刷新。
-  bool _copyMode =
-      appdata.settings[originalDirUsageModeSettingIndex] ==
-          originalDirUsageModeCopy;
+  bool _copyMode = appdata.settings[originalDirUsageModeSettingIndex] ==
+      originalDirUsageModeCopy;
 
   Future<String?> _pickFolder() async {
     try {
@@ -2853,10 +4225,11 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
           subtitle: Text(
             _copyMode
                 ? '会把原目录内容复制进本应用下载目录，之后不再依赖原目录与权限；'
-                    '同一份漫画会占双倍空间。只复制、不动原应用的数据。'
+                        '同一份漫画会占双倍空间。只复制、不动原应用的数据。'
                     .tl
                 : '直接原地读取，不复制文件、不占额外空间。原应用目录在它自己的'
-                    '私有存储里，读取需要 Shizuku 或 Root 授权。'.tl,
+                        '私有存储里，读取需要 Shizuku 或 Root 授权。'
+                    .tl,
           ),
           onChanged: (value) {
             setSectionState(() {});
@@ -2886,8 +4259,21 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
       return;
     }
 
+    final shell = MigrationTaskController.instance;
+    if (shell.isRunning) {
+      await showMigrationProgressDialog(
+        context: context,
+        title: '迁移进行中',
+        kind: shell.current!.kind,
+        stageLabelBuilder: (p) => _migrationStageLabel(p.stage),
+      );
+      return;
+    }
     final controller = DownloadMigrationController.instance;
     final task = controller.startCopy(from: from, to: target);
+    // 079 P1-4：复制入口同样申请/读取一次通知权限（不阻塞复制）。
+    unawaited(
+        MigrationNotificationController.instance.ensureNotificationNotice());
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -2897,8 +4283,33 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
         hint: '只复制、不删除原应用的文件；中断后重新执行会跳过已复制的内容。',
       ),
     );
-    final result = await task;
-    if (!mounted || result == null) {
+    // MF-4：这条入口现在也走空间预检，**拒绝时会抛** `DownloadMigrationException`
+    // （带"要多少 / 剩多少"）。不接住的话异常会从按钮回调里冒出去，用户只看到
+    // 进度框消失、没有任何解释 —— 与设置页迁移入口（`start` 的 try/catch）保持
+    // 同一套反馈。
+    DownloadMigrationResult? result;
+    Object? failure;
+    try {
+      result = await task;
+    } catch (e) {
+      failure = e;
+    }
+    if (!mounted) {
+      return;
+    }
+    if (failure != null) {
+      final reason =
+          failure is DownloadMigrationException ? failure.message : '$failure';
+      await _showMessageDialog(
+        context,
+        '复制没能开始',
+        '$reason\n\n原应用目录：$from\n本应用下载目录：$target\n\n'
+                '原应用的数据没有被改动，目标目录里也没有新增内容。'
+            .tl,
+      );
+      return;
+    }
+    if (result == null) {
       return;
     }
     if (result.failures.isNotEmpty) {
@@ -2961,13 +4372,15 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
           final browsed = await openInternalDirectoryBrowser(
             context,
             title: '选择原应用下载目录'.tl,
+            purpose: DirectoryBrowserPurpose.readOnlySource,
             initialPath: controller.text,
           );
           if (!mounted || browsed == null) {
             return;
           }
-          controller.text = browsed;
-          appdata.settings[originalDownloadDirSettingIndex] = browsed;
+          final normalizedBrowsed = normalizeReadOnlySourcePath(browsed);
+          controller.text = normalizedBrowsed;
+          appdata.settings[originalDownloadDirSettingIndex] = normalizedBrowsed;
           await appdata.updateSettings();
           if (!mounted) {
             return;
@@ -2980,7 +4393,9 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
         },
         onCancel: () => Navigator.of(ctx).pop(),
         onConfirm: (migrateDownloads) async {
-          final newPath = controller.text.trim();
+          // 原应用目录只是扫描来源，不能套用下载目的地的规范化（会把
+          // `/data/user/0/...` 钳到共享存储根），只做别名归一。
+          final newPath = normalizeReadOnlySourcePath(controller.text.trim());
           final oldPath = appdata.settings[originalDownloadDirSettingIndex];
           final pathChanged = newPath != oldPath;
           final wasCopyMode =
@@ -2989,9 +4404,8 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
           final modeChanged = _copyMode != wasCopyMode;
 
           appdata.settings[originalDownloadDirSettingIndex] = newPath;
-          appdata.settings[originalDirUsageModeSettingIndex] = _copyMode
-              ? originalDirUsageModeCopy
-              : originalDirUsageModeDirect;
+          appdata.settings[originalDirUsageModeSettingIndex] =
+              _copyMode ? originalDirUsageModeCopy : originalDirUsageModeDirect;
           await appdata.updateSettings();
           if (!ctx.mounted || !mounted) {
             return;
@@ -3190,7 +4604,6 @@ class _PermissionSettingState extends State<PermissionSetting> {
     );
   }
 }
-
 
 /// 一个只有「知道了」按钮的提示弹窗。
 ///

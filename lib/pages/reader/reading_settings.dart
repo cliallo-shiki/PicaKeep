@@ -35,6 +35,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
   var value = int.parse(appdata.settings[9]);
   int i = 0;
   double opacityLevel = 1.0;
+  bool _nativePixelUnavailable = false;
 
   @override
   Widget build(BuildContext context) {
@@ -65,28 +66,6 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             onTap: () => setState(() {
               i = 1;
             }),
-          ),
-          ListTile(
-            enabled: false,
-            leading: const Icon(Icons.image_outlined),
-            title: Text('图片显示'.tl),
-            subtitle: const Text('等待优化'),
-            trailing: reader_select.Select(
-              enabled: false,
-              initialValue: readerDisplayMode(
-                sourceKey: logic.data.sourceKey,
-                pipelineSetting:
-                    appdata.settings[readerImagePipelineSettingIndex],
-              ).name,
-              values: const ['sharpFirst', 'previewFirst'],
-              titles: ['清晰优先'.tl, '预览优先'.tl],
-              onChanged: (_) {},
-            ),
-          ),
-          const ReaderLargeImagePolicySetting(
-            leading: Icon(Icons.photo_size_select_large_outlined),
-            value: ReaderLargeImagePolicy.strictOriginal,
-            onChanged: _ignorePolicy,
           ),
           if (appdata.settings[9] == "5" || appdata.settings[9] == "6")
             ListTile(
@@ -257,6 +236,11 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               },
             ),
           ),
+          // 059：阅读器面板只放跟随深色/黑/白三档，与全局设置共用 settings[81]。
+          ReaderBackgroundSettingTile(
+            readerPanel: true,
+            onChanged: logic.update,
+          ),
           if (App.isAndroid)
             ListTile(
               leading: const Icon(Icons.screen_lock_rotation),
@@ -308,6 +292,28 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 },
               ),
             ),
+          ListTile(
+            leading: const Icon(Icons.zoom_in_map),
+            title: Text('原始像素（1:1）'.tl),
+            subtitle: Text(
+              _nativePixelUnavailable
+                  ? '当前页尚未就绪，请稍后再试'.tl
+                  : '将当前页放大到 1 图片像素 = 1 物理屏幕像素；不改变解码画质'.tl,
+            ),
+            trailing: Text('应用'.tl),
+            onTap: () {
+              // Re-read on every tap: the panel does not listen to
+              // nativePixelScales, so a build-time `enabled` snapshot would
+              // stay disabled when the page becomes ready while it is open.
+              if (logic.nativePixelScale == null) {
+                setState(() => _nativePixelUnavailable = true);
+                return;
+              }
+              setState(() => _nativePixelUnavailable = false);
+              logic.showNativePixels();
+              unawaited(Navigator.of(context).maybePop());
+            },
+          ),
           ListTile(
             leading: const Icon(Icons.zoom_out_map),
             title: Text("双击缩放".tl),
@@ -406,6 +412,29 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 Future.microtask(() => logic.update());
               }),
             ),
+          ),
+          // 002 单档化后这两项是保留可见的禁用占位；固定在主列表末尾，勿改回顶部。
+          ListTile(
+            enabled: false,
+            leading: const Icon(Icons.image_outlined),
+            title: Text('图片显示'.tl),
+            subtitle: const Text('等待优化'),
+            trailing: reader_select.Select(
+              enabled: false,
+              initialValue: readerDisplayMode(
+                sourceKey: logic.data.sourceKey,
+                pipelineSetting:
+                    appdata.settings[readerImagePipelineSettingIndex],
+              ).name,
+              values: const ['sharpFirst', 'previewFirst'],
+              titles: ['清晰优先'.tl, '预览优先'.tl],
+              onChanged: (_) {},
+            ),
+          ),
+          const ReaderLargeImagePolicySetting(
+            leading: Icon(Icons.photo_size_select_large_outlined),
+            value: ReaderLargeImagePolicy.strictOriginal,
+            onChanged: _ignorePolicy,
           ),
           if (!logic.data.downloaded)
             ListTile(

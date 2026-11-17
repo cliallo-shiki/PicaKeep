@@ -10,6 +10,7 @@ import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/main_page_hub.dart';
 import 'package:picakeep/tools/local_app_links.dart';
 import 'package:picakeep/tools/download_notification_routes.dart';
+import 'package:picakeep/tools/migration_notification_routes.dart';
 import '../base.dart';
 import '../components/components.dart';
 import 'ai/ai_page.dart';
@@ -250,6 +251,8 @@ class _MainPageState extends State<MainPage> {
       StateController.find<MainPageHub>().pushPage = _openHubPage;
       DownloadNotificationRoutes.instance.initialize();
       DownloadNotificationRoutes.instance.tryOpen();
+      // 079 P1-3：迁移通知的点击路由（冷启动/后台/认证锁三条路径）。
+      MigrationNotificationRoutes.instance.initialize();
       _scheduleClipboardCheck();
     });
   }

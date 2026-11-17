@@ -13,6 +13,7 @@ import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/archive_password_dialog.dart';
 import 'package:picakeep/components/info_value_action.dart';
 import 'package:picakeep/components/scrollable.dart';
+import 'package:picakeep/components/work_cover.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/archive/archive_memory_cache.dart';
 import 'package:picakeep/foundation/archive/archive_password_store.dart';
@@ -28,6 +29,9 @@ import 'package:picakeep/foundation/pixiv_local_detail.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/favorite_source_id.dart' as source_id_rules;
 import 'package:picakeep/foundation/local_library.dart';
+import 'package:picakeep/foundation/cover_local_owners.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
+import 'package:picakeep/foundation/local_detail_recommendation.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
@@ -49,6 +53,7 @@ import 'package:picakeep/pages/online_comic/pixiv_detail_shell.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
 import 'package:picakeep/pages/online_comic/pixiv_comments_section.dart';
 import 'package:picakeep/pages/online_comic/local_favorite_actions.dart';
+import 'package:picakeep/pages/online_common/waterfall_columns.dart';
 import 'package:picakeep/pages/pixiv_local_detail_card.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -98,18 +103,11 @@ bool supportsUpdateInfo(DownloadType type) {
 /// 只有数据自带的 `sourceKey`，而它在 managed 加载链路上藏在
 /// `LocalLibraryComicItem.sourceRowJson`（download.db 该行的原始 json）里，
 /// 必须先还原出具体子类才能读到 —— 与信息区的做法一致。
-CustomDownloadedItem? customDownloadedRecordOf(DownloadedItem comic) {
-  if (comic is CustomDownloadedItem) {
-    return comic;
-  }
-  if (comic is LocalLibraryComicItem) {
-    final restored = restoreConcreteDownloadedRecord(comic);
-    if (restored is CustomDownloadedItem) {
-      return restored;
-    }
-  }
-  return null;
-}
+///
+/// 名字被 3 个测试与既有调用方使用，实现已下沉到
+/// `foundation/local_detail_recommendation.dart`（068），**勿在此处再写一份**。
+CustomDownloadedItem? customDownloadedRecordOf(DownloadedItem comic) =>
+    customDownloadedRecordOfItem(comic);
 
 /// 本地条目所属的**在线源**；不是自定义源、或该源没注册进 [ComicSource] 时返回 null。
 ///
@@ -217,20 +215,11 @@ bool supportsVisitOnline(DownloadedItem comic) {
 // jsonDecode/解析异常吞掉返回 null，这里再包一层显式判空/类型检查，确保
 // 非 LocalLibraryComicItem 来源、或 sourceRowJson 为空/非法时都安全返回
 // null，不能让信息区因为这个还原失败而崩掉或空白（调用方必须静默回退）。
-DownloadedItem? restoreConcreteDownloadedRecord(DownloadedItem comic) {
-  if (comic is! LocalLibraryComicItem) {
-    return null;
-  }
-  final rawJson = comic.sourceRowJson;
-  if (rawJson == null || rawJson.trim().isEmpty) {
-    return null;
-  }
-  try {
-    return parseDownloadedItemRecordJson(comic.originalId, rawJson);
-  } catch (_) {
-    return null;
-  }
-}
+//
+// 名字被 3 个测试与既有调用方使用，实现已下沉到
+// `foundation/local_detail_recommendation.dart`（068），**勿在此处再写一份**。
+DownloadedItem? restoreConcreteDownloadedRecord(DownloadedItem comic) =>
+    restoreConcreteDownloadedRecordOf(comic);
 
 /// Restores an EH gallery's persisted canonical link without inventing a
 /// domain from its `gid-token` local id. Both current flat and historical
@@ -676,7 +665,20 @@ String? formatLocalDetailSourceTime(String? sourceTime) {
 class LocalComicDetailPage extends StatefulWidget {
   final DownloadedItem comic;
 
-  const LocalComicDetailPage({super.key, required this.comic});
+  /// 测试接缝（068）：非 null 时 `_loadLocalItems` **直接用它**，不再走
+  /// `LocalLibraryManager().getAll()` / 远程拉取。
+  ///
+  /// 为什么需要它：`getAll()` 包含 sqlite / 路径 / 权限等真实 IO，widget 测试
+  /// 不可控；把管理器改成可注入单例会波及 10+ 条既有用例（见 068 §9 R6）。
+  /// 生产环境保持 `null`。
+  @visibleForTesting
+  final List<DownloadedItem>? debugLocalItems;
+
+  const LocalComicDetailPage({
+    super.key,
+    required this.comic,
+    this.debugLocalItems,
+  });
 
   @override
   State<LocalComicDetailPage> createState() => _LocalComicDetailPageState();
@@ -862,9 +864,7 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
   bool _isUpdatingInfo = false;
 
   // 异步解析出的封面路径：本地项首帧可能 episodeFiles 为空、localCoverPath 为 null
-  // （图集 / 本地扫描项按需补全），同步的 resolveLocalComicCover 找不到封面会破图。
-  // initState 里异步走 LocalLibraryManager().resolveCoverPathForItem（含目录扫描兜底）
-  // 补上，与底栏侧栏 _resolveCoverIfNeeded 同思路。
+  // （图集 / 本地扫描项按需补全），由 LocalLibraryManager 的共享异步入口补全。
   String? _resolvedCoverPath;
   List<PixivLocalPage> _pixivPages = const [];
   List<PixivDetailImage> _pixivImages = const [];
@@ -877,11 +877,26 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
   // 推荐结果缓存：_buildRecommendations() 对全库做正则相似度+排序，开销大
   // （profile 实测单次 ~150ms）。原先放在 build() 里每次 setState 都重算，
   // 导致下滑切标题/进入/退出详情页掉帧。改为缓存，仅当依赖变化时重算。
-  // 依赖 = _comic 实例 + 推荐模式设置；_localItems 内容变化时在 _loadLocalItems
-  // 里显式置 _recommendationsCache=null 失效。
+  // 依赖 = _comic 实例 + 推荐模式设置 + **当前条目的来源 scope**（068）；
+  // _localItems 内容变化时走 _invalidateRecommendations()（唯一失效入口）。
   List<_LocalRecommendation>? _recommendationsCache;
   DownloadedItem? _recCacheComic;
   String? _recCacheMode;
+
+  /// 缓存键里的一环（068）：当前条目的 scope 字符串（`kind:sourceKey`）。
+  ///
+  /// 为什么缓存键必须带它：`_comic` 实例与模式都没变、但条目来源被改写
+  /// （重新扫描、远程 detail 回填）时，旧结果已不符合同源过滤。把 scope 放进
+  /// 键里，与过滤判据用的是**同一个值**，两处不会各算一次。
+  String? _recCacheScope;
+
+  /// `_scopeOf` 的记忆表（068）：`_scopeKeyOf(item)` → scope。
+  ///
+  /// `isPixivDownloadRecord` 对本地条目要 `jsonDecode(sourceRowJson)`，而推荐在
+  /// mode 切换 / 翻页 / 每次 build 都会被读；不记忆会重复解码上千条。
+  /// 生命周期与 `_recommendationsCache` **同生共死**：
+  /// 只允许 `_invalidateRecommendations()` 清它。
+  final Map<String, LocalDetailRecommendationScope> _scopeCache = {};
 
   static const _recommendationPageSize = 10;
   late final String _untranslatedTagOperationId =
@@ -992,21 +1007,30 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
           item == null &&
           folder != null &&
           folders.contains(folder)) {
-        removePixivLocalFavoriteFromFolder(target, folder);
+        // 必须等持久完成再提示：这是取消收藏，提前报成功会让重启后关系复活。
+        await removePixivLocalFavoriteFromFolder(target, folder);
         if (pixivLocalFavoriteFolders(target).contains(folder)) {
           throw StateError('收藏关系未能移除');
         }
-        showOperationFeedback(context,'已取消此收藏夹中的本地收藏',kind: OperationFeedbackKind.localFavorite);
+        App.notifyLocalDataChanged();
+        if (!mounted) return;
+        showOperationFeedback(context, '已取消此收藏夹中的本地收藏',
+            kind: OperationFeedbackKind.localFavorite, favoriteTarget: false);
+        return;
       } else {
         final result = await showLocalFavoriteFolders(context, favorite,
             identityAliases: identity.aliases(target));
         if (mounted && result != null) {
-          showLocalFavoriteResultFeedback(context,result);
+          showLocalFavoriteResultFeedback(context, result);
         }
       }
       App.notifyLocalDataChanged();
     } catch (error) {
-      if (mounted) showOperationFeedback(context,'本地收藏操作失败，请重试',kind: OperationFeedbackKind.localFavorite,status: OperationFeedbackStatus.failed);
+      if (mounted) {
+        showOperationFeedback(context, '本地收藏操作失败，请重试',
+            kind: OperationFeedbackKind.localFavorite,
+            status: OperationFeedbackStatus.failed);
+      }
     } finally {
       if (mounted) setState(() => _pixivFavoriteBusy = false);
     }
@@ -1037,6 +1061,33 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
           DownloadedItem item, Iterable<DownloadedItem> items) =>
       openLocalPixivDetail(context, item,
           items: items, scope: PixivDetailScope.related);
+
+  /// 推荐条目的**统一点击路由**（068 §5.1 第 7 条）。
+  ///
+  /// 这是「按来源分流」的**唯一决策点**：Pixiv 条目恒进
+  /// `PixivDetailPager`（`scope: related`，能左右滑、不丢会话），其余进
+  /// `LocalComicDetailPage`。
+  ///
+  /// ⚠️ 它同时是候选集过滤之外的**第二道保险**：过滤之后本不该再出现跨源条目，
+  /// 但 `openLocalPixivDetail` 对非 Pixiv 条目有「静默降级成漫画详情」的兜底
+  /// （`pixiv_detail_pager.dart:37-40`）。既然能在这里先判一次，就不要把那个
+  /// 错误暴露给兜底分支（它还会把整个 `PixivDetailScope.related` 分页会话丢掉）。
+  ///
+  /// [pool] 必须调用方传**当前页切片**，**禁止**传 `_localItems`（全库、含所有
+  /// 来源）—— 那等于把串源入口重新打开。
+  void _openLocalRecommendation(
+      DownloadedItem item, List<DownloadedItem> pool) {
+    if (PixivLocalIdentity.fromItem(item) != null) {
+      final pixiv = [
+        for (final value in pool)
+          if (PixivLocalIdentity.fromItem(value) != null) value
+      ];
+      openLocalPixivDetail(context, item,
+          items: pixiv, scope: PixivDetailScope.related);
+      return;
+    }
+    App.pushInner(() => LocalComicDetailPage(comic: item));
+  }
 
   Widget _buildPixivLocalAuthor(PixivLocalIdentity identity) {
     final name = _recommendationAuthor(_comic);
@@ -1111,6 +1162,11 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     final config = readComicTileDisplaySettings().recommendTags;
     final items =
         recommendations.map((value) => value.item).toList(growable: false);
+    // 渲染层兜底断言（068）：候选已在 `_buildPixivLocalDetail` 按 identity 收敛，
+    // 这里**不再重复过滤**。两层各自演进会让「哪里过滤的」变模糊，所以只用
+    // debug 断言把契约钉住。
+    assert(items.every((item) => PixivLocalIdentity.fromItem(item) != null),
+        '相关作品只接受 PixivLocalIdentity != null 的条目；越界说明上层 scope 过滤被改坏');
     return [
       SliverToBoxAdapter(
           child: Padding(
@@ -1127,25 +1183,37 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
                     icon: const Icon(Icons.tune)),
               ]))),
       if (items.isEmpty)
-        const SliverToBoxAdapter(
+        SliverToBoxAdapter(
             child: Padding(
-                padding: EdgeInsets.all(16), child: Text('暂无可推荐的本地作品'))),
+                padding: const EdgeInsets.all(16),
+                child: Text('暂无可推荐的本地插画'.tl))),
       SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          sliver: SliverMasonryGrid.count(
-              crossAxisCount: 2,
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 8,
-              childCount: items.length,
-              itemBuilder: (context, index) => PixivLocalDetailCard(
-                  item: items[index],
-                  tagConfig: config,
-                  onTap: () => _openPixivLocalBlock(items[index], items),
-                  onFavorite:
-                      PixivLocalIdentity.fromItem(items[index])?.workId != null
-                          ? () =>
-                              _pixivFavorite(item: items[index], manage: true)
-                          : null))),
+          sliver: KeyedSubtree(
+            // 067 P1：顺序 Key 让"下一组推荐"替换条目后整组重建，避免 masonry
+            // 的列高缓存（按 child index 对齐）留下空洞。
+            //
+            // ⚠️ 与 068（本地详情推荐按来源隔离）同文件同函数：068 改的是候选集
+            // 过滤与点击路由，067 只改这里的列数与 Key。两个计划必须**串行**。
+            key: WaterfallOrderKey([for (final item in items) item.id]),
+            child: SliverMasonryGrid.count(
+                crossAxisCount: readWaterfallColumns(),
+                mainAxisSpacing: 12,
+                crossAxisSpacing: 8,
+                childCount: items.length,
+                itemBuilder: (context, index) => PixivLocalDetailCard(
+                    item: items[index],
+                    tagConfig: config,
+                    // 068：走统一路由，不再直接 `_openPixivLocalBlock`
+                    // （那一处只留给「作者作品」横排 —— 它按 authorId 精确匹配，
+                    // 天然同源）。
+                    onTap: () => _openLocalRecommendation(items[index], items),
+                    onFavorite: PixivLocalIdentity.fromItem(items[index])
+                                ?.workId !=
+                            null
+                        ? () => _pixivFavorite(item: items[index], manage: true)
+                        : null)),
+          )),
       if (total > _recommendationPageSize)
         SliverToBoxAdapter(
             child: Center(
@@ -1157,9 +1225,25 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
   }
 
   Widget _buildPixivLocalDetail(PixivLocalIdentity identity) {
-    final recommendations = _buildRecommendations();
-    final start = (_recommendationPage * _recommendationPageSize)
-        .clamp(0, recommendations.length);
+    // 收敛必须在切片之前（068 §5.1 第 6 条）：先按 identity 剔掉越界条目，
+    // 后面下面的切片与 `:recommendations.length` 才会自动等于「收敛后的总数」。
+    //
+    // ⚠️ 这是**替换**上一行 `final recommendations = _buildRecommendations();`，
+    // 不是追加：同名追加会直接 `already declared` 编译失败。也**不要**改成新变量名
+    // （如 `pixivRecommendations`）而不改下面两处 `recommendations.length` 与
+    // 切片 —— 那会让翻页总数仍是未收敛值（「有翻页按钮但点开是空页」）。
+    //
+    // 顺序是硬要求：一旦先按未收敛结果切片、再在 `_buildPixivLocalRelated` 里
+    // 过滤，第 0 页恰好全是越界条目时就会出现「第 0 页空白、翻到下一页才有内容」。
+    final recommendations = [
+      for (final value in _buildRecommendations())
+        if (PixivLocalIdentity.fromItem(value.item) != null) value
+    ];
+    // 取模切片与漫画分支同构：页码残留时不会得到「总数 > 0 但当前页空」的死页。
+    final start = recommendations.isEmpty
+        ? 0
+        : (_recommendationPage * _recommendationPageSize) %
+            recommendations.length;
     final page =
         recommendations.skip(start).take(_recommendationPageSize).toList();
     final history = _historyFor(_comic);
@@ -1325,20 +1409,14 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     if (comic is! LocalLibraryComicItem) {
       return;
     }
-    // 同步路径已能拿到封面就不必异步解析。
-    final cached = comic.localCoverPath?.trim();
-    if (cached != null &&
-        cached.isNotEmpty &&
-        cached != LocalLibraryManager.noCoverSentinel &&
-        File(cached).existsSync()) {
-      return;
-    }
     final path = await LocalLibraryManager().resolveCoverPathForItem(comic);
     if (!mounted || path == null || path.trim().isEmpty) {
       return;
     }
+    final normalized = path.trim();
+    if (normalized == comic.localCoverPath?.trim()) return;
     setState(() {
-      _resolvedCoverPath = path.trim();
+      _resolvedCoverPath = normalized;
     });
   }
 
@@ -1361,11 +1439,30 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
   }
 
   Future<void> _loadLocalItems() async {
+    // P1-1 注入缝（068）：widget 测试用它构造可控候选池，**不触碰
+    // `LocalLibraryManager` 的真实 IO**（sqlite / 路径 / 权限都不在测试里）。
+    // 命名与注释对齐 `history_open.dart` 的 `debugResolveDownloadedItem` 先例。
+    final injected = widget.debugLocalItems;
+    if (injected != null) {
+      if (!mounted) return;
+      setState(() {
+        _localItems
+          ..clear()
+          ..addAll(injected);
+        _invalidateRecommendations();
+      });
+      return;
+    }
     List<DownloadedItem> items;
     final current = _comic;
     if (current is RemoteLibraryComicItem) {
       try {
         final rootId = current.rootId.trim();
+        // rootId 为空时取**全部远程条目（跨根）** —— 现状保留（068 P1-2）。
+        //
+        // 已知边界：远程条目的 scope 按展示标签分桶（服务端 payload 不含
+        // `sourceKey`，见 068 §3 F23），因此**跨根同标签会合并**成同一个推荐池。
+        // 改它需要服务端先补 `sourceKey` 字段（068 §5.3 P2），本轮不伪造来源。
         items = rootId.isNotEmpty
             ? await _remoteDataSource.fetchItemsForRoot(rootId)
             : await _remoteDataSource.fetchItems();
@@ -1380,7 +1477,7 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       _localItems
         ..clear()
         ..addAll(items);
-      _recommendationsCache = null; // _localItems 内容已变，失效推荐缓存
+      _invalidateRecommendations();
     });
   }
 
@@ -1475,6 +1572,20 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
   }
 
   List<String> _historyTargetsFor(DownloadedItem comic) {
+    final reference = localCoverReferenceForItem(comic);
+    final localIdentity = reference.startsWith('local_work::')
+        ? localCoverIdentityForAlias(reference)
+        : null;
+    if (localIdentity != null) {
+      return [
+        reference,
+        for (final alias in {
+          comic.id,
+          if (comic is LocalLibraryComicItem) ...comic.aliases,
+        })
+          if (localCoverIdentityForAlias(alias) == localIdentity) alias,
+      ];
+    }
     final targets = <String>{comic.id};
     try {
       final json = comic.toJson();
@@ -2124,21 +2235,83 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     final mode = normalizeLocalDetailRecommendationMode(
       appdata.settings[localDetailRecommendationSettingIndex],
     );
-    // 命中缓存：_comic 实例与推荐模式未变、且未被显式失效（_localItems 变化时
-    // 在 _loadLocalItems 里置 null）时直接复用。
+    // 顺序硬要求（068 P1-3 的护栏）：**先算 scope、再判缓存命中**。
+    // 反过来（先判命中、命中就 return）会让「命中缓存的那一帧」没有往
+    // `_scopeCache` 落当前项，P1-3 的 assert 会误报。
+    final scope = _scopeOf(_comic);
+    // 命中缓存：_comic 实例、推荐模式与来源 scope 都未变、且未被显式失效
+    // （走 `_invalidateRecommendations()`）时直接复用。
     if (_recommendationsCache != null &&
         identical(_recCacheComic, _comic) &&
-        _recCacheMode == mode) {
+        _recCacheMode == mode &&
+        _recCacheScope == scope.toString()) {
       return _recommendationsCache!;
     }
-    final result = _computeRecommendations(mode);
+    final result = _computeRecommendations(mode, scope);
     _recommendationsCache = result;
     _recCacheComic = _comic;
     _recCacheMode = mode;
+    _recCacheScope = scope.toString();
+    assert(() {
+      // 缓存非空 ⇒ 当前条目一定在 scope 缓存里（mode=='5' 也一样，因为
+      // `_buildRecommendations` 先算 scope 再判命中/写缓存）。只防「有人清了
+      // 一个忘了另一个」。
+      //
+      // 判据是 **containsKey(_scopeKeyOf(_comic))**，**不是** `_scopeCache.isEmpty`：
+      // 后者在「池里恰好只有当前项」或「命中缓存那一帧没算 scope」时会误报，
+      // 且 `mode == '5'` 的空列表缓存也会被误伤。
+      //
+      // 前提是本方法开头「先算 scope、再判命中」的顺序被严格执行；若改成
+      // 「先判命中、命中就 return」，这条会立刻炸 —— 这是**故意**的护栏。
+      if (_recommendationsCache != null &&
+          !_scopeCache.containsKey(_scopeKeyOf(_comic))) {
+        throw StateError(
+            'recommendation cache alive but scope cache lost ${_scopeKeyOf(_comic)}');
+      }
+      return true;
+    }());
     return result;
   }
 
-  List<_LocalRecommendation> _computeRecommendations(String mode) {
+  /// 推荐相关的**唯一失效入口**（068）：结果缓存 + scope 记忆 + 翻页游标。
+  ///
+  /// 只清 `_recommendationsCache` 是不够的：`_scopeCache` 与实际条目列表必须
+  /// 同生共死，漏清会表现为「删了还在推荐里」。将来任何「条目来源被改写」的
+  /// 路径也必须走这里，不许各自 `= null`。
+  void _invalidateRecommendations() {
+    _recommendationsCache = null;
+    _recCacheComic = null;
+    _recCacheMode = null;
+    _recCacheScope = null;
+    _scopeCache.clear();
+    _recommendationPage = 0;
+  }
+
+  /// `_scopeOf` 的缓存键（068）。
+  ///
+  /// 为什么要加 `runtimeType` 前缀：本地库条目的 `id` 是
+  /// `local_download::<source>::<rawId>` 复合 id，全局唯一，单用 `id` 也够；
+  /// **但远程条目的 `id` 就是 `remoteId`**，不同 root 下可能撞值，且两者
+  /// kind / 标签可能不同。统一加类型前缀，**不要**「简化」回 `item.id`
+  /// —— 那会变成「跨根同 remoteId 互相污染 scope」，静默且极难复现。
+  String _scopeKeyOf(DownloadedItem item) => '${item.runtimeType}|${item.id}';
+
+  /// 带记忆的来源 scope 归类（068）。纯逻辑在
+  /// `foundation/local_detail_recommendation.dart`，这里只负责缓存。
+  LocalDetailRecommendationScope _scopeOf(DownloadedItem item) =>
+      _scopeCache.putIfAbsent(
+        _scopeKeyOf(item),
+        () => localDetailRecommendationScopeOf(item),
+      );
+
+  List<_LocalRecommendation> _computeRecommendations(
+    String mode,
+    LocalDetailRecommendationScope currentScope,
+  ) {
+    // 注意：scope 是**入参**，在 `_buildRecommendations()` 里已经算过
+    // （不是「提前返回在取 scope 之前」）。`mode == '5'` 时仍然会走
+    // `_scopeOf(_comic)` 并把空列表与 scope 一起写进缓存——这是**故意**的：
+    // 反过来的话 `_scopeCache` 会缺当前项，P1-3 断言与 A6 自查同时失真。
     if (mode == '5') return const [];
 
     final current = _comic;
@@ -2153,13 +2326,12 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
 
     final recommendations = <_LocalRecommendation>[];
     for (final item in _localItems) {
-      final sameId = item.id == current.id;
-      final sameName = item.name == current.name;
-      final sameLocalOriginalId = item is LocalLibraryComicItem &&
-          (item.originalId == current.id || item.originalId == current.name);
-      if (sameId || sameName || sameLocalOriginalId) {
-        continue;
-      }
+      // 自排除（与改动前逐字等价，三项判据见
+      // `isSameLocalDetailRecommendationItem`）。
+      if (isSameLocalDetailRecommendationItem(current, item)) continue;
+      // 新增：同源 + 同形态。**必须在打分之前** continue —— 跨源候选一旦进入
+      // 打分就会按名称/作者/标签相似度混进列表，那正是本次要消掉的症状。
+      if (!_scopeOf(item).matches(currentScope)) continue;
 
       final nameScore = _nameSimilarity(currentName, item.name);
       final itemAuthor = _recommendationAuthor(item).trim().toLowerCase();
@@ -2244,6 +2416,14 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       final bt = b.item.time ?? DateTime.fromMillisecondsSinceEpoch(0);
       return bt.compareTo(at);
     });
+    // 一次性计数日志（068 P1-4，只记一行）：真机核对「到底过滤掉了多少」。
+    // 逐条打印会让日志在千条池子上爆炸，所以只留计数。
+    LogManager.addLog(
+      LogLevel.info,
+      'LocalRecommendation',
+      'scope=${currentScope.toString()} pool=${_localItems.length} '
+          'selected=${recommendations.length} mode=$mode',
+    );
     return recommendations;
   }
 
@@ -2346,6 +2526,16 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
                           ],
                         ),
                       ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            '推荐范围：仅同一来源与同一形态'.tl,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                        ),
+                      ),
                       for (final entry in const <MapEntry<String, String>>[
                         MapEntry('0', '智能推荐'),
                         MapEntry('1', '名称相似优先'),
@@ -2389,59 +2579,58 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       if (_comic is RemoteLibraryComicItem)
         ...(_comic as RemoteLibraryComicItem).candidateValues,
     };
-    final cover = resolveLocalComicCover(
-      _comic,
-      legacyTargets: legacyTargets,
-    );
-    // 同步解析不到（图集/本地扫描项首帧）时，回退到异步补出的封面路径。
-    final resolvedExtra = _resolvedCoverPath?.trim();
-    final effectiveCoverPath = cover.path.isNotEmpty
-        ? cover.path
-        : (resolvedExtra != null && resolvedExtra.isNotEmpty
-            ? resolvedExtra
-            : '');
-    // 本地项一律走 privileged-aware 的 imageProviderForLocalPath：root/shizuku 模式
-    // 无 MANAGE_EXTERNAL_STORAGE，裸 Image.file / existsSync 读外部路径会失败破图，
-    // 该 provider 在 dart:io 读不到时回退特权通道补字节。existsSync 同样不可靠
-    // （root/shizuku 下对外部路径恒 false），故不再用它判定 hasLocalCover。
     final remoteProvider = _comic is RemoteLibraryComicItem
         ? (_comic as RemoteLibraryComicItem).coverImageProvider
         : _comic is RemoteLibraryRootItem
             ? (_comic as RemoteLibraryRootItem).coverImageProvider
             : null;
-    final ImageProvider<Object>? coverProvider = remoteProvider ??
-        (effectiveCoverPath.isNotEmpty
-            ? LocalLibraryManager()
-                .imageProviderForLocalPath(effectiveCoverPath)
-            : _comic is LocalLibraryComicItem
-                ? LocalLibraryManager()
-                    .coverImageProviderForItem(_comic as LocalLibraryComicItem)
-                : null);
     final heroTag = 'local-cover-${_comic.id}';
-    return GestureDetector(
-      onTap: coverProvider != null
-          ? () => _showCoverPreviewProvider(coverProvider)
-          : null,
-      child: Container(
-        width: width,
-        height: height,
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.primaryContainer,
-          borderRadius: BorderRadius.circular(12),
+    return WorkCoverBuilder(
+      identity: (
+        _comic.id,
+        _comic.localCoverPath,
+        _resolvedCoverPath,
+        width,
+        height,
+      ),
+      resolve: () {
+        if (remoteProvider != null) return Future.value(remoteProvider);
+        final fallback = _resolvedCoverPath?.trim().isNotEmpty == true
+            ? _resolvedCoverPath!.trim()
+            : (_comic.localCoverPath?.trim() ?? '');
+        return resolveWorkCover(
+          candidates: [_comic.id, ...legacyTargets],
+          exactLocalId: _comic.id,
+          fallbackCover: fallback,
+          // 详情页的本地封面不主动转为网络请求；本地失败仍显示原占位。
+          headersBuilder: (_) => null,
+        );
+      },
+      builder: (context, coverProvider) => GestureDetector(
+        onTap: coverProvider != null
+            ? () => _showCoverPreviewProvider(coverProvider)
+            : null,
+        child: Container(
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: coverProvider != null
+              ? Hero(
+                  tag: heroTag,
+                  child: Image(
+                    image: coverProvider,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    isAntiAlias: true,
+                    errorBuilder: (_, __, ___) => _placeholderCover(),
+                  ),
+                )
+              : _placeholderCover(),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: coverProvider != null
-            ? Hero(
-                tag: heroTag,
-                child: Image(
-                  image: coverProvider,
-                  fit: BoxFit.cover,
-                  filterQuality: FilterQuality.medium,
-                  isAntiAlias: true,
-                  errorBuilder: (_, __, ___) => _placeholderCover(),
-                ),
-              )
-            : _placeholderCover(),
       ),
     );
   }
@@ -2922,94 +3111,105 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     );
   }
 
-  Widget _recommendationTile(_LocalRecommendation recommendation) {
+  /// 漫画分支的推荐卡片。
+  ///
+  /// [pool] 是**当前页切片**（`pageRecommendations` 的 item 列表），只用于
+  /// `_openLocalRecommendation` 的点击路由（与 Pixiv 分支同签名）。
+  ///
+  /// ⚠️ **禁止传 `_localItems`**：那是全库、含所有来源，等于把串源入口重新打开
+  /// （哪怕当前分支的条目已保证非 Pixiv，也不能留这个口子）。本分支实际用不到
+  /// `pool`（条目已保证非 Pixiv，`_openLocalRecommendation` 走 `App.pushInner`
+  /// 分支），保留形参只为两处调用同签名、将来不必再改签名。
+  Widget _recommendationTile(
+      _LocalRecommendation recommendation, List<DownloadedItem> pool) {
     final item = recommendation.item;
-    final cover = resolveLocalComicCover(
-      item,
-      legacyTargets: _historyTargetsFor(item),
-    );
-    // 本地项走 privileged-aware provider（root/shizuku 下裸 Image.file/existsSync
-    // 读外部路径会破图）；远程项用其自带 provider。
     final remoteProvider = item is RemoteLibraryComicItem
         ? item.coverImageProvider
         : item is RemoteLibraryRootItem
             ? item.coverImageProvider
             : null;
-    final ImageProvider<Object>? coverProvider = remoteProvider ??
-        (item is LocalLibraryComicItem && cover.path.isNotEmpty
-            ? LocalLibraryManager().imageProviderForLocalPath(cover.path)
-            : null);
     final author = _recommendationAuthor(item);
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () {
-        App.pushInner(() => LocalComicDetailPage(comic: item));
+    final targets = _historyTargetsFor(item);
+    return WorkCoverBuilder(
+      identity: (item.id, item.localCoverPath, item.fileSystemPath),
+      resolve: () {
+        if (remoteProvider != null) return Future.value(remoteProvider);
+        return resolveWorkCover(
+          candidates: [item.id, ...targets],
+          exactLocalId: item.id,
+          fallbackCover: item.localCoverPath ?? '',
+          headersBuilder: (_) => null,
+        );
       },
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 8, 18, 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 76,
-              height: 112,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.secondaryContainer,
-                borderRadius: BorderRadius.circular(8),
+      builder: (context, coverProvider) => InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _openLocalRecommendation(item, pool),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 18, 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 76,
+                height: 112,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: coverProvider != null
+                    ? Image(
+                        image: coverProvider,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) =>
+                            const Icon(Icons.image_not_supported),
+                      )
+                    : const Icon(Icons.image_not_supported),
               ),
-              clipBehavior: Clip.antiAlias,
-              child: coverProvider != null
-                  ? Image(
-                      image: coverProvider,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) =>
-                          const Icon(Icons.image_not_supported),
-                    )
-                  : const Icon(Icons.image_not_supported),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.name,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w500),
-                  ),
-                  const SizedBox(height: 4),
-                  if (author.isNotEmpty)
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Text(
-                      author,
+                      item.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 14, fontWeight: FontWeight.w500),
+                    ),
+                    const SizedBox(height: 4),
+                    if (author.isNotEmpty)
+                      Text(
+                        author,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    const Spacer(),
+                    Text(
+                      _displayIdFor(item),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.outline),
                     ),
-                  const Spacer(),
-                  Text(
-                    _displayIdFor(item),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.outline),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    recommendation.reason,
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.primary),
-                  ),
-                ],
+                    const SizedBox(height: 4),
+                    Text(
+                      recommendation.reason,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.primary),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -3541,6 +3741,25 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     ];
   }
 
+  /// 空推荐态文案按 scope 选（068 §5.1 第 8 条）。
+  ///
+  /// 三种形态各有各的说法，用户才知道「没推荐」到底是因为什么：
+  /// 远程 → 远程内容；图集 → 本地图集；其余 → 本地漫画。
+  ///
+  /// 远程判据仍是 `is RemoteLibraryComicItem`（与改动前一致，远程条目的 scope
+  /// 标签本来就可能为空、不能反推展示名）；图集判据用 scope，与候选过滤用的是
+  /// **同一个值**，文案不会与过滤脱节。
+  String _emptyRecommendationMessage() {
+    if (_comic is RemoteLibraryComicItem) {
+      return '暂无可推荐的远程内容'.tl;
+    }
+    final scope = _scopeOf(_comic);
+    if (scope.kind == LocalDetailRecommendationKind.album) {
+      return '暂无可推荐的本地图集'.tl;
+    }
+    return '暂无可推荐的本地漫画'.tl;
+  }
+
   List<Widget> _buildRecommendationSlivers(
     List<_LocalRecommendation> recommendations,
     int total,
@@ -3564,15 +3783,19 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
-            child: Text(
-              _comic is RemoteLibraryComicItem
-                  ? '暂无可推荐的远程内容'.tl
-                  : '暂无可推荐的本地漫画'.tl,
-            ),
+            child: Text(_emptyRecommendationMessage()),
           ),
         ),
       ];
     }
+
+    // pool 在 delegate **外**算一次：它只依赖 recommendations，不依赖 index。
+    // 写在 builder 里会每个 tile 重建一次 List（n≤10 虽可接受但没必要）。
+    final pool = recommendations.map((v) => v.item).toList(growable: false);
+    final delegate = SliverChildBuilderDelegate(
+      (context, index) => _recommendationTile(recommendations[index], pool),
+      childCount: recommendations.length,
+    );
 
     return [
       _sectionHeader(
@@ -3587,10 +3810,7 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: 8),
         sliver: SliverGrid(
-          delegate: SliverChildBuilderDelegate(
-            childCount: recommendations.length,
-            (context, index) => _recommendationTile(recommendations[index]),
-          ),
+          delegate: delegate,
           gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
             maxCrossAxisExtent: 520,
             mainAxisExtent: 136,

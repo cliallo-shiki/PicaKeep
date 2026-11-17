@@ -41,31 +41,55 @@ class JmStreamingEncoderLimit implements Exception {
           })}';
 }
 
-/// A conservative capacity for static 8-bit RGBA PNG, including IDAT framing.
+BigInt _ceilDiv(BigInt value, int divisor) =>
+    (value + BigInt.from(divisor - 1)) ~/ BigInt.from(divisor);
+
+/// A hard output upper bound for static 8-bit RGBA PNG, including IDAT framing.
 ///
-/// F = 4WH + H includes one filter byte per row. The zlib fixed-block expansion
-/// bound is deliberately wider than the tighter default-parameter bound. The
-/// encoder uses no dictionary and never flushes/restarts zlib between rows.
-/// The caller must count both this capacity and the compact returned copy.
+/// F = 4WH + H includes one filter byte per row. zlib's documented
+/// `deflateBound` for the default level/memLevel (6/8) is
+/// `F + (F >> 12) + (F >> 14) + (F >> 25) + 13`; a stored-block-only estimate
+/// is NOT an upper bound because deflate may emit 16 KiB symbol blocks, as the
+/// 3000x3600 noise fixture proved. The two-byte zlib header and four-byte
+/// Adler-32 trailer are covered by the 57-byte PNG/IEND reserve. Callers count
+/// this capacity exactly once; a returned buffer is a zero-copy view of it.
 int jmStreamingPngCapacity(int width, int height) {
   _validateDimensions(width, height);
   final w = BigInt.from(width), h = BigInt.from(height);
   final filtered = w * h * BigInt.from(4) + h;
-  BigInt ceilDiv(BigInt value, int divisor) =>
-      (value + BigInt.from(divisor - 1)) ~/ BigInt.from(divisor);
   final deflate = filtered +
-      ceilDiv(filtered, 8) +
-      ceilDiv(filtered, 256) +
-      ceilDiv(filtered, 512) +
-      BigInt.from(32);
+      (filtered >> 12) +
+      (filtered >> 14) +
+      (filtered >> 25) +
+      BigInt.from(13);
   final capacity = deflate +
       BigInt.from(57) +
-      ceilDiv(deflate, _idatBytes) * BigInt.from(12);
+      _ceilDiv(deflate, _idatBytes) * BigInt.from(12);
   if (capacity > _maximumExactInteger) {
     throw JmStreamingEncoderLimit('capacity-arithmetic',
         width: width, height: height);
   }
   return capacity.toInt();
+}
+
+/// Hard output upper bound for the legacy quality-100 / 4:4:4 JPEG path.
+///
+/// The 4.5-bytes-per-pixel term is calibrated against a deterministic opaque
+/// 3000x3600 noise fixture: actual 44,342,356 bytes (4.11 B/px) leaves 10.7 %
+/// headroom under 49,648,576 bytes. The result is the **larger** of that
+/// calibration bound and [jmStreamingPngCapacity], because the PNG deflate
+/// bound is only ~4.0 B/px and would otherwise truncate a legitimate JPEG
+/// stream. The same value is used by admission and by the encoder's counting
+/// sink; callers count it once, never twice.
+int jpegOutputCap(int width, int height) {
+  _validateDimensions(width, height);
+  final pixels = BigInt.from(width) * BigInt.from(height);
+  // 4.5 * P => (9 * P) ~/ 2, kept in integers so admission matches exactly.
+  final jpeg = (pixels * BigInt.from(9)) ~/ BigInt.two + BigInt.from(1 << 20);
+  final png = BigInt.from(jmStreamingPngCapacity(width, height));
+  // The PNG deflate bound is ~4.0 B/px, below the measured 4.11 B/px JPEG
+  // noise worst case, so it cannot cap the JPEG stream for large rasters.
+  return (jpeg > png ? jpeg : png).toInt();
 }
 
 /// Small images with bounded complete MCU counts keep the exact old JPEG scan.
@@ -81,19 +105,16 @@ bool useClassicJmJpegEncoder(int width, int height) {
 
 /// Additional workspace for the large-page, 8-row JPEG strip path.
 ///
-/// The old encoder grows its OutputBuffer by a factor of three; old and new
-/// storage can coexist while growing. 8 MiB also reserves its 65,535-entry
-/// category/bit-code tables and their small List objects. The <=65,536-pixel
-/// exact legacy path must be admitted separately using its complete MCU count.
+/// This is the single scratch formula shared with admission: the eight-row
+/// source raster (8 * 4 * W), the encoder's growing output and its small tables,
+/// and 128 KiB slack. Old double-counted strip bounds (1024W + 65,536) are
+/// deliberately gone: they modelled four times the real eight-row raster plus
+/// an eight MiB table allowance that the strip path never allocates.
 int jmJpegScratchBytes(int width) {
   if (width <= 0 || width > 65535) {
     throw ArgumentError.value(width, 'width', 'Invalid JPEG width');
   }
-  final maxStripBound = BigInt.from(128) * BigInt.from(width) * BigInt.from(8) +
-      BigInt.from(65536);
-  return (maxStripBound * BigInt.from(4) +
-          BigInt.from(width) * BigInt.from(32) +
-          BigInt.from(8 << 20))
+  return (BigInt.from(width) * BigInt.from(32) + BigInt.from(640 << 10))
       .toInt();
 }
 
@@ -101,7 +122,73 @@ int jmJpegScratchBytes(int width) {
 ///
 /// No URL, file or decoder is accepted here. [rgba] must be straight RGBA from
 /// the already admitted Flutter decoder. A rejected output is never returned.
+/// The returned buffer is a zero-copy view of one [maximumOutputBytes]-sized
+/// allocation; it is not a second compact copy.
 Uint8List encodeJmReorderedRgba(Uint8List rgba,
+    {required int width,
+    required int height,
+    required int segments,
+    required JmDownloadImageEncoding encoding,
+    required int maximumOutputBytes}) {
+  _validateRequest(rgba,
+      width: width,
+      height: height,
+      segments: segments,
+      encoding: encoding,
+      maximumOutputBytes: maximumOutputBytes);
+  final output = _BoundedOutput(width, height, maximumOutputBytes);
+  encodeJmReorderedRgbaToSink(rgba,
+      width: width,
+      height: height,
+      segments: segments,
+      encoding: encoding,
+      maximumOutputBytes: maximumOutputBytes,
+      output: output);
+  return output.finish();
+}
+
+/// Streams the reordered encoding into [output] without a complete in-memory
+/// destination. Every write is counted against [maximumOutputBytes] before it
+/// reaches the sink, so a file path never preallocates the whole output.
+void encodeJmReorderedRgbaToSink(Uint8List rgba,
+    {required int width,
+    required int height,
+    required int segments,
+    required JmDownloadImageEncoding encoding,
+    required int maximumOutputBytes,
+    required Sink<List<int>> output}) {
+  _validateRequest(rgba,
+      width: width,
+      height: height,
+      segments: segments,
+      encoding: encoding,
+      maximumOutputBytes: maximumOutputBytes);
+  final rows = _ReorderedRows(rgba, width, height, segments);
+  final sink =
+      _CountingSink(output, maximumOutputBytes, width: width, height: height);
+  if (encoding == JmDownloadImageEncoding.legacyJpeg &&
+      useClassicJmJpegEncoder(width, height)) {
+    // Preserve the exact old JPEG byte stream for existing small fixtures.
+    final raster = img.Image(width: width, height: height, numChannels: 4);
+    final pixels = raster.toUint8List();
+    for (var y = 0; y < height; ++y) {
+      rows.copyRow(y, pixels, y * rows.rowBytes);
+    }
+    final encoded = img.JpegEncoder(quality: 100)
+        .encode(raster, chroma: img.JpegChroma.yuv444);
+    // The classic admission counts OutputBuffer's old+grown storage and this
+    // compact copy. It deliberately does not allocate a second PNG-cap buffer.
+    sink.add(encoded);
+    return;
+  }
+  if (encoding == JmDownloadImageEncoding.losslessPng) {
+    _encodePng(rows, sink);
+  } else {
+    _encodeJpegStrips(rows, sink);
+  }
+}
+
+void _validateRequest(Uint8List rgba,
     {required int width,
     required int height,
     required int segments,
@@ -124,35 +211,6 @@ Uint8List encodeJmReorderedRgba(Uint8List rgba,
     throw JmStreamingEncoderLimit('jpeg-dimensions',
         width: width, height: height);
   }
-  final rows = _ReorderedRows(rgba, width, height, segments);
-  if (encoding == JmDownloadImageEncoding.legacyJpeg &&
-      useClassicJmJpegEncoder(width, height)) {
-    // Preserve the exact old JPEG byte stream for existing small fixtures.
-    final raster = img.Image(width: width, height: height, numChannels: 4);
-    final pixels = raster.toUint8List();
-    for (var y = 0; y < height; ++y) {
-      rows.copyRow(y, pixels, y * rows.rowBytes);
-    }
-    final encoded = img.JpegEncoder(quality: 100)
-        .encode(raster, chroma: img.JpegChroma.yuv444);
-    if (encoded.length > maximumOutputBytes) {
-      throw JmStreamingEncoderLimit('output-capacity',
-          width: width,
-          height: height,
-          maximumOutputBytes: maximumOutputBytes,
-          attemptedBytes: encoded.length);
-    }
-    // The classic admission counts OutputBuffer's old+grown storage and this
-    // compact copy. It deliberately does not allocate a second PNG-cap buffer.
-    return Uint8List.fromList(encoded);
-  }
-  final output = _BoundedOutput(width, height, maximumOutputBytes);
-  if (encoding == JmDownloadImageEncoding.losslessPng) {
-    _encodePng(rows, output);
-  } else {
-    _encodeJpegStrips(rows, output);
-  }
-  return output.finish();
 }
 
 void _validateDimensions(int width, int height) {
@@ -186,7 +244,17 @@ class _ReorderedRows {
   }
 }
 
-class _BoundedOutput {
+/// Byte-level output shared by the memory and file encoders.
+abstract class _JmOutput implements Sink<List<int>> {
+  void admit(int count);
+  void byte(int value);
+  void uint16(int value);
+  void uint32(int value);
+  @override
+  void add(List<int> bytes, [int start = 0, int? end]);
+}
+
+class _BoundedOutput implements _JmOutput {
   _BoundedOutput(this.width, this.height, int capacity)
       : _bytes = Uint8List(capacity);
 
@@ -194,6 +262,7 @@ class _BoundedOutput {
   final Uint8List _bytes;
   int length = 0;
 
+  @override
   void admit(int count) {
     if (count < 0 || count > _bytes.length - length) {
       throw JmStreamingEncoderLimit('output-capacity',
@@ -204,17 +273,20 @@ class _BoundedOutput {
     }
   }
 
+  @override
   void byte(int value) {
     admit(1);
     _bytes[length++] = value;
   }
 
+  @override
   void uint16(int value) {
     admit(2);
     _bytes[length++] = (value >> 8) & 255;
     _bytes[length++] = value & 255;
   }
 
+  @override
   void uint32(int value) {
     admit(4);
     _bytes[length++] = (value >> 24) & 255;
@@ -223,6 +295,7 @@ class _BoundedOutput {
     _bytes[length++] = value & 255;
   }
 
+  @override
   void add(List<int> bytes, [int start = 0, int? end]) {
     end ??= bytes.length;
     final count = end - start;
@@ -231,8 +304,76 @@ class _BoundedOutput {
     length += count;
   }
 
-  Uint8List finish() =>
-      Uint8List.fromList(Uint8List.sublistView(_bytes, 0, length));
+  @override
+  void close() {}
+
+  Uint8List finish() => Uint8List.sublistView(_bytes, 0, length);
+}
+
+/// Counting sink for file output: no whole-output allocation, and the cap is
+/// enforced before the caller's sink sees an oversized write.
+class _CountingSink implements _JmOutput {
+  _CountingSink(this.output, this.maximumOutputBytes,
+      {required this.width, required this.height});
+
+  final Sink<List<int>> output;
+  final int maximumOutputBytes, width, height;
+  int length = 0;
+
+  @override
+  void admit(int count) {
+    if (count < 0 || count > maximumOutputBytes - length) {
+      throw JmStreamingEncoderLimit('output-capacity',
+          width: width,
+          height: height,
+          maximumOutputBytes: maximumOutputBytes,
+          attemptedBytes: length + count);
+    }
+  }
+
+  @override
+  void byte(int value) {
+    admit(1);
+    output.add([value]);
+    length++;
+  }
+
+  @override
+  void uint16(int value) {
+    admit(2);
+    output.add([(value >> 8) & 255, value & 255]);
+    length += 2;
+  }
+
+  @override
+  void uint32(int value) {
+    admit(4);
+    output.add([
+      (value >> 24) & 255,
+      (value >> 16) & 255,
+      (value >> 8) & 255,
+      value & 255,
+    ]);
+    length += 4;
+  }
+
+  @override
+  void add(List<int> bytes, [int start = 0, int? end]) {
+    end ??= bytes.length;
+    final count = end - start;
+    admit(count);
+    if (start == 0 && end == bytes.length) {
+      output.add(bytes);
+    } else if (bytes is Uint8List) {
+      output.add(Uint8List.sublistView(bytes, start, end));
+    } else {
+      output.add(bytes.sublist(start, end));
+    }
+    length += count;
+  }
+
+  @override
+  void close() {}
 }
 
 const _pngSignature = <int>[137, 80, 78, 71, 13, 10, 26, 10];
@@ -240,7 +381,7 @@ const _ihdr = <int>[73, 72, 68, 82];
 const _idat = <int>[73, 68, 65, 84];
 const _iend = <int>[73, 69, 78, 68];
 
-void _pngChunk(_BoundedOutput output, List<int> type, Uint8List bytes) {
+void _pngChunk(_JmOutput output, List<int> type, Uint8List bytes) {
   output.admit(12 + bytes.length);
   output.uint32(bytes.length);
   output.add(type);
@@ -248,7 +389,7 @@ void _pngChunk(_BoundedOutput output, List<int> type, Uint8List bytes) {
   output.uint32(getCrc32(bytes, getCrc32(type)));
 }
 
-void _encodePng(_ReorderedRows rows, _BoundedOutput output) {
+void _encodePng(_ReorderedRows rows, _JmOutput output) {
   output.add(_pngSignature);
   final header = ByteData(13)
     ..setUint32(0, rows.width)
@@ -291,7 +432,7 @@ void _encodePng(_ReorderedRows rows, _BoundedOutput output) {
 
 class _IdatSink implements Sink<List<int>> {
   _IdatSink(this.output);
-  final _BoundedOutput output;
+  final _JmOutput output;
   final _pending = Uint8List(_idatBytes);
   int _length = 0;
 
@@ -319,7 +460,7 @@ class _IdatSink implements Sink<List<int>> {
   void close() => _flush();
 }
 
-void _encodeJpegStrips(_ReorderedRows rows, _BoundedOutput output) {
+void _encodeJpegStrips(_ReorderedRows rows, _JmOutput output) {
   final encoder = img.JpegEncoder(quality: 100);
   final raster = img.Image(width: rows.width, height: 8, numChannels: 4);
   final pixels = raster.toUint8List();

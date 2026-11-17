@@ -13,6 +13,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/jm_page_loader.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
@@ -64,6 +65,23 @@ String _processedKey(reader.JmReadingData data, int page, String url) {
     kJmScrambleId,
     Uri.parse(url).pathSegments.last.replaceFirst(RegExp(r'\.[^.]+$'), ''),
   ]);
+}
+
+Uint8List _animatedGif() {
+  final animation = image.Image(width: 8, height: 20, numChannels: 3)
+    ..loopCount = 3;
+  for (var frame = 0; frame < 3; frame++) {
+    final current = frame == 0
+        ? animation
+        : animation.addFrame(image.Image(width: 8, height: 20, numChannels: 3));
+    current.frameDuration = const [70, 130, 210][frame];
+    for (var y = 0; y < current.height; y++) {
+      for (var x = 0; x < current.width; x++) {
+        current.setPixelRgb(x, y, frame * 80, y * 10, x * 30);
+      }
+    }
+  }
+  return image.encodeGif(animation);
 }
 
 void main() {
@@ -159,6 +177,50 @@ void main() {
     }
   }
 
+  test('JM 在线页按 GIF 内容识别伪装后缀并缓存完整动画原件', () async {
+    final raw = _animatedGif();
+    final animation = image.decodeGif(raw)!;
+    expect(animation.numFrames, 3);
+    expect(
+        animation.frames.map((frame) => frame.frameDuration), [70, 130, 210]);
+    expect(animation.loopCount, 3);
+    final originalHash = sha256.convert(raw);
+    final previousHook = JmRecombine.stageHookForTesting;
+    final stages = <JmRecombineStage>[];
+    JmRecombine.stageHookForTesting = (stage, _) async => stages.add(stage);
+    addTearDown(() => JmRecombine.stageHookForTesting = previousHook);
+    final fixture = await serve(
+        (_, __) => HttpImageReply(gzip.encode(raw), encoding: 'gzip'));
+    final reading = data(episode: '230000');
+    final url = fixture.url('/animation.webp?download=animation.jpg');
+    final cold = await source(reading, url);
+    final file = await cold.openOriginalFile();
+    final cachedBytes = await file.readAsBytes();
+    expect(cachedBytes, orderedEquals(raw));
+    expect(sha256.convert(cachedBytes), originalHash,
+        reason: '原件哈希一致保证帧内容、帧时长和循环次数完整保留');
+    expect(cold.extension, '.gif');
+    expect(cold.mimeType, 'image/gif');
+    expect(cold.byteLength, raw.length);
+    expect(cold.isAuthoritativeOriginal, isTrue);
+    final entry =
+        await OnlineImageCache.instance.get(_processedKey(reading, 0, url));
+    expect(entry!.file.path, file.path);
+    expect(entry.contentType, 'image/gif');
+    await cold.dispose();
+    final warm = await source(reading, url);
+    expect((await warm.openOriginalFile()).path, file.path);
+    expect(warm.extension, '.gif');
+    expect(warm.mimeType, 'image/gif');
+    expect(await warm.openOriginal().expand((bytes) => bytes).toList(), raw);
+    final providerBody =
+        await reading.loadOriginalNetworkWithProgress(1, 0, url);
+    expect(providerBody.expectedTotalBytes, raw.length);
+    expect(await providerBody.stream.expand((bytes) => bytes).toList(), raw);
+    expect(fixture.requests, hasLength(1), reason: '热缓存和阅读器原图流复用同一份 GIF');
+    expect(stages, isEmpty, reason: 'GIF 直通不得进入解码、重排或编码执行槽');
+  });
+
   test('ordinary source cold/warm uses real ten-segment PNG recombination once',
       () async {
     final scrambled = image.Image(width: 8, height: 20, numChannels: 4);
@@ -180,7 +242,8 @@ void main() {
           {required epsId,
           required scrambleId,
           required pictureName,
-          originalExtension = '.webp'}) {
+          originalExtension = '.webp',
+          int? maximumWorkingBytes}) {
         recombinations++;
         expect(epsId, '230000');
         expect(pictureName, 'page');
@@ -281,7 +344,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.webp'}) async {
+        originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
       recombinations++;
       entered.complete();
       await release.future;
@@ -318,7 +382,8 @@ void main() {
         {required String epsId,
         required String scrambleId,
         required String pictureName,
-        String originalExtension = '.webp'}) async {
+        String originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
       calls++;
       active++;
       if (active > peak) peak = active;
@@ -556,7 +621,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.webp'}) async {
+        originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
       calls.add(pictureName);
       if (pictureName == 'blocker') {
         entered.complete();
@@ -612,7 +678,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.webp'}) async {
+        originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
       calls++;
       return (bytes: bytes, extension: '.png');
     });
@@ -654,7 +721,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.webp'}) async {
+        originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
       calls++;
       if (calls == 1) {
         entered.complete();
@@ -766,7 +834,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.jpg'}) async {
+        originalExtension = '.jpg',
+        int? maximumWorkingBytes}) async {
       if (++recombinations == 1) {
         entered.complete();
         await release.future;
@@ -809,7 +878,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        originalExtension = '.jpg'}) async {
+        originalExtension = '.jpg',
+        int? maximumWorkingBytes}) async {
       if (++transforms == 1) {
         entered.complete();
         await release.future;
@@ -844,5 +914,63 @@ void main() {
     final warm = await source(reading, url);
     expect((await warm.openOriginalFile()).path, freshFile.path);
     expect(requests, 2);
+  });
+
+  test(
+      'reading uses the current JM recombine ceiling and cached pages do not recombine again',
+      () async {
+    final saved = appdata.settings[jmRecombineMemorySettingIndex];
+    addTearDown(() => appdata.settings[jmRecombineMemorySettingIndex] = saved);
+    final ceilings = <int?>[];
+    final fixture = await serve((_, __) => HttpImageReply(png));
+    final reading = data(recombine: (bytes,
+        {required epsId,
+        required scrambleId,
+        required pictureName,
+        originalExtension = '.webp',
+        int? maximumWorkingBytes}) async {
+      ceilings.add(maximumWorkingBytes);
+      return (bytes: bytes, extension: '.png');
+    });
+    final url = fixture.url('/ceiling-page.png');
+
+    appdata.settings[jmRecombineMemorySettingIndex] = '192';
+    final first = await source(reading, url);
+    expect(await (await first.openOriginalFile()).readAsBytes(), isNotEmpty);
+    expect(ceilings, [192 << 20]);
+
+    // 改档后新页用新值；同一页已缓存则不重拼。
+    appdata.settings[jmRecombineMemorySettingIndex] = '256';
+    final second = await source(reading, url, page: 1);
+    expect(await (await second.openOriginalFile()).readAsBytes(), isNotEmpty);
+    expect(ceilings, [192 << 20, 256 << 20]);
+    final warm = await source(reading, url);
+    expect(await (await warm.openOriginalFile()).readAsBytes(), isNotEmpty);
+    expect(ceilings, [192 << 20, 256 << 20], reason: '已缓存页不得重新调用重组');
+  });
+
+  test('real reader passes the current ceiling into the queued stage',
+      () async {
+    final saved = appdata.settings[jmRecombineMemorySettingIndex];
+    addTearDown(() {
+      appdata.settings[jmRecombineMemorySettingIndex] = saved;
+      JmRecombine.stageHookForTesting = null;
+    });
+    final stages = <(JmRecombineStage, int)>[];
+    JmRecombine.stageHookForTesting = (stage, estimate) async {
+      stages.add((stage, estimate));
+    };
+    appdata.settings[jmRecombineMemorySettingIndex] = '256';
+    final fixture = await serve((_, __) => HttpImageReply(png));
+    final reading = data(episode: '230000');
+    final page = await source(reading, fixture.url('/real-ceiling.png'));
+    expect(await (await page.openOriginalFile()).readAsBytes(), isNotEmpty);
+    expect(stages.first, (JmRecombineStage.queued, 256 << 20));
+    expect(
+        stages.any((stage) => stage.$1 == JmRecombineStage.completed), isTrue);
+    for (final stage in stages.skip(1)) {
+      expect(stage.$2, greaterThan(0));
+      expect(stage.$2, lessThanOrEqualTo(256 << 20));
+    }
   });
 }

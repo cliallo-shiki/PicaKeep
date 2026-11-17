@@ -122,7 +122,10 @@ class _DeclarativeAccountActionsState extends State<DeclarativeAccountActions> {
     final generation = source.onlineGeneration;
     final ticket = beginOperationFeedback(context, '正在提交远端收藏…',
         identityIsCurrent: () =>
-            mounted && _online && source.onlineGeneration == generation);
+            mounted && _online && source.onlineGeneration == generation,
+        // 042：这是生产上唯一「异步 begin → finish」的收藏路径，
+        // 方向直接决定播完整 D 方案还是只淡出。
+        favoriteTarget: adding);
     try {
       final result = await widget.runtime.writeFavorite(widget.comicId, adding);
       if (ticket.isCurrent) {

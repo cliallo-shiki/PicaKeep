@@ -205,12 +205,31 @@ void main() {
             ? await manager.enqueuePicacg(_picacg())
             : await manager.enqueueKomiic(_komiic());
     expect(result.success, isTrue);
-    await waitTask(manager.tasks.single);
-    expect(manager.tasks.single.currentEp, 20,
-        reason: 'Unexpected initial stop: ${manager.tasks.single.error}; '
+    final task = manager.tasks.single;
+    await waitTask(task);
+    if (source == 'jm') {
+      // 053 chapter isolation: a failure in chapter 20 no longer stops the run.
+      // Every later chapter is attempted and committed; the failed chapter is
+      // the only one left for the next resume.
+      expect(task.currentEp, 150,
+          reason: 'JM isolation must continue after chapter 20; reads: $reads');
+      expect(task.completedChapters, {
+        for (var index = 0; index < 150; index++)
+          if (index != 19) index
+      });
+      expect(task.error, contains('第20章'));
+      final checkpoint = (await queueItem())['chapterResume'] as Map;
+      expect(checkpoint['nextIndex'], 19);
+      expect((checkpoint['verified'] as List), isNot(contains(19)));
+      expect(
+          (checkpoint['verified'] as List), containsAll(<int>[0, 18, 20, 149]));
+      await manager.persistQueue();
+      return;
+    }
+    expect(task.currentEp, 20,
+        reason: 'Unexpected initial stop: ${task.error}; '
             'requested chapters: $reads; written pages: ${writes.length}');
-    expect(manager.tasks.single.completedChapters,
-        List.generate(19, (i) => i).toSet());
+    expect(task.completedChapters, List.generate(19, (i) => i).toSet());
     await manager.persistQueue();
   }
 
@@ -224,6 +243,17 @@ void main() {
       failureIndex = 20;
       manager.retry(task.id);
       await waitTask(task);
+      if (source == 'jm') {
+        // Only chapter 20 (index 19) is missing now; later chapters were
+        // committed by the isolated first run.
+        expect(reads, [19]);
+        expect(scans, [19, 19]);
+        expect(writes, hasLength(2));
+        expect(task.completedChapters, List.generate(150, (i) => i).toSet());
+        expect(task.completed, isTrue);
+        expect(task.error, isNull);
+        return;
+      }
       expect(reads, [19, 20]);
       expect(scans, isNotEmpty);
       expect(scans.every((index) => index == 19), isTrue);
@@ -237,7 +267,7 @@ void main() {
     });
   }
 
-  test('新版进程重开从20/150检查点开始，不遍历前19章', () async {
+  test('新版进程重开从失败章检查点开始，只补第20章', () async {
     await enqueueSource('jm');
     final restored = makeManager();
     await restored.loadQueue(strict: true);
@@ -248,9 +278,12 @@ void main() {
     final task = restored.tasks.single;
     restored.retry(task.id);
     await waitTask(task);
-    expect(reads, [19, 20]);
-    expect(scans.every((index) => index == 19), isTrue);
-    expect(task.completedChapters, List.generate(20, (i) => i).toSet());
+    // Chapter 21 (index 20) was already committed; only the failed chapter 20
+    // remains, so the retry must not re-request the later chapters.
+    expect(reads, [19]);
+    expect(scans, [19, 19]);
+    expect(task.completedChapters, List.generate(150, (i) => i).toSet());
+    expect(task.completed, isTrue);
   });
 
   test('暂停后快速恢复也复用完成检查点，旧请求退出前不启动另一执行体', () async {
@@ -277,28 +310,45 @@ void main() {
     expect(attempts, 1);
     release.complete();
     await waitTask(task);
-    expect(reads, [19, 20]);
-    expect(scans.every((index) => index == 19), isTrue);
+    // 053 isolation: after the retired pause request fails chapter 20, the run
+    // continues through chapter 21 (also failed) and every later chapter.
+    expect(reads.first, 19);
+    expect(reads.last, 149);
+    expect(reads, List.generate(131, (i) => 19 + i));
+    expect(scans.every((index) => index >= 19), isTrue);
+    // Chapter 20 pages are written by the retired pause request before it is
+    // cancelled; chapters 22..150 (indexes 21..149) each write two pages.
+    expect(writes, hasLength(260));
+    expect(task.currentEp, 150);
+    expect(task.completedChapters, hasLength(149));
+    expect(task.completedChapters, contains(19));
+    expect(task.completedChapters, isNot(contains(20)));
     expect(task.error, contains('offline stop'));
   });
 
   test('稀疏2/20/81章恢复保留原序号，currentEp不推导未选章节完成', () async {
+    failureIndex = 80;
     await manager.enqueueJm(_jm(), chapterIndexes: [1, 19, 80]);
     final task = manager.tasks.single;
     await waitTask(task);
-    expect(task.completedChapters, {1});
+    // Isolation lets chapter 1 and 20 commit; only the selected chapter 81
+    // (index 80) remains failed and must not be inferred complete.
+    expect(task.completedChapters, {1, 19});
+    expect(task.currentEp, 81);
+    expect(task.error, contains('第81章'));
     reads.clear();
     scans.clear();
-    failureIndex = 80;
+    failureIndex = -1;
     manager.retry(task.id);
     await waitTask(task);
-    expect(reads, [19, 80]);
-    expect(scans.every((index) => index == 19), isTrue);
-    expect(task.completedChapters, {1, 19});
-    expect(task.progress, closeTo(2 / 3, 0.00001));
+    expect(reads, [80]);
+    expect(scans, [80, 80]);
+    expect(task.completedChapters, {1, 19, 80});
+    expect(task.completed, isTrue);
+    expect(task.progress, closeTo(1, 0.00001));
   });
 
-  test('旧008队列先处理第20章，再补验历史；迁移被打断后不从头重验', () async {
+  test('旧008队列无检查点时本地补验已完成章，只重取失败章', () async {
     await enqueueSource('jm');
     await rewriteQueue((item) {
       item.remove('chapterResume');
@@ -308,29 +358,25 @@ void main() {
     reads.clear();
     scans.clear();
     writes.clear();
-    failureIndex = 20;
+    failureIndex = 19;
     restored.retry(restored.tasks.single.id);
     await waitTask(restored.tasks.single);
-    expect(reads, [19, 20], reason: '前19章已知页数可本地补验，无页表重取');
-    expect(scans.first, 19);
-    expect(scans.where((index) => index < 19), List.generate(19, (i) => i));
-    expect(restored.tasks.single.completedChapters,
-        List.generate(20, (i) => i).toSet());
-    await restored.persistQueue();
-    final reopened = makeManager();
-    await reopened.loadQueue(strict: true);
-    reads.clear();
-    scans.clear();
-    failureIndex = 21;
-    reopened.retry(reopened.tasks.single.id);
-    await waitTask(reopened.tasks.single);
-    expect(reads, [20, 21]);
-    expect(scans.every((index) => index == 20), isTrue);
+    // The 149 already-downloaded chapters are verified from their files; only
+    // the failed chapter 20 is fetched again and it still fails.
+    expect(reads, [19]);
+    expect(writes, isEmpty);
+    expect(scans, contains(0));
+    expect(scans, contains(149));
+    expect(restored.tasks.single.completedChapters, hasLength(149));
+    expect(restored.tasks.single.completedChapters, isNot(contains(19)));
+    expect(restored.tasks.single.completed, isFalse);
   });
 
   test('旧无页数的历史章先问题章再获取历史页表，不凭currentEp假完成', () async {
+    failureIndex = 80;
     await manager.enqueueJm(_jm(), chapterIndexes: [1, 19, 80]);
     await waitTask(manager.tasks.single);
+    expect(manager.tasks.single.completedChapters, {1, 19});
     await manager.persistQueue();
     await rewriteQueue((item) {
       item.remove('chapterResume');
@@ -354,13 +400,15 @@ void main() {
     reads.clear();
     scans.clear();
     writes.clear();
-    failureIndex = 80;
+    failureIndex = -1;
     restored.retry(restored.tasks.single.id);
     await waitTask(restored.tasks.single);
-    expect(reads, [19, 1, 80]);
-    expect(scans.first, 19);
-    expect(writes, hasLength(2), reason: '历史第2章复用已有页');
-    expect(restored.tasks.single.completedChapters, {1, 19});
+    // Legacy resume starts at the saved currentEp cursor (chapter 81), then
+    // verifies the two historical chapters; only the missing chapter writes.
+    expect(reads, [80, 1, 19]);
+    expect(writes, hasLength(2), reason: '历史第2/20章复用已有页');
+    expect(restored.tasks.single.completedChapters, {1, 19, 80});
+    expect(restored.tasks.single.completed, isTrue);
   });
 
   test('旧历史补验中途暂停并重开，只验证剩余历史章不再回首章', () async {
@@ -403,8 +451,10 @@ void main() {
       migrating.version.removeListener(changed);
     }
     await migrating.persistQueue();
-    expect(reads, [19]);
-    expect(migrating.tasks.single.completedChapters, {0, 19});
+    // Legacy migration verifies chapter 81 (index 80) and chapter 1 from their
+    // files, then pauses during chapter 2 verification; no page table reload.
+    expect(reads, isEmpty);
+    expect(migrating.tasks.single.completedChapters, {0, 80});
     final checkpoint = (await queueItem())['chapterResume'] as Map;
     expect(checkpoint['verificationPending'], [1]);
     expect(checkpoint['nextIndex'], 1);
@@ -412,11 +462,13 @@ void main() {
     await reopened.loadQueue(strict: true);
     reads.clear();
     scans.clear();
+    failureIndex = -1;
     reopened.retry(reopened.tasks.single.id);
     await waitTask(reopened.tasks.single);
-    expect(reads, [80]);
-    expect(scans, [1]);
-    expect(reopened.tasks.single.completedChapters, {0, 1, 19});
+    expect(reads, [19]);
+    expect(scans, contains(1));
+    expect(reopened.tasks.single.completedChapters, {0, 1, 19, 80});
+    expect(reopened.tasks.single.completed, isTrue);
   });
 
   test('只有旧currentEp没有完成证据，先问题章但此前缺章仍全部补齐', () async {

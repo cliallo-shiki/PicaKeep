@@ -10,6 +10,7 @@ import '../app.dart';
 import '../cache_file_inventory.dart';
 import '../local_cover_cache.dart';
 import '../online_cover_pin_store.dart';
+import '../cover_cache_guard.dart';
 import 'derived_image_store.dart';
 
 class ImageDiskSpace {
@@ -137,10 +138,13 @@ class ImageDiskQuota {
   static List<String> _defaultRoots() {
     final result = <String>[..._registeredRoots];
     try {
+      LocalCoverCache.installLegacyProtection();
       result.addAll([
         App.cachePath,
         p.join(App.dataPath, 'cache'),
-        p.join(App.dataPath, 'local_library_cache', 'covers')
+        p.join(App.dataPath, 'local_library_cache', 'covers'),
+        p.join(App.dataPath, 'local_library_cache', 'managed_download_covers'),
+        p.join(App.dataPath, 'local_library_cache', 'archive_covers'),
       ]);
     } on Error {/* A store may be opened before App.init in a task harness. */}
     return result.toSet().toList();
@@ -193,7 +197,8 @@ class ImageDiskQuota {
   }
 
   int get idleBytes => _files.values
-      .where((file) => !_isActive(file.path))
+      .where((file) =>
+          !_isActive(file.path) && !CoverCacheGuard.isQuotaExempt(file.path))
       .fold(0, (sum, file) => sum + file.size);
 
   Future<T> _serial<T>(Future<T> Function() operation) {
@@ -259,10 +264,13 @@ class ImageDiskQuota {
   }
 
   Future<ImageDiskReservation> admitPublication(String path,
-          {required int maximumBytes}) =>
+          {required int maximumBytes, bool quotaExempt = false}) =>
       _admit(path,
           peakBytes: maximumBytes + 16 * 1024,
-          persistentBytes: maximumBytes + 16 * 1024,
+          persistentBytes: quotaExempt ||
+                  CoverCacheGuard.quotaExemptPaths.contains(_key(path))
+              ? 0
+              : maximumBytes + 16 * 1024,
           workspace: false);
 
   Future<ImageDiskReservation> admitWorkspace(String path,
@@ -436,6 +444,7 @@ class ImageDiskQuota {
     if (bytes + pending + extraBytes <= limit && freeBytes <= 0) return;
     final candidates = await sortCandidates(_files.values.toList());
     if (!_sameRoots(identity)) return;
+    final audit = CacheDeletionAudit();
     for (final file in candidates) {
       if (bytes + pending + extraBytes <= limit && reclaimed >= freeBytes) {
         break;
@@ -445,6 +454,11 @@ class ImageDiskQuota {
           _isActive(file.path) ||
           protected(file.path) ||
           _protected.contains(file.path) ||
+          OnlineCoverPinStore.instance.isProtected(file.path) ||
+          CoverCacheGuard.isQuotaExempt(file.path) ||
+          CoverCacheGuard.isLegacyLocalProtected(file.path) ||
+          CoverCacheGuard.metadataPaths.contains(_key(file.path)) ||
+          _isOnlineMetadata(file.path) ||
           file.path.endsWith('.part')) {
         continue;
       }
@@ -467,6 +481,7 @@ class ImageDiskQuota {
         if (_isActive(file.path) ||
             protected(file.path) ||
             _protected.contains(file.path) ||
+            OnlineCoverPinStore.instance.isProtected(file.path) ||
             !await _safeParents(file.path)) {
           continue;
         }
@@ -476,12 +491,67 @@ class ImageDiskQuota {
             _protected.contains(file.path)) {
           continue;
         }
-        await File(file.path).delete();
+        final managed = await CoverCacheGuard.delete(file.path);
+        if (managed == false) continue;
+        if (managed == null) await File(file.path).delete();
+        audit.record(
+            managed == null ? 'cache-file' : 'managed-entity', stat.size);
         _files.remove(_key(file.path));
         bytes -= stat.size;
         reclaimed += stat.size;
+        final metadataBytes = await _removeOnlineMetadataAfterBody(
+            file.path, identity,
+            managed: managed == true, audit: audit);
+        bytes -= metadataBytes;
+        reclaimed += metadataBytes;
       } on FileSystemException {/* Keep occupied bytes for the next scan. */}
     }
+    audit.writeLog('ImageDiskQuota', operation: 'quota');
+  }
+
+  bool _isOnlineMetadata(String path) =>
+      path.endsWith('.json') &&
+      p.basename(p.dirname(path)).toLowerCase() == 'online_images';
+
+  /// 旧网络元数据只能随正文回收；受管实体已由封面队列成对处理，这里只更新占用。
+  Future<int> _removeOnlineMetadataAfterBody(String body, String? identity,
+      {required bool managed, CacheDeletionAudit? audit}) async {
+    final path = _key('${p.withoutExtension(body)}.json');
+    final snapshot = _files[path];
+    if (!_isOnlineMetadata(path) ||
+        snapshot == null ||
+        !_sameRoots(identity) ||
+        !_owned(path)) {
+      return 0;
+    }
+    final type = await FileSystemEntity.type(path, followLinks: false);
+    if (!_sameRoots(identity)) return 0;
+    if (type == FileSystemEntityType.notFound) {
+      _files.remove(path);
+      return snapshot.size;
+    }
+    if (managed || type != FileSystemEntityType.file) return 0;
+    bool retained() =>
+        _isActive(path) ||
+        protected(path) ||
+        _protected.contains(path) ||
+        CoverCacheGuard.isManaged(path) ||
+        OnlineCoverPinStore.instance.isProtected(path);
+    if (retained()) return 0;
+    final metadata = File(path);
+    final stat = await metadata.stat();
+    if (stat.size != snapshot.size ||
+        stat.modified != snapshot.modified ||
+        stat.changed != snapshot.changed ||
+        !await _safeParents(path) ||
+        await File(body).exists()) {
+      return 0;
+    }
+    if (!_sameRoots(identity) || !_owned(path) || retained()) return 0;
+    await metadata.delete();
+    _files.remove(path);
+    audit?.record('metadata', stat.size);
+    return stat.size;
   }
 
   bool _sameRoots(String? identity) => identity == _rootPaths().join('|');

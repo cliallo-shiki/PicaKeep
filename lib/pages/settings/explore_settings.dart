@@ -59,9 +59,10 @@ Widget buildExploreSettings(double width, BuildContext context) {
       title: "卡片信息显示".tl,
       page: const ComicCardDisplaySetting(),
     ),
-    // 插画视图（图集页的「插画」并列视图）专属：瀑布流列数与悬浮切换按钮位置。
-    // 与「卡片显示」分开，是因为它们只作用于插画瀑布流，不作用于漫画卡片。
-    SettingsTitle('插画列表'.tl),
+    // 瀑布流（`settings[156]`）现在同时作用于：本地插画的瀑布流视图、Pixiv
+    // 搜索结果、相关作品/相关推荐、以及 Pixiv 平台收藏。标题只写"插画列表"
+    // 会让用户在搜索页看到列数变化时找不到对应的设置项，故改为覆盖全部分支。
+    SettingsTitle('瀑布流列表'.tl),
     const IllustFolderRetentionTile(),
     SelectSetting(
       title: "瀑布流列数".tl,
@@ -93,7 +94,7 @@ Widget buildExploreSettings(double width, BuildContext context) {
     ListTile(
       leading: const Icon(Icons.sell_outlined),
       title: Text('瀑布流卡片标签'.tl),
-      subtitle: Text('推荐页、本地插画与作者作品的标签，以及平台收藏图标'.tl),
+      subtitle: Text('推荐页、搜索结果、相关作品与平台收藏卡片的标签，以及平台收藏图标'.tl),
       trailing: const Icon(Icons.chevron_right),
       onTap: () => showWaterfallTagSettings(context),
     ),
@@ -180,6 +181,10 @@ Widget buildExploreSettings(double width, BuildContext context) {
         "12"
       ],
     ),
+    // 052：历史点击的打开方式。归到「浏览」页的「在线浏览」组：它决定的是
+    // 历史条目点开后的入口行为（详情页/直接阅读/每次询问），不是阅读器内部
+    // 行为，也不该独占 APP 页的一个分组。三档、键值、`settings[178]` 均不变。
+    const _HistoryOpenModeTile(),
     SettingsTitle('阅读器'.tl),
     SwitchSetting(
       title: "启用侧边翻页栏".tl,
@@ -530,6 +535,61 @@ class _ImageFavoriteSizeSliderState extends State<_ImageFavoriteSizeSlider> {
         setState(() => _value = value);
         _write(value);
       },
+    );
+  }
+}
+
+/// 052：「点击历史记录时」三档 + **随当前档位变化的说明**。
+///
+/// 为什么要包一层 StatefulWidget：`SelectSetting` 的 `subTitle` 是构造参数，
+/// 单靠它自己的 `setState` 只会更新右侧 `Select` 的选中值，说明文字不会跟着变。
+/// 这里在 `onChanged` 里 `setState`，让父级用新的档位重建 `SelectSetting`，
+/// 从而做到"选哪一项就显示哪一项的说明"。
+class _HistoryOpenModeTile extends StatefulWidget {
+  const _HistoryOpenModeTile();
+
+  @override
+  State<_HistoryOpenModeTile> createState() => _HistoryOpenModeTileState();
+}
+
+class _HistoryOpenModeTileState extends State<_HistoryOpenModeTile> {
+  String? get _rawMode => historyOpenModeSettingIndex < appdata.settings.length
+      ? appdata.settings[historyOpenModeSettingIndex]
+      : null;
+
+  String get _subTitle {
+    switch (historyOpenModeFromSetting(_rawMode)) {
+      case HistoryOpenMode.detailFirst:
+        return '先进详情页，阅读由详情页发起；与旧版本行为一致'.tl;
+      case HistoryOpenMode.directRead:
+        return '本地/已下载条目直接打开阅读器并定位上次进度；在线条目、仍需解锁或未能匹配本地文件的条目会先进详情页'
+            .tl;
+      case HistoryOpenMode.ask:
+        return '每次点击先弹菜单：进入详情页 / 继续阅读 / 取消'.tl;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SelectSetting(
+      key: const ValueKey('history-open-mode-setting'),
+      title: '点击历史记录时'.tl,
+      subTitle: _subTitle,
+      settingsIndex: historyOpenModeSettingIndex,
+      controlWidth: 150,
+      values: const [
+        historyOpenModeDetailFirst,
+        historyOpenModeDirectRead,
+        historyOpenModeAsk,
+      ],
+      titles: [
+        '详情页优先'.tl,
+        '直接阅读'.tl,
+        '每次询问'.tl,
+      ],
+      // `SelectSetting` 内部已经写入 `appdata.settings[178]`；这里只负责
+      // 用新档位重建说明文字，不改任何落库逻辑。
+      onChanged: (_) => setState(() {}),
     );
   }
 }

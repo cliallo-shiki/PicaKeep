@@ -7,16 +7,47 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:uuid/uuid.dart';
 import 'image_pipeline/image_background_notifications.dart';
+import 'migration_task.dart';
+import 'migration_file_cleanup.dart';
+import 'pixiv_snapshot_scan_worker.dart';
+import 'pixiv_snapshot_copy_worker.dart';
 
 part 'pixiv_library_maintenance.dart';
 
 const pixivTransferPolicyIndex = 161;
 const pixivFolderDeletePolicyIndex = 162;
+
+/// M3 batch journal 的增量写间隔 K（074 §4 P1-2）。
+///
+/// **只降频率，不降内容**：每次写出去的 `items` 都是完整的全量数组，
+/// 中断最多丢 K 条 status（尾部重搬，不会丢条目本身）。
+const int _pixivBatchJournalInterval = 20;
+
+/// M3 在迁移任务壳里的链路标识（074 P2）。
+const String kPixivBatchMigrationTaskKind = 'pixiv_batch';
+
+/// `copySnapshot` 的字节进度回调（M2/M3 共用）。
+///
+/// `processedBytes/totalBytes` 是**整个快照**累计；`currentFileBytes/Total`
+/// 只属于当前文件。回调与复制是同一遍读，不会额外读盘。
+typedef SnapshotCopyProgress = void Function(
+  int processedBytes,
+  int totalBytes,
+  String currentFile,
+  int currentFileBytes,
+  int currentFileTotalBytes,
+);
+
+typedef SnapshotCopyFileProgress = void Function(
+  int completedFiles,
+  int totalFiles,
+);
+
 String normalizePixivTransferPolicy(String? value) =>
     const ['copy', 'move'].contains(value) ? value! : 'ask';
 String normalizePixivFolderDeletePolicy(String? value) =>
@@ -88,6 +119,11 @@ class PixivLibrary {
   static final Set<String> _activeBatches = {};
   static bool Function(PixivFolder folder)? hasPendingDownloads;
   static void Function(String from, String to)? onFolderRenamed;
+
+  /// 应用封面服务接入后，永久删除必须先完成所需封面保留。
+  static Future<Future<void> Function()> Function(String path)?
+      beforeFolderPurge;
+  static Future<void> Function(String from, String? to)? onFolderStorageChanged;
   static bool Function(String root)? rootWriteBlocked;
 
   bool get hasActiveWrites => _leases.any((key) => key.startsWith('$root::'));
@@ -102,6 +138,38 @@ class PixivLibrary {
   static const _schema = '''CREATE TABLE IF NOT EXISTS download (
     id TEXT PRIMARY KEY, title TEXT, subtitle TEXT, time INT,
     directory TEXT, size REAL, json TEXT)''';
+
+  /// 074 §7 seam：`snapshotOf` 的调用次数（"遍数"的一半）。
+  ///
+  /// **不要**把 `matchesSnapshot` 也计一遍：它内部第一件事就是 `snapshotOf`，
+  /// 两个计数器相加会双计（改前 M3 会数出 13 而不是 8）。
+  /// `removeSnapshot` 自己算 sha（不进 `snapshotOf` 计数），要单独计一次。
+  @visibleForTesting
+  static int debugSnapshotCalls = 0;
+
+  /// 074 §7 seam：batch 类型 journal 的写入次数。
+  ///
+  /// 只数 `kind == 'batch'`：每条 transfer 的 5 次 `_journal` 会把 n/K+1 淹没。
+  @visibleForTesting
+  static int debugJournalWrites = 0;
+
+  /// `removeSnapshot` 的调用次数（它自己读一遍源字节，不进 `snapshotOf` 计数）。
+  @visibleForTesting
+  static int debugRemoveSnapshotCalls = 0;
+
+  /// 074 §4 P1-1 的"遍数"口径：`snapshotOf` + `removeSnapshot`。
+  ///
+  /// **不加** `matchesSnapshot`：它内部就调 `snapshotOf`，相加会双计。
+  @visibleForTesting
+  static int get debugFullReadPasses =>
+      debugSnapshotCalls + debugRemoveSnapshotCalls;
+
+  @visibleForTesting
+  static void debugResetCounters() {
+    debugSnapshotCalls = 0;
+    debugJournalWrites = 0;
+    debugRemoveSnapshotCalls = 0;
+  }
 
   String get dbPath => p.join(root, 'download.db');
   bool get registered =>
@@ -381,9 +449,9 @@ class PixivLibrary {
         };
         _journal(op, 'rename', data, 'prepared');
         await Directory(old.path).rename(target);
-        _finishRename(op, data);
+        await _finishRename(op, data);
       });
-  void _finishRename(String op, Map<String, dynamic> data) {
+  Future<void> _finishRename(String op, Map<String, dynamic> data) async {
     final db = openDownloads(root);
     try {
       db.execute('UPDATE pixiv_folders SET name=?,path=? WHERE id=?',
@@ -393,6 +461,8 @@ class PixivLibrary {
     }
     onFolderRenamed?.call(data['from'] as String, data['to'] as String);
     _journal(op, 'rename', data, 'complete');
+    await onFolderStorageChanged?.call(
+        data['from'] as String, data['to'] as String);
   }
 
   List<PixivRecord> records(PixivFolder f) {
@@ -417,6 +487,12 @@ class PixivLibrary {
   void _journal(
       String id, String kind, Map<String, Object?> payload, String stage,
       {String? error}) {
+    if (kind == 'batch') {
+      assert(() {
+        debugJournalWrites++;
+        return true;
+      }());
+    }
     final db = openDownloads(root);
     try {
       db.execute(
@@ -455,7 +531,13 @@ class PixivLibrary {
   Future<PixivOperationResult> transfer(PixivRecord source, String targetId,
           {required bool move,
           bool mergeForFolderRemoval = false,
-          String? operationId}) =>
+          String? operationId,
+          SnapshotCopyProgress? onBytes,
+          double rowIndex = 0,
+          int rowCount = 1,
+          int itemIndex = 0,
+          int itemCount = 1,
+          int bytesBase = 0}) =>
       exclusive(() async {
         final target = folder(targetId);
         if (_leases.contains('${source.folder.root}::${source.folder.id}') ||
@@ -465,7 +547,9 @@ class PixivLibrary {
         if (p.equals(source.folder.path, target.path)) {
           return const PixivOperationResult('', skipped: true);
         }
-        final snapshot = await snapshotOf(source.path);
+        // Migration only needs the immutable file list and sizes. Hashing each
+        // source file here would read the entire tree again before copying.
+        final snapshot = await snapshotOf(source.path, includeDigest: false);
         final existing = find(targetId, source.id);
         if (existing != null) {
           if (!await matchesSnapshot(existing.path, snapshot)) {
@@ -502,12 +586,50 @@ class PixivLibrary {
         _journal(op, 'transfer', payload,
             existing == null ? 'prepared' : 'committed');
         await _continueTransfer(
-            op, payload, existing == null ? 'prepared' : 'committed');
+            op, payload, existing == null ? 'prepared' : 'committed',
+            onBytes: onBytes,
+            rowIndex: rowIndex,
+            rowCount: rowCount,
+            itemIndex: itemIndex,
+            itemCount: itemCount,
+            bytesBase: bytesBase);
         return PixivOperationResult(op);
       });
 
   Future<void> _continueTransfer(
-      String op, Map<String, dynamic> data, String stage) async {
+      String op, Map<String, dynamic> data, String stage,
+      {SnapshotCopyProgress? onBytes,
+      double rowIndex = 0,
+      int rowCount = 1,
+      int itemIndex = 0,
+      int itemCount = 1,
+      int bytesBase = 0}) async {
+    double overallFractionFor(int processed, int total) {
+      final itemFraction =
+          total > 0 ? (processed / total).clamp(0.0, 1.0) : 0.0;
+      return ((rowIndex + (itemIndex + itemFraction) / itemCount) / rowCount)
+          .clamp(0.0, 1.0);
+    }
+
+    void reportBytes(int processed, int total, String file, int fp, int ft) {
+      onBytes?.call(processed, total, file, fp, ft);
+      MigrationTaskController.instance.reportForKind(
+        kPixivBatchMigrationTaskKind,
+        MigrationProgress(
+          stage: 'transfer',
+          completed: itemIndex,
+          total: itemCount,
+          currentEntry: file,
+          unit: MigrationUnit.items,
+          processedBytes: bytesBase + processed,
+          totalBytes: 0,
+          currentEntryBytes: fp,
+          currentEntryTotalBytes: ft,
+          overallFraction: overallFractionFor(processed, total),
+        ),
+      );
+    }
+
     try {
       final target = folder(data['targetFolder'] as String);
       final source = data['sourcePath'] as String;
@@ -520,12 +642,16 @@ class PixivLibrary {
         // Reuse a published, checksum-equal file after a crash, never overwrite.
         if (FileSystemEntity.typeSync(destination, followLinks: false) ==
             FileSystemEntityType.notFound) {
-          await copySnapshot(source, staging, snapshot);
-          if (!await matchesSnapshot(staging, snapshot)) {
+          // 迁移快照只按文件大小校验；旧 journal 若带摘要，copySnapshot
+          // 会自动保留摘要校验，不额外改变恢复语义。
+          final written = await copySnapshot(source, staging, snapshot,
+              onBytes: onBytes == null ? null : reportBytes);
+          if (!snapshotMatches(snapshot, written)) {
             throw StateError('复制校验失败');
           }
           await _renameEntity(staging, destination);
         }
+        // 保留：`prepared` 段的唯一目标确认（发布后 / 崩溃复用后的判据）。
         if (!await matchesSnapshot(destination, snapshot)) {
           throw StateError('目标内容发生变化，已停止');
         }
@@ -533,9 +659,8 @@ class PixivLibrary {
         stage = 'published';
       }
       if (stage == 'published') {
-        if (!await matchesSnapshot(destination, snapshot)) {
-          throw StateError('目标文件不可用');
-        }
+        // 074 P1-1：原 `:536` 与 `:529` 同段重复（同一份 snapshot、同一个
+        // destination），确认已由 `prepared` 段的 `:529` 覆盖，删除不丢 guard。
         final db = openDownloads(target.path);
         try {
           db.execute('BEGIN IMMEDIATE');
@@ -566,13 +691,14 @@ class PixivLibrary {
       }
       if (data['move'] == true &&
           (stage == 'committed' || stage == 'cleaning')) {
+        // 保留：从 `committed` 续跑时 `prepared` 段整段跳过，这里是那条路径上
+        // **唯一**的目标校验（074 §8 R10）。删了就等于"目标已坏还删源"。
         if (!await matchesSnapshot(destination, snapshot)) {
           throw StateError('目标完整性校验失败，保留源');
         }
+        // removeSnapshot 会按快照逐文件校验大小；旧 journal 中带摘要时还会
+        // 保留摘要校验，新的 size-only 迁移不再重读整棵源树算 hash。
         if (stage == 'committed') {
-          if (!await matchesSnapshot(source, snapshot)) {
-            throw StateError('源内容已变化，停止清理');
-          }
           _journal(op, 'transfer', data, 'cleaning');
         }
         await removeSnapshot(source, snapshot);
@@ -600,7 +726,14 @@ class PixivLibrary {
     }
   }
 
-  Future<void> resume(String operationId) async {
+  Future<void> resume(String operationId,
+      {MigrationTaskHandle? handle,
+      double rowIndex = 0,
+      int rowCount = 1,
+      int itemIndex = 0,
+      int itemCount = 1,
+      int bytesBase = 0,
+      SnapshotCopyProgress? onBytes}) async {
     final operation =
         pending().where((r) => r['id'] == operationId).firstOrNull;
     if (operation?['kind'] == 'keep') {
@@ -611,7 +744,12 @@ class PixivLibrary {
       return;
     }
     if (operation?['kind'] == 'batch') {
-      await runBatch(operationId);
+      await runBatch(operationId,
+          handle: handle,
+          rowIndex: rowIndex,
+          rowCount: rowCount,
+          bytesBase: bytesBase,
+          onBytes: onBytes);
       return;
     }
     await exclusive(() async {
@@ -620,7 +758,13 @@ class PixivLibrary {
       final data = Map<String, dynamic>.from(
           jsonDecode(row['payload'] as String) as Map);
       if (row['kind'] == 'transfer') {
-        await _continueTransfer(operationId, data, row['stage'] as String);
+        await _continueTransfer(operationId, data, row['stage'] as String,
+            onBytes: onBytes,
+            rowIndex: rowIndex,
+            rowCount: rowCount,
+            itemIndex: itemIndex,
+            itemCount: itemCount,
+            bytesBase: bytesBase);
         return;
       }
       if (row['kind'] == 'rename') {
@@ -631,7 +775,7 @@ class PixivLibrary {
         if (Directory(from).existsSync() || !Directory(to).existsSync()) {
           throw StateError('目录位置有冲突，请保留资料后处理');
         }
-        _finishRename(operationId, data);
+        await _finishRename(operationId, data);
         return;
       }
       if (row['kind'] == 'remove') {
@@ -678,11 +822,23 @@ class PixivLibrary {
 
   Future<void> runBatch(String id,
       {void Function(int, int, int, int, List<String>)? onProgress,
-      bool Function()? shouldStop}) async {
+      bool Function()? shouldStop,
+      MigrationTaskHandle? handle,
+      double rowIndex = 0,
+      int rowCount = 1,
+      int bytesBase = 0,
+      SnapshotCopyProgress? onBytes}) async {
     final key = '$root::$id';
     if (!_activeBatches.add(key)) throw StateError('此批次正在处理');
     try {
-      await _runBatch(id, onProgress: onProgress, shouldStop: shouldStop);
+      await _runBatch(id,
+          onProgress: onProgress,
+          shouldStop: shouldStop,
+          handle: handle,
+          rowIndex: rowIndex,
+          rowCount: rowCount,
+          bytesBase: bytesBase,
+          onBytes: onBytes);
     } finally {
       _activeBatches.remove(key);
       await maintain();
@@ -691,7 +847,12 @@ class PixivLibrary {
 
   Future<void> _runBatch(String id,
       {void Function(int, int, int, int, List<String>)? onProgress,
-      bool Function()? shouldStop}) async {
+      bool Function()? shouldStop,
+      MigrationTaskHandle? handle,
+      double rowIndex = 0,
+      int rowCount = 1,
+      int bytesBase = 0,
+      SnapshotCopyProgress? onBytes}) async {
     _checkRootWritable();
     final db = sqlite3.open(dbPath, mode: OpenMode.readOnly);
     late Map<String, dynamic> data;
@@ -708,61 +869,144 @@ class PixivLibrary {
       db.dispose();
     }
     final items = (data['items'] as List).cast<Map>();
-    for (var i = 0; i < items.length; i++) {
-      if (shouldStop?.call() == true) break;
-      final item = items[i];
-      if (item['status'] == 'success' || item['status'] == 'skipped') continue;
-      try {
-        final op = item['operation'] as String;
-        final read = sqlite3.open(dbPath, mode: OpenMode.readOnly);
-        late List<Row> previous;
+    // 074 P2：批次任务上报（条数 + journal 阶段）。壳只上报，不碰文件。
+    //
+    // 077：外层 `_LivePixivBatchCheckpoint` 传入 handle 时复用同一个任务，
+    // 本函数**不得** finish/fail —— 一个 resume 只能产生一次收口。
+    final task = handle ??
+        MigrationTaskController.instance.begin(
+          kind: kPixivBatchMigrationTaskKind,
+          source: root,
+          target: data['target'] as String? ?? '',
+          total: items.length,
+        );
+    final ownsTask = handle == null;
+    var sinceJournal = 0;
+    var itemBytesBefore = 0;
+    try {
+      for (var i = 0; i < items.length; i++) {
+        if (shouldStop?.call() == true) break;
+        final item = items[i];
+        if (item['status'] == 'success' || item['status'] == 'skipped') {
+          continue;
+        }
+        final title = (item['row'] as Map)['title']?.toString() ?? '';
+        var lastItemBytes = 0;
+        void itemOnBytes(int p, int t, String file, int fp, int ft) {
+          lastItemBytes = p;
+          // 裸回调只在这里调用一次；`itemBytesBefore` 也只加一次。
+          onBytes?.call(itemBytesBefore + p, t, file, fp, ft);
+          task.report(
+            stage: 'batch',
+            completed: i,
+            total: items.length,
+            currentEntry: title,
+            unit: MigrationUnit.items,
+            processedBytes: bytesBase + itemBytesBefore + p,
+            totalBytes: 0, // 批次总量未预扫：不伪造 ETA
+            currentEntryBytes: fp,
+            currentEntryTotalBytes: ft,
+            // 整体比例用“条目累计 p/t”，不能用当前文件 fp/ft（换文件会回退）。
+            overallFraction: (rowIndex +
+                    (i + (t > 0 ? (p / t).clamp(0.0, 1.0) : 0.0)) /
+                        items.length) /
+                rowCount,
+          );
+        }
+
         try {
-          previous = read
-              .select('SELECT stage FROM pixiv_operations WHERE id=?', [op]);
-        } finally {
-          read.dispose();
+          final op = item['operation'] as String;
+          final read = sqlite3.open(dbPath, mode: OpenMode.readOnly);
+          late List<Row> previous;
+          try {
+            previous = read
+                .select('SELECT stage FROM pixiv_operations WHERE id=?', [op]);
+          } finally {
+            read.dispose();
+          }
+          if (previous.isNotEmpty) {
+            if (previous.single['stage'] != 'complete') {
+              await resume(op,
+                  handle: handle,
+                  rowIndex: rowIndex,
+                  rowCount: rowCount,
+                  itemIndex: i,
+                  itemCount: items.length,
+                  bytesBase: bytesBase + itemBytesBefore,
+                  onBytes: itemOnBytes);
+            }
+            item['status'] = 'success';
+          } else {
+            final from = Map<String, String>.from(item['folder'] as Map);
+            final sourceLibrary = PixivLibrary(from['root']!);
+            final sourceFolder = sourceLibrary.registered
+                ? sourceLibrary.folder(from['folderId']!,
+                    libraryId: from['libraryId'])
+                : PixivFolder(
+                    root: from['root']!,
+                    libraryId: from['libraryId']!,
+                    id: 'root',
+                    name: '旧下载目录',
+                    relativePath: '.');
+            final result = await transfer(
+                PixivRecord(sourceFolder,
+                    Map<String, Object?>.from(item['row'] as Map)),
+                data['target'] as String,
+                move: data['move'] == true,
+                operationId: op,
+                rowIndex: rowIndex,
+                rowCount: rowCount,
+                itemIndex: i,
+                itemCount: items.length,
+                bytesBase: bytesBase + itemBytesBefore,
+                onBytes: itemOnBytes);
+            item['status'] = result.skipped ? 'skipped' : 'success';
+          }
+          item['error'] = null;
+        } catch (e) {
+          item['status'] = 'failed';
+          item['error'] = e.toString();
         }
-        if (previous.isNotEmpty) {
-          if (previous.single['stage'] != 'complete') await resume(op);
-          item['status'] = 'success';
-        } else {
-          final from = Map<String, String>.from(item['folder'] as Map);
-          final sourceLibrary = PixivLibrary(from['root']!);
-          final sourceFolder = sourceLibrary.registered
-              ? sourceLibrary.folder(from['folderId']!,
-                  libraryId: from['libraryId'])
-              : PixivFolder(
-                  root: from['root']!,
-                  libraryId: from['libraryId']!,
-                  id: 'root',
-                  name: '旧下载目录',
-                  relativePath: '.');
-          final result = await transfer(
-              PixivRecord(
-                  sourceFolder, Map<String, Object?>.from(item['row'] as Map)),
-              data['target'] as String,
-              move: data['move'] == true,
-              operationId: op);
-          item['status'] = result.skipped ? 'skipped' : 'success';
+        itemBytesBefore += lastItemBytes;
+        final succeeded = items.where((e) => e['status'] == 'success').length;
+        final skipped = items.where((e) => e['status'] == 'skipped').length;
+        final failures = items
+            .where((e) => e['status'] == 'failed')
+            .map((e) => '${(e['row'] as Map)['title']}：${e['error']}')
+            .toList();
+        // 074 P1-2：**只降频率，不降内容** —— 每次写出去的 `items` 都是完整的
+        // 全量数组（已处理项标好 status，未处理项仍是 pending）。
+        //
+        // ❌ 绝不能写成"只写前 K 条"：`_runBatch` 以 `items.length` 为总数判断
+        // 完成（`succeeded + skipped == items.length`），items 一旦被截断，
+        // 剩余条目会被标 `complete` 后永远不再搬 —— 静默丢数据，
+        // 且 `_completedReceipt` 还会把它算成一笔合法 receipt。
+        sinceJournal++;
+        final complete = succeeded + skipped == items.length;
+        if (complete || sinceJournal >= _pixivBatchJournalInterval) {
+          _journal(id, 'batch', data, complete ? 'complete' : 'pending');
+          sinceJournal = 0;
         }
-        item['error'] = null;
-      } catch (e) {
-        item['status'] = 'failed';
-        item['error'] = e.toString();
+        onProgress?.call(i + 1, items.length, succeeded, skipped, failures);
+        task.report(
+          stage: 'batch',
+          completed: i + 1,
+          total: items.length,
+          currentEntry: title,
+          unit: MigrationUnit.items,
+          processedBytes: bytesBase + itemBytesBefore,
+          totalBytes: 0,
+          overallFraction: (rowIndex + (i + 1) / items.length) / rowCount,
+        );
       }
-      final succeeded = items.where((e) => e['status'] == 'success').length;
-      final skipped = items.where((e) => e['status'] == 'skipped').length;
-      final failures = items
-          .where((e) => e['status'] == 'failed')
-          .map((e) => '${(e['row'] as Map)['title']}：${e['error']}')
-          .toList();
-      _journal(id, 'batch', data,
-          succeeded + skipped == items.length ? 'complete' : 'pending');
-      onProgress?.call(i + 1, items.length, succeeded, skipped, failures);
-    }
-    if (items
-        .every((e) => e['status'] == 'success' || e['status'] == 'skipped')) {
-      _journal(id, 'batch', data, 'complete');
+      if (items
+          .every((e) => e['status'] == 'success' || e['status'] == 'skipped')) {
+        _journal(id, 'batch', data, 'complete');
+      }
+      if (ownsTask) task.finish();
+    } catch (e) {
+      if (ownsTask) task.fail(e);
+      rethrow;
     }
   }
 
@@ -833,6 +1077,7 @@ class PixivLibrary {
       }
       _deactivate(id, 'removed');
       _journal(op, 'keep', data, 'complete');
+      await onFolderStorageChanged?.call(path, null);
     });
   }
 
@@ -895,30 +1140,45 @@ class PixivLibrary {
   Future<void> _continueRemove(
       String op, Map<String, dynamic> data, String stage) async {
     final from = data['path'] as String, to = data['quarantine'] as String;
-    if (stage == 'prepared') {
-      await Directory(p.dirname(to)).create(recursive: true);
-      if (Directory(from).existsSync() && !Directory(to).existsSync()) {
-        await Directory(from).rename(to);
+    final releases = <Future<void> Function()>[];
+    try {
+      if (stage == 'prepared') {
+        if (data['trash'] != true && Directory(from).existsSync()) {
+          final release = await beforeFolderPurge?.call(from);
+          if (release != null) releases.add(release);
+        }
+        await Directory(p.dirname(to)).create(recursive: true);
+        if (Directory(from).existsSync() && !Directory(to).existsSync()) {
+          await Directory(from).rename(to);
+        }
+        if (Directory(from).existsSync() || !Directory(to).existsSync()) {
+          throw StateError('文件夹删除位置冲突');
+        }
+        _journal(op, 'remove', data, 'quarantined');
       }
-      if (Directory(from).existsSync() || !Directory(to).existsSync()) {
-        throw StateError('文件夹删除位置冲突');
+      _deactivate(data['folderId'] as String,
+          data['trash'] == true ? 'trashed' : 'removed');
+      if (data['trash'] != true) {
+        // Only this operation's verified quarantine directory is removed recursively.
+        if (!p.isWithin(p.join(root, '.pixiv_folder_trash'), to) ||
+            p.basename(to) != op) {
+          throw StateError('不安全的删除位置');
+        }
+        if (Directory(to).existsSync()) {
+          final release = await beforeFolderPurge?.call(to);
+          if (release != null) releases.add(release);
+          await Directory(to).delete(recursive: true);
+        }
       }
-      _journal(op, 'remove', data, 'quarantined');
+      _journal(
+          op, 'remove', data, data['trash'] == true ? 'trashed' : 'complete');
+      await onFolderStorageChanged?.call(
+          from, data['trash'] == true ? to : null);
+    } finally {
+      for (final release in releases.reversed) {
+        await release();
+      }
     }
-    _deactivate(data['folderId'] as String,
-        data['trash'] == true ? 'trashed' : 'removed');
-    if (data['trash'] != true) {
-      // Only this operation's verified quarantine directory is removed recursively.
-      if (!p.isWithin(p.join(root, '.pixiv_folder_trash'), to) ||
-          p.basename(to) != op) {
-        throw StateError('不安全的删除位置');
-      }
-      if (Directory(to).existsSync()) {
-        await Directory(to).delete(recursive: true);
-      }
-    }
-    _journal(
-        op, 'remove', data, data['trash'] == true ? 'trashed' : 'complete');
   }
 
   List<Map<String, Object?>> trashedFolders() {
@@ -980,6 +1240,7 @@ class PixivLibrary {
     }
     _journal(data['trashOperation'] as String, 'remove', data, 'complete');
     _journal(op, 'restore', data, 'complete');
+    await onFolderStorageChanged?.call(from, to);
   }
 
   void relocateJournalPaths(String from, String to) {
@@ -1009,72 +1270,91 @@ class PixivLibrary {
     }
   }
 
-  static Future<Map<String, Object?>> snapshotOf(String path) async {
-    final type = await FileSystemEntity.type(path, followLinks: false);
-    if (type == FileSystemEntityType.link ||
-        type == FileSystemEntityType.notFound) {
-      throw StateError('源文件不存在或为链接');
-    }
-    final files = <String, Object?>{};
-    final directories = <String>[];
-    Future<void> add(String name, File f) async {
-      final stat = await f.stat();
-      files[name] = {
-        'size': stat.size,
-        'sha256': (await sha256.bind(f.openRead()).first).toString()
-      };
-    }
+  static Future<Map<String, Object?>> snapshotOf(String path,
+      {PixivSnapshotScanProgress? onProgress,
+      bool includeDigest = true}) async {
+    // 074 §7 seam：统计"全量字节读"的次数。只数 snapshotOf 入口；
+    // **不要**把 matchesSnapshot 也计一遍（它内部就调 snapshotOf），否则双计。
+    assert(() {
+      debugSnapshotCalls++;
+      return true;
+    }());
+    return scanPixivSnapshotInBackground(
+      path,
+      onProgress: onProgress,
+      includeDigest: includeDigest,
+    );
+  }
 
-    if (type == FileSystemEntityType.file) {
-      await add('', File(path));
-    } else {
-      await for (final e
-          in Directory(path).list(recursive: true, followLinks: false)) {
-        if (e is Link) throw StateError('作品内包含链接，不能安全复制');
-        if (e is File) await add(p.relative(e.path, from: path), e);
-        if (e is Directory) directories.add(p.relative(e.path, from: path));
-      }
+  /// 快照比对（**纯函数，不再读盘**）。
+  ///
+  /// [copySnapshot] 返回的正是"写出的那份字节"的同样结构，所以发布后的确认
+  /// 可以直接比这份返回值，不需要再读一遍 staging（074 §4 P1-1）。
+  static bool snapshotMatches(
+      Map<String, dynamic> expected, Map<String, Object?> actual) {
+    if (actual['directory'] != expected['directory']) return false;
+    if (expected['directories'] is List &&
+        jsonEncode(actual['directories']) !=
+            jsonEncode(expected['directories'])) {
+      return false;
     }
-    if (files.isEmpty) throw StateError('作品内容为空');
-    return {
-      'directory': type == FileSystemEntityType.directory,
-      'files': files,
-      'directories': directories..sort(),
-    };
+    final a = actual['files'] as Map, b = expected['files'] as Map;
+    return a.length == b.length &&
+        a.keys.every((k) => jsonEncode(a[k]) == jsonEncode(b[k]));
   }
 
   static Future<bool> matchesSnapshot(
       String path, Map<String, dynamic> expected) async {
     try {
-      final actual = await snapshotOf(path);
-      if (actual['directory'] != expected['directory']) return false;
-      if (expected['directories'] is List &&
-          jsonEncode(actual['directories']) !=
-              jsonEncode(expected['directories'])) {
-        return false;
-      }
-      final a = actual['files'] as Map, b = expected['files'] as Map;
-      return a.length == b.length &&
-          a.keys.every((k) => jsonEncode(a[k]) == jsonEncode(b[k]));
+      final actual = await snapshotOf(
+        path,
+        includeDigest: _snapshotContainsDigests(expected),
+      );
+      return snapshotMatches(expected, actual);
     } catch (_) {
       return false;
     }
   }
 
-  static Future<void> copySnapshot(
-      String from, String to, Map<String, dynamic> snapshot) async {
-    if (!await matchesSnapshot(from, snapshot)) throw StateError('源内容变化，停止复制');
-    for (final name
-        in (snapshot['directories'] as List? ?? const []).cast<String>()) {
-      await Directory(_snapshotPath(to, name)).create(recursive: true);
-    }
-    final files = snapshot['files'] as Map;
-    for (final name in files.keys.cast<String>()) {
-      final source = File(_snapshotPath(from, name));
-      final target = File(_snapshotPath(to, name));
-      await target.parent.create(recursive: true);
-      await source.copy(target.path);
-    }
+  static bool _snapshotContainsDigests(Map<String, dynamic> snapshot) {
+    final files = snapshot['files'];
+    if (files is! Map || files.isEmpty) return false;
+    return files.values.every((value) {
+      if (value is! Map) return false;
+      final digest = value['sha256'];
+      return digest is String && digest.isNotEmpty;
+    });
+  }
+
+  /// 复制 [snapshot] 描述的内容。新迁移快照只包含文件大小，复制走共享
+  /// copy kernel；旧快照若带 `sha256` 则保留逐文件摘要校验。
+  ///
+  /// ## 为什么不再先 `matchesSnapshot(from)` 再复制
+  ///
+  /// 那是同一批字节读两遍。新迁移快照在复制时只比较文件大小和实际写入量；
+  /// 旧快照带摘要时则继续逐文件比较 size + sha256，保持恢复任务的原有保护。
+  ///
+  /// size-only 快照走共享 copy kernel，避免为迁移计算哈希而退回纯 Dart 摘要复制。
+  ///
+  /// [onBytes] 只读同一遍复制过程中的计数，不额外读盘；节流为
+  /// 每 ≥1 MiB / ≥100ms / 当前文件写完回调一次。
+  static Future<Map<String, Object?>> copySnapshot(
+      String from, String to, Map<String, dynamic> snapshot,
+      {SnapshotCopyProgress? onBytes,
+      SnapshotCopyFileProgress? onFiles,
+      bool reportEveryFileCompletion = true}) async {
+    return copyPixivSnapshotInBackground(
+      from,
+      to,
+      snapshot,
+      onProgress: onBytes == null && onFiles == null
+          ? null
+          : (processed, total, file, current, currentTotal, completed, files) {
+              onFiles?.call(completed, files);
+              onBytes?.call(processed, total, file, current, currentTotal);
+            },
+      reportEveryFileCompletion: reportEveryFileCompletion,
+    );
   }
 
   static Future<void> _renameEntity(String from, String to) async {
@@ -1086,57 +1366,52 @@ class PixivLibrary {
     }
   }
 
-  static Future<void> removeSnapshot(
-      String path, Map<String, dynamic> snapshot) async {
-    final files = snapshot['files'] as Map;
-    // A resumed cleanup may legitimately have missing old files. New files or
-    // directories, however, must stop cleanup before any more source is removed.
-    if (snapshot['directory'] == true && await Directory(path).exists()) {
-      final expectedDirs =
-          (snapshot['directories'] as List?)?.cast<String>().toSet();
-      await for (final entity
-          in Directory(path).list(recursive: true, followLinks: false)) {
-        final name = p.relative(entity.path, from: path);
-        if (entity is Link ||
-            (entity is File && !files.containsKey(name)) ||
-            (entity is Directory &&
-                expectedDirs != null &&
-                !expectedDirs.contains(name))) {
-          throw StateError('源目录新增内容，停止清理并保留资料');
-        }
+  static Future<void> removeSnapshot(String path, Map<String, dynamic> snapshot,
+      {void Function(int deletedFiles)? onProgress}) async {
+    assert(() {
+      debugRemoveSnapshotCalls++;
+      return true;
+    }());
+    final expectedFileCount = (snapshot['files'] as Map).length;
+    final worker = await MigrationFileCleanupWorker.start();
+    try {
+      try {
+        await worker.delete(
+          path: path,
+          isDirectory: snapshot['directory'] == true,
+          expectedFileCount: expectedFileCount,
+          expectedSnapshot: snapshot,
+          countMissingAsCompleted: true,
+          onProgress: (deleted) => onProgress?.call(deleted),
+        );
+      } on FileSystemException catch (error) {
+        throw StateError(error.message);
       }
-    }
-    for (final name in files.keys.cast<String>()) {
-      final f = File(_snapshotPath(path, name));
-      if (!await f.exists()) continue; // resumed cleanup
-      final expected = files[name] as Map;
-      if (await f.length() != expected['size'] ||
-          (await sha256.bind(f.openRead()).first).toString() !=
-              expected['sha256']) {
-        throw StateError('源文件变化，已停止删除');
-      }
-      await f.delete();
-    }
-    if (snapshot['directory'] == true && await Directory(path).exists()) {
-      final dirs = await Directory(path)
-          .list(recursive: true, followLinks: false)
-          .where((e) => e is Directory)
-          .toList();
-      dirs.sort((a, b) => b.path.length.compareTo(a.path.length));
-      for (final d in dirs) {
-        if (await Directory(d.path).list().isEmpty) await d.delete();
-      }
-      await Directory(path)
-          .delete(); // fails safely if any unrecorded file remains
+    } finally {
+      await worker.close();
     }
   }
+}
 
-  static String _snapshotPath(String root, String relative) {
-    if (relative.isEmpty) return root;
-    final path = p.normalize(p.join(root, relative));
-    if (p.isAbsolute(relative) || !p.isWithin(root, path)) {
-      throw StateError('文件快照包含越界路径，停止操作');
+/// M3 的续跑入口（074 P2 的 Checkpoint）：这个根还有没有未完成的文件操作。
+///
+/// 与「下载文件夹」页的「未完成操作」列表同源（都读 `pixiv_operations`），
+/// 不另立判据。
+class PixivBatchCheckpoint implements MigrationCheckpoint {
+  PixivBatchCheckpoint(this.library);
+
+  final PixivLibrary library;
+
+  @override
+  String get kind => kPixivBatchMigrationTaskKind;
+
+  @override
+  Future<bool> hasPending() async => library.pending().isNotEmpty;
+
+  @override
+  Future<void> resume() async {
+    for (final row in library.pending()) {
+      await library.resume(row['id'] as String);
     }
-    return path;
   }
 }

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../cover_thumbnail_cache.dart';
+import '../cover_local_owners.dart';
 import '../remote_library_data_source.dart';
 import 'derived_image_store.dart';
 import 'image_work_scheduler.dart';
@@ -51,7 +52,13 @@ class BackgroundImagePreparer {
         try {
           final file = await _firstReadableImage(path);
           if (file == null || generation != _generation) continue;
+          final onPublished = await localCoverDerivativePublisherForPath(file.path);
+          final onPublish = await localCoverDerivativeGuardForPath(file.path);
+          final quotaExempt = onPublish != null && await localCoverQuotaExemptForPath(file.path);
           await CoverThumbnailCache.prepareDisplay(file.path, 384,
+              onPublished: onPublished,
+              onPublish: onPublish,
+              quotaExempt: quotaExempt,
               priority: ImageWorkPriority.background,
               canContinue: () => generation == _generation);
         } catch (_) {

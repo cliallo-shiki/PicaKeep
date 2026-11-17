@@ -32,6 +32,7 @@ import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/server/server_app.dart';
 import 'package:picakeep/server/server_config.dart';
 import 'package:sqlite3/open.dart';
+import 'support/cover_lifecycle_fixture.dart';
 import 'support/image_disk_quota_fixture.dart';
 
 class _SlowRenderer implements ImageDerivativeRenderer {
@@ -184,6 +185,7 @@ void main() {
     await server.stop();
     LocalFavoritesManager().dispose();
     HistoryManager().dispose();
+    await closeCoverLifecycleFixture();
     LocalTrashStore.instance.dispose();
     appdata.settings
       ..clear()

@@ -27,6 +27,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
 import 'support/http_image_fixture.dart';
 import 'support/image_disk_quota_fixture.dart';
 
@@ -158,6 +159,7 @@ void main() {
     downloadManager.dispose();
     EhNetwork().cookieJar.dispose();
     await quota.drain();
+    await closeCoverLifecycleFixture();
     ImageDiskQuota.overrideForTesting = savedQuota;
     appdata.settings = savedSettings;
     appdata.implicitData = savedImplicit;

@@ -16,13 +16,19 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/download_enqueue_receipt.dart';
 import 'package:picakeep/foundation/image_pipeline/image_background_notifications.dart';
+import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/chapter_download_state.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/cover_local_owners.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/download_stream_file.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/image_loader/local_jm_page_repair.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
@@ -39,6 +45,7 @@ import 'package:path/path.dart' as p;
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
 import 'package:picakeep/network/app_dio.dart';
 import 'package:picakeep/network/http_image_body.dart';
+import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/eh_network/get_gallery_id.dart';
@@ -57,6 +64,20 @@ import 'package:picakeep/comic_source/declarative/runtime.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
 
 export 'chapter_download_state.dart';
+
+/// Keeps online download writers paused until the migration has settled.
+/// Commit only after the new download root has been activated successfully.
+class DownloadMigrationWriteLease {
+  DownloadMigrationWriteLease._(this._manager, this.from, this.to);
+
+  final OnlineDownloadManager _manager;
+  final String from;
+  final String to;
+  Future<void>? _releaseFuture;
+
+  Future<void> release({bool committed = false}) => _releaseFuture ??=
+      _manager._releaseDownloadMigration(this, committed: committed);
+}
 
 class OnlineDownloadTask {
   OnlineDownloadTask.declarative(
@@ -77,6 +98,11 @@ class OnlineDownloadTask {
   String? _installationId;
   String? _definitionRevision;
   bool get isDeclarative => _declarativeDetail != null;
+
+  /// 展示与队列保留共用明确作品身份，不把任务 UUID 当作品 ID。
+  CoverIdentity? get coverIdentity => CoverIdentity.fromSource(
+      sourceKey, isDeclarative ? _declarativeDetail!.id : taskId,
+      installationId: _installationId);
   OnlineDownloadTask.jm({required JmComicInfo jmInfo})
       : _comic = null,
         _jmInfo = jmInfo,
@@ -148,6 +174,11 @@ class OnlineDownloadTask {
   final String sourceKey;
   JmDownloadImageEncoding jmImageEncoding =
       readJmDownloadImageEncoding(appdata.settings);
+
+  /// 056：入队时快照当前“JM 图片重组内存上限”。与 [jmImageEncoding] 同款：
+  /// 切设置不影响进行中/已入队任务；旧队列缺字段一律回落 128。
+  JmRecombineMemoryLimit jmRecombineMemoryLimit =
+      readJmRecombineMemoryLimit(appdata.settings);
 
   // 向前兼容的 comic getter（仅 picacg 任务有效）
   PicacgComicItem get comic => _comic!;
@@ -408,8 +439,65 @@ String _onlineDownloadRecordSubtitle(DownloadedItem item) {
   return item.subTitle;
 }
 
+/// File-output JM recombiner. Tests inject a failing implementation while the
+/// production path still runs selection, raw transport, files, DB and queue.
+typedef JmDownloadFileRecombiner = Future<({int length, String extension})>
+    Function(
+  Uint8List bytes, {
+  required String epsId,
+  required String scrambleId,
+  required String pictureName,
+  required String originalExtension,
+  required String stagingPath,
+  required JmDownloadImageEncoding encoding,
+  StreamImageAbortSignal? abortSignal,
+});
+
+Future<({int length, String extension})> _defaultJmFileRecombiner(
+  Uint8List bytes, {
+  required String epsId,
+  required String scrambleId,
+  required String pictureName,
+  required String originalExtension,
+  required String stagingPath,
+  required JmDownloadImageEncoding encoding,
+  StreamImageAbortSignal? abortSignal,
+  required int maximumWorkingBytes,
+}) =>
+    JmRecombine.recombineToFile(
+      bytes,
+      epsId: epsId,
+      scrambleId: scrambleId,
+      pictureName: pictureName,
+      originalExtension: originalExtension,
+      stagingPath: stagingPath,
+      encoding: encoding,
+      abortSignal: abortSignal,
+      maximumWorkingBytes: maximumWorkingBytes,
+    );
+
+String _describeChapterFailure(int chapter, Object error) {
+  var text = error.toString();
+  const prefix = 'Exception: ';
+  if (text.startsWith(prefix)) text = text.substring(prefix.length);
+  return text.startsWith('第${chapter + 1}章') ? text : '第${chapter + 1}章：$text';
+}
+
+/// One aggregated message for isolated JM chapter failures.
+class _ChapterFailures implements Exception {
+  const _ChapterFailures(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// JM page downloads share the 8-slot recombination scheduler with readers.
+/// Leave at least one slot free so a `settings[79] = 16` burst cannot make the
+/// ninth page receive `ImageWorkQueueExceeded` and fail the whole chapter.
+const int _jmMaximumConcurrentDownloadPages = 7;
+
 class OnlineDownloadManager {
-  OnlineDownloadManager._() {
+  OnlineDownloadManager._() : _jmFileRecombiner = null {
     PixivLibrary.hasPendingDownloads = hasPixivFolderTasks;
     final notices = DownloadNotificationController.instance;
     notices.onNetworkChanged = handleDownloadNetworkChanged;
@@ -439,14 +527,21 @@ class OnlineDownloadManager {
     void Function(String directory, int chapterIndex)? chapterScanObserver,
     void Function(DownloadNoticeSnapshot snapshot)? noticeObserver,
     Dio? imageDio,
+    JmDownloadFileRecombiner? jmRecombiner,
   })  : _imageDio = imageDio,
+        // 测试下载器的离线 Dio 同时注入共享封面，不得意外发出真实请求。
+        _coverImages =
+            // ignore: invalid_use_of_visible_for_testing_member
+            imageDio == null ? null : OnlineImageManager.forTesting(imageDio),
         _testDownloadRoot = downloadRoot,
         _chapterLoader = chapterLoader,
         _chapterFileWriter = chapterFileWriter,
         _chapterScanObserver = chapterScanObserver,
-        _noticeObserver = noticeObserver;
+        _noticeObserver = noticeObserver,
+        _jmFileRecombiner = jmRecombiner;
 
   Dio? _imageDio;
+  OnlineImageManager? _coverImages;
   String? _testDownloadRoot;
   Future<Res<List<String>>> Function(String, String, int, String)?
       _chapterLoader;
@@ -454,8 +549,9 @@ class OnlineDownloadManager {
       _chapterFileWriter;
   void Function(String, int)? _chapterScanObserver;
   void Function(DownloadNoticeSnapshot)? _noticeObserver;
+  final JmDownloadFileRecombiner? _jmFileRecombiner;
   Future<void> _chapterEnqueueTail = Future<void>.value();
-  Future<void>? _chapterQueueLoading;
+  Future<void>? _queueLoading;
 
   final Map<String, OnlineDownloadTask> _tasks = <String, OnlineDownloadTask>{};
   final ValueNotifier<int> version = ValueNotifier<int>(0);
@@ -463,6 +559,9 @@ class OnlineDownloadManager {
   bool get isGloballyPaused => _globalPaused;
   bool _running = false; // 串行锁：同时只跑一个任务
   OnlineDownloadTask? _activeTask;
+  Future<void>? _activeRun;
+  bool _downloadMigrationLocked = false;
+  bool get isDownloadMigrationLocked => _downloadMigrationLocked;
   bool _networkAvailable = true;
   bool _queueLoaded = false;
 
@@ -515,6 +614,55 @@ class OnlineDownloadManager {
   /// transitions and tests can await this without racing an older snapshot.
   Future<void> persistQueue() =>
       !_queueLoaded && _tasks.isEmpty ? Future<void>.value() : _saveQueue();
+
+  /// Acquires the scheduling barrier synchronously, then drains existing writes.
+  /// Tasks stay paused after release so the user decides when to resume them.
+  Future<DownloadMigrationWriteLease> acquireDownloadMigration({
+    required String from,
+    required String to,
+  }) async {
+    if (_downloadMigrationLocked) {
+      throw StateError('下载目录迁移正在进行，请等待当前迁移结束');
+    }
+    _downloadMigrationLocked = true;
+    try {
+      // Startup loads without awaiting. Join that same load before any pause
+      // can save an empty in-memory queue over the persisted tasks.
+      if (!_queueLoaded || _queueLoading != null) {
+        await loadQueue(strict: true);
+      }
+      pauseAll();
+      final activeRun = _activeRun;
+      if (activeRun != null) await activeRun;
+      await _chapterEnqueueTail;
+      await _saveQueue(requireSuccess: true);
+      return DownloadMigrationWriteLease._(this, from, to);
+    } catch (_) {
+      _downloadMigrationLocked = false;
+      rethrow;
+    }
+  }
+
+  Future<void> _releaseDownloadMigration(
+    DownloadMigrationWriteLease lease, {
+    required bool committed,
+  }) async {
+    try {
+      if (committed) {
+        final source = p.normalize(lease.from);
+        for (final task in _tasks.values) {
+          final root = task.chapterRoot;
+          if (root != null && p.equals(p.normalize(root), source)) {
+            task.chapterRoot = lease.to;
+          }
+        }
+        await _saveQueue(requireSuccess: true);
+      }
+    } finally {
+      _downloadMigrationLocked = false;
+      _notify();
+    }
+  }
 
   bool isDownloading(String id) => _tasks.values.any(
       (t) => (t.id == id || t.taskId == id) && !t.completed && !t.cancelled);
@@ -763,6 +911,7 @@ class OnlineDownloadManager {
       ComicSource.find(key.toLowerCase())?.isEnabled ?? true;
 
   void resumeOne(String id) {
+    if (_downloadMigrationLocked) return;
     final task = _tasks[id];
     if (task == null || task.completed || task.cancelled || !task.paused) {
       return;
@@ -825,6 +974,7 @@ class OnlineDownloadManager {
   }
 
   void resumeAll() {
+    if (_downloadMigrationLocked) return;
     _globalPaused = false;
     for (final task in _tasks.values) {
       if (task.paused &&
@@ -845,6 +995,7 @@ class OnlineDownloadManager {
   }
 
   void retry(String id) {
+    if (_downloadMigrationLocked) return;
     final task = _tasks[id];
     if (task == null || task.completed) return;
     task.error = null;
@@ -1012,14 +1163,7 @@ class OnlineDownloadManager {
     }
     if (chapterCount < 0) throw const FormatException('章节数量无效');
     if (!_queueLoaded) {
-      final loading = _chapterQueueLoading ??= loadQueue(strict: true);
-      try {
-        await loading;
-      } finally {
-        if (identical(_chapterQueueLoading, loading)) {
-          _chapterQueueLoading = null;
-        }
-      }
+      await loadQueue(strict: true);
     }
     final matchingTasks = _tasks.values
         .where((task) =>
@@ -1102,7 +1246,11 @@ class OnlineDownloadManager {
 
   Future<Res<bool>> _enqueueChapters(OnlineDownloadTask incoming,
       List<int>? selection, List<String> candidates) {
+    if (_downloadMigrationLocked) return _migrationEnqueueRejected();
     final next = _chapterEnqueueTail.then((_) async {
+      if (_downloadMigrationLocked) {
+        return const Res<bool>.error('下载目录迁移正在进行，请完成后再添加下载');
+      }
       try {
         final selected = normalizeChapterIndexes(selection, incoming.totalEps);
         final statuses = await chapterStatuses(
@@ -1240,7 +1388,11 @@ class OnlineDownloadManager {
   }
 
   Future<Res<bool>> _enqueueSingleGallery(OnlineDownloadTask task) {
+    if (_downloadMigrationLocked) return _migrationEnqueueRejected();
     final next = _chapterEnqueueTail.then((_) async {
+      if (_downloadMigrationLocked) {
+        return const Res<bool>.error('下载目录迁移正在进行，请完成后再添加下载');
+      }
       if (_tasks.containsKey(task.id)) {
         return const Res(true,
             subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
@@ -1267,7 +1419,22 @@ class OnlineDownloadManager {
   ///
   /// 去重：同 `pixiv{illustId}` 标识不重复入队。totalEps 恒为 1；
   /// totalPages 先从详情页的 `pageCount` 预估，下载时以真实 pages 数为准。
-  Future<Res<bool>> enqueuePixiv(PixivComicInfo comic,
+  Future<Res<bool>> enqueuePixiv(PixivComicInfo comic, {PixivFolder? target}) {
+    if (_downloadMigrationLocked) return _migrationEnqueueRejected();
+    // Library initialization writes metadata before a task is persisted, so it
+    // belongs to the same drain barrier as chapter and gallery enqueue work.
+    final next = _chapterEnqueueTail.then((_) {
+      if (_downloadMigrationLocked) return _migrationEnqueueRejected();
+      return _enqueuePixiv(comic, target: target);
+    });
+    _chapterEnqueueTail = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  Future<Res<bool>> _migrationEnqueueRejected() =>
+      Future.value(const Res<bool>.error('下载目录迁移正在进行，请完成后再添加下载'));
+
+  Future<Res<bool>> _enqueuePixiv(PixivComicInfo comic,
       {PixivFolder? target}) async {
     final library = PixivLibrary(target?.root ?? effectivePixivDownloadRoot());
     await library.initialize();
@@ -1346,7 +1513,7 @@ class OnlineDownloadManager {
 
   /// 找队列里第一个待下载的任务启动（若已有任务在跑则跳过）
   void _scheduleNext() {
-    if (_running) return;
+    if (_running || _downloadMigrationLocked) return;
     if (!_networkAvailable) {
       _notify();
       return;
@@ -1359,7 +1526,10 @@ class OnlineDownloadManager {
           task.error == null) {
         task.waitingForNetwork = false;
         _activeTask = task;
-        unawaited(_runTask(task));
+        // Install the drain signal before the runner can notify listeners.
+        final finished = Completer<void>();
+        _activeRun = finished.future;
+        unawaited(_runTask(task).whenComplete(finished.complete));
         return;
       }
     }
@@ -1473,7 +1643,9 @@ class OnlineDownloadManager {
       });
     }
     final file = File('$basePath${_imageExtension(url)}');
-    if (task.isDeclarative) {
+    if (cover && _chapterFileWriter == null) {
+      await _downloadCover(task, url, file, headers: headers);
+    } else if (task.isDeclarative) {
       if (await file.exists() && await file.length() > 0) return;
       if (!DeclarativeSources.isTaskCurrent(
           task.sourceKey, task._installationId!, task._definitionRevision!)) {
@@ -1761,6 +1933,10 @@ class OnlineDownloadManager {
               p.join(root.path, 'cover${_imageExtension(task.taskCover)}'));
           if (await cover.exists()) {
             task._chapterCoverBytes = await cover.length();
+            await LocalLibraryManager().registerDownloadedCover(
+                _chapterItem(task, root),
+                rootPath: task.chapterRoot!,
+                directory: task.chapterDirectory!);
           }
         } catch (error) {
           checkRun();
@@ -1769,84 +1945,142 @@ class OnlineDownloadManager {
               'Chapter cover failed: $error');
         }
       }
+      // JM isolates chapter failures so one refused page cannot stop the rest
+      // of the requested chapters. Other sources keep the original fail-fast
+      // behavior. Attempted chapters prevent an infinite retry of the same
+      // failure inside one run.
+      final attemptedChapters = <int>{};
+      final chapterFailures = <({int chapter, Object error})>[];
       while (true) {
         // Added indexes are only runnable after their durable enqueue succeeds.
         // Enqueue itself never waits for the runner, so this does not deadlock.
         await _chapterEnqueueTail;
         checkRun();
         final pending = task.requestedChapters
-            .where((index) => !task.completedChapters.contains(index))
+            .where((index) =>
+                !task.completedChapters.contains(index) &&
+                !attemptedChapters.contains(index))
             .toList();
         if (pending.isEmpty) break;
         final cursor = task._chapterResumeIndex;
         final index =
             cursor != null && pending.contains(cursor) ? cursor : pending.first;
-        task._chapterResumeIndex = index;
-        task.currentEp = index + 1;
-        task.currentEpName = _chapterNames(task)[index];
-        task.currentPage = 0;
-        task.totalPages = 0;
-        _notify();
-        // Persist the precise next/problem chapter before requesting its pages.
-        await _saveQueue(requireSuccess: true);
-        checkRun();
-        if (task._chapterVerificationPending.contains(index) &&
-            task.chapterPageCounts[index] != null) {
-          final inspected = await _inspectChapterFiles(
-              root.path, index, task.chapterPageCounts[index]);
+        try {
+          task._chapterResumeIndex = index;
+          task.currentEp = index + 1;
+          task.currentEpName = _chapterNames(task)[index];
+          task.currentPage = 0;
+          task.totalPages = 0;
+          _notify();
+          // Persist the precise next/problem chapter before requesting its pages.
+          await _saveQueue(requireSuccess: true);
           checkRun();
-          if (inspected.complete) {
-            await _commitChapter(task, root, index, inspected.bytes);
-            _notify();
-            continue;
+          if (task._chapterVerificationPending.contains(index) &&
+              task.chapterPageCounts[index] != null) {
+            final inspected = await _inspectChapterFiles(
+                root.path, index, task.chapterPageCounts[index]);
+            checkRun();
+            if (inspected.complete) {
+              await _commitChapter(task, root, index, inspected.bytes);
+              _notify();
+              continue;
+            }
+            task._chapterPreserved.remove(index);
           }
-          task._chapterPreserved.remove(index);
-        }
-        final content = await _loadChapter(task, index);
-        checkRun();
-        if (content.error) throw Exception(content.errorMessageWithoutNull);
-        final urls = content.data;
-        if (urls.isEmpty) throw Exception('第${index + 1}章没有图片');
-        task.totalPages = urls.length;
-        task.chapterPageCounts[index] = urls.length;
-        final epDir = Directory(p.join(root.path, '${index + 1}'));
-        await epDir.create(recursive: true);
-        final errors = <Object>[];
-        final semaphore =
-            _Semaphore((int.tryParse(appdata.settings[79]) ?? 6).clamp(1, 16));
-        await Future.wait(List.generate(
-            urls.length,
-            (page) => semaphore.run(() async {
-                  checkRun();
-                  try {
-                    await _writeChapterPage(task, index, urls[page],
-                        p.join(epDir.path, '${page + 1}'));
-                    task.currentPage++;
-                    _notify();
-                  } catch (error) {
-                    errors.add(error);
-                  }
-                })));
-        checkRun();
-        // JM keeps its existing sequential retry of missing recombined files.
-        if (source == 'jm' &&
-            !await _chapterFilesComplete(root.path, index, urls.length)) {
-          for (var page = 0; page < urls.length; page++) {
-            final base = p.join(epDir.path, '${page + 1}');
-            final exists = await _chapterNumberExists(epDir, page + 1);
-            if (!exists) await _writeChapterPage(task, index, urls[page], base);
+          final content = await _loadChapter(task, index);
+          checkRun();
+          if (content.error) throw Exception(content.errorMessageWithoutNull);
+          final urls = content.data;
+          if (urls.isEmpty) throw Exception('第${index + 1}章没有图片');
+          task.totalPages = urls.length;
+          task.chapterPageCounts[index] = urls.length;
+          final epDir = Directory(p.join(root.path, '${index + 1}'));
+          await epDir.create(recursive: true);
+          final errors = <({int page, Object error})>[];
+          final configuredPages =
+              (int.tryParse(appdata.settings[79]) ?? 6).clamp(1, 16);
+          // Only JM pages hold a recombination slot while they download. Its
+          // shared scheduler has 8 total slots (running + queued), so clamping
+          // here is the backpressure that keeps a 9+ page chapter alive.
+          final pageConcurrency = source == 'jm'
+              ? math.min(configuredPages, _jmMaximumConcurrentDownloadPages)
+              : configuredPages;
+          final semaphore = _Semaphore(pageConcurrency);
+          await Future.wait(List.generate(
+              urls.length,
+              (page) => semaphore.run(() async {
+                    checkRun();
+                    try {
+                      await _writeChapterPage(task, index, urls[page],
+                          p.join(epDir.path, '${page + 1}'));
+                      task.currentPage++;
+                      _notify();
+                    } catch (error) {
+                      errors.add((page: page, error: error));
+                    }
+                  })));
+          checkRun();
+          // JM keeps a sequential retry for transport failures only. A
+          // deterministic recombine refusal is never replayed in the same run.
+          if (source == 'jm' &&
+              !await _chapterFilesComplete(root.path, index, urls.length)) {
+            final retryablePages = errors
+                .where((entry) => entry.error is! JmRecombineLimit)
+                .map((entry) => entry.page)
+                .toSet();
+            for (final page in retryablePages) {
+              final base = p.join(epDir.path, '${page + 1}');
+              final exists = await _chapterNumberExists(epDir, page + 1);
+              if (exists) continue;
+              try {
+                await _writeChapterPage(task, index, urls[page], base);
+              } catch (error) {
+                checkRun();
+                if (error is _OnlineDownloadCancelled ||
+                    error is ImageWorkCancelled) {
+                  rethrow;
+                }
+                errors.add((page: page, error: error));
+              }
+            }
           }
+          final inspected =
+              await _inspectChapterFiles(root.path, index, urls.length);
+          checkRun();
+          if (!inspected.complete) {
+            if (errors.isEmpty) {
+              throw Exception('第${index + 1}章未完整下载');
+            }
+            // Prefer the terminal refusal so its width/height/estimate fields
+            // survive into task.error instead of a transient transport error.
+            final failure = errors.firstWhere(
+                (entry) => entry.error is JmRecombineLimit,
+                orElse: () => errors.first);
+            throw Exception(
+                '第${index + 1}章 第${failure.page + 1}页：${failure.error}');
+          }
+          task.currentPage = urls.length;
+          await _commitChapter(task, root, index, inspected.bytes);
+          _notify();
+        } catch (error) {
+          // Cancellation must pass through untouched: it is not a chapter
+          // failure and the run generation/pause logic still owns it.
+          if (error is _OnlineDownloadCancelled ||
+              error is ImageWorkCancelled) {
+            rethrow;
+          }
+          if (source != 'jm') rethrow;
+          attemptedChapters.add(index);
+          chapterFailures.add((chapter: index, error: error));
+          LogManager.addLog(LogLevel.error, 'OnlineDownload',
+              'task=${task.id} chapter=${index + 1} failed, continuing: $error');
         }
-        final inspected =
-            await _inspectChapterFiles(root.path, index, urls.length);
-        checkRun();
-        if (!inspected.complete) {
-          throw Exception(
-              errors.isNotEmpty ? errors.first : '第${index + 1}章未完整下载');
-        }
-        task.currentPage = urls.length;
-        await _commitChapter(task, root, index, inspected.bytes);
-        _notify();
+      }
+      if (chapterFailures.isNotEmpty) {
+        throw _ChapterFailures(chapterFailures
+            .map((failure) =>
+                _describeChapterFailure(failure.chapter, failure.error))
+            .join('；'));
       }
       task.completed = true;
       LogManager.addLog(
@@ -1923,7 +2157,7 @@ class OnlineDownloadManager {
           final coverUrl =
               gallery.coverPath.replaceFirst('s.exhentai.org', 'ehgt.org');
           try {
-            await _downloadFile(
+            await _downloadCover(
               task,
               coverUrl,
               File('${root.path}${Platform.pathSeparator}cover.jpg'),
@@ -2212,7 +2446,7 @@ class OnlineDownloadManager {
       // 封面（失败不阻断正文）。
       if (comic.cover.isNotEmpty) {
         try {
-          await _downloadFile(
+          await _downloadCover(
             task,
             comic.cover,
             File('${root.path}${Platform.pathSeparator}cover.jpg'),
@@ -2364,7 +2598,7 @@ class OnlineDownloadManager {
       // 封面（失败不阻断正文）。
       if (comic.coverUrl.isNotEmpty) {
         try {
-          await _downloadFile(
+          await _downloadCover(
             task,
             comic.coverUrl,
             File('${root.path}${Platform.pathSeparator}cover.jpg'),
@@ -2489,6 +2723,10 @@ class OnlineDownloadManager {
         // "下载成功但列表里看不到内容"。
         directory: artifactDirectory,
       );
+      final coverIdentity = task.coverIdentity;
+      if (coverIdentity != null) {
+        await removeLocalCoverSource(coverIdentity, root.path);
+      }
       await _deletePixivSourceDir(root);
       task.completed = true;
       ImageBackgroundNotifications.committed(
@@ -2708,7 +2946,7 @@ class OnlineDownloadManager {
 
     try {
       // 已存在检查：任一可能的扩展名命中即视为已下载
-      for (final ext in const ['.png', '.webp', '.jpg', '.jpeg']) {
+      for (final ext in const ['.png', '.webp', '.jpg', '.jpeg', '.gif']) {
         final existing = File('$basePath$ext');
         if (await existing.exists() && await existing.length() > 0) {
           checkInvocation();
@@ -2742,34 +2980,59 @@ class OnlineDownloadManager {
       if (raw.isEmpty) throw const HttpImageBodyException('empty-body');
 
       // 图块重组（若允许）
-      final Uint8List bytes;
-      final String extension;
       if (allowRecombine) {
-        final result = await JmRecombine.recombine(
-          raw,
-          epsId: chapterId,
-          scrambleId: kJmScrambleId,
-          pictureName: pictureName,
-          originalExtension: originalExtension,
-          encoding: task.jmImageEncoding,
-          abortSignal: abort,
-        );
-        checkInvocation();
-        bytes = result.bytes;
-        extension = result.extension;
+        // Staging is independent of the encoding and of the final extension.
+        final staging = File('$basePath.part');
+        try {
+          final customRecombiner = _jmFileRecombiner;
+          final result = customRecombiner != null
+              ? await customRecombiner(
+                  raw,
+                  epsId: chapterId,
+                  scrambleId: kJmScrambleId,
+                  pictureName: pictureName,
+                  originalExtension: originalExtension,
+                  stagingPath: staging.path,
+                  encoding: task.jmImageEncoding,
+                  abortSignal: abort,
+                )
+              : await _defaultJmFileRecombiner(
+                  raw,
+                  epsId: chapterId,
+                  scrambleId: kJmScrambleId,
+                  pictureName: pictureName,
+                  originalExtension: originalExtension,
+                  stagingPath: staging.path,
+                  encoding: task.jmImageEncoding,
+                  abortSignal: abort,
+                  // 056：任务入队时的快照，不读当前设置。
+                  maximumWorkingBytes: task.jmRecombineMemoryLimit.bytes,
+                );
+          checkInvocation();
+          // Only a successful commit publishes a page. `segments <= 1` pages
+          // keep their original extension (e.g. .webp), never .png/.jpg.
+          await commitDownloadStreamFile(
+            staging: staging,
+            target: File('$basePath${result.extension}'),
+            expectedLength: result.length,
+            checkCancelled: checkInvocation,
+          );
+        } finally {
+          if (await staging.exists()) {
+            try {
+              await staging.delete();
+            } catch (_) {}
+          }
+        }
       } else {
         // 封面等不重组的：直接存原始
-        bytes = raw;
-        extension = originalExtension;
+        await writeDownloadStreamFile(
+          target: File('$basePath$originalExtension'),
+          stream: Stream.value(raw),
+          checkCancelled: checkInvocation,
+          expectedLength: raw.length,
+        );
       }
-      checkInvocation();
-      final file = File('$basePath$extension');
-      await writeDownloadStreamFile(
-        target: file,
-        stream: Stream.value(bytes),
-        checkCancelled: checkInvocation,
-        expectedLength: bytes.length,
-      );
     } catch (_) {
       checkInvocation();
       rethrow;
@@ -2796,6 +3059,99 @@ class OnlineDownloadManager {
       if (_imageDio == null) dio.close();
     }
   }
+
+  /// 封面先走共享缓存，再以原子流写入下载目录；下载原件不成为可回收实体。
+  Future<void> _downloadCover(OnlineDownloadTask task, String url, File file,
+      {Map<String, String> headers = const {}}) async {
+    final abort = StreamImageAbortSignal();
+    final pauseEpoch = task.pauseEpoch;
+    void checkCurrent() {
+      _throwIfCancelled(task);
+      if (abort.isAborted || pauseEpoch != task.pauseEpoch) {
+        throw const _OnlineDownloadCancelled();
+      }
+    }
+
+    checkCurrent();
+    final identity = task.coverIdentity;
+    if (identity == null) throw StateError('下载封面缺少作品身份');
+    if (await file.exists() && await file.length() > 0) {
+      checkCurrent();
+      await registerLocalCoverSource(identity, file.parent.path, file.path);
+      return;
+    }
+    task._imageAborts.add(abort);
+    StreamImageLoadResult? response;
+    try {
+      final requestHeaders = Map<String, String>.unmodifiable(headers);
+      Future<StreamImageLoadResult> load() {
+        if (task.isDeclarative) {
+          final runtime = DeclarativeSources.runtimes[task.sourceKey];
+          if (runtime == null ||
+              !DeclarativeSources.isTaskCurrent(task.sourceKey,
+                  task._installationId!, task._definitionRevision!)) {
+            throw StateError('源身份或修订已变更');
+          }
+          final scope = runtime.scope;
+          return CoverCache.instance.loadValidatedSource(identity, url,
+              scope: scope,
+              requestCategory: CoverOwnerKind.downloadQueue,
+              abortSignal: abort,
+              isCurrent: () =>
+                  runtime.scope == scope &&
+                  DeclarativeSources.isTaskCurrent(task.sourceKey,
+                      task._installationId!, task._definitionRevision!),
+              load: () => runtime.loadImage(url, expectedScope: scope));
+        }
+        final hasCredentials = requestHeaders.keys.any((key) => const {
+              'cookie',
+              'authorization',
+              'proxy-authorization'
+            }.contains(key.toLowerCase()));
+        return CoverCache.instance.loadNetwork(identity, url,
+            headers: requestHeaders,
+            followRedirects: !hasCredentials,
+            requestCategory: CoverOwnerKind.downloadQueue,
+            abortSignal: abort,
+            manager: _coverImages);
+      }
+
+      response = await load();
+      checkCurrent();
+      var received = 0;
+      const maximumBytes = CoverCache.maximumNetworkBytes;
+      if ((response.expectedTotalBytes ?? 0) > maximumBytes) {
+        throw StateError('封面超过下载字节预算');
+      }
+      final checked = response.stream.map((chunk) {
+        checkCurrent();
+        received += chunk.length;
+        if (received > maximumBytes) throw StateError('封面超过下载字节预算');
+        return chunk;
+      });
+      await writeDownloadStreamFile(
+          target: file,
+          stream: checked,
+          expectedLength: response.expectedTotalBytes,
+          checkCancelled: checkCurrent,
+          onChunk: task.onData);
+      checkCurrent();
+      await registerLocalCoverSource(identity, file.parent.path, file.path);
+    } catch (_) {
+      checkCurrent();
+      rethrow;
+    } finally {
+      await response?.cancel?.call();
+      task._imageAborts.remove(abort);
+      abort.abort();
+    }
+  }
+
+  @visibleForTesting
+  Future<void> downloadCoverForTesting(
+          OnlineDownloadTask task, String url, File file,
+          {Map<String, String> headers = const {}}) =>
+      _downloadCover(task, url, file, headers: headers);
 
   /// [detectEhLimitPage] 为 true 时（仅 EH 链路传），响应头 Content-Type 为 text/html
   /// 或状态码非 2xx（509 配额耗尽等）即抛 [_EhImageLimitReachedException]，且不进本
@@ -3058,9 +3414,10 @@ class OnlineDownloadManager {
       // - 被误置取消的任务 → 条目留在文件里，重启后仍在列表里；
       // - 用户对**未开始的**任务显式取消/批量移除 → 不写盘，队列文件不膨胀
       //   （显式取消一条已下了一半的任务仍会留档，这是刻意的：进度有真实价值）。
-      final pending = _tasks.values
+      final persistedTasks = _tasks.values
           .where((t) => !t.completed && _shouldPersist(t))
-          .map((t) {
+          .toList();
+      final pending = persistedTasks.map((t) {
         if (t.isDeclarative) {
           return {
             'sourceKey': t.sourceKey,
@@ -3077,6 +3434,7 @@ class OnlineDownloadManager {
             'sourceKey': 'jm',
             'jmJson': _jmComicInfoToQueueJson(t._jmInfo!),
             'jmImageEncoding': t.jmImageEncoding.value,
+            'jmRecombineMemoryLimit': t.jmRecombineMemoryLimit.value,
             ..._chapterQueueFields(t),
             'currentEp': t.currentEp,
             'paused': t.paused,
@@ -3141,6 +3499,7 @@ class OnlineDownloadManager {
       final tmp = File('$path.tmp');
       await tmp.writeAsString(json, flush: true);
       await tmp.rename(path);
+      await _publishQueueCoverOwners(path, persistedTasks);
     } catch (e, s) {
       LogManager.addLog(
           LogLevel.warning, 'OnlineDownload', 'saveQueue error: $e\n$s');
@@ -3155,6 +3514,22 @@ class OnlineDownloadManager {
   /// 非取消任务一律留。
   bool _shouldPersist(OnlineDownloadTask task) =>
       !task.cancelled || task.hasRecoverableProgress;
+
+  Future<void> _publishQueueCoverOwners(
+          String path, Iterable<OnlineDownloadTask> tasks,
+          {bool failed = false, bool missing = false}) =>
+      synchronizeOnlineDownloadCoverOwners(
+          path,
+          tasks.map((task) => (
+                sourceKey: task.sourceKey,
+                workId: task.isDeclarative
+                    ? task._declarativeDetail!.id
+                    : task.taskId,
+                ownerId: task.id,
+                installationId: task._installationId,
+              )),
+          failed: failed,
+          missing: missing);
 
   Map<String, dynamic> _chapterQueueFields(OnlineDownloadTask task) => {
         'chapterIndexes': task.requestedChapters,
@@ -3195,6 +3570,9 @@ class OnlineDownloadManager {
       // A legacy queue predates the download choice and always used PNG.
       task.jmImageEncoding =
           JmDownloadImageEncoding.parse(item['jmImageEncoding']);
+      // 056：无论字段是否存在都 parse —— 缺失/非法一律 128（不能沿用当前设置）。
+      task.jmRecombineMemoryLimit =
+          parseJmRecombineMemoryLimit(item['jmRecombineMemoryLimit']);
     }
     final selection = item['chapterIndexes'];
     task.chapterIndexes = normalizeChapterIndexes(
@@ -3306,13 +3684,31 @@ class OnlineDownloadManager {
     if (item['cancelled'] == true) task.cancelled = true;
   }
 
-  Future<void> loadQueue({bool strict = false}) async {
+  Future<void> loadQueue({bool strict = false}) =>
+      _awaitQueueLoad(_queueLoading ??= _loadQueue(), strict: strict);
+
+  Future<void> _awaitQueueLoad(Future<void> loading,
+      {required bool strict}) async {
+    try {
+      await loading;
+    } catch (_) {
+      if (strict) rethrow;
+    } finally {
+      if (identical(_queueLoading, loading)) _queueLoading = null;
+    }
+  }
+
+  Future<void> _loadQueue() async {
     var succeeded = false;
-    var invalidItem = false;
+    String? ownerQueuePath;
+    Object? invalidItem;
+    StackTrace? invalidItemStack;
     try {
       final rootPath = await _defaultOnlineDownloadRoot();
       final file = File(_queueFilePath(rootPath));
+      ownerQueuePath = file.path;
       if (!await file.exists()) {
+        await _publishQueueCoverOwners(file.path, const [], missing: true);
         succeeded = true;
         return;
       }
@@ -3424,20 +3820,28 @@ class OnlineDownloadManager {
           } else {
             throw const FormatException('未知下载来源，拒绝落入 Pica');
           }
-        } catch (e) {
-          invalidItem = true;
-          if (strict) rethrow;
+        } catch (e, stack) {
+          invalidItem ??= e;
+          invalidItemStack ??= stack;
           LogManager.addLog(
               LogLevel.warning, 'OnlineDownload', 'loadQueue item error: $e');
         }
       }
-      succeeded = !invalidItem;
+      succeeded = invalidItem == null;
+      await _publishQueueCoverOwners(file.path, _tasks.values,
+          failed: !succeeded);
       _scheduleNext();
       _notify();
+      if (invalidItem != null) {
+        Error.throwWithStackTrace(invalidItem, invalidItemStack!);
+      }
     } catch (e, s) {
+      if (ownerQueuePath != null) {
+        await _publishQueueCoverOwners(ownerQueuePath, const [], failed: true);
+      }
       LogManager.addLog(
           LogLevel.warning, 'OnlineDownload', 'loadQueue error: $e\n$s');
-      if (strict) rethrow;
+      rethrow;
     } finally {
       _queueLoaded = succeeded;
     }
@@ -3598,9 +4002,12 @@ class OnlineDownloadManager {
           '$rootPath${Platform.pathSeparator}download.db',
         );
       }
+      await synchronizeDownloadDatabaseCoverOwners(db, rootPath);
     } finally {
       db.dispose();
     }
+    await LocalLibraryManager().registerDownloadedCover(item,
+        rootPath: rootPath, directory: directory);
     // Tag collection is derived work, not part of the durable download record.
     // Start on the next event turn so completion/queue notifications can run
     // first, and never hold this DB open while a translation asset is loading.
@@ -4757,18 +5164,22 @@ class OnlineLocalReadingData extends ReadingData {
     final raw = await _downloadJmRawWithRetry(onlineUrl,
         abort: abort, cancelToken: cancelToken, checkCancelled: check);
     check();
+    // 056：本地缺页补图与在线阅读一致，按**当前设置**实时生效。
+    final ceiling = readJmRecombineMemoryLimit(appdata.settings).bytes;
     final result = _jmRecombiner == null
         ? await JmRecombine.recombine(raw,
             epsId: info.chapterId,
             scrambleId: kJmScrambleId,
             pictureName: pictureName,
             originalExtension: originalExt,
-            abortSignal: abort)
+            abortSignal: abort,
+            maximumWorkingBytes: ceiling)
         : await _jmRecombiner(raw,
             epsId: info.chapterId,
             scrambleId: kJmScrambleId,
             pictureName: pictureName,
-            originalExtension: originalExt);
+            originalExtension: originalExt,
+            maximumWorkingBytes: ceiling);
     // Cancel queued restoration immediately. Running native/worker cleanup
     // retains its JM reservation, and this check also prevents late publication.
     check();
@@ -4899,7 +5310,8 @@ class OnlineLocalReadingData extends ReadingData {
     return name.endsWith('.jpg') ||
         name.endsWith('.jpeg') ||
         name.endsWith('.png') ||
-        name.endsWith('.webp');
+        name.endsWith('.webp') ||
+        name.endsWith('.gif');
   }
 
   static int _imageIndex(File file) {

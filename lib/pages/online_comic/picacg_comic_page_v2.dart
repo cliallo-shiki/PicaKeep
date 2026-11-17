@@ -83,6 +83,7 @@ class PicacgComicPageV2 extends BaseOnlineComicPage<PicacgComicItem> {
     if (data.recommendation.isEmpty) return null;
     return data.recommendation
         .map((item) => OnlineComicRecommendation(
+              id: item.id,
               title: item.title,
               cover: item.cover,
             ))
@@ -271,7 +272,8 @@ class PicacgComicPageV2 extends BaseOnlineComicPage<PicacgComicItem> {
           context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
           status: result.partial
               ? OperationFeedbackStatus.partial
-              : OperationFeedbackStatus.success);
+              : OperationFeedbackStatus.success,
+          favoriteTarget: platformNow);
     }
     final localResult = result.localResult;
     if (localResult != null) {

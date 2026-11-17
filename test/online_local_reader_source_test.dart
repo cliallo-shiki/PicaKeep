@@ -9,7 +9,9 @@ import 'package:image/image.dart' as image;
 import 'package:path/path.dart' as p;
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/local_jm_page_repair.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
@@ -54,6 +56,25 @@ class _LocalFixture {
 
   File page(int page, [String extension = '.webp']) =>
       File(p.join(chapter.path, '$page$extension'));
+}
+
+Uint8List _animatedGif() {
+  image.Image frame(int red, int blue) {
+    final result = image.Image(width: 3, height: 21, withPalette: true);
+    result.palette!.setRgb(1, red, 0, blue);
+    for (var y = 0; y < result.height; y++) {
+      for (var x = 0; x < result.width; x++) {
+        result.setPixelIndex(x, y, 1);
+      }
+    }
+    return result;
+  }
+
+  return (image.GifEncoder(repeat: 3)
+        // GifEncoder.addFrame 的 duration 单位为 1/100 秒。
+        ..addFrame(frame(255, 0), duration: 8)
+        ..addFrame(frame(0, 255), duration: 13))
+      .finish()!;
 }
 
 void main() {
@@ -121,6 +142,7 @@ void main() {
       String chapterId = '1',
       Directory? existingChapter,
       Future<void> Function()? metadata,
+      String Function(int)? onlinePath,
       LocalJmPageRecombiner? recombine,
       bool isJm = true}) async {
     final chapter = existingChapter ??
@@ -145,7 +167,10 @@ void main() {
           await metadata?.call();
           return (
             chapterId: chapterId,
-            urls: [for (var i = 1; i <= pages; i++) server.url('/$i.webp')]
+            urls: [
+              for (var i = 1; i <= pages; i++)
+                server.url(onlinePath?.call(i) ?? '/$i.webp')
+            ]
           );
         },
         jmRecombiner: recombine);
@@ -170,6 +195,77 @@ void main() {
             p.basename(file.path).startsWith('.reader-repair-') ||
             file.path.endsWith('.part')),
         isEmpty);
+  }
+
+  for (final version in [0x37, 0x39]) {
+    for (final query in ['', '?download=animation.gif']) {
+      test(
+          '本地 JM 缺页按 GIF8${String.fromCharCode(version)}a 内容修复误标 JPG${query.isEmpty ? '' : '及查询参数'}并复用完整动画',
+          () async {
+        final raw = _animatedGif()..[4] = version;
+        final originalHash = sha256.convert(raw);
+        final animation = image.decodeGif(raw)!;
+        expect(animation.numFrames, 2);
+        expect(animation.frames.map((frame) => frame.frameDuration), [80, 130]);
+        expect(animation.loopCount, 3);
+        final previousHook = JmRecombine.stageHookForTesting;
+        final stages = <JmRecombineStage>[];
+        JmRecombine.stageHookForTesting = (stage, _) async => stages.add(stage);
+        addTearDown(() => JmRecombine.stageHookForTesting = previousHook);
+        final server = await serve(
+            (_, __) => HttpImageReply(gzip.encode(raw), encoding: 'gzip'));
+        final local = await fixture(server,
+            chapterId: '230000', onlinePath: (page) => '/$page.jpg$query');
+        final placeholder = local.page(1, '.jpg');
+        await placeholder.writeAsBytes([]);
+        final sharp = await source(local, extension: '.jpg');
+        expect(local.metadataCalls(), 0);
+        expect(server.requests, isEmpty);
+
+        final file = await open(sharp);
+        final repairedBytes = await file.readAsBytes();
+        expect(file.path, local.page(1, '.gif').path);
+        expect(repairedBytes, orderedEquals(raw));
+        expect(sha256.convert(repairedBytes), originalHash,
+            reason: '原字节一致保证帧内容、时长和循环次数不会在缺页补图时丢失');
+        final repairedAnimation = image.decodeGif(repairedBytes)!;
+        expect(repairedAnimation.numFrames, 2);
+        expect(repairedAnimation.frames.map((frame) => frame.frameDuration),
+            [80, 130]);
+        expect(repairedAnimation.loopCount, 3);
+        expect(sharp.extension, '.gif');
+        expect(sharp.mimeType, 'image/gif');
+        expect(sharp.byteLength, raw.length);
+        expect(sharp.isAuthoritativeOriginal, isTrue);
+        expect(await placeholder.length(), 0);
+        expect(stages, isEmpty, reason: '生产重组入口识别 GIF 后应直接保留原件');
+        expect(server.requests.single.path, '/1.jpg');
+        expect(server.requests.single.query, query.replaceFirst('?', ''));
+        expect(local.metadataCalls(), 1);
+        await sharp.dispose();
+
+        expect(await local.data.loadEpNetwork(1), [file.path]);
+        final warm = await source(local, extension: '.jpg');
+        expect((await open(warm)).path, file.path,
+            reason: '旧的缺页 JPG 路径仍应复用已修复 GIF');
+        expect(warm.extension, '.gif');
+        expect(warm.mimeType, 'image/gif');
+        final progress = await local.data
+            .loadOriginalNetworkWithProgress(1, 0, placeholder.path);
+        expect(progress.expectedTotalBytes, raw.length);
+        expect(await progress.stream.expand((chunk) => chunk).toList(), raw);
+        final reopened = await fixture(server,
+            existingChapter: local.chapter,
+            metadata: () async => throw StateError('本地 GIF 重开不应请求章节信息'));
+        final warmLocal = await source(reopened, extension: '.gif');
+        expect((await open(warmLocal)).path, file.path);
+        expect(reopened.metadataCalls(), 0);
+        expect(local.metadataCalls(), 1);
+        expect(server.requests, hasLength(1), reason: '重复读取不得再次下载或补图');
+        expect(stages, isEmpty);
+        noStaging(local);
+      });
+    }
   }
 
   test(
@@ -241,7 +337,8 @@ void main() {
                 {required epsId,
                 required scrambleId,
                 required pictureName,
-                required originalExtension}) async =>
+                required originalExtension,
+                int? maximumWorkingBytes}) async =>
             throw StateError('No codec/recombine allowed'));
     final original = local.page(1);
     await original.writeAsBytes([7, 8, 9]);
@@ -265,6 +362,27 @@ void main() {
     expect(server.requests, isEmpty);
   });
 
+  test('local missing-page repair uses the current JM recombine ceiling',
+      () async {
+    final saved = appdata.settings[jmRecombineMemorySettingIndex];
+    addTearDown(() => appdata.settings[jmRecombineMemorySettingIndex] = saved);
+    int? observed;
+    final server = await serve((_, __) => HttpImageReply(png));
+    final local = await fixture(server, recombine: (bytes,
+        {required epsId,
+        required scrambleId,
+        required pictureName,
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
+      observed = maximumWorkingBytes;
+      return (bytes: bytes, extension: '.png');
+    });
+    await local.page(1).writeAsBytes([]);
+    appdata.settings[jmRecombineMemorySettingIndex] = '192';
+    final sharp = await source(local);
+    expect(await (await open(sharp)).readAsBytes(), png);
+    expect(observed, 192 << 20);
+  });
   test(
       'metadata cancellation waits for actual completion and publishes no page or stale metadata',
       () async {
@@ -338,7 +456,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       if (++calls == 1) {
         entered.complete();
         await release.future;
@@ -376,7 +495,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       calls++;
       entered.complete();
       await release.future;
@@ -416,7 +536,8 @@ void main() {
         {required String epsId,
         required String scrambleId,
         required String pictureName,
-        required String originalExtension}) async {
+        required String originalExtension,
+        int? maximumWorkingBytes}) async {
       active++;
       if (active > peak) peak = active;
       try {
@@ -462,7 +583,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       if (++calls == 1) {
         entered.complete();
         await release.future;
@@ -497,7 +619,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       entered.complete();
       await release.future;
       return (bytes: bytes, extension: '.png');
@@ -531,7 +654,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       entered.complete();
       await release.future;
       return (bytes: bytes, extension: '.png');
@@ -589,7 +713,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       entered.complete();
       await release.future;
       return (bytes: bytes, extension: '.png');
@@ -646,7 +771,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       entered.complete();
       await release.future;
       return (bytes: bytes, extension: '.png');
@@ -678,7 +804,8 @@ void main() {
         {required epsId,
         required scrambleId,
         required pictureName,
-        required originalExtension}) async {
+        required originalExtension,
+        int? maximumWorkingBytes}) async {
       if (fail) throw StateError('fixture codec rejected input');
       return (bytes: bytes, extension: '.png');
     });

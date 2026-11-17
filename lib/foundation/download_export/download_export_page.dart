@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:picakeep/components/progress_bar.dart';
 
 import 'download_export_core.dart';
 import 'download_export_delivery.dart';
@@ -352,7 +353,13 @@ class _DownloadExportProgressPageState
           style: Theme.of(context).textTheme.titleLarge,
         ),
         const SizedBox(height: 16),
-        LinearProgressIndicator(value: fraction),
+        // 066 A3：`fraction == null`（总大小未知）走组件的不确定态，
+        // 与原 `LinearProgressIndicator(value: null)` 语义相同。
+        //
+        // ⚠️ 不确定态是**无限动画**：任何可能 pump 到 `null` 的测试都不能用
+        // `pumpAndSettle()`（会 10s 超时），要改成 `pump(Duration)` 或在外层包
+        // `MediaQuery(data: MediaQueryData(disableAnimations: true))`。
+        PkProgressBar(value: fraction),
         const SizedBox(height: 16),
         if (title.isNotEmpty)
           Text(

@@ -89,6 +89,7 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
     if (data.relatedComics.isEmpty) return null;
     return data.relatedComics
         .map((comic) => OnlineComicRecommendation(
+              id: comic.id,
               title: comic.title,
               cover: comic.coverUrl,
             ))
@@ -242,7 +243,8 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
           context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
           status: result.partial
               ? OperationFeedbackStatus.partial
-              : OperationFeedbackStatus.success);
+              : OperationFeedbackStatus.success,
+          favoriteTarget: platformNow);
     }
     final localResult = result.localResult;
     if (localResult != null) {

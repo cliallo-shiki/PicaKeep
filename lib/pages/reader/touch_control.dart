@@ -238,11 +238,11 @@ class TapController {
       logic.update();
       if (logic.tools) {
         _showReaderSystemUi(
-          useDarkBackground: appdata.appSettings.useDarkBackground,
+          background: _readerBackgroundThemeOf(App.globalContext!),
         );
       } else {
         _hideReaderSystemUi(
-          useDarkBackground: appdata.appSettings.useDarkBackground,
+          background: _readerBackgroundThemeOf(App.globalContext!),
         );
       }
       return;
@@ -441,14 +441,16 @@ class TapController {
       logic.update(["ToolBar"]);
       if (logic.tools) {
         _showReaderSystemUi(
-          useDarkBackground: appdata.appSettings.useDarkBackground,
+          background: _readerBackgroundThemeOf(App.globalContext!),
         );
         StateController.findOrNull<WindowFrameController>()?.resetTheme();
       } else {
         _hideReaderSystemUi(
-          useDarkBackground: appdata.appSettings.useDarkBackground,
+          background: _readerBackgroundThemeOf(App.globalContext!),
         );
-        if (appdata.settings[81] == "1") {
+        // 裸 settings[81] 判断编译器发现不了（045 迁移的坑），这里必须与
+        // 阅读器背景主题一致，不能只看 == "1"。
+        if (_readerBackgroundThemeOf(App.globalContext!).isDark) {
           StateController.findOrNull<WindowFrameController>()?.setDarkTheme();
         }
       }

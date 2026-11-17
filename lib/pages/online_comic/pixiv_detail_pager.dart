@@ -35,6 +35,9 @@ Future<void> openLocalPixivDetail(
   String? localFavoriteFolder,
 }) async {
   if (PixivLocalIdentity.fromItem(item) == null) {
+    // 防御分支：推荐入口在 068（本地详情推荐按来源隔离）之后不应命中——
+    // 候选集已按 source+kind 过滤，点击也先经 `_openLocalRecommendation` 分流。
+    // 若这里命中，说明上层 scope 过滤被改坏，**不要**把它当成正常路径依赖。
     await App.pushInner(() => LocalComicDetailPage(comic: item));
     return;
   }

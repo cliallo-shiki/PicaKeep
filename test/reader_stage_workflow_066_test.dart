@@ -143,8 +143,7 @@ class _PageResult {
       final stream = provider.resolve(ImageConfiguration.empty);
       final completer = Completer<void>();
       final listener = ImageStreamListener((info, _) {
-        size = Size(
-            info.image.width.toDouble(), info.image.height.toDouble());
+        size = Size(info.image.width.toDouble(), info.image.height.toDouble());
         info.dispose();
         if (!completer.isCompleted) completer.complete();
       }, onError: (Object value, StackTrace? _) {
@@ -743,7 +742,8 @@ void main() {
             {required epsId,
             required scrambleId,
             required pictureName,
-            originalExtension = '.jpg'}) async {
+            originalExtension = '.jpg',
+            int? maximumWorkingBytes}) async {
           recombines++;
           if (transformFails) throw sameError;
           return JmRecombine.recombine(bytes,
@@ -870,8 +870,7 @@ void main() {
     await host.mount(decodeData);
     await host.failure('decode');
     expect(requests(decodeUrl), 1);
-    _facts(_events('failure').single,
-        raw: null, online: true, reason: 'other');
+    _facts(_events('failure').single, raw: null, online: true, reason: 'other');
 
     // Manual retry opens attempt/generation BEFORE source invalidation. Here an
     // actual nonempty task-cache directory cannot be deleted without recursion.
@@ -932,9 +931,7 @@ void main() {
     final sharedData = _Komiic('066-prefetch', [firstUrl, secondUrl], manager);
     await host.mount(sharedData, preload: 1);
     await _frame(tester);
-    await _until(
-        tester,
-        () => host.logic!.urls.length > 1,
+    await _until(tester, () => host.logic!.urls.length > 1,
         'production speculative request');
     expect(_events(), isEmpty);
     host.logic!.pageController.jumpToPage(2);
@@ -1093,7 +1090,8 @@ void main() {
                     {required epsId,
                     required scrambleId,
                     required pictureName,
-                    originalExtension = '.jpg'}) async {
+                    originalExtension = '.jpg',
+                    int? maximumWorkingBytes}) async {
                   count();
                   if (!healthy()) throw sameError;
                   return JmRecombine.recombine(bytes,

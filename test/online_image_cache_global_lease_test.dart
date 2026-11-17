@@ -9,8 +9,11 @@ import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/network/online_image/online_image_cache.dart';
 import 'package:picakeep/tools/io_tools.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  configureCoverLifecycleSqlite();
   late Directory workspace;
   setUpAll(() async {
     final parent = Platform.isWindows
@@ -21,7 +24,10 @@ void main() {
     App.dataPath = p.join(workspace.path, 'data');
     App.cachePath = p.join(workspace.path, 'cache');
   });
-  tearDownAll(() => workspace.delete(recursive: true));
+  tearDownAll(() async {
+    await closeCoverLifecycleFixture();
+    await workspace.delete(recursive: true);
+  });
 
   test('global trim and cache clear retain every active original and metadata',
       () async {

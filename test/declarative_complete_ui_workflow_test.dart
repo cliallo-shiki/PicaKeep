@@ -41,6 +41,7 @@ import 'package:picakeep/pages/online_comic/declarative_comic_page.dart';
 import 'package:picakeep/pages/online_search/online_search_page.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
+import 'support/cover_lifecycle_fixture.dart';
 import 'support/declarative_ui_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -190,6 +191,7 @@ void main() {
     DownloadManager().dispose();
     HistoryManager().dispose();
     LocalFavoritesManager().dispose();
+    await closeCoverLifecycleFixture();
     // The real favorite/download visibility resolver opens app/local_trash.db.
     // Its process singleton owns that handle independently of all three above.
     LocalTrashStore.instance.dispose();

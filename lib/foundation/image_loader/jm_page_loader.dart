@@ -24,6 +24,7 @@ typedef JmPageRecombiner = Future<({Uint8List bytes, String extension})>
   required String scrambleId,
   required String pictureName,
   String originalExtension,
+  int? maximumWorkingBytes,
 });
 
 /// A lease on the complete, correctly ordered page, never on a shuffled raw body.
@@ -167,6 +168,7 @@ class JmPageLoader {
     required String scrambleId,
     required String pictureName,
     StreamImageAbortSignal? abortSignal,
+    int maximumWorkingBytes = JmRecombineLimits.defaultWorkingBytes,
   }) async {
     if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
     final key = _key(_baseKey(
@@ -186,7 +188,8 @@ class JmPageLoader {
               headers: headers,
               episodeId: episodeId,
               scrambleId: scrambleId,
-              pictureName: pictureName)
+              pictureName: pictureName,
+              maximumWorkingBytes: maximumWorkingBytes)
           .whenComplete(() {
         active.finished = true;
         if (identical(_transfers[key], active)) _transfers.remove(key);
@@ -277,6 +280,7 @@ class JmPageLoader {
     required String episodeId,
     required String scrambleId,
     required String pictureName,
+    required int maximumWorkingBytes,
   }) =>
       ReaderImageObservation.run(transfer.observation, () async {
         final cached = await _cached(key, transfer);
@@ -329,12 +333,14 @@ class JmPageLoader {
                     scrambleId: scrambleId,
                     pictureName: pictureName,
                     originalExtension: rawType.extension,
-                    abortSignal: transfer.abort)
+                    abortSignal: transfer.abort,
+                    maximumWorkingBytes: maximumWorkingBytes)
                 : recombine(raw,
                     epsId: episodeId,
                     scrambleId: scrambleId,
                     pictureName: pictureName,
-                    originalExtension: rawType.extension));
+                    originalExtension: rawType.extension,
+                    maximumWorkingBytes: maximumWorkingBytes));
             _check(transfer.abort);
             outputCount = result.bytes.length;
             if (outputCount == 0 || outputCount > maximumOutputBytes) {
@@ -379,6 +385,12 @@ class JmPageLoader {
                     if (error.estimatedWorkingBytes != null)
                       'estimatedWorkingBytes': error.estimatedWorkingBytes,
                     'maximumWorkingBytes': error.maximumWorkingBytes,
+                    // `stage` above stays the positional raw/recombine/publish
+                    // boundary; these are the refusing phase and encoding.
+                    if (error.limitStage != null)
+                      'limitStage': error.limitStage,
+                    if (error.encoding != null)
+                      'encoding': error.encoding!.value,
                   },
                 }));
           }

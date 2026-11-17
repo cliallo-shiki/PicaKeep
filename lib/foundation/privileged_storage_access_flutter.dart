@@ -318,6 +318,38 @@ class PrivilegedStorageAccess {
     return _listDirectoryEntriesWithPrivilegedAccess(path);
   }
 
+  /// 用于完整关联恢复；失败必须与成功读到空目录区分。
+  static Future<List<LocalDirectoryEntry>> listDirectoryEntriesStrict(String path) async {
+    Object? directError;
+    try {
+      final entities = await Directory(path).list(followLinks: false).toList();
+      final entries = entities.where((entity) => entity is Directory || entity is File)
+          .map((entity) => LocalDirectoryEntry(name: _basename(entity.path),
+              path: entity.path, isDirectory: entity is Directory)).toList();
+      if (entries.isNotEmpty || !_isAndroid ||
+          _androidPrivilegedAccessMethod('listDirectoryEntries') == null) {
+        return entries;
+      }
+    } catch (error) {
+      directError = error;
+    }
+    final method = _isAndroid ? _androidPrivilegedAccessMethod('listDirectoryEntries') : null;
+    if (method == null) throw directError ?? FileSystemException('目录读取未完成', path);
+    final result = await _storageAccessChannel.invokeListMethod<Object>(method, {'path': path});
+    if (result == null) throw FileSystemException('特权目录读取未完成', path);
+    return result.map((value) {
+      if (value is! Map || value['name'] is! String ||
+          (value['name'] as String).isEmpty ||
+          (value['name'] as String).contains(RegExp(r'[/\\]')) ||
+          !const ['file', 'directory'].contains(value['type'])) {
+        throw FileSystemException('特权目录结果不完整', path);
+      }
+      final name = value['name'] as String;
+      return LocalDirectoryEntry(name: name, path: _joinPath(path, name),
+          isDirectory: value['type'] == 'directory');
+    }).toList();
+  }
+
   static Future<List<LocalDirectoryEntry>>
       _listDirectoryEntriesWithPrivilegedAccess(String path) async {
     if (!_isAndroid) {

@@ -4,6 +4,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
@@ -152,6 +153,15 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
                 description: '原图不可用时使用站点缩放图；与阅读器显示清晰度分别设置'),
             _slotSwitch('忽略内容警告', 47),
             _slotSwitch('优先显示副标题', 78, description: '在线详情与已下载画廊的展示标题，保留原目录及ID'),
+            SwitchListTile(
+              title: const Text('忽略站点过滤器'),
+              subtitle: const Text(ehSiteFilterBypassDescription),
+              value: readEhSiteFilterBypass(source: source),
+              onChanged: _busy
+                  ? null
+                  : (enabled) => _perform(
+                      () => writeEhSiteFilterBypass(source, enabled)),
+            ),
             ListTile(
                 title: const Text('网页配置 Profile'),
                 subtitle: const Text('读取该站点账号的真实配置；可选择不修改'),

@@ -109,11 +109,11 @@ void main() {
         expect(config(data).illust, _device.illust);
         expect(config(data).legacyComic, _device.legacyComic);
         expect(config(data).legacyIllust, _device.legacyIllust);
+        // Single-track reader: every stored tier, including a missing or invalid
+        // field, is forced to the only pipeline that still exists.
         expect(
             config(data).largeImagePolicy,
-            policy == 'strictOriginal'
-                ? ReaderLargeImagePolicy.strictOriginal
-                : ReaderLargeImagePolicy.safeWhole);
+            ReaderLargeImagePolicy.strictOriginal);
         // A migrated startup must publish by itself, not rely on a later save.
         if (policy != 'strictOriginal') await expectPersisted(data);
         await data.updateSettings(false);
@@ -122,7 +122,8 @@ void main() {
     }
   }
 
-  test('save normalizes only a missing or invalid new field', () async {
+  test('save normalizes a missing or invalid policy to strictOriginal',
+      () async {
     final data = Appdata();
     for (final raw in [
       withoutPolicy(_device),
@@ -133,38 +134,47 @@ void main() {
       expect(
           config(data).encode(),
           _device
-              .withLargeImagePolicy(ReaderLargeImagePolicy.safeWhole)
+              .withLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal)
               .encode());
       await expectPersisted(data);
     }
   });
 
   for (final length in [0, 10, 159, 160, 165]) {
-    test('short startup and save array $length get safe default', () async {
+    test('short startup and save array $length get the single original policy',
+        () async {
       final values = Appdata().settings.take(length).toList();
       SharedPreferences.setMockInitialValues({'settings': values});
       final started = Appdata();
       await started.readSettings(await SharedPreferences.getInstance());
       expect(
-          config(started).largeImagePolicy, ReaderLargeImagePolicy.safeWhole);
+          config(started).largeImagePolicy,
+          ReaderLargeImagePolicy.strictOriginal);
       final saving = Appdata()..settings = List.of(values);
       await saving.updateSettings(false);
-      expect(config(saving).largeImagePolicy, ReaderLargeImagePolicy.safeWhole);
+      expect(
+          config(saving).largeImagePolicy,
+          ReaderLargeImagePolicy.strictOriginal);
       await expectPersisted(saving);
     });
   }
 
-  test('old schema2 backup inherits device policy but restores backup modes',
-      () async {
+  test(
+      'old schema2 backup restores backup modes and lands on the single '
+      'original policy', () async {
     final data = Appdata()..settings[_index] = _device.encode();
     final values = List.of(data.settings)..[_index] = withoutPolicy(_incoming);
     await importBackup(data, values);
-    expect(config(data).encode(),
-        _incoming.withLargeImagePolicy(_device.largeImagePolicy).encode());
+    expect(
+        config(data).encode(),
+        _incoming
+            .withLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal)
+            .encode());
   });
 
   for (final policy in ['safeWhole', 'strictOriginal', 'invalid']) {
-    test('backup with explicit $policy replaces only its own policy', () async {
+    test('backup with explicit $policy normalizes to the single original '
+        'policy', () async {
       final data = Appdata()..settings[_index] = _device.encode();
       final values = List.of(data.settings)
         ..[_index] = jsonEncode({
@@ -175,7 +185,7 @@ void main() {
       expect(
           config(data).encode(),
           _incoming
-              .withLargeImagePolicy(ReaderLargeImagePolicy.fromValue(policy))
+              .withLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal)
               .encode());
     });
   }
@@ -187,11 +197,17 @@ void main() {
     expect(config(data).encode(), _device.encode());
   });
 
-  test('old backup without valid current policy falls back to safe', () async {
+  test(
+      'old backup without valid current policy forces the single original '
+      'policy', () async {
     final data = Appdata()..settings[_index] = 'invalid';
     final values = List.of(data.settings)..[_index] = withoutPolicy(_incoming);
     await importBackup(data, values);
-    expect(config(data).encode(), _incoming.encode());
+    expect(
+        config(data).encode(),
+        _incoming
+            .withLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal)
+            .encode());
   });
 
   test('shared setter merges latest modes and persisted backup roundtrip',

@@ -13,6 +13,7 @@ typedef LocalJmPageRecombiner = Future<({Uint8List bytes, String extension})>
   required String scrambleId,
   required String pictureName,
   required String originalExtension,
+  int? maximumWorkingBytes,
 });
 
 /// A reader can stop waiting before a non-preemptible recombine returns, but

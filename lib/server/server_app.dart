@@ -25,6 +25,8 @@ import '../foundation/local_library_settings.dart';
 import '../foundation/privileged_storage_access.dart';
 import '../foundation/trash.dart';
 import '../foundation/local_favorites.dart';
+import '../foundation/local_favorite_group_models.dart';
+import '../foundation/local_favorite_group_service.dart';
 import '../foundation/image_favorites.dart';
 import '../foundation/image_pipeline/derived_image_store.dart';
 import '../foundation/image_pipeline/image_derivative_renderer.dart';

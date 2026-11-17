@@ -51,6 +51,7 @@ import rikka.shizuku.Shizuku
 
 class MainActivity : FlutterActivity() {
     private var pendingNotificationPermissionResult: MethodChannel.Result? = null
+    private var pendingLegacyStoragePermissionResult: MethodChannel.Result? = null
     private var pendingShizukuPermissionResult: MethodChannel.Result? = null
     private var appUpdateBrowserBridge: AppUpdateBrowserBridge? = null
     private var cachedRootAccess: Boolean? = null
@@ -169,6 +170,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         DownloadRuntime.captureIntent(intent)
+        // 079：迁移通知的点击 intent（`picakeep.migration.route=settings`）。
+        MigrationRuntime.captureIntent(intent)
         Log.i(TAG, "startup onCreate +${SystemClock.elapsedRealtime() - launchStartElapsedMs}ms")
         val splashScreen = installSplashScreen()
         splashScreen.setOnExitAnimationListener { provider -> provider.remove() }
@@ -253,6 +256,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         DownloadRuntime.captureIntent(intent)
+        MigrationRuntime.captureIntent(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -269,7 +273,10 @@ class MainActivity : FlutterActivity() {
         originalCopyStates.values.forEach { it.cancel() }
         originalCopyExecutor.shutdownNow()
         DownloadRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
+        MigrationRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
+        MigrationMediaScanner.disconnect()
         pendingNotificationPermissionResult = null
+        pendingLegacyStoragePermissionResult = null
         pendingShizukuPermissionResult = null
         runCatching {
             Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
@@ -306,6 +313,9 @@ class MainActivity : FlutterActivity() {
                 }
             }
         DownloadRuntime.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        MigrationRuntime.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        // 080 P2-3：下载根的 MediaStore 批量通知通道（`.nomedia` 开关用）。
+        MigrationMediaScanner.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         AppUpdateDownloadBridge.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         appUpdateBrowserBridge?.close()
         appUpdateBrowserBridge = AppUpdateBrowserBridge.connect(this, flutterEngine.dartExecutor.binaryMessenger)
@@ -472,6 +482,9 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "hasManageAllFilesAccess" -> result.success(hasManageAllFilesAccess())
+                "getStorageAccessStatus" -> result.success(getStorageAccessStatus())
+                "requestLegacyStoragePermission" ->
+                    handleLegacyStoragePermissionRequest(result)
                 "saveOriginalToGallery" -> {
                     val localFile = call.argument<String>("localFile")
                     if (localFile.isNullOrBlank()) {
@@ -491,7 +504,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "openManageAllFilesAccessSettings" -> {
-                    openManageAllFilesAccessSettings()
+                    openStorageAccessSettings()
+                    result.success(null)
+                }
+                "openStorageAccessSettings" -> {
+                    openStorageAccessSettings()
                     result.success(null)
                 }
                 "isShizukuAvailable" -> result.success(isShizukuAvailable())
@@ -1080,13 +1097,28 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_CODE_POST_NOTIFICATIONS) {
-            return
+        when (requestCode) {
+            REQUEST_CODE_POST_NOTIFICATIONS -> {
+                val granted =
+                    grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                pendingNotificationPermissionResult?.success(granted)
+                pendingNotificationPermissionResult = null
+            }
+            REQUEST_CODE_LEGACY_STORAGE -> {
+                val granted = hasLegacyStoragePermission()
+                val permanentlyDenied = !granted && !ActivityCompat.shouldShowRequestPermissionRationale(
+                    this,
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                )
+                pendingLegacyStoragePermissionResult?.success(
+                    mapOf(
+                        "granted" to granted,
+                        "permanentlyDenied" to permanentlyDenied,
+                    ),
+                )
+                pendingLegacyStoragePermissionResult = null
+            }
         }
-        val granted =
-            grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-        pendingNotificationPermissionResult?.success(granted)
-        pendingNotificationPermissionResult = null
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
@@ -1183,8 +1215,78 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun hasManageAllFilesAccess(): Boolean {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+    private fun hasLegacyStoragePermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun isLegacyExternalStorage(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Environment.isExternalStorageLegacy()
+        } else {
+            true
+        }
+
+    private fun hasSharedStorageAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            hasLegacyStoragePermission()
+        }
+
+    /**
+     * 兼容旧 channel 方法名。注意：API 29 上不再无条件返回 true ——
+     * MANAGE_EXTERNAL_STORAGE 是 API 30 才引入的，pre-R 返回 true 是假阳性。
+     */
+    @Deprecated("Use getStorageAccessStatus")
+    private fun hasManageAllFilesAccess(): Boolean =
+        hasSharedStorageAccess() &&
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || isLegacyExternalStorage())
+
+    private fun getStorageAccessStatus(): Map<String, Any> {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            "manageAllFiles"
+        } else {
+            "legacy"
+        }
+        return mapOf(
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "mode" to mode,
+            "granted" to hasSharedStorageAccess(),
+            "isLegacy" to isLegacyExternalStorage(),
+            "canRequest" to (Build.VERSION.SDK_INT < Build.VERSION_CODES.R),
+            "externalStorageRoot" to Environment.getExternalStorageDirectory().absolutePath,
+        )
+    }
+
+    private fun handleLegacyStoragePermissionRequest(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            result.success(
+                mapOf(
+                    "granted" to hasSharedStorageAccess(),
+                    "permanentlyDenied" to false,
+                ),
+            )
+            return
+        }
+        if (hasLegacyStoragePermission()) {
+            result.success(mapOf("granted" to true, "permanentlyDenied" to false))
+            return
+        }
+        if (pendingLegacyStoragePermissionResult != null) {
+            result.error("busy", "legacy storage permission request already in progress", null)
+            return
+        }
+        pendingLegacyStoragePermissionResult = result
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ),
+            REQUEST_CODE_LEGACY_STORAGE,
+        )
     }
 
     private fun isShizukuInstalled(): Boolean {
@@ -2006,18 +2108,25 @@ class MainActivity : FlutterActivity() {
         return method.invoke(null, command, environment, workingDirectory) as Process
     }
 
-    private fun openManageAllFilesAccessSettings() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+    private fun openStorageAccessSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            runCatching {
+                startActivity(appIntent)
+            }.onFailure {
+                launchSettingsIntent(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
             return
         }
-        val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-            data = Uri.parse("package:$packageName")
-        }
-        runCatching {
-            startActivity(appIntent)
-        }.onFailure {
-            launchSettingsIntent(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-        }
+        // Android 10 及以下：MANAGE_EXTERNAL_STORAGE 不存在，只能让用户到
+        // 应用详情页手动打开“存储”权限。
+        launchSettingsIntent(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            },
+        )
     }
 
     private fun openShizukuApp() {
@@ -2160,6 +2269,7 @@ class MainActivity : FlutterActivity() {
             "lingxue.picakeep/system_proxy"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 1001
         private const val REQUEST_CODE_SHIZUKU = 1002
+        private const val REQUEST_CODE_LEGACY_STORAGE = 1003
         private const val PRIVILEGED_PROCESS_TIMEOUT_MS = 5_000L
         private const val PRIVILEGED_DIRECTORY_LIST_TIMEOUT_MS = 45_000L
         private const val PRIVILEGED_READ_TIMEOUT_MS = 15_000L

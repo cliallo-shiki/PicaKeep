@@ -416,7 +416,6 @@ void main() {
     'http://h1051.lanosso.com/file.apk',
     'https://evil.example/file.apk',
     'https://user:password@h1051.lanosso.com/file.apk',
-    'https://h1051.lanosso.com:8443/file.apk',
   ]) {
     test('untrusted browser download URL is rejected: $url', () async {
       final adapter = _Adapter(_challenge);
@@ -512,7 +511,6 @@ void main() {
     'http://h1051.lanosso.com/file.apk',
     'https://evil.example/file.apk',
     'https://user:password@h1051.lanosso.com/file.apk',
-    'https://h1051.lanosso.com:8443/file.apk'
   ]) {
     test('unsafe static target is rejected: $target', () async {
       final adapter = _Adapter((o) =>
@@ -600,6 +598,15 @@ void main() {
     await expectLater(
         _source(adapter).resolve(), throwsA(isA<AppUpdateException>()));
     expect(adapter.calls, hasLength(6)); // No next body request after 8KB.
+  });
+
+  test('trusted CDN handed off on a non-443 port is accepted', () async {
+    const portUrl = 'https://h1051.lanosso.com:446/public/path/file.apk';
+    final adapter = _Adapter((o) =>
+        _normal(o, intermediate: '<a id="ding" href="$portUrl">download</a>'));
+    final download = await _source(adapter).resolve();
+    expect(download.url.port, 446);
+    expect(download.url.host, 'h1051.lanosso.com');
   });
 
   test('normal redirects stop after two hops', () async {

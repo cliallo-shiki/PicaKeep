@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
@@ -145,13 +146,28 @@ Set<String> pixivLocalFavoriteFolders(DownloadedItem item,
       .toSet();
 }
 
-void removePixivLocalFavoriteFromFolder(DownloadedItem item, String folder,
-    {LocalFavoritesManager? manager}) {
+/// 移除某收藏夹里的本地 Pixiv 收藏关系（含旧别名 target）。
+///
+/// **必须 await**：返回的是持久完成 Future（组服务串行队列 + legacy 库事务）。
+/// 调用方在它 resolve 之前不得提示"已取消收藏"——否则重启后关系仍在。
+///
+/// 逐个候选 target 串行删除：任一条失败立即抛出，交由调用方呈现可重试错误，
+/// 不吞异常、不静默当作已删除。
+Future<void> removePixivLocalFavoriteFromFolder(
+    DownloadedItem item, String folder,
+    {LocalFavoritesManager? manager}) async {
   final identity = PixivLocalIdentity.fromItem(item);
   final favorite = identity?.favorite(item);
   if (identity == null || favorite == null) return;
-  final store = manager ?? LocalFavoritesManager();
-  for (final candidate in [favorite, ...identity.aliases(item)]) {
-    store.deleteComicWithTarget(folder, candidate.target, candidate.type);
+  final candidates = [favorite, ...identity.aliases(item)];
+  for (final candidate in candidates) {
+    if (manager != null) {
+      // 测试夹具可注入独立 manager：保留旧同步语义的 await 包装。
+      await manager.deleteComicWithTarget(
+          folder, candidate.target, candidate.type);
+      continue;
+    }
+    await LocalFavoriteGroupService.instance.deleteComicWithTargetAsync(
+        folder, candidate.target, candidate.type.key);
   }
 }

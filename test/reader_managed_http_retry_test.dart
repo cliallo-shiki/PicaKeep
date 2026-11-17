@@ -547,6 +547,8 @@ void main() {
     // vacuously on a null scale. Seed the key the action actually reads.
     final scaleKey = logic.activePhotoControllerIndex;
     logic.nativePixelScales[scaleKey] = published;
+    expect(logic.nativePixelScale, closeTo(published, .00001),
+        reason: 'the getter must read the same key the action applies');
     logic.showNativePixels();
     expect(logic.photoViewController.scale, closeTo(published, 0.00001));
     logic.clearPhotoViewControllers();

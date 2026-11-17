@@ -16,7 +16,9 @@ import 'dart:io' show Cookie, Platform;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'dart:async';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/foundation/cover_network_favorite_owners.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/pixiv_bookmark_state.dart';
@@ -1727,9 +1729,16 @@ class PixivNetwork {
 
     final actionSession = _session;
     final account = _bookmarkAccount;
+    final coverSource = ComicSource.find('pixiv');
+    final coverScope = coverSource == null ? null : networkFavoriteCoverScopeFor(coverSource);
     void confirmTarget({bool? isBookmarkable}) {
       if (!_bookmarkAccountIsCurrent(account, actionSession)) return;
       final previous = _bookmarkStore.stateFor(account, id.toString());
+      if (coverScope != null) {
+        // 网络动作已经成功；缓存元数据失败不能改变远端操作结果。
+        unawaited(Future<void>.sync(() => recordNetworkFavoriteCoverChange(
+            coverScope, id.toString(), isFavorite: isAdding)).catchError((Object _) {}));
+      }
       _bookmarkStore.confirm(
           account,
           id.toString(),

@@ -12,6 +12,11 @@ import 'package:picakeep/tools/translations.dart';
 
 import 'online_comic_page_components.dart';
 import 'online_comic_page_logic.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_network_favorite_owners.dart';
+import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/network/base_comic.dart';
+import '../online_common/online_comic_list_item.dart';
 
 class FavoriteCancellationPartial implements Exception {
   const FavoriteCancellationPartial(this.message);
@@ -116,6 +121,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     }
     final source = ComicSource.find(sourceKey);
     final account = source?.data['token'];
+    final coverScope = source == null ? null : networkFavoriteCoverScopeFor(source);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -144,9 +150,19 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     final ticket = beginOperationFeedback(context, '正在取消网络收藏…',
         identityIsCurrent: () =>
             identical(source, ComicSource.find(sourceKey)) &&
-            source?.data['token'] == account);
+            source?.data['token'] == account,
+        // 041：取消方向只做淡出，不播收缩/过冲/圆环。
+        favoriteTarget: false);
     try {
       final ok = await performCancelPlatformFavorite(data);
+      if (ok == true && coverScope != null) {
+        try {
+          await forgetNetworkFavoriteCover(coverScope, id);
+        } catch (error) {
+          LogManager.addLog(LogLevel.warning, 'CoverNetworkFavorite',
+              '取消成功，缓存关联待恢复：${error.runtimeType}');
+        }
+      }
       if (!context.mounted || !ticket.isCurrent) return;
       if (ok == null || ok == true) {
         // 图标语义是「平台 OR 本地」，但这里只做平台取消：直接熄灭图标。
@@ -473,6 +489,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
                   Text('相关推荐', style: Theme.of(context).textTheme.titleSmall),
                   const SizedBox(height: 8),
                   OnlineComicRecommendationGrid(
+                    sourceKey: sourceKey,
                     comics: recommendation,
                     headers: imageHeaders,
                     onComicTap: (i) => onRecommendationTap(context, data, i),
@@ -541,15 +558,22 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
       addStat(Icons.comment_outlined, _formatNumber(comments), '$comments');
     }
 
+    final coverSource = ComicSource.find(sourceKey);
+    final coverUrl = extractCover(data) ?? '';
+    final coverProvider = coverSource == null
+        ? onlineCoverProvider(url: coverUrl, headers: imageHeaders ?? const {},
+            identity: CoverIdentity.fromSource(sourceKey, id))
+        : onlineComicCoverProvider(source: coverSource,
+            comic: CustomComic(title, '', coverUrl, id, const [], '', sourceKey),
+            headers: imageHeaders);
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         OnlineComicCover(
           url: extractCover(data) ?? '',
           headers: imageHeaders,
-          provider: ComicSource.find(sourceKey)
-              ?.imageProviderBuilder
-              ?.call(extractCover(data) ?? ''),
+          provider: coverProvider,
           onTap: (extractCover(data) ?? '').isEmpty
               ? null
               : () {
@@ -559,9 +583,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
                       url: extractCover(data)!,
                       headers: imageHeaders,
                       heroTag: heroTag,
-                      provider: ComicSource.find(sourceKey)
-                          ?.imageProviderBuilder
-                          ?.call(extractCover(data)!),
+                      provider: coverProvider,
                     ),
                   ));
                 },
@@ -642,6 +664,8 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
       OnlineComicIconAction(
         key: const ValueKey('online-comic-favorite-action'),
         icon: logic.favorite ? Icons.bookmark : Icons.bookmark_border,
+        // 041：与轻提示同一套收藏填充动效（收缩 → 过冲 → 圆环 + #FF3B5C）。
+        iconWidget: OnlineComicFavoriteIcon(favorited: logic.favorite),
         label: logic.favoriteBusy
             ? logic.favorite
                 ? '正在取消'

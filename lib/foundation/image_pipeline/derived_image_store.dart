@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import '../cover_cache_guard.dart';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -470,6 +471,8 @@ class DerivedImageStore {
         continue;
       }
       try {
+        final guarded = await CoverCacheGuard.delete(entity.path);
+        if (guarded != null) continue;
         await entity.delete();
       } on FileSystemException {
         // A busy cache file is retained for the next maintenance pass.

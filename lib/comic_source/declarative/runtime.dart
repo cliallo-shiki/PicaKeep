@@ -8,6 +8,9 @@ import 'package:uuid/uuid.dart';
 import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
 import 'definition.dart';
 import 'transport.dart';
 
@@ -23,6 +26,7 @@ class DeclarativeDetail extends CustomComic {
       required this.chapters})
       : super(title, subTitle, cover, id, tags, description, sourceKey);
   final Map<String, String> chapters;
+  @override
   Map<String, dynamic> toJson() => {
         'kind': 'declarative',
         'title': title,
@@ -558,6 +562,30 @@ class DeclarativeRuntime {
         () => StreamImageProvider.withProgress(
             () => loadImage(url, expectedScope: accessScope),
             'declarative:$accessScope:$url'));
+  }
+
+  /// 作品封面采用统一缓存；阅读正文继续使用原来的流式入口。
+  ImageProvider coverProvider(String url, String comicId,
+      {CoverOwnerKind? requestCategory}) {
+    transport.validate(Uri.parse(url), 'image');
+    final accessScope = scope;
+    final source = _boundSource ?? ComicSource.find(definition.key);
+    bool current() =>
+        scope == accessScope &&
+        (source == null || source.isEnabled) &&
+        (_boundSource == null ||
+            identical(source, ComicSource.find(definition.key)));
+    final identity = CoverIdentity.fromSource(definition.key, comicId,
+        installationId: installationId)!;
+    return StreamImageProvider.withProgress(() {
+      transport.validate(Uri.parse(url), 'image');
+      return CoverCache.instance.loadValidatedSource(identity, url,
+          scope: accessScope,
+          requestCategory: requestCategory,
+          isCurrent: current,
+          load: () => loadImage(url, expectedScope: accessScope,
+              maximumBytes: CoverCache.maximumNetworkBytes));
+    }, 'declarative-cover:$accessScope:$url:${requestCategory?.name}:${CoverCache.instance.viewRevision}');
   }
 
   Future<StreamImageLoadResult> loadImage(String url,

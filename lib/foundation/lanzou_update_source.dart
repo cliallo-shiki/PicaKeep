@@ -373,10 +373,9 @@ class LanzouUpdateSource {
             .any((host) => uri.host == host || uri.host.endsWith('.$host'))
         : uri.host == Uri.parse(appUpdateLanzouShareUrl).host ||
             uri.host == 'apifile.woozooo.com';
-    if (uri.scheme != 'https' ||
-        uri.userInfo.isNotEmpty ||
-        uri.port != 443 ||
-        !allowed) {
+    // Lanoss dmpdmp CDNs serve downloads from non-443 ports (observed 446);
+    // scheme + trusted host carry the trust, the port adds nothing either way.
+    if (uri.scheme != 'https' || uri.userInfo.isNotEmpty || !allowed) {
       throw const AppUpdateException(_fallback);
     }
   }

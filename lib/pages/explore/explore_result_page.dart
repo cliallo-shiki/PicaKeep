@@ -19,6 +19,7 @@ import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 
 class ExploreResultPage extends StatefulWidget {
@@ -341,6 +342,9 @@ class _ExploreResultPageState extends State<ExploreResultPage>
           child: OnlineComicListItem(
             source: source,
             comic: item.comic,
+            requestCategory: source.key == 'pixiv'
+                ? CoverOwnerKind.illustrationExplore
+                : CoverOwnerKind.comicExplore,
             onTap: source.key == 'pixiv'
                 ? () => _openComic(source, item.comic)
                 : null,

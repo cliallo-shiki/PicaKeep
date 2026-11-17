@@ -25,7 +25,8 @@ void main() {
   final previousStore = SharedPreferencesStorePlatform.instance;
 
   setUpAll(() async {
-    directory = await Directory.systemTemp.createTemp('pk_explore_cache_policy_');
+    directory =
+        await Directory.systemTemp.createTemp('pk_explore_cache_policy_');
     await App.init(
         dataPathOverride: '${directory.path}/data',
         cachePathOverride: '${directory.path}/cache');
@@ -48,13 +49,16 @@ void main() {
       (jsonDecode(File('${App.dataPath}/settings').readAsStringSync()) as List)
           .cast<String>();
 
-  test('下标与默认值：175 是新增项，默认关闭，且数组长度为 176', () {
+  test('下标与默认值：175 是新增项，默认关闭，且数组长度为 181', () {
     expect(exploreCachePolicySettingIndex, 175);
     final defaults = Appdata().settings;
-    expect(defaults.length, 176);
+    // 181 = 0..180；180 是 06 的 AI 默认标签迁移版本槽，追加在末尾。
+    expect(defaults.length, 181);
     expect(defaults[exploreCachePolicySettingIndex], exploreCachePolicyOff);
     // 上一项（174，AI 中文思考）仍在原位，说明是**追加**不是插入。
     expect(defaults[174], '0');
+    // 049：176 是 AI 读取应用日志开关（默认关闭），进一步证明 175 是追加项。
+    expect(defaults[176], '0');
   });
 
   test('归一化：只认精确的三档，其余一律回落关闭', () {
@@ -110,8 +114,7 @@ void main() {
     ]) {
       final data = Appdata();
       // 先让内存里留一个相反的值，确认结果来自**导入内容**而不是残留。
-      data.settings[exploreCachePolicySettingIndex] =
-          raw == '2' ? '0' : '2';
+      data.settings[exploreCachePolicySettingIndex] = raw == '2' ? '0' : '2';
       final incoming = List<Object?>.from(Appdata().settings)
         ..[exploreCachePolicySettingIndex] = raw;
       expect(data.readDataFromJson(fixture(incoming)), isTrue);
@@ -121,15 +124,17 @@ void main() {
   });
 
   test('旧用户的短数组升级：新项拿到默认值并被写回盘', () async {
-    final short = Appdata().settings.take(175).toList();
+    // 179 项是**旧输入**（0..178，056 之前的老盘）：保留旧长度以继续测升级。
+    final short = Appdata().settings.take(179).toList();
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(short), flush: true);
     // 让内存里先有个"错"的值，确认升级不是沿用内存残留。
     final loaded = Appdata();
     loaded.settings[exploreCachePolicySettingIndex] = '2';
     await loaded.readSettings(await SharedPreferences.getInstance());
-    expect(loaded.settings.length, 176);
-    expect(loaded.settings[exploreCachePolicySettingIndex], exploreCachePolicyOff);
+    expect(loaded.settings.length, Appdata().settings.length);
+    expect(
+        loaded.settings[exploreCachePolicySettingIndex], exploreCachePolicyOff);
     expect(readDisk()[exploreCachePolicySettingIndex], exploreCachePolicyOff);
   });
 
@@ -140,7 +145,8 @@ void main() {
         .writeAsString(jsonEncode(without), flush: true);
     final loaded = Appdata();
     await loaded.readSettings(await SharedPreferences.getInstance());
-    expect(loaded.settings[exploreCachePolicySettingIndex], exploreCachePolicyOff);
+    expect(
+        loaded.settings[exploreCachePolicySettingIndex], exploreCachePolicyOff);
     expect(readDisk()[exploreCachePolicySettingIndex], exploreCachePolicyOff);
   });
 

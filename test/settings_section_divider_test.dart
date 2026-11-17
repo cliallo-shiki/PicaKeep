@@ -208,7 +208,9 @@ void main() {
         '启动与运行',
         '列表与视图',
         '卡片显示',
-        '插画列表',
+        // 067：`settings[156]` 扩权到搜索/相关/平台收藏后，原标题「插画列表」
+        // 失真，已改为「瀑布流列表」。
+        '瀑布流列表',
         '在线浏览',
         '阅读器',
         '内容过滤',
@@ -248,15 +250,15 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('勾选/排序入口在「插画列表」分区里（用户要的"和下载命名一样"）',
+    testWidgets('勾选/排序入口在「瀑布流列表」分区里（用户要的"和下载命名一样"）',
         (tester) async {
       await tester.pumpWidget(_settingsPage(page: 0));
       await tester.pump();
       expect(find.text('卡片底部信息'), findsOneWidget);
       expect(find.text('瀑布流列数'), findsOneWidget);
       expect(find.text('视图切换按钮位置'), findsOneWidget);
-      // 入口在分区标题下方（属于「插画列表」这一区）
-      final sectionTop = tester.getTopLeft(find.text('插画列表')).dy;
+      // 入口在分区标题下方（属于「瀑布流列表」这一区）
+      final sectionTop = tester.getTopLeft(find.text('瀑布流列表')).dy;
       final entryTop = tester.getTopLeft(find.text('卡片底部信息')).dy;
       expect(entryTop, greaterThan(sectionTop));
     });

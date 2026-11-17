@@ -28,9 +28,9 @@ int _crc32(List<int> bytes) {
 
 /// A valid ancillary PNG text chunk recreates the precise reported encoded
 /// length without depending on a user's page, site, account or image contents.
-Uint8List _padPng(Uint8List png) {
+Uint8List _padPng(Uint8List png, int targetLength) {
   expect(png.sublist(png.length - 8, png.length - 4), [73, 69, 78, 68]);
-  final payloadLength = _encodedLength - png.length - 12;
+  final payloadLength = targetLength - png.length - 12;
   expect(payloadLength, greaterThan(8));
   final chunk = Uint8List(payloadLength + 12);
   final words = ByteData.sublistView(chunk);
@@ -47,25 +47,27 @@ Uint8List _padPng(Uint8List png) {
       .takeBytes();
 }
 
-Future<Uint8List> _neutralPng() async {
+Future<Uint8List> _neutralPng(int width, int height, int targetLength) async {
   final recorder = ui.PictureRecorder();
   final canvas = ui.Canvas(recorder);
   final paint = ui.Paint();
-  for (var y = 0; y < _height; y++) {
-    for (var x = 0; x < _width; x += 128) {
+  for (var y = 0; y < height; y++) {
+    for (var x = 0; x < width; x += 128) {
       paint.color = ui.Color.fromARGB(255, y & 255, y >> 8, (x ~/ 128) * 15);
       canvas.drawRect(
           ui.Rect.fromLTWH(x.toDouble(), y.toDouble(),
-              math.min(128, _width - x).toDouble(), 1),
+              math.min(128, width - x).toDouble(), 1),
           paint);
     }
   }
   final picture = recorder.endRecording();
-  final image = await picture.toImage(_width, _height);
+  final image = await picture.toImage(width, height);
   try {
     final encoded = await image.toByteData(format: ui.ImageByteFormat.png);
-    return _padPng(encoded!.buffer
-        .asUint8List(encoded.offsetInBytes, encoded.lengthInBytes));
+    return _padPng(
+        encoded!.buffer
+            .asUint8List(encoded.offsetInBytes, encoded.lengthInBytes),
+        targetLength);
   } finally {
     image.dispose();
     picture.dispose();
@@ -118,13 +120,13 @@ extension on List<int> {
 }
 
 Future<void> _allPixels(Uint8List original, Uint8List result,
-    {required int segments}) async {
+    {required int width, required int height, required int segments}) async {
   final source = await _pixels(original), restored = await _pixels(result);
-  expect((source.width, source.height), (_width, _height));
-  expect((restored.width, restored.height), (_width, _height));
-  final rows = _expectedRows(_height, segments), stride = _width * 4;
+  expect((source.width, source.height), (width, height));
+  expect((restored.width, restored.height), (width, height));
+  final rows = _expectedRows(height, segments), stride = width * 4;
   // Every pixel is checked; no second full expected raster is allocated.
-  for (var y = 0; y < _height; y++) {
+  for (var y = 0; y < height; y++) {
     final from = rows[y] * stride, to = y * stride;
     expect(Uint8List.sublistView(restored.bytes, to, to + stride),
         Uint8List.sublistView(source.bytes, from, from + stride),
@@ -212,7 +214,7 @@ void main() {
   setUpAll(() async {
     LogManager.recordingEnabled = false;
     root = Directory.systemTemp.createTempSync('jm_recombine_memory_');
-    png = await _neutralPng();
+    png = await _neutralPng(_width, _height, _encodedLength);
     final raster = await _pixels(png);
     jpeg = img.encodeJpg(
         img.Image.fromBytes(
@@ -234,6 +236,7 @@ void main() {
   });
   tearDown(() async {
     JmRecombine.stageHookForTesting = null;
+    JmRecombine.fileEncodeStartedForTesting = null;
     for (final pending in gatesToRelease) {
       if (!pending.isCompleted) pending.complete();
     }
@@ -280,7 +283,8 @@ void main() {
             encoding: encoding);
         if (encoding == JmDownloadImageEncoding.losslessPng) {
           expect(result.extension, '.png');
-          await _allPixels(bytes, result.bytes, segments: segments);
+          await _allPixels(bytes, result.bytes,
+              width: _width, height: _height, segments: segments);
         } else {
           expect(result.extension, '.jpg');
           expect(result.bytes.take(3), [255, 216, 255]);
@@ -315,18 +319,21 @@ void main() {
     expect(sha256.convert(bytes).toString(), digest);
   });
 
-  test('animation is still refused without altering original frame bytes',
-      () async {
+  test('GIF 原样通过且不占重组执行槽，原始帧字节保持不变', () async {
     final bytes = _animation();
     final digest = sha256.convert(bytes).toString();
-    await expectLater(
-        JmRecombine.recombine(bytes,
-            epsId: '220981',
-            scrambleId: kJmScrambleId,
-            pictureName: 'animation',
-            originalExtension: '.gif'),
-        throwsA(isA<JmRecombineLimit>()
-            .having((e) => e.reason, 'reason', 'jm-recombine-animation')));
+    final stages = <JmRecombineStage>[];
+    JmRecombine.stageHookForTesting = (stage, _) async => stages.add(stage);
+    final result = await JmRecombine.recombine(bytes,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'animation',
+        originalExtension: '.jpg');
+    expect(result.extension, '.gif');
+    expect(sha256.convert(result.bytes).toString(), digest);
+    expect(img.decodeGif(result.bytes)!.numFrames, 2);
+    expect(stages, isEmpty);
+    expect(JmRecombine.reservedBytesForTesting, 0);
     expect(sha256.convert(bytes).toString(), digest);
   });
 
@@ -464,4 +471,141 @@ void main() {
       expect(failed, isTrue);
     }, timeout: const Timeout(Duration(minutes: 2)));
   }
+
+  test('3000x3600 reported page recombines PNG in memory with one reservation',
+      () async {
+    const width = 3000, height = 3600, encoded = 1939432;
+    final page = await _neutralPng(width, height, encoded);
+    expect(page.length, encoded);
+    final digest = sha256.convert(page).toString();
+    var decoding = 0;
+    JmRecombine.stageHookForTesting = (stage, estimate) async {
+      if (stage == JmRecombineStage.decoding) {
+        decoding++;
+        expect(JmRecombine.activeCountForTesting, 1);
+        expect(estimate, lessThanOrEqualTo(128 << 20));
+      }
+    };
+    final result = await JmRecombine.recombine(page,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'memory-3000x3600',
+        originalExtension: '.png');
+    expect(decoding, 1);
+    expect(result.extension, '.png');
+    await _allPixels(page, result.bytes,
+        width: width, height: height, segments: 10);
+    expect(JmRecombine.activeCountForTesting, 0);
+    expect(JmRecombine.reservedBytesForTesting, 0);
+    expect(JmRecombine.pendingCountForTesting, 0);
+    expect(sha256.convert(page).toString(), digest);
+
+    // The same page through the file-output entry must be byte-identical.
+    final staging = File('${root.path}/reported-3000x3600.png.part');
+    final fileResult = await JmRecombine.recombineToFile(page,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'memory-3000x3600-file',
+        originalExtension: '.png',
+        stagingPath: staging.path);
+    expect(fileResult.extension, '.png');
+    expect(fileResult.length, result.bytes.length);
+    expect(await staging.readAsBytes(), result.bytes);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('3000x3600 cancellation waits for the file worker and leaves no staging',
+      () async {
+    const width = 3000, height = 3600, encoded = 1939432;
+    final page = await _neutralPng(width, height, encoded);
+    final staging = File('${root.path}/cancel-3000.part');
+    final abort = StreamImageAbortSignal();
+    // Deterministic window: the hook fires after the worker is launched but
+    // before its staging writes are awaited. The old code deleted `.part`
+    // immediately on cancellation, then let the worker recreate it.
+    JmRecombine.fileEncodeStartedForTesting = () async {
+      abort.abort();
+    };
+    final running = JmRecombine.recombineToFile(page,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'cancel-3000',
+        originalExtension: '.png',
+        abortSignal: abort,
+        stagingPath: staging.path);
+    await expectLater(running, throwsA(isA<ImageWorkCancelled>()));
+    expect(await staging.exists(), isFalse,
+        reason: 'staging must be deleted only after the worker settles');
+    expect(await File('${root.path}/cancel-3000.png').exists(), isFalse);
+
+    final retried = await JmRecombine.recombineToFile(page,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'cancel-3000',
+        originalExtension: '.png',
+        stagingPath: staging.path);
+    expect(retried.extension, '.png');
+    expect(retried.length, await staging.length());
+    expect(img.decodePng(await staging.readAsBytes()), isNotNull);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('3000x3600 reported page writes JPEG to staging with reference pixels',
+      () async {
+    const width = 3000, height = 3600;
+    final page = await _neutralPng(width, height, 1939432);
+    final raster = await _pixels(page);
+    final jpeg = img.encodeJpg(
+        img.Image.fromBytes(
+            width: width,
+            height: height,
+            bytes: raster.bytes.buffer,
+            numChannels: 4,
+            order: img.ChannelOrder.rgba),
+        quality: 92,
+        chroma: img.JpegChroma.yuv444);
+    // The decode lower bound for this page allows E <= 6,607,360.
+    expect(jpeg.length, lessThanOrEqualTo(6607360));
+    final digest = sha256.convert(jpeg).toString();
+    final staging = File('${root.path}/reported-3000x3600.part');
+    final result = await JmRecombine.recombineToFile(jpeg,
+        epsId: '220981',
+        scrambleId: kJmScrambleId,
+        pictureName: 'memory-3000x3600-jpeg',
+        originalExtension: '.jpg',
+        encoding: JmDownloadImageEncoding.legacyJpeg,
+        stagingPath: staging.path);
+    expect(result.extension, '.jpg');
+    expect(result.length, await staging.length());
+    final bytes = await staging.readAsBytes();
+    final reference = await _referenceJpeg(jpeg, 10);
+    await _sameDecodedPixels(bytes, reference);
+    expect(sha256.convert(jpeg).toString(), digest);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('queue saturation rejects the ninth pending recombine before decoding',
+      () async {
+    final held = gate();
+    var decoding = 0;
+    JmRecombine.stageHookForTesting = (stage, estimate) async {
+      if (stage == JmRecombineStage.decoding && decoding++ == 0) {
+        await held.future;
+      }
+    };
+    final pending = <Future<({Uint8List bytes, String extension})>>[];
+    // JM page downloads are clamped to min(settings[79], 7) so a 16-page burst
+    // leaves one slot for the shared reader lane. The recombination scheduler
+    // is a separate serial lane whose pending cap counts the running job plus
+    // queued jobs (8 total).
+    pending.add(reorder());
+    await _until(() => decoding == 1);
+    for (var queued = 2; queued <= 8; queued++) {
+      pending.add(reorder());
+      await _until(() => JmRecombine.pendingCountForTesting >= queued);
+    }
+    expect(JmRecombine.pendingCountForTesting, 8);
+    await expectLater(reorder(), throwsA(isA<ImageWorkQueueExceeded>()));
+    expect(decoding, 1, reason: 'the rejected call must never start decoding');
+    held.complete();
+    await Future.wait(pending);
+    expect(decoding, 8);
+  }, timeout: const Timeout(Duration(minutes: 5)));
 }

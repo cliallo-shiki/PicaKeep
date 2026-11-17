@@ -3,6 +3,57 @@ import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
+import 'cover_cache_guard.dart';
+import 'log.dart';
+import 'online_cover_pin_store.dart';
+
+/// 单次物理清理的脱敏汇总。reason 只能使用固定 token，避免把路径、URL
+/// 或请求凭据带入日志；调用方在一次操作结束后统一输出，不逐文件记录。
+class CacheDeletionAudit {
+  final Map<String, _CacheDeletionAggregate> _byReason = {};
+
+  void record(String reason, int bytes) {
+    final token = _safeReason(reason);
+    final current = _byReason[token];
+    if (current == null) {
+      _byReason[token] = _CacheDeletionAggregate(1, bytes);
+    } else {
+      current.count++;
+      current.bytes += bytes;
+    }
+  }
+
+  bool get isEmpty => _byReason.isEmpty;
+
+  int get count => _byReason.values.fold(0, (sum, item) => sum + item.count);
+
+  int get bytes => _byReason.values.fold(0, (sum, item) => sum + item.bytes);
+
+  String format({required String operation}) {
+    final reasons = _byReason.keys.toList()..sort();
+    final detail = reasons.map((reason) {
+      final item = _byReason[reason]!;
+      return '$reason(count=${item.count},bytes=${item.bytes})';
+    }).join(';');
+    return 'operation=${_safeReason(operation)} count=$count bytes=$bytes '
+        'reasons=$detail';
+  }
+
+  void writeLog(String title, {required String operation}) {
+    if (isEmpty) return;
+    LogManager.addLog(LogLevel.info, title, format(operation: operation));
+  }
+}
+
+class _CacheDeletionAggregate {
+  _CacheDeletionAggregate(this.count, this.bytes);
+  int count;
+  int bytes;
+}
+
+String _safeReason(String reason) =>
+    RegExp(r'^[a-z0-9][a-z0-9_.:-]*$').hasMatch(reason) ? reason : 'other';
+
 /// An inventory is only a deletion candidate list, never deletion authority.
 class CacheFileSnapshot {
   const CacheFileSnapshot(this.path, this.size, this.modified, this.changed);
@@ -76,22 +127,15 @@ String _cachePurpose(String path) {
   if (parts.contains('readerlevel')) return 'readerLevel';
   if (parts.contains('preview')) return 'preview';
   if (parts.contains('covers') ||
+      parts.contains('managed_download_covers') ||
+      parts.contains('archive_covers') ||
       parts.contains('cover') ||
+      (parts.contains('cover_lifecycle') && parts.contains('files')) ||
       parts.contains('remote_library_covers')) {
     return 'cover';
   }
   if (parts.contains('online_images')) {
-    // pinnedPathsSync() is only valid after OnlineCoverPinStore has been loaded
-    // on the main isolate (called before scanCacheFiles). Files in the pin set
-    // are classified separately so the tools page can show them as a distinct
-    // category and expose a dedicated clear button.
-    //
-    // Note: _cachePurpose runs inside a worker isolate via Isolate.run. We
-    // cannot access the singleton's memory cache here, so callers must supply
-    // the current pinned set via the caller-isolate boundary. For now we fall
-    // back to 'original' so unpinned online_images remain correctly classified;
-    // the separate pinnedCover classification is applied post-scan in tools.dart
-    // using the main-isolate pin store.
+    // 此处只按物理用途统计。作品分类与共享去重占用由封面账本提供。
     return 'original';
   }
   if (parts.contains('inputs') ||
@@ -101,6 +145,9 @@ String _cachePurpose(String path) {
   }
   return 'other';
 }
+
+/// 缓存管理按物理用途单项清理，判断规则与占用扫描一致。
+String cacheFilePurpose(String path) => _cachePurpose(path);
 
 /// Walking / statting / sorting a cache tree must not compete with UI frames.
 /// Only paths cross the isolate boundary; App state and live leases stay out.
@@ -165,12 +212,28 @@ Future<void> trimCacheInventory(
   if (limitBytes <= 0 || inventory.totalBytes <= limitBytes || !isCurrent()) {
     return;
   }
-  var remaining = inventory.totalBytes;
+  await OnlineCoverPinStore.instance.pinnedPaths();
+  bool protected(String path) =>
+      isProtected(path) ||
+      OnlineCoverPinStore.instance.isProtected(path) ||
+      CoverCacheGuard.metadataPaths.contains(CoverCacheGuard.key(path)) ||
+      CoverCacheGuard.isQuotaExempt(path) ||
+      CoverCacheGuard.isLegacyLocalProtected(path);
+  bool onlineMetadata(String path) =>
+      path.endsWith('.json') &&
+      p.split(p.dirname(path)).contains('online_images');
+  var remaining = inventory.totalBytes -
+      inventory.files
+          .where((file) => CoverCacheGuard.isQuotaExempt(file.path))
+          .fold(0, (sum, file) => sum + file.size);
   final candidates = await sortCandidates(inventory.files);
   if (!isCurrent()) return;
+  final audit = CacheDeletionAudit();
   for (final candidate in candidates) {
     if (remaining <= limitBytes || !isCurrent()) break;
-    if (isProtected(candidate.path) || candidate.path.endsWith('.part')) {
+    if (protected(candidate.path) ||
+        onlineMetadata(candidate.path) ||
+        candidate.path.endsWith('.part')) {
       continue;
     }
     try {
@@ -194,11 +257,34 @@ Future<void> trimCacheInventory(
       }
       // Both filesystem awaits may have allowed a new reader/root to arrive.
       if (!isCurrent()) break;
-      if (isProtected(candidate.path)) continue;
-      await file.delete();
+      if (protected(candidate.path)) continue;
+      final managed = await CoverCacheGuard.delete(file.path);
+      if (managed == false) continue;
+      if (managed == null) {
+        await file.delete();
+        audit.record('cache-file', candidate.size);
+        final metadata = File('${p.withoutExtension(file.path)}.json');
+        if (onlineMetadata(metadata.path) &&
+            isCurrent() &&
+            !protected(metadata.path) &&
+            !CoverCacheGuard.isManaged(metadata.path) &&
+            await FileSystemEntity.type(metadata.path, followLinks: false) ==
+                FileSystemEntityType.file &&
+            !await file.exists()) {
+          final metadataSize = await metadata.length();
+          if (isCurrent() && !protected(metadata.path)) {
+            await metadata.delete();
+            remaining -= metadataSize;
+            audit.record('metadata', metadataSize);
+          }
+        }
+      } else {
+        audit.record('managed-entity', candidate.size);
+      }
       remaining -= candidate.size;
     } on FileSystemException {
       // A disappeared/busy file does not justify deleting outside this list.
     }
   }
+  audit.writeLog('CacheQuota', operation: 'quota');
 }

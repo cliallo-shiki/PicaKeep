@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:picakeep/components/progress_bar.dart';
 import 'package:picakeep/foundation/download_export/download_export_core.dart';
 import 'package:picakeep/foundation/download_export/download_export_models.dart';
 import 'package:picakeep/foundation/download_export/download_export_page.dart';
@@ -172,6 +173,66 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('导出完成'), findsOneWidget);
   });
+
+  // 066 A3：`fraction == null`（总大小未知）走 `PkProgressBar` 的不确定态。
+  //
+  // ⚠️ 这是**无限动画**分支，与 `pumpAndSettle()` 天然互斥（会 10s 超时，报
+  // "pumpAndSettle timed out"，看着像环境问题而不是组件 bug）。所以这里：
+  // ① 用 `disableAnimations: true` 让组件走"静态 30% 半格"的零 ticker 出口；
+  // ② 全程只 `pump(Duration)`，不用 `pumpAndSettle`。
+  testWidgets('undefined total size renders indeterminate bar without hanging',
+      (tester) async {
+    final gate = Completer<DownloadExportResult>();
+    final service = _IndeterminateExportService(gate);
+    addTearDown(() {
+      if (!gate.isCompleted) {
+        gate.complete(const DownloadExportResult(
+          status: DownloadExportResultStatus.cancelled,
+          processed: 0,
+          total: 1,
+        ));
+      }
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      home: MediaQuery(
+        data: const MediaQueryData(
+          size: Size(800, 1600),
+          disableAnimations: true,
+        ),
+        child: DownloadExportProgressPage(
+          requests: [_request()],
+          fields: DownloadExportFieldConfiguration.defaults(),
+          includeContent: false,
+          service: service,
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // 服务已回调一次 totalBytes == null 的进度：fraction 必为 null。
+    expect(service.reported, isTrue);
+    final bar = tester.widget<PkProgressBar>(find.byType(PkProgressBar));
+    expect(bar.value, isNull,
+        reason: '总大小未知必须走不确定态，不能画一个假百分比');
+    expect(find.text('正在处理 0/0'), findsOneWidget);
+    expect(find.text('正在写入'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 再推几帧确认没有 ticker 残留（减动效 + null = 零 ticker）。
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    gate.complete(const DownloadExportResult(
+      status: DownloadExportResultStatus.success,
+      processed: 1,
+      total: 1,
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('导出完成'), findsOneWidget);
+  });
 }
 
 bool _checkboxValue(WidgetTester tester, String label) {
@@ -247,5 +308,39 @@ class _RecordingExportService extends DownloadExportService {
       processed: requests.length,
       total: requests.length,
     );
+  }
+}
+
+/// 066 A3：先回调一次 **`totalBytes == null` 且 `total == 1`** 的进度，让
+/// `DownloadExportProgress.fraction` 必然为 null（总大小未知），把页面稳定停在
+/// 不确定态；随后由外部 `Completer` 决定何时结束。
+class _IndeterminateExportService extends DownloadExportService {
+  _IndeterminateExportService(this.gate);
+
+  final Completer<DownloadExportResult> gate;
+  bool reported = false;
+
+  @override
+  Future<DownloadExportResult> exportAndDeliver({
+    required List<DownloadExportRequest> requests,
+    required DownloadExportFieldConfiguration fields,
+    required bool includeContent,
+    required DownloadExportArtifactSink sink,
+    DownloadExportCancellationToken? cancellation,
+    DownloadExportProgressCallback? onProgress,
+    String? suggestedName,
+    Directory? tempRoot,
+  }) async {
+    // totalBytes 为 null 且 total > 0 → fraction 走 `current / total` 分支……
+    // 为了真正拿到 null，这里给 `total: 0`（`fraction` 的唯一 null 出口）。
+    onProgress?.call(const DownloadExportProgress(
+      current: 0,
+      total: 0,
+      currentTitle: '测试漫画',
+      phase: '正在写入',
+      writtenBytes: 0,
+    ));
+    reported = true;
+    return gate.future;
   }
 }

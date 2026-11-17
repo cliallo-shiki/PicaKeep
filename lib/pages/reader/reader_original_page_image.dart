@@ -120,6 +120,25 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
 
   bool _current(int generation) => mounted && generation == _generation;
 
+  /// 安装本次 [generation] 的 provider 并立即开始观察它的图像流。
+  ///
+  /// 同步与异步工厂都走这里，唯一区别是异步分支先等了一个真正的 Future。
+  /// 已被新 scope 取代的迟到结果绝不能写进控件树，因此 generation 守卫必须
+  /// 在写任何状态之前执行。
+  void _installProvider(ImageProvider provider, int generation) {
+    if (!_current(generation)) return;
+    if (_configuration == null) {
+      // 仍在 initState：首帧尚未构建，字段赋值本身对同一帧稍后的
+      // didChangeDependencies/build 可见，无需（也不该）在这里 setState。
+      // 此时还没有 ImageConfiguration，无法 resolve；由 didChangeDependencies
+      // 在配好 configuration 后启动图像流，因此这里直接返回。
+      _provider = provider;
+      return;
+    }
+    setState(() => _provider = provider);
+    _watch(provider, generation);
+  }
+
   Future<void> _start(
       {bool explicitRetry = false, ImageProvider? previousProvider}) async {
     final generation = ++_generation;
@@ -169,11 +188,19 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
         });
         if (!_current(generation)) return;
       }
-      final provider = await ReaderImageObservation.run(
-          observed, () => widget.loadProvider(_abort));
-      if (!_current(generation)) return;
-      setState(() => _provider = provider);
-      _watch(provider, generation);
+      // 工厂可能已同步拿到 provider 对象：阅读器自己的工厂只构造对象，真正的
+      // IO 发生在稍后的 resolve。若对这样的对象仍 await，安装会被推迟一个
+      // microtask，暖的 SDK 条目就无法在挂载后的首帧上屏，页面会多闪一帧占位。
+      // 因此已产出的对象在本次启动内直接安装并监听；真正的 Future 仍按原
+      // await 与 generation 守卫处理。
+      final FutureOr<ImageProvider> loaded =
+          ReaderImageObservation.run<FutureOr<ImageProvider>>(
+              observed, () => widget.loadProvider(_abort));
+      if (loaded is ImageProvider) {
+        _installProvider(loaded, generation);
+      } else {
+        _installProvider(await loaded, generation);
+      }
     } catch (error, stack) {
       _failed(error, stack, generation);
     }
@@ -339,7 +366,7 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
     }
   }
 
-  Widget _pending([ImageChunkEvent? event]) {
+  Widget _pending(ReaderBackgroundTheme background, [ImageChunkEvent? event]) {
     final total = event?.expectedTotalBytes;
     final value = total != null && total > 0
         ? (event!.cumulativeBytesLoaded / total).clamp(0.0, 1.0)
@@ -348,26 +375,38 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
         child: SizedBox(
             width: 24,
             height: 24,
-            child: CircularProgressIndicator(value: value)));
+            child: CircularProgressIndicator(
+                value: value, color: background.foreground)));
   }
 
-  Widget _failure() => Center(
+  Widget _failure(ReaderBackgroundTheme background) => Center(
       child: Padding(
           padding: const EdgeInsets.all(12),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Text(_error is JmRecombineLimit
-                ? (_error! as JmRecombineLimit).message
-                : '图片暂时无法打开，请重试'.tl),
-            TextButton(onPressed: _retry, child: Text('重试'.tl)),
+            Text(
+              _error is JmRecombineLimit
+                  ? (_error! as JmRecombineLimit).message
+                  : '图片暂时无法打开，请重试'.tl,
+              // M1：Scaffold 内 Material 会替换外层 DefaultTextStyle，页内失败
+              // 文案必须显式上色，不能依赖继承。
+              style: TextStyle(color: background.foreground),
+            ),
+            TextButton(
+                style: TextButton.styleFrom(
+                    foregroundColor: background.foreground),
+                onPressed: _retry,
+                child: Text('重试'.tl)),
           ])));
 
   @override
   Widget build(BuildContext context) {
+    final background = _readerBackgroundThemeOf(context);
     final provider = _provider;
     final width = widget.continuousWidth;
     final size = _size ?? widget.sizeHint;
     if (provider == null || _error != null) {
-      final child = _error == null ? _pending() : _failure();
+      final child =
+          _error == null ? _pending(background) : _failure(background);
       return width == null
           ? child
           : SizedBox(
@@ -415,10 +454,10 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
             width: constraints.hasBoundedWidth ? constraints.maxWidth : null,
             height: constraints.hasBoundedHeight ? constraints.maxHeight : null,
             loadingBuilder: (_, child, event) =>
-                event == null ? child : _pending(event),
+                event == null ? child : _pending(background, event),
             errorBuilder: (_, error, stack) {
               _failed(error, stack, generation);
-              return _failure();
+              return _failure(background);
             });
       }
       final dynamic initial = size == null
@@ -445,10 +484,10 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
               basePosition: widget.fit == BoxFit.fitWidth
                   ? Alignment.topCenter
                   : widget.alignment,
-              loadingBuilder: (_, event) => _pending(event),
+              loadingBuilder: (_, event) => _pending(background, event),
               errorBuilder: (_, error, stack, legacyRetry) {
                 _failed(error, stack, generation);
-                return _failure();
+                return _failure(background);
               }));
     });
   }

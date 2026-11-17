@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import '../online_common/online_comic_list_item.dart' show onlineCoverProvider;
 import 'package:shimmer_animation/shimmer_animation.dart';
+import 'package:picakeep/components/favorite_fill_glyph.dart';
 import 'package:picakeep/components/info_value_action.dart';
 import 'package:picakeep/components/tag_actions.dart';
 import 'package:picakeep/tools/tags_translation.dart'
@@ -21,21 +24,23 @@ import 'package:picakeep/tools/tags_translation.dart'
 /// 避免推荐区耦合具体模型。
 class OnlineComicRecommendation {
   const OnlineComicRecommendation({
+    required this.id,
     required this.title,
     required this.cover,
     this.subTitle,
   });
 
+  final String id;
   final String title;
   final String cover;
   final String? subTitle;
 }
 
 // ============================================================
-// 网络封面图（统一 Image.network + 占位 + 可选 headers）
+// 网络封面图（共享 provider + 占位）
 // ============================================================
 
-/// 在线封面图。项目无 cached_network_image，统一用 [Image.network] + errorBuilder。
+/// 在线封面展示；业务入口传入带作品身份的共享 provider。
 /// JM 封面需要 [headers]（`getJmImgHeaders()`），picacg 传 null 即可。
 class OnlineComicCover extends StatelessWidget {
   const OnlineComicCover({
@@ -332,6 +337,7 @@ class OnlineComicIconAction extends StatelessWidget {
     this.onLongPress,
     this.busy = false,
     this.active = false,
+    this.iconWidget,
   });
 
   final IconData icon;
@@ -342,6 +348,10 @@ class OnlineComicIconAction extends StatelessWidget {
   final VoidCallback? onLongPress;
   final bool busy;
   final bool active;
+
+  /// 041：需要自带动效的图标（目前只有「收藏」用）。给了它就不再渲染 [icon]；
+  /// 尺寸需由调用方自己保证与 24dp 图标对齐（见 [OnlineComicFavoriteIcon]）。
+  final Widget? iconWidget;
 
   @override
   Widget build(BuildContext context) {
@@ -364,11 +374,11 @@ class OnlineComicIconAction extends StatelessWidget {
                     height: 20,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : Icon(
+                : (iconWidget ?? Icon(
                     icon,
                     size: 24,
                     color: color,
-                  ),
+                  )),
             const SizedBox(height: 4),
             Text(
               label,
@@ -382,6 +392,82 @@ class OnlineComicIconAction extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 041 · 详情页「收藏」图标：与通用轻提示共用同一套 D 方案
+/// （[FavoriteFillGlyph] + [favoriteFillMotion]）与同一个 [favoriteFillColor]。
+///
+/// 只在 `favorited` 真正翻转的那一帧播放：`false→true` 播完整 D 方案，
+/// `true→false` 只淡出。首次挂载（含详情页返回后重建）直接呈现终态、不重播
+/// ——与轻提示 `_FeedbackCapsuleState.initState` 的约定一致。
+class OnlineComicFavoriteIcon extends StatefulWidget {
+  const OnlineComicFavoriteIcon({
+    super.key,
+    required this.favorited,
+    this.size = 24,
+  });
+
+  final bool favorited;
+  final double size;
+
+  @override
+  State<OnlineComicFavoriteIcon> createState() =>
+      _OnlineComicFavoriteIconState();
+}
+
+class _OnlineComicFavoriteIconState extends State<OnlineComicFavoriteIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _motion = AnimationController(
+    vsync: this,
+    // 043：与轻提示共用同一时长（160ms 在真机上偏快，调到 200ms）。
+    duration: favoriteFillDuration,
+    value: 1,
+  );
+  bool _reduceMotion = false;
+
+  @override
+  void didUpdateWidget(covariant OnlineComicFavoriteIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.favorited == widget.favorited) return;
+    if (_reduceMotion) {
+      _motion.value = 1;
+    } else {
+      _motion.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _motion.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    // 在 build 里读取并缓存，避免在 didUpdateWidget 里注册 MediaQuery 依赖。
+    _reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final color = widget.favorited
+        ? favoriteFillColor
+        : cs.onSurface.withValues(alpha: 0.7);
+    return AnimatedBuilder(
+      animation: _motion,
+      builder: (context, _) {
+        final t = _motion.value;
+        // 与轻提示的三条分支同构：加收藏走 D 方案，取消收藏只淡出。
+        final motion = widget.favorited
+            ? favoriteFillMotion(t)
+            : (fill: 1 - t, iconScale: 1.0, ring: -1.0);
+        return FavoriteFillGlyph(
+          motion: motion,
+          emptyIcon: Icons.bookmark_border,
+          filledIcon: Icons.bookmark,
+          size: widget.size,
+          color: color,
+        );
+      },
     );
   }
 }
@@ -722,11 +808,13 @@ class _OnlineComicEpisodesListState extends State<OnlineComicEpisodesList> {
 class OnlineComicRecommendationGrid extends StatelessWidget {
   const OnlineComicRecommendationGrid({
     super.key,
+    required this.sourceKey,
     required this.comics,
     required this.onComicTap,
     this.headers,
   });
 
+  final String sourceKey;
   final List<OnlineComicRecommendation> comics;
   final void Function(int index) onComicTap;
   final Map<String, String>? headers;
@@ -759,6 +847,9 @@ class OnlineComicRecommendationGrid extends StatelessWidget {
                 child: OnlineComicCover(
                   url: c.cover,
                   headers: headers,
+                  provider: onlineCoverProvider(url: c.cover,
+                      headers: headers ?? const {},
+                      identity: CoverIdentity.fromSource(sourceKey, c.id)),
                   width: double.infinity,
                   height: double.infinity,
                 ),

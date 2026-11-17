@@ -17,6 +17,7 @@ import 'package:photo_view/photo_view_gallery.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/select.dart' as reader_select;
 import 'package:picakeep/components/reader_large_image_policy_setting.dart';
+import 'package:picakeep/components/reader_background_setting.dart';
 import 'package:picakeep/components/custom_slider.dart';
 import 'package:picakeep/components/scrollable_list/src/item_positions_listener.dart';
 import 'package:picakeep/components/scrollable_list/src/scrollable_positioned_list.dart';
@@ -62,6 +63,8 @@ import 'package:picakeep/network/pixiv_network/pixiv_network.dart';
 import 'package:picakeep/network/komiic_network/komiic_network.dart';
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/jm_page_loader.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
+import 'package:picakeep/foundation/reader_background.dart';
 import 'package:picakeep/tools/save_image.dart';
 import 'package:picakeep/tools/time.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -98,44 +101,58 @@ part '../online_comic/nhentai_reading_data.dart';
 part '../online_comic/pixiv_reading_data.dart';
 part '../online_comic/komiic_reading_data.dart';
 
-SystemUiOverlayStyle _readerOverlayStyle(bool useDarkBackground) {
-  final isDark = useDarkBackground;
+SystemUiOverlayStyle _readerOverlayStyle(ReaderBackgroundTheme background) {
+  final isDark = background.isDark;
   return SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
     statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
     statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
-    systemNavigationBarColor: isDark ? Colors.black : Colors.white,
+    systemNavigationBarColor: background.background,
     systemNavigationBarIconBrightness:
         isDark ? Brightness.light : Brightness.dark,
     systemNavigationBarDividerColor: Colors.transparent,
   );
 }
 
-void _showReaderSystemUi({required bool useDarkBackground}) {
+void _showReaderSystemUi({required ReaderBackgroundTheme background}) {
   SystemChrome.setSystemUIOverlayStyle(
-    _readerOverlayStyle(useDarkBackground),
+    _readerOverlayStyle(background),
   );
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
 }
 
-void _hideReaderSystemUi({required bool useDarkBackground}) {
+void _hideReaderSystemUi({required ReaderBackgroundTheme background}) {
   SystemChrome.setSystemUIOverlayStyle(
-    _readerOverlayStyle(useDarkBackground),
+    _readerOverlayStyle(background),
   );
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersive);
 }
 
 void _syncReaderSystemUi({
-  required bool useDarkBackground,
+  required ReaderBackgroundTheme background,
   required bool visible,
 }) {
   WidgetsBinding.instance.addPostFrameCallback((_) {
     if (visible) {
-      _showReaderSystemUi(useDarkBackground: useDarkBackground);
+      _showReaderSystemUi(background: background);
     } else {
-      _hideReaderSystemUi(useDarkBackground: useDarkBackground);
+      _hideReaderSystemUi(background: background);
     }
   });
+}
+
+/// 059：唯一读取 `settings[81]` 并解析成实际背景外观的入口。
+///
+/// 阅读器内所有颜色决策（背景层/前景/页码/系统栏/加载/错误）都从这里取，
+/// 避免"画面变了但页码/系统栏仍按旧档"的半吊子状态。调用方必须传一个
+/// 可用的 [BuildContext]（测试里 `App.globalContext` 可能为 null）。
+ReaderBackgroundTheme _readerBackgroundThemeOf(BuildContext context) {
+  final setting = ReaderBackgroundSetting.parse(
+      appdata.settings[readerBackgroundSettingIndex]);
+  return resolveReaderBackgroundTheme(
+    setting: setting,
+    colorScheme: Theme.of(context).colorScheme,
+  );
 }
 
 ///阅读器
@@ -327,14 +344,16 @@ class ComicReadingPage extends StatelessWidget {
     HistoryManager().saveReadHistory(h, updateMePage);
   }
 
-  bool get useDarkBackground => appdata.appSettings.useDarkBackground;
-
   @override
   Widget build(BuildContext context) {
+    // 退出阶段的 dispose 不能再做 Theme.of（context 可能已 deactivate），
+    // 所以在 build 时缓存当前 ColorScheme，dispose 只用它 + 最新 settings[81]。
+    final readerColorScheme = Theme.of(context).colorScheme;
+    final initialBackground = _readerBackgroundThemeOf(context);
     return StateBuilder<ComicReadingPageLogic>(initState: (logic) {
       TapController.reset();
       App.setReadingActive(true);
-      _syncReaderSystemUi(useDarkBackground: useDarkBackground, visible: false);
+      _syncReaderSystemUi(background: initialBackground, visible: false);
       if (appdata.settings[14] == "1") {
         setKeepScreenOn();
       }
@@ -350,18 +369,26 @@ class ComicReadingPage extends StatelessWidget {
       //进入阅读器时清除内存中的缓存, 并且增大限制
       logic.configureReaderCacheLimits();
       logic.openEpsView = () => openEpsDrawer(context);
-      if (useDarkBackground) {
+      if (initialBackground.isDark) {
         Future.microtask(() =>
             StateController.findOrNull<WindowFrameController>()
                 ?.setDarkTheme());
       }
     }, dispose: (logic) {
+      // 退出时尽量按"最新"设置重设系统栏：设置页可能刚改过 81。
+      // 不能再 Theme.of（context 可能已 deactivate），用 build 时缓存的
+      // ColorScheme + 最新 settings[81] 重算。
+      final exitBackground = resolveReaderBackgroundTheme(
+        setting: ReaderBackgroundSetting.parse(
+            appdata.settings[readerBackgroundSettingIndex]),
+        colorScheme: readerColorScheme,
+      );
       TapController.reset();
       logic.abortActiveImageLoads();
       // 恢复共享缓存限额，阅读会话资源已独立释放，保留列表封面。
       logic.restoreReaderCacheLimits();
       logic.clearPhotoViewControllers();
-      _showReaderSystemUi(useDarkBackground: useDarkBackground);
+      _showReaderSystemUi(background: exitBackground);
       SystemChrome.setPreferredOrientations(DeviceOrientation.values);
       if (logic.listenVolume != null) {
         logic.listenVolume!.stop();
@@ -390,49 +417,59 @@ class ComicReadingPage extends StatelessWidget {
       if (appdata.settings[76] != "0") {
         SystemChrome.setPreferredOrientations(DeviceOrientation.values);
       }
-      if (useDarkBackground) {
+      if (initialBackground.isDark || exitBackground.isDark) {
         Future.microtask(() =>
             StateController.findOrNull<WindowFrameController>()?.resetTheme());
       }
       App.setReadingActive(false);
       // Dispose archive reading session if applicable
-      if (readingData.id.startsWith('local_archive::')) {
-        final archivePath = readingData.id.substring('local_archive::'.length);
+      if (readingData.downloadId.startsWith('local_archive::')) {
+        final archivePath = readingData.downloadId.substring('local_archive::'.length);
         ArchiveReadingService.instance.disposeReadingSession(archivePath);
       }
     }, builder: (logic) {
-      _syncReaderSystemUi(
-        useDarkBackground: useDarkBackground,
-        visible: logic.tools,
-      );
-      return DefaultTextStyle.merge(
-        style: TextStyle(
-          color: useDarkBackground ? Colors.white : null,
-          fontSize: 16,
-        ),
-        child: AnnotatedRegion<SystemUiOverlayStyle>(
-          value: _readerOverlayStyle(useDarkBackground),
-          child: MediaQuery.removePadding(
-            context: context,
-            removeTop: App.isMobile,
-            child: PopScope(
-              canPop: true,
-              child: Scaffold(
-                backgroundColor: useDarkBackground ? Colors.black : null,
-                endDrawerEnableOpenDragGesture: false,
-                key: _scaffoldKey,
-                endDrawer: Drawer(
-                  child: buildEpsView(),
-                ),
-                floatingActionButton: buildEpChangeButton(logic),
-                body: StateBuilder<ComicReadingPageLogic>(builder: (logic) {
+      return ValueListenableBuilder<int>(
+        valueListenable: readerBackgroundVersion,
+        builder: (context, _, __) {
+          final background = _readerBackgroundThemeOf(context);
+          _syncReaderSystemUi(
+            background: background,
+            visible: logic.tools,
+          );
+          return AnnotatedRegion<SystemUiOverlayStyle>(
+            value: _readerOverlayStyle(background),
+            child: MediaQuery.removePadding(
+              context: context,
+              removeTop: App.isMobile,
+              child: PopScope(
+                canPop: true,
+                child: Scaffold(
+                  backgroundColor: background.background,
+                  endDrawerEnableOpenDragGesture: false,
+                  key: _scaffoldKey,
+                  endDrawer: Drawer(
+                    child: buildEpsView(),
+                  ),
+                  floatingActionButton: buildEpChangeButton(logic),
+                  // M1：DefaultTextStyle 必须放在 Scaffold.body 内。Scaffold 内
+                  // Material 会用自己的 bodyMedium（onSurface）替换外层默认样式；
+                  // 放在 Scaffold 外层会让"浅色主题 + 黑底"变成黑底黑字。
+                  body: DefaultTextStyle.merge(
+                    style: TextStyle(
+                      color: background.foreground,
+                      fontSize: 16,
+                    ),
+                    child: StateBuilder<ComicReadingPageLogic>(
+                        builder: (logic) {
                   print(
                       '[PicaKeep][build] isLoading=${logic.isLoading} urls=${logic.urls.length} errorMessage=${logic.errorMessage}');
                   if (logic.isLoading) {
                     history?.readEpisode.add(logic.order);
                     loadInfo(logic);
-                    return const Center(
-                      child: CircularProgressIndicator(),
+                    return Center(
+                      child: CircularProgressIndicator(
+                        color: background.foreground,
+                      ),
                     );
                   } else if (logic.urls.isNotEmpty) {
                     if (logic.readingMethod ==
@@ -512,20 +549,27 @@ class ComicReadingPage extends StatelessWidget {
                       child: body,
                     );
                   } else {
-                    return buildErrorView(logic, context);
+                    return buildErrorView(logic, context, background);
                   }
-                }),
+                    }),
+                  ),
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       );
     });
   }
 
-  Widget buildErrorView(ComicReadingPageLogic logic, BuildContext context) {
-    return SafeArea(
-        child: Stack(
+  Widget buildErrorView(ComicReadingPageLogic logic, BuildContext context,
+      ReaderBackgroundTheme background) {
+    // Icon 不继承 DefaultTextStyle，错误页必须显式给前景色，否则浅色主题 +
+    // 黑底会出现黑图标。
+    return IconTheme(
+        data: IconThemeData(color: background.foreground),
+        child: SafeArea(
+            child: Stack(
       children: [
         Positioned(
           left: 8,
@@ -557,6 +601,7 @@ class ComicReadingPage extends StatelessWidget {
             alignment: Alignment.topCenter,
             child: Text(
               logic.errorMessage ?? "未知错误".tl,
+              style: TextStyle(color: background.foreground),
             ),
           ),
         ),
@@ -621,7 +666,7 @@ class ComicReadingPage extends StatelessWidget {
           ),
         ),
       ],
-    ));
+    )));
   }
 
   void loadInfo(ComicReadingPageLogic logic) async {
@@ -642,6 +687,19 @@ class ComicReadingPage extends StatelessWidget {
         return;
       }
       logic.urls = urls;
+      if (urls.isEmpty && logic.errorMessage == null) {
+        // 不要在这里引用 LocalPathReadingData：reader 页没有 import
+        // local_library.dart，反向 import 会形成库环。本地路径阅读数据的
+        // downloadId 恒为 local_* 前缀。
+        final isLocal = readingData.downloadId.trim().startsWith('local_');
+        logic.errorMessage =
+            isLocal ? '未找到可读取的图片；本地文件可能已被移动或删除' : '未找到可读取的图片；在线页面可能已下架或不可用';
+        // 必须打 print：LogManager 只写内存/文件，不进 logcat（log.dart:18-44）。
+        print(
+            '[PicaKeep][reader] 章节页列表为空 id=${readingData.id} ep=$order isLocal=$isLocal');
+        LogManager.addLog(LogLevel.warning, 'Reader',
+            '章节页列表为空：id=${readingData.id} ep=$order');
+      }
       logic.isLoading = false;
       print(
           '[PicaKeep][loadInfo] set urls=${urls.length} requestId=$requestId chapterLoadRequestId=${logic.chapterLoadRequestId} order=$order logicOrder=${logic.order}');

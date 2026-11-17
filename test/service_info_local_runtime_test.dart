@@ -23,6 +23,8 @@ import 'package:picakeep_image_engine/picakeep_image_engine.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
   final String root;
@@ -100,6 +102,7 @@ void main() {
     HttpOverrides.global = oldHttp;
     HistoryManager().dispose();
     LocalFavoritesManager().dispose();
+    await closeCoverLifecycleFixture();
     setManagedDataRootOverride(null);
     setManagedDataSourceMode(oldMode);
     appdata = oldAppdata;

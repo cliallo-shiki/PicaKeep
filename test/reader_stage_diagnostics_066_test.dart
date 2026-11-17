@@ -8,12 +8,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
+import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/jm_page_loader.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_limits.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_observation.dart';
 import 'package:picakeep/foundation/image_loader/reader_image_retry.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_failure_diagnostics.dart';
+import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/network/http_image_body.dart';
 import 'package:picakeep/network/online_image/online_image_cache.dart';
@@ -368,7 +370,8 @@ void main() {
                 {required epsId,
                 required scrambleId,
                 required pictureName,
-                originalExtension = '.png'}) =>
+                originalExtension = '.png',
+                int? maximumWorkingBytes}) =>
             _throws(boom, bytes,
                 epsId: epsId,
                 scrambleId: scrambleId,
@@ -397,6 +400,55 @@ void main() {
         isNotEmpty);
     // Retry ownership sees the original object despite nested boundaries.
     expect(readerImageRetryDelay(boom, 1), isNull);
+  });
+
+  test('JM page load logs refusing phase and encoding without replacing stage',
+      () async {
+    final savedRecording = LogManager.recordingEnabled;
+    LogManager.recordingEnabled = true;
+    LogManager.clear();
+    try {
+      final fixture = await serve((_, __) => HttpImageReply(png));
+      final loader = JmPageLoader.forTesting(
+          images: OnlineImageManager.forTesting(realDio()),
+          recombine: (bytes,
+                  {required epsId,
+                  required scrambleId,
+                  required pictureName,
+                  originalExtension = '.png',
+                  int? maximumWorkingBytes}) async =>
+              throw const JmRecombineLimit('jm-recombine-budget',
+                  encodedBytes: 1939432,
+                  width: 3000,
+                  height: 3600,
+                  estimatedWorkingBytes: 134117464,
+                  limitStage: 'decode',
+                  encoding: JmDownloadImageEncoding.losslessPng));
+      await expectLater(
+          loader.load(
+              url: fixture.url('/budget-log.png'),
+              cacheIdentity: 'stage066-budget-log',
+              headers: const {},
+              episodeId: '220981',
+              scrambleId: '220980',
+              pictureName: 'page'),
+          throwsA(isA<JmRecombineLimit>()));
+      final line =
+          LogManager.logs.where((log) => log.title == 'JmPageLoad').single;
+      final payload = jsonDecode(line.content) as Map<String, dynamic>;
+      // The positional transform boundary stays in `stage`; the refusing phase
+      // must be a separate key so diagnostics cannot overwrite each other.
+      expect(payload['stage'], 'recombine');
+      expect(payload['limitStage'], 'decode');
+      expect(payload['encoding'], 'png-lossless');
+      expect(payload['reason'], 'jm-recombine-budget');
+      expect(payload['estimatedWorkingBytes'], 134117464);
+      expect(payload['maximumWorkingBytes'], 128 << 20);
+      expect(payload.containsKey('url'), isFalse);
+    } finally {
+      LogManager.recordingEnabled = savedRecording;
+      LogManager.clear();
+    }
   });
 
   test('B: corrupt/missing cache metadata is a miss, never a page failure',
@@ -477,7 +529,8 @@ void main() {
     final counts =
         events.map((event) => event['failureCount']).whereType<int>().toList();
     expect(counts.last, 4,
-        reason: 'three retryable plus one terminal failure for the same object');
+        reason:
+            'three retryable plus one terminal failure for the same object');
     expect(events.where((event) => event['event'] == 'failureSummary'),
         hasLength(1));
     session.dispose();
@@ -496,7 +549,8 @@ void main() {
             {required epsId,
             required scrambleId,
             required pictureName,
-            originalExtension = '.png'}) async {
+            originalExtension = '.png',
+            int? maximumWorkingBytes}) async {
           recombines++;
           if (!entered.isCompleted) entered.complete();
           await gate.future;
@@ -679,7 +733,8 @@ void main() {
             {required epsId,
             required scrambleId,
             required pictureName,
-            originalExtension = '.png'}) async {
+            originalExtension = '.png',
+            int? maximumWorkingBytes}) async {
           recombinations++;
           if (!entered.isCompleted) entered.complete();
           await release.future;
@@ -836,8 +891,8 @@ void main() {
               ReaderImageReadLimits(maximumBytes: maximumInputBytes),
               () => provider.resolve(ImageConfiguration.empty));
           final listener = ImageStreamListener((info, _) {
-            size = Size(
-                info.image.width.toDouble(), info.image.height.toDouble());
+            size =
+                Size(info.image.width.toDouble(), info.image.height.toDouble());
             info.dispose();
             if (!completer.isCompleted) completer.complete(info);
           }, onError: (Object failure, StackTrace? trace) {
@@ -876,8 +931,8 @@ void main() {
           reason: 'a proven raw hit must record a cache-stage failure');
       expect(results[1].cause!.error, same(results[1].error));
       expect(results[1].cause!.stage, ReaderImageStage.cache);
-      expect(results[1].stack.toString(),
-          results[1].cause!.stackTrace.toString());
+      expect(
+          results[1].stack.toString(), results[1].cause!.stackTrace.toString());
       expect(loads, 1, reason: 'refusal must use the existing raw entry');
       await load(64 << 20);
       expect(results[2].size, const Size(24, 32));
@@ -887,8 +942,7 @@ void main() {
       expect(results[2].facts.rawCacheHit, isTrue);
       for (final result in results) {
         expect(result.facts.httpStatusClass, ReaderHttpStatusClass.unknown);
-        expect(
-            result.facts.encodingContract, ReaderEncodingContract.unknown);
+        expect(result.facts.encodingContract, ReaderEncodingContract.unknown);
         expect(result.facts.onlineCacheHit, isNull);
         expect(result.facts.processedCacheHit, isNull);
       }
@@ -910,8 +964,8 @@ void main() {
     Object? failure;
     await tester.runAsync(() async {
       await ReaderImageObservation.run(observation, () async {
-        final provider = _ProbeProvider(
-            () async => Uint8List.fromList([1, 2, 3, 4]), key);
+        final provider =
+            _ProbeProvider(() async => Uint8List.fromList([1, 2, 3, 4]), key);
         final completer = Completer<void>();
         final stream = provider.resolve(ImageConfiguration.empty);
         final listener = ImageStreamListener((info, _) {

@@ -31,6 +31,7 @@ const _comicTitle = '漫画图片显示';
 const _illustTitle = '插画 / 图集图片显示';
 const _imageTitle = '图片显示';
 const _policyTitle = '清晰优先·图片加载方式';
+const _nativeTitle = '原始像素（1:1）';
 const _pending = '等待优化';
 
 /// Source IO always fails, so the reader settles on its failure state; the
@@ -93,12 +94,17 @@ class _FailingReadingData extends reader.ReadingData {
 /// A real readable PNG on disk, served through the source's own file path so
 /// the single track resolves and paints actual pixels.
 class _ValidProviderReadingData extends _FailingReadingData {
-  _ValidProviderReadingData(this.bytes) : super('jm');
+  _ValidProviderReadingData(this.bytes, {this.isDownloaded = false})
+      : super('jm');
   final List<int> bytes;
+  final bool isDownloaded;
   File? pageFile;
 
   @override
   String get id => 'reader-settings-single-track-fixture';
+
+  @override
+  bool get downloaded => isDownloaded;
 
   @override
   Stream<List<int>> loadImageNetwork(int ep, int page, String url) {
@@ -186,6 +192,24 @@ void main() {
   ListTile rowTile(WidgetTester tester, String title) =>
       tester.widget<ListTile>(settingRow(title));
 
+  /// Collects the titles of the reader panel's [ListTile]s in tree order.
+  /// The panel is a plain [Column], so tree order is also visual order.
+  List<String> readerTileTitles(WidgetTester tester) {
+    final titles = <String>[];
+    for (final element in find
+        .descendant(
+          of: find.byType(reader.ReadingSettings),
+          matching: find.byType(ListTile),
+        )
+        .evaluate()) {
+      final title = (element.widget as ListTile).title;
+      if (title is Text && title.data != null) {
+        titles.add(title.data!);
+      }
+    }
+    return titles;
+  }
+
   /// Every display-tier entry must be present, disabled and labelled pending.
   void expectInert(WidgetTester tester, String title) {
     expect(settingRow(title), findsOneWidget,
@@ -234,7 +258,7 @@ void main() {
 
   Future<(_ValidProviderReadingData, reader.ComicReadingPageLogic)> pumpReader(
       WidgetTester tester, List<int> png,
-      {bool openMenu = true}) async {
+      {bool openMenu = true, bool downloaded = false}) async {
     tester.view.physicalSize = const Size(400, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -244,7 +268,8 @@ void main() {
     // directly in a testWidgets body leaves its completion in the real zone,
     // which never advances under FakeAsync, so the whole test hangs.
     await tester.runAsync(() => file.writeAsBytes(png));
-    final data = _ValidProviderReadingData(png)..pageFile = file;
+    final data = _ValidProviderReadingData(png, isDownloaded: downloaded)
+      ..pageFile = file;
     final page = reader.ComicReadingPage(data, 1, 1);
     final logic = StateController.find<reader.ComicReadingPageLogic>();
     logic.urls = data.urls;
@@ -329,7 +354,11 @@ void main() {
     final bytes = Uint8List.fromList(img.encodePng(
         img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
     await pumpReader(tester, bytes);
+    // Both pending rows now sit at the tail of the main list; scroll to them
+    // before asserting/tapping so the test cannot pass by tapping empty space.
+    await tester.ensureVisible(settingRow(_imageTitle));
     expectInert(tester, _imageTitle);
+    await tester.ensureVisible(settingRow(_policyTitle));
     expectInert(tester, _policyTitle);
     final select = find.descendant(
         of: settingRow(_imageTitle),
@@ -338,6 +367,171 @@ void main() {
     await tester.tap(select, warnIfMissed: false);
     await settleUiAndIo(tester);
     expect(find.byType(PopupMenuItem<String>), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'reader settings puts the two pending entries last in the main list',
+      (tester) async {
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    await pumpReader(tester, bytes);
+    final titles = readerTileTitles(tester);
+    expect(titles.length, greaterThanOrEqualTo(3));
+    expect(titles.sublist(titles.length - 3),
+        [_imageTitle, _policyTitle, '设置分流'],
+        reason: 'pending placeholders must sit just before 设置分流');
+    expect(titles, contains('显示页面信息'),
+        reason: 'the positive-control row must be present before ordering it');
+    expect(titles.indexOf('显示页面信息'), lessThan(titles.indexOf(_imageTitle)),
+        reason: 'usable settings stay ahead of the pending placeholders');
+    await tester.ensureVisible(settingRow(_imageTitle));
+    expectInert(tester, _imageTitle);
+    await tester.ensureVisible(settingRow(_policyTitle));
+    expectInert(tester, _policyTitle);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'native pixels action applies the published scale, closes the panel and keeps the pipeline',
+      (tester) async {
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    final (data, logic) = await pumpReader(tester, bytes);
+    final controller = logic.photoViewController;
+    final pipelineBefore = appdata.settings[readerImagePipelineSettingIndex];
+    final loadsBefore = data.sourceLoads;
+    final row = settingRow(_nativeTitle);
+    expect(row, findsOneWidget,
+        reason: 'the native-pixel entry moved from the toolbar into settings');
+    await tester.ensureVisible(row);
+    logic.nativePixelScales[logic.activePhotoControllerIndex] = 2.5;
+    await tester.tap(row);
+    await settleUiAndIo(tester);
+    expect(find.byType(reader.ReadingSettings), findsNothing,
+        reason: 'applying 1:1 closes the panel so the effect is visible');
+    expect(controller.scale, closeTo(2.5, .00001));
+    expect(data.sourceLoads, loadsBefore,
+        reason: 'a view-scale action must not reopen the page source');
+    expect(appdata.settings[readerImagePipelineSettingIndex], pipelineBefore,
+        reason: 'a view-scale action must not rewrite the stored pipeline');
+    expect(appdata.settings[readerImagePipelineSettingIndex],
+        isNot(contains('"scale"')),
+        reason: '1:1 is not a persisted setting');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'native pixels row stays tappable when the page publishes its scale after the panel opened',
+      (tester) async {
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    final (_, logic) = await pumpReader(tester, bytes);
+    final controller = logic.photoViewController;
+    final scaleBefore = controller.scale;
+    final pipelineBefore = appdata.settings[readerImagePipelineSettingIndex];
+    // Simulate a page whose native ratio has not been reported yet: the row
+    // must not have been disabled from a build-time snapshot.
+    logic.nativePixelScales.clear();
+    final row = settingRow(_nativeTitle);
+    await tester.ensureVisible(row);
+    await tester.tap(row);
+    await settleUiAndIo(tester);
+    expect(find.byType(reader.ReadingSettings), findsOneWidget,
+        reason: 'an unavailable page keeps the panel open for a retry');
+    expect(find.textContaining('当前页尚未就绪'), findsOneWidget,
+        reason: 'the row reports why nothing happened');
+    expect(controller.scale, scaleBefore,
+        reason: 'no scale is applied before the page reports one');
+    expect(appdata.settings[readerImagePipelineSettingIndex], pipelineBefore);
+    // The image becomes ready while the same panel is still open.
+    logic.nativePixelScales[logic.activePhotoControllerIndex] = 2.5;
+    await tester.tap(row);
+    await settleUiAndIo(tester);
+    expect(controller.scale, closeTo(2.5, .00001),
+        reason: 'the retry must read the scale again, not a build-time snapshot');
+    expect(find.byType(reader.ReadingSettings), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('native pixels row is visible and effective in continuous mode',
+      (tester) async {
+    appdata.settings[9] = '4';
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    final (_, logic) = await pumpReader(tester, bytes);
+    expect(logic.readingMethod, reader.ReadingMethod.topToBottomContinuously);
+    final row = settingRow(_nativeTitle);
+    expect(row, findsOneWidget,
+        reason: 'the row is not hidden with the non-continuous 图片缩放 block');
+    await tester.ensureVisible(row);
+    final controller = logic.photoViewController;
+    // Continuous mode keys its native scale by -index, not by the active pan
+    // controller index (which is always 0 in this layout).
+    logic.nativePixelScales[-logic.index] = 2.5;
+    await tester.tap(row);
+    await settleUiAndIo(tester);
+    expect(controller.scale, closeTo(2.5, .00001),
+        reason: 'the getter must use the continuous-mode key');
+    expect(find.byType(reader.ReadingSettings), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('native pixels action works in double-page layout',
+      (tester) async {
+    appdata.settings[9] = '5';
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    final (_, logic) = await pumpReader(tester, bytes);
+    expect(logic.readingMethod.isTwoPage, isTrue);
+    final row = settingRow(_nativeTitle);
+    await tester.ensureVisible(row);
+    final controller = logic.photoViewController;
+    final scaleKey = logic.activePhotoControllerIndex;
+    logic.nativePixelScales[scaleKey] = 2.5;
+    await tester.tap(row);
+    await settleUiAndIo(tester);
+    expect(controller.scale, closeTo(2.5, .00001),
+        reason: 'the double-page gallery must reach the shared 1:1 action');
+    expect(find.byType(reader.ReadingSettings), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'downloaded reader ends with the two pending entries and no settings fork',
+      (tester) async {
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    await pumpReader(tester, bytes, downloaded: true);
+    final titles = readerTileTitles(tester);
+    expect(titles.sublist(titles.length - 2), [_imageTitle, _policyTitle],
+        reason: 'without 设置分流 the pending placeholders are the list tail');
+    expect(titles, isNot(contains('设置分流')));
+    expect(titles, contains(_nativeTitle));
+    await tester.ensureVisible(settingRow(_imageTitle));
+    expectInert(tester, _imageTitle);
+    await tester.ensureVisible(settingRow(_policyTitle));
+    expectInert(tester, _policyTitle);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('reversing tap paging still toggles and leaves rotation alone',
+      (tester) async {
+    final bytes = Uint8List.fromList(img.encodePng(
+        img.Image(width: 400, height: 560)..clear(img.ColorRgb8(20, 100, 180))));
+    await pumpReader(tester, bytes);
+    final row = settingRow('反转点按翻页');
+    await tester.ensureVisible(row);
+    final rotationBefore = appdata.settings[76];
+    final pipelineBefore = appdata.settings[readerImagePipelineSettingIndex];
+    await tester.tap(find.descendant(of: row, matching: find.byType(Switch)));
+    await settleUiAndIo(tester);
+    expect(appdata.settings[70], '1');
+    await tester.tap(find.descendant(of: row, matching: find.byType(Switch)));
+    await settleUiAndIo(tester);
+    expect(appdata.settings[70], '0');
+    expect(appdata.settings[76], rotationBefore);
+    expect(appdata.settings[readerImagePipelineSettingIndex], pipelineBefore);
     expect(tester.takeException(), isNull);
   });
 

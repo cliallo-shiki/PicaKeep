@@ -12,13 +12,14 @@ import 'comic_source/comic_source.dart';
 import 'components/window_frame.dart';
 import 'foundation/app.dart';
 import 'foundation/appearance_settings.dart';
+import 'foundation/download_migration_controller.dart';
 import 'foundation/archive/archive_registry.dart';
 import 'foundation/explore/explore_bindings.dart';
-import 'foundation/history.dart';
 import 'foundation/image_pipeline/background_image_preparer.dart';
-import 'foundation/local_favorites.dart';
 import 'foundation/log_file_service.dart';
+import 'foundation/migration_checkpoints.dart';
 import 'foundation/ai/ai_download_queue.dart';
+import 'foundation/cover_startup.dart';
 import 'foundation/online_download_manager.dart';
 import 'foundation/remote_library_event_channel.dart';
 import 'foundation/remote_library_data_source.dart';
@@ -33,6 +34,8 @@ import 'server/local_server_runtime_sync.dart';
 import 'tools/block_screenshot.dart';
 import 'tools/dynamic_theme_channel.dart';
 import 'tools/download_notification_routes.dart';
+import 'tools/migration_notification_controller.dart';
+import 'tools/migration_notification_routes.dart';
 import 'tools/tags_translation.dart';
 import 'tools/translations.dart';
 
@@ -74,12 +77,14 @@ Future<void> _runHeadlessServer(List<String> args) async {
     migrateExistingData: verificationPaths == null,
   );
   await appdata.readEssentialData();
+  await initializeCoverLifecycle();
   ArchiveRegistry.initDefaults();
   // 初始化日志文件服务（每次启动创建新日志文件）
   await LogFileService.instance.init();
   await _initializeOnlineFoundation();
 
   final runtime = LocalServerRuntime.instance;
+  unawaited(restoreCoverLifecycle());
   final configPath = verificationPaths?.configPath ?? _parseConfigPathArg(args);
   if (configPath != null) {
     runtime.configPathOverride = configPath;
@@ -161,12 +166,26 @@ Future<void> _initializeApplication() async {
   AppStartupTrace.log('initializeApplication.start');
   AppStartupTrace.log('App.init.start');
   await App.init();
+  downloadMigrationAcquireWriteBarrier = ({required from, required to}) async {
+    final lease = await OnlineDownloadManager.instance
+        .acquireDownloadMigration(from: from, to: to);
+    return (committed) => lease.release(committed: committed);
+  };
   AppStartupTrace.log('App.init.done');
 
   await appdata.readEssentialData();
+  // 077 P0：M1/M2/M3 的未完成迁移查询/续跑入口必须在启动路径注册，
+  // 不能等用户先进「下载文件夹」页。注册只读，不建目录/数据库。
+  registerMigrationCheckpoints();
+  AppStartupTrace.log('migrationCheckpoints.registered');
+  // 079 P1-2：迁移后台通知接线。放在注册之后，确保壳单例已构造、M4 adapter
+  // 已挂；`attach()` 内部自带 `Platform.isAndroid` 守卫，且冷启动守卫保证
+  // 不会把上一轮残留的 `stage=='done'` 推成"刚完成"通知。
+  MigrationNotificationController.instance.attach();
   ArchiveRegistry.initDefaults();
   // 初始化日志文件服务（每次启动创建新日志文件）
   await LogFileService.instance.init();
+  await initializeCoverLifecycle();
   await _initializeOnlineFoundation();
   if (_shouldLoadTranslationsBeforeRunApp()) {
     await loadTranslations();
@@ -257,10 +276,7 @@ void _configureGlobalImageCache() {
 
 Future<void> _warmStartupManagers() async {
   try {
-    await Future.wait([
-      LocalFavoritesManager().init(),
-      HistoryManager().init(),
-    ]);
+    await restoreCoverLifecycle();
   } catch (e, s) {
     debugPrint('Failed to warm startup managers: $e\n$s');
   }
@@ -460,6 +476,7 @@ class _PicaKeepAppState extends State<PicaKeepApp> with WidgetsBindingObserver {
 
     if (state == AppLifecycleState.resumed) {
       DownloadNotificationRoutes.instance.foregrounded();
+      MigrationNotificationRoutes.instance.foregrounded();
       unawaited(App.applyDisplayModePreference());
       RemoteLibraryClient.rebuildAllTransports();
       RemoteLibraryEventChannel.instance.onForeground();

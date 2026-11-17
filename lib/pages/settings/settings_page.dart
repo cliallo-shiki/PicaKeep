@@ -2,8 +2,19 @@ import 'comic_sources_settings.dart';
 import 'favorite_query_display_setting.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/components/operation_feedback.dart';
+// 066：`PkProgressBar` 原由本库 import 供 part 文件共用；077 起 M1/M2/M4 的
+// 进行态统一到 `MigrationProgressView`（它在自己的文件里 import
+// `progress_bar.dart`），本库与 part 文件均无直接引用，故移除该 import。
+// 077：迁移任务面板 / 统一进度视图与对话框（part 文件共用）。
+import 'package:picakeep/components/migration_progress_dialog.dart';
+import 'package:picakeep/components/migration_progress_view.dart';
+import 'package:picakeep/components/migration_task_panel.dart';
+import 'package:picakeep/foundation/migration_task.dart';
+// 079 P1-4：迁移进度视图的"通知已关闭"提示（part 文件共用）。
+import 'package:picakeep/tools/migration_notification_controller.dart';
 import 'package:picakeep/foundation/ai/ai_tool_plugin_store.dart';
 import 'package:picakeep/pages/illust_folder_selector.dart';
 import 'dart:async';
@@ -25,6 +36,7 @@ import 'package:picakeep/tools/translations.dart';
 import 'package:picakeep/components/select.dart' hide AnimatedContainer;
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/reader_large_image_policy_setting.dart';
+import 'package:picakeep/components/reader_background_setting.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_update.dart';
 import 'package:picakeep/foundation/app_update_service.dart';
@@ -35,14 +47,22 @@ import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_directory_migration.dart';
 import 'package:picakeep/foundation/illust_card_info_config.dart';
 import 'package:picakeep/foundation/download_migration_controller.dart';
+// 080 P2-2：「允许系统相册索引下载内容」开关（part 文件共用）。
+import 'package:picakeep/foundation/download_media_visibility.dart';
 import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/local_favorite_group_models.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/pages/favorites/favorite_group_bridge.dart';
 import 'package:picakeep/foundation/local_library.dart';
+import 'package:picakeep/foundation/cover_startup.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/log.dart';

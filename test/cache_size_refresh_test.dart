@@ -19,8 +19,11 @@ import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/tools/io_tools.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  configureCoverLifecycleSqlite();
 
   group('并发闸门（方案 A：排队一次补跑）', () {
     test('扫描中到达的请求不被丢弃，最终一定跑第二轮', () async {
@@ -46,8 +49,7 @@ void main() {
       var secondDone = false;
       unawaited(second.then((_) => secondDone = true));
       await Future<void>.delayed(Duration.zero);
-      expect(secondDone, isFalse,
-          reason: '第二次请求必须等补跑，不能在当前轮就被糊弄过去');
+      expect(secondDone, isFalse, reason: '第二次请求必须等补跑，不能在当前轮就被糊弄过去');
 
       releaseFirstScan.complete();
       await first;
@@ -143,6 +145,7 @@ void main() {
       );
     });
     tearDownAll(() async {
+      await closeCoverLifecycleFixture();
       if (await workspace.exists()) {
         await workspace.delete(recursive: true);
       }
@@ -239,8 +242,7 @@ void main() {
       await Future.wait([afterLimitEdit, afterClear]);
 
       expect(scans, 2, reason: '清缓存的请求必须被登记为补跑，不能被闸门吞掉');
-      expect(controller.value?.totalBytes, 0,
-          reason: '最终显示必须来自清完之后的扫描');
+      expect(controller.value?.totalBytes, 0, reason: '最终显示必须来自清完之后的扫描');
       expect(controller.value?.purposeBytes, isEmpty);
     });
   });

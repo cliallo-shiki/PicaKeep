@@ -61,6 +61,49 @@ String downloadTypeDisplayName(DownloadType type) {
   }
 }
 
+/// [DownloadType] → 来源标识（`sourceKey`）的**单值入口**（068）。
+///
+/// ## 为什么必须提升到这里
+///
+/// 这张表原本是 `local_library_static.dart` 里的私有 `_sourceKeyForDownloadType`，
+/// 只有本地库的阅读数据在用。068 的「本地详情推荐按来源隔离」也要它（推荐 scope
+/// 归类），两份表迟早分叉 —— `local_library_static.dart:949-955` 记的正是上一次
+/// 分叉事故。所以这里给出公开定义，私有函数改成转调，行为不可见变化。
+///
+/// ## 为什么 `komiic` 返回的是大写的 `'Komiic'`
+///
+/// 历史事实：下载/历史/收藏侧写入的是 `'Komiic'`（见 [FavoriteType.komiic]
+/// 的判据 `sourceKey == 'Komiic'`），而 [ComicSource.key] 注册的是小写
+/// `'komiic'`。**不要在这里改大小写**：那会改变既有阅读数据里 `sourceKey` /
+/// `tagSource` 的取值，让历史标签与阅读器认知漂移。需要大小写归一的地方
+/// （如 068 的 `LocalDetailRecommendationScope`）**在消费侧**做 `toLowerCase`。
+String sourceKeyForDownloadType(DownloadType type) {
+  switch (type) {
+    case DownloadType.picacg:
+      return 'picacg';
+    case DownloadType.ehentai:
+      return 'ehentai';
+    case DownloadType.jm:
+      return 'jm';
+    case DownloadType.hitomi:
+      return 'hitomi';
+    case DownloadType.htmanga:
+      return 'htmanga';
+    case DownloadType.nhentai:
+      return 'nhentai';
+    case DownloadType.copyManga:
+      return 'copy_manga';
+    case DownloadType.komiic:
+      return 'Komiic';
+    case DownloadType.pixiv:
+      return 'pixiv';
+    case DownloadType.favorite:
+      return 'local_album';
+    case DownloadType.other:
+      return 'other';
+  }
+}
+
 enum DownloadType {
   picacg,
   ehentai,
@@ -213,6 +256,16 @@ DownloadedItem? _parseDownloadedItemFallback(Map<String, dynamic> data) {
   }
   if (data.containsKey('sourceKey')) {
     return CustomDownloadedItem.fromJson(data);
+  }
+  // 标题里含 '-' 的记录（如 AI 生成作品的 id 直接用了标题）会先命中
+  // `normalizedId.contains('-')` 的 CustomDownloadedItem 分支；但这类数据没有
+  // sourceKey，解析必失败。它们的 json 形状（comicId/title/author/chapters/
+  // tagList…）恰好是 ScannedDownloadedComic 的容错入参，故在此兜底。
+  // 顺序放在 comicID/sourceKey 之后，不改任何既有分支的优先级。
+  // 只有「主解析全失败 + 无其它兜底 key + 有 comicId」的记录才会走到这里
+  // —— 即历史上「下载目录已被删除、json 里没有来源标识」的扫描类本地条目。
+  if (data.containsKey('comicId')) {
+    return ScannedDownloadedComic.fromJson(data);
   }
   return null;
 }
@@ -551,7 +604,8 @@ class DownloadedGallery extends DownloadedItem {
 
   @override
   String get name => appdata.settings[78] == '1' && subtitle.isNotEmpty
-      ? subtitle : galleryTitle;
+      ? subtitle
+      : galleryTitle;
 
   @override
   String get id {
@@ -1023,7 +1077,7 @@ class NhentaiDownloadedComic extends DownloadedItem {
 /// `DownloadType.other`，区分来源只能靠 `sourceKey`（与 21 号计划
 /// 「信数据自带的 sourceKey」同一结论）。
 FavoriteType customDownloadedFavoriteType(String sourceKey) {
-  if(sourceKey.startsWith('custom_'))return FavoriteType(sourceKey.hashCode);
+  if (sourceKey.startsWith('custom_')) return FavoriteType(sourceKey.hashCode);
   if (sourceKey == 'copy_manga') {
     return FavoriteType.copyManga;
   }
@@ -1166,7 +1220,7 @@ class CustomDownloadedItem extends DownloadedItem {
 
   @override
   Map<String, dynamic> toJson() => {
-        if(installationId!=null) 'installationId':installationId,
+        if (installationId != null) 'installationId': installationId,
         "comicSize": comicSize,
         "downloadedEps": downloadedEps,
         "chapters": chapters,
@@ -1185,7 +1239,8 @@ class CustomDownloadedItem extends DownloadedItem {
       };
 
   CustomDownloadedItem.fromJson(Map<String, dynamic> json)
-      : installationId=json['installationId'] as String?,comicSize = json["comicSize"],
+      : installationId = json['installationId'] as String?,
+        comicSize = json["comicSize"],
         downloadedEps = List<int>.from(json["downloadedEps"] ?? []),
         chapters = json["chapters"] != null
             ? Map<String, String>.from(json["chapters"])

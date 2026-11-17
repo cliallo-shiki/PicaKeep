@@ -24,6 +24,15 @@ class LocalDirectoryEntry {
 class PrivilegedStorageAccess {
   PrivilegedStorageAccess._();
 
+  /// 完整恢复不能将权限或目录读取失败当成空目录。
+  static Future<List<LocalDirectoryEntry>> listDirectoryEntriesStrict(String path) async {
+    return (await Directory(path).list(followLinks: false).toList())
+        .where((entity) => entity is Directory || entity is File)
+        .map((entity) => LocalDirectoryEntry(
+          name: entity.path.replaceAll('\\', '/').split('/').last,
+          path: entity.path, isDirectory: entity is Directory)).toList();
+  }
+
   static Future<PrivilegedFileStat?> fileStat(String path) async {
     try {
       final stat = await File(path).stat();

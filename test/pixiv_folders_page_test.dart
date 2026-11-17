@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:image/image.dart' as img;
 import 'package:picakeep/pages/local_library_page.dart';
@@ -16,8 +17,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/progress_bar.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/local_trash_store.dart';
+import 'package:picakeep/foundation/migration_task.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/foundation/pixiv_library.dart';
 import 'package:picakeep/pages/pixiv_folders_page.dart';
@@ -79,7 +82,15 @@ void main() {
       await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 40)));
       await tester.pump(const Duration(milliseconds: 100));
+      // 066：本页有**两个**进度来源 —— 转移对话框（已迁移为 `PkProgressBar`）
+      // 与页面 `busy`（仍是不确定态 `LinearProgressIndicator`，本轮不迁移）；
+      // 另外 `settleIO` 还被同文件 `LocalLibraryPage` 用例共用（那些用例的
+      // 加载态是 `CircularProgressIndicator`）。三个条件**一个都不能少**：
+      //   · 漏 PkProgressBar      → 转移还没跑完就往下断言；
+      //   · 漏 LinearProgressIndicator → 页面 busy 时就提前 break；
+      //   · 漏 CircularProgressIndicator → LocalLibraryPage 用例提前 break。
       if (i > 10 &&
+          find.byType(PkProgressBar).evaluate().isEmpty &&
           find.byType(LinearProgressIndicator).evaluate().isEmpty &&
           find.byType(CircularProgressIndicator).evaluate().isEmpty) {
         break;
@@ -269,7 +280,18 @@ void main() {
     await tester.tap(find.text('批量目标'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('选择'));
+    // 066 A8：转移对话框的进度条已换成 `PkProgressBar`。它的第一帧必然存在
+    // （真实的批处理 IO 在 fake-async 下还没推进，`done` 仍为 false）。
+    // 这条断言补上"探针从 `LinearProgressIndicator` 改成 `PkProgressBar`
+    // 之后丢失的信息"：探针只证明"都消失了"，不证明"曾经出现过是什么控件"。
+    await tester.pump();
+    expect(find.byType(PkProgressBar), findsOneWidget,
+        reason: '转移进行中必须能看到 PkProgressBar');
+    expect(find.textContaining('已处理'), findsNothing,
+        reason: 'M3 没有任务级总字节，不得显示“已处理/总字节”行');
     await settleIO(tester);
+    expect(find.byType(PkProgressBar), findsNothing,
+        reason: '转移结束后进度条必须消失（切换到结果态）');
     expect(find.text('成功 2，已存在 0，失败 0'), findsOneWidget);
     await tester.tap(find.text('完成'));
     await settleIO(tester);
@@ -317,5 +339,43 @@ void main() {
     expect(clicks, 0);
     await tester.tap(find.text('下载'));
     expect(clicks, 1);
+  });
+
+  // 077 P2：页面顶部的任务面板订阅任务壳；页面 pop 后任务 future 仍完成。
+  testWidgets('migration task panel shows progress and survives page pop',
+      (tester) async {
+    final controller = MigrationTaskController.instance;
+    addTearDown(() {
+      final current = controller.current;
+      if (current != null) controller.finish(current.id);
+    });
+    await showPage(tester);
+    final gate = Completer<void>();
+    final future = controller.run<void>(
+      kind: 'pixiv_legacy_move',
+      total: 3,
+      body: (handle) async {
+        handle.report(
+          stage: 'moving',
+          completed: 1,
+          total: 3,
+          currentEntry: '作品A',
+          processedBytes: 10,
+          totalBytes: 20,
+        );
+        await gate.future;
+      },
+    );
+    await tester.pump();
+    expect(find.byType(PkProgressBar), findsOneWidget,
+        reason: '运行中 panel 必须显示 PkProgressBar');
+
+    await tester.pageBack();
+    await settleIO(tester);
+    expect(find.byType(PixivFoldersPage), findsNothing);
+    gate.complete();
+    await future;
+    await tester.pump();
+    expect(controller.isRunning, isFalse, reason: '页面 pop 不取消任务');
   });
 }

@@ -445,6 +445,28 @@ void main() {
     expect(wire.requests, 2);
   });
 
+  test('EH real metadata parser rejects a shared sheet without crop geometry',
+      () async {
+    final wire = _HtmlWire();
+    EhNetwork().dioFactoryOverride = wire.dio;
+    wire.html = _galleryHtml('''<div id="gdt" class="gt200">
+      <a href="/s/a/42-1"><div style="width:200px;height:280px;background-image:url(/sheet.webp)"></div></a>
+      <a href="/s/b/42-2"><div style="width:200px;height:280px;background-image:url(/sheet.webp)"></div></a>
+      </div>''');
+    final response = await EhNetwork()
+        .getGalleryInfo('https://e-hentai.org/g/42/neutral/?nw=1');
+    expect(response.error, isFalse);
+    final previews = response.data.previews!;
+    expect(previews.entries.map((e) => e.pageNumber), [1, 2]);
+    for (final entry in previews.entries) {
+      expect(entry.thumbnail, isNull,
+          reason: 'the whole shared sheet must not be rendered per page');
+      expect(entry.crop, isNull);
+      expect(entry.sharedSheet, isTrue);
+    }
+    expect(wire.requests, 1);
+  });
+
   test(
       'EH metadata rejects transport, login redirect, empty permission and warning pages',
       () async {

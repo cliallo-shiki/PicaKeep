@@ -1,6 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/components/migration_progress_dialog.dart';
+import 'package:picakeep/components/migration_progress_view.dart';
+import 'package:picakeep/components/migration_task_panel.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/pages/online_comic/download_feedback.dart';
 import 'package:path/path.dart' as p;
@@ -8,12 +12,14 @@ import 'package:sqlite3/sqlite3.dart' hide Row;
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/local_library.dart';
+import 'package:picakeep/foundation/migration_task.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_download_root.dart';
 import 'package:picakeep/foundation/pixiv_library.dart';
 import 'package:picakeep/foundation/pixiv_library_locations.dart';
 import 'package:picakeep/foundation/trash.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_network.dart';
+import 'package:picakeep/tools/migration_notification_controller.dart';
 
 String _operationLabel(Map<String, Object?> op) {
   final data = jsonDecode(op['payload'] as String) as Map;
@@ -270,21 +276,44 @@ Future<void> downloadPixivToFolder(BuildContext context, PixivComicInfo info,
 
 Future<void> _runTransfers(BuildContext context, List<PixivRecord> records,
     PixivFolder target, bool move) async {
+  // 077 §4.2.9：已有任务时只观察，不并发启动第二条。
+  final shell = MigrationTaskController.instance;
+  if (shell.isRunning) {
+    await showMigrationProgressDialog(
+      context: context,
+      title: '迁移进行中',
+      kind: shell.current!.kind,
+    );
+    return;
+  }
+  final done = Completer<void>();
+  // 079 P1-4：M3 入口同样申请/读取一次通知权限（不阻塞迁移）。
+  unawaited(MigrationNotificationController.instance.ensureNotificationNotice());
   await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) =>
-          _TransferProgress(records: records, target: target, move: move));
+      builder: (_) => _TransferProgress(
+            records: records,
+            target: target,
+            move: move,
+            onFinished: done.complete,
+          ));
+  // 对话框关闭 ≠ 取消：等 `_TransferProgress` 自己跑完再刷新。
+  await done.future;
   await LocalLibraryManager().refresh();
   App.notifyLocalDataChanged();
 }
 
 class _TransferProgress extends StatefulWidget {
   const _TransferProgress(
-      {required this.records, required this.target, required this.move});
+      {required this.records,
+      required this.target,
+      required this.move,
+      this.onFinished});
   final List<PixivRecord> records;
   final PixivFolder target;
   final bool move;
+  final VoidCallback? onFinished;
   @override
   State<_TransferProgress> createState() => _TransferProgressState();
 }
@@ -317,42 +346,76 @@ class _TransferProgressState extends State<_TransferProgress> {
           });
     } catch (e) {
       failures.add(e.toString());
+    } finally {
+      if (mounted) setState(() => done = true);
+      // 回调异常不能覆盖原异常；onFinished 内部只 complete Completer。
+      try {
+        widget.onFinished?.call();
+      } catch (_) {}
     }
-    if (mounted) setState(() => done = true);
   }
 
   @override
-  Widget build(BuildContext context) => PopScope(
-      canPop: done,
-      child: AlertDialog(
-        title: Text(done ? '操作结果' : (widget.move ? '正在移动' : '正在复制')),
-        content: SingleChildScrollView(
-            child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-              Text('目标：${widget.target.name}'),
-              const SizedBox(height: 12),
-              if (!done)
-                LinearProgressIndicator(
-                    value: widget.records.isEmpty
-                        ? 0
-                        : current / widget.records.length),
-              Text('$current / ${widget.records.length}'),
-              Text('成功 $success，已存在 $skipped，失败 ${failures.length}'),
-              if (stop) Text('未开始 ${widget.records.length - current} 项'),
-              ...failures.map((f) => Text(f)),
-              if (failures.isNotEmpty || stop)
-                const Text('未完成操作可在下载文件夹管理页继续处理。'),
-            ])),
-        actions: [
-          TextButton(
-              onPressed: done
-                  ? () => Navigator.pop(context)
-                  : () => setState(() => stop = true),
-              child: Text(done ? '完成' : '停止后续项目'))
-        ],
-      ));
+  Widget build(BuildContext context) {
+    final shell = MigrationTaskController.instance;
+    MigrationProgress? progress;
+    if (shell.current?.kind == kPixivBatchMigrationTaskKind) {
+      progress = shell.progress;
+    }
+    progress ??= MigrationProgress(
+      stage: 'batch',
+      completed: current,
+      total: widget.records.length,
+      unit: MigrationUnit.items,
+    );
+    return PopScope(
+        canPop: done,
+        child: AlertDialog(
+          insetPadding: migrationDialogInsetPadding(context),
+          contentPadding: kMigrationDialogContentPaddingInsets,
+          title: Text(done ? '操作结果' : (widget.move ? '正在移动' : '正在复制'),
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+          content: migrationDialogContent(
+            context,
+            SingleChildScrollView(
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                  Text('目标：${widget.target.name}'),
+                  const SizedBox(height: 12),
+                  if (!done)
+                    MigrationProgressView(
+                      progress: progress,
+                      // 066 A8：`records` 为空仍传 0、**不改成 `null`** ——
+                      // 保持原语义："没什么可搬"而不是"进度未知"。
+                      value: widget.records.isEmpty
+                          ? 0
+                          : progress.displayFraction ??
+                              (current / widget.records.length),
+                      stageLabel: '正在处理文件操作',
+                      showByteTotals: false,
+                      notice: MigrationNotificationController.instance.notice,
+                    ),
+                  Text('$current / ${widget.records.length}'),
+                  Text('成功 $success，已存在 $skipped，失败 ${failures.length}'),
+                  if (stop) Text('未开始 ${widget.records.length - current} 项'),
+                  ...failures.map((f) => Text(f)),
+                  if (failures.isNotEmpty || stop)
+                    const Text('未完成操作可在下载文件夹管理页继续处理。'),
+                ])),
+          ),
+          actions: [
+            if (!done)
+              TextButton(
+                  onPressed: () => setState(() => stop = true),
+                  child: const Text('停止后续项目')),
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(done ? '完成' : '后台运行')),
+          ],
+        ));
+  }
 }
 
 class PixivFoldersPage extends StatefulWidget {
@@ -369,6 +432,8 @@ class _PixivFoldersPageState extends State<PixivFoldersPage> {
   @override
   void initState() {
     super.initState();
+    // 077 P0：M1/M2/M3 的 Checkpoint 已在 `main.dart` 启动路径注册，
+    // 页面不再做惰性注册（冷启动即可查）。
     _load();
   }
 
@@ -517,6 +582,8 @@ class _PixivFoldersPageState extends State<PixivFoldersPage> {
         child: Scaffold(
           appBar: AppBar(title: const Text('下载文件夹')),
           body: Column(children: [
+            // 077 P2/P3：当前任务进度 + 冷启动未完成入口。
+            const MigrationTaskPanel(),
             Padding(
                 padding: const EdgeInsets.all(12),
                 child: Row(

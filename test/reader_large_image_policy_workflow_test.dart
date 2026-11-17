@@ -235,8 +235,10 @@ void main() {
       final before = rebuilds;
       final page = logic.index;
       final chapter = logic.order;
-      // The in-reader row is informational too: a tap must not rebuild the
-      // reader logic, move the page or write the policy.
+      // The inert entry now sits at the tail of the reader panel's main list.
+      // Scroll to it first: `warnIfMissed: false` would otherwise turn a tap on
+      // empty space into a false pass.
+      await tester.ensureVisible(policyRow());
       await tester.tap(policyRow(), warnIfMissed: false);
       await tester.pumpAndSettle();
       expect(rebuilds, before,

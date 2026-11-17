@@ -137,6 +137,7 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
     return data.recommendations
         .map(
           (comic) => OnlineComicRecommendation(
+            id: comic.id,
             title: comic.title,
             cover: comic.cover,
             subTitle: comic.author.isEmpty ? null : comic.author,
@@ -401,7 +402,8 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
           context, result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
           status: result.partial
               ? OperationFeedbackStatus.partial
-              : OperationFeedbackStatus.success);
+              : OperationFeedbackStatus.success,
+          favoriteTarget: platformNow);
     }
     final localResult = result.localResult;
     if (localResult != null) {

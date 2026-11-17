@@ -105,13 +105,6 @@ extension ToolBar on ComicReadingPage {
                       child: Text(text),
                     ),
                     const Spacer(),
-                    Tooltip(
-                      message: '原始像素'.tl,
-                      child: IconButton(
-                        icon: const Icon(Icons.zoom_in_map),
-                        onPressed: logic.showNativePixels,
-                      ),
-                    ),
                     if (App.isWindows)
                       Tooltip(
                         message: "${"全屏".tl}(F12)",
@@ -256,6 +249,7 @@ extension ToolBar on ComicReadingPage {
           );
 
           child = Material(
+            key: const ValueKey('reader-bottom-toolbar'),
             borderRadius: const BorderRadius.only(
                 topLeft: Radius.circular(16), topRight: Radius.circular(16)),
             surfaceTintColor: Theme.of(context).colorScheme.surfaceTint,
@@ -298,8 +292,10 @@ extension ToolBar on ComicReadingPage {
         max: logic.urls.length.toDouble(),
         divisions: logic.urls.length - 1,
         onChanged: (i) {
-          logic.index = i.toInt();
-          logic.jumpToPage(i.toInt());
+          // 拖条是连续拖动：每次 move 都直接定位到最新目标（专用入口），
+          // 不经过通用的邻页预跳+300ms 动画；页码写入与预载/历史仍由
+          // scrubToPage 内部复用既有 index setter，同目标重复 move 会被去重。
+          logic.scrubToPage(i.toInt());
           logic.update(["ToolBar"]);
         },
       );
@@ -312,6 +308,9 @@ extension ToolBar on ComicReadingPage {
 
   Iterable<Widget> buildButtons(
       ComicReadingPageLogic logic, BuildContext context) sync* {
+    // 宽屏悬浮箭头/关闭按钮直接画在背景与图片上，没有 Material 的
+    // onSurfaceVariant 兜底；必须显式用当前阅读器背景的前景色。
+    final background = _readerBackgroundThemeOf(context);
     if (context.width > context.height &&
         appdata.appSettings.showButtonsInReader) {
       if (appdata.settings[9] != "4" &&
@@ -321,6 +320,7 @@ extension ToolBar on ComicReadingPage {
           top: MediaQuery.of(context).size.height / 2 - 25,
           child: Button.icon(
             icon: const Icon(Icons.keyboard_arrow_left),
+            color: background.foreground,
             onPressed: () {
               if (appdata.appSettings.flipPageWithClick) {
                 return;
@@ -344,6 +344,7 @@ extension ToolBar on ComicReadingPage {
           top: MediaQuery.of(context).size.height / 2 - 25,
           child: Button.icon(
             icon: const Icon(Icons.keyboard_arrow_right),
+            color: background.foreground,
             onPressed: () {
               if (appdata.settings[0] == "1") {
                 return;
@@ -365,6 +366,7 @@ extension ToolBar on ComicReadingPage {
         top: 4 + MediaQuery.of(context).padding.top,
         child: IconButton(
           iconSize: 24,
+          color: background.foreground,
           icon: const Icon(Icons.close),
           onPressed: () => unawaited(App.maybePopActiveRoute(context: context)),
         ),
@@ -458,6 +460,7 @@ extension ToolBar on ComicReadingPage {
   ///显示当前的章节和页面位置
   Widget buildPageInfoText(
       ComicReadingPageLogic comicReadingPageLogic, BuildContext context) {
+    final background = _readerBackgroundThemeOf(context);
     return Positioned(
       bottom: 13,
       left: 25,
@@ -482,17 +485,14 @@ extension ToolBar on ComicReadingPage {
                   foreground: Paint()
                     ..style = PaintingStyle.stroke
                     ..strokeWidth = 1.4
-                    ..color = (useDarkBackground ||
-                            Theme.of(context).brightness == Brightness.dark)
-                        ? Colors.black
-                        : Colors.white,
+                    ..color = background.outline,
                 ),
               ),
               Text(
                 text,
                 style: TextStyle(
                   fontSize: 14,
-                  color: useDarkBackground ? Colors.white : null,
+                  color: background.foreground,
                 ),
               ),
             ],

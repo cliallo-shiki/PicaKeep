@@ -563,6 +563,10 @@ class _PixivAuthorPageV2State extends State<PixivAuthorPageV2> {
                   setState(() => appdata
                       .settings[illustWaterfallColumnsSettingIndex] = '$value');
                   appdata.writeData();
+                  // 067：`settings[156]` 现在同时管本地插画、搜索结果、相关作品
+                  // 与平台收藏。这里原来只写 settings 不通知，用户在作者页改成
+                  // 2 列、回到搜索/收藏页还是旧列数（"改了不生效"）。
+                  App.notifyDisplaySettingsChanged();
                 },
                 itemBuilder: (_) => [
                   for (final columns in [2, 3])

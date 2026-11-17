@@ -518,6 +518,9 @@ void main() {
 
     var displayVersion = App.displaySettingsVersion.value;
     await tester.ensureVisible(find.byKey(_authorKey));
+    // ensureVisible only moves the ScrollPosition; pump the frame it implies so
+    // the tap below uses the settled layout, not the stale pre-scroll offset.
+    await tester.pumpAndSettle();
     await tester.runAsync(() => tester.tap(find.byKey(_authorKey)));
     await tester.pumpAndSettle();
     expect(find.text('1–30 个，默认5个'), findsOneWidget);

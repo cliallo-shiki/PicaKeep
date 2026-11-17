@@ -26,6 +26,15 @@ Uint8List _gif({required bool animated}) {
   return encoder.finish()!;
 }
 
+Uint8List _animatedPng() {
+  final first = img.Image(width: 2, height: 20, numChannels: 4);
+  img.fill(first, color: img.ColorRgba8(255, 0, 0, 255));
+  final second = img.Image(width: 2, height: 20, numChannels: 4);
+  img.fill(second, color: img.ColorRgba8(0, 0, 255, 255));
+  first.addFrame(second);
+  return img.encodePng(first);
+}
+
 Future<({Uint8List bytes, String extension})> _reorder(
         Uint8List bytes, String extension) =>
     JmRecombine.recombine(bytes,
@@ -65,30 +74,30 @@ Future<({Uint8List rgba, int width, int height})> _flutterStraightPixels(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('admission keeps raw64/work128 and counts both encoded buffers', () {
+  test('admission keeps raw64/work128 and counts the bounded output once', () {
     expect(JmRecombineLimits.maximumEncodedBytes, 64 << 20);
     expect(JmRecombineLimits.maximumWorkingBytes, 128 << 20);
     expect(
         JmRecombineLimits.admit(encodedBytes: 100, width: 2, height: 3),
-        // 8P + 2*134-byte bounded PNG + 1MiB zlib + three 9-byte rows.
-        2 * 100 + 8 * 6 + 2 * 134 + (1 << 20) + 3 * 9);
+        // 2E + 8P + max(2P, min(32MiB, 4P)) + 1MiB; the 109-byte PNG capacity
+        // and the 589,842-byte scratch stay below the decode lower bound.
+        2 * 100 + 8 * 6 + 24 + (1 << 20));
   });
 
   test('reported page fits both encoders without increasing the work ceiling',
       () {
     const encoded = 585520, width = 2083, height = 3052;
-    expect(2 * encoded + width * height * 24, 153746624);
     expect(
         JmRecombineLimits.admit(
             encodedBytes: encoded, width: width, height: height),
-        110634605);
+        78507408);
     expect(
         JmRecombineLimits.admit(
             encodedBytes: encoded,
             width: width,
             height: height,
             encoding: JmDownloadImageEncoding.legacyJpeg),
-        126810406);
+        82408082);
     expect(JmRecombineLimits.maximumWorkingBytes, 134217728);
   });
 
@@ -159,9 +168,11 @@ void main() {
 
   test('encoded-copy boundary rejects before any buffer allocation', () {
     const maximum = JmRecombineLimits.maximumWorkingBytes;
-    const overhead = 8 + 2 * 109 + (1 << 20) + 3 * 5;
+    // 1x1 placeholder: 8P(8) + native(4) + 1MiB, with no output capacity.
+    const overhead = 8 + 4 + (1 << 20);
     const largestPossibleEncoded = (maximum - overhead) ~/ 2;
     const admitted = largestPossibleEncoded * 2 + overhead;
+    expect(largestPossibleEncoded, 66584570);
     expect(
         JmRecombineLimits.admitEncodedBytes(largestPossibleEncoded), admitted);
     expect(admitted, lessThanOrEqualTo(maximum));
@@ -181,9 +192,11 @@ void main() {
       () {
     const width = 4, height = 4;
     const maximum = JmRecombineLimits.maximumWorkingBytes;
-    const overhead = 8 * width * height + 2 * 180 + (1 << 20) + 3 * 17;
+    // 8P(128) + native(64) + 1MiB; the single PNG capacity stays below decode.
+    const overhead = 8 * width * height + 64 + (1 << 20);
     const encoded = (maximum - overhead) ~/ 2;
     const admitted = encoded * 2 + overhead;
+    expect(encoded, 66584480);
     expect(
         JmRecombineLimits.admit(
             encodedBytes: encoded, width: width, height: height),
@@ -246,13 +259,29 @@ void main() {
         128 << 20);
   });
 
-  test('real two-frame GIF needing reordering is explicitly rejected',
-      () async {
-    final bytes = _gif(animated: true);
+  test('typed refusal appends the refusing phase and encoding only when known',
+      () {
+    const limit = JmRecombineLimit('jm-recombine-budget',
+        encodedBytes: 12,
+        width: 3000,
+        height: 3600,
+        estimatedWorkingBytes: 134107575,
+        limitStage: 'encode',
+        encoding: JmDownloadImageEncoding.legacyJpeg);
+    final diagnostics =
+        jsonDecode(limit.toString().substring(limit.toString().indexOf('{')));
+    expect(diagnostics['limitStage'], 'encode');
+    expect(diagnostics['encoding'], 'jpeg-original100');
+    expect(diagnostics['estimatedWorkingBytes'], 134107575);
+    expect(diagnostics['maximumWorkingBytes'], 128 << 20);
+  });
+
+  test('需要重组的非 GIF 两帧 APNG 仍明确拒绝，不截成首帧', () async {
+    final bytes = _animatedPng();
     final original = Uint8List.fromList(bytes);
-    expect(img.decodeGif(bytes)!.numFrames, 2);
+    expect(img.decodePng(bytes)!.numFrames, 2);
     await expectLater(
-        _reorder(bytes, '.gif'),
+        _reorder(bytes, '.png'),
         throwsA(isA<JmRecombineLimit>()
             .having((e) => e.reason, 'reason', 'jm-recombine-animation')
             .having((e) => e.width, 'width', 2)
@@ -322,10 +351,12 @@ void main() {
     }
   });
 
-  test('single-frame GIF still supports lossless reordering', () async {
-    final result = await _reorder(_gif(animated: false), '.gif');
-    expect(result.extension, '.png');
-    final decoded = img.decodePng(result.bytes)!;
+  test('单帧 GIF 也按 JM 原始格式保存，不进入静态重排', () async {
+    final bytes = _gif(animated: false);
+    final result = await _reorder(bytes, '.gif');
+    expect(result.bytes, bytes);
+    expect(result.extension, '.gif');
+    final decoded = img.decodeGif(result.bytes)!;
     expect(decoded.width, 2);
     expect(decoded.height, 20);
     expect(decoded.getPixel(0, 0).r, 255);

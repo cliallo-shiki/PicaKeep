@@ -13,6 +13,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/cover_explore_owners.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 
 /// 快照格式版本。
 ///
@@ -45,19 +47,31 @@ String exploreContextDigest(List<String> components) {
 }
 
 class ExploreSnapshotStore {
-  ExploreSnapshotStore._([String? dirOverride]) : _dirOverride = dirOverride;
+  ExploreSnapshotStore._([String? dirOverride, this._coverStore])
+      : _dirOverride = dirOverride;
 
   static final ExploreSnapshotStore instance = ExploreSnapshotStore._();
 
   /// 测试专用构造：传入临时目录，避免依赖全局 [App.dataPath]。
   @visibleForTesting
-  static ExploreSnapshotStore forTesting(String dirPath) =>
-      ExploreSnapshotStore._(dirPath);
+  static ExploreSnapshotStore forTesting(String dirPath,
+          {CoverLifecycleStore? coverStore}) =>
+      ExploreSnapshotStore._(dirPath, coverStore);
 
   final String? _dirOverride;
+  final CoverLifecycleStore? _coverStore;
 
-  String get _baseDir =>
-      _dirOverride ?? '${App.dataPath}/explore_snapshots';
+  Future<void> _synchronizeOwners() async {
+    if (_dirOverride != null && _coverStore == null) return;
+    try {
+      await synchronizeExploreCoverOwners(
+          directory: _baseDir, store: _coverStore);
+    } catch (_) {
+      // 封面索引失败不改变快照保存/删除的业务结果，启动时会重新对账。
+    }
+  }
+
+  String get _baseDir => _dirOverride ?? '${App.dataPath}/explore_snapshots';
 
   /// 把 snapshotId 拆成 (sourceKey, restHash)。
   /// snapshotId = `sourceKey|entryId|optionId|userId`
@@ -85,7 +99,7 @@ class ExploreSnapshotStore {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return null;
       if (decoded['version'] != _kSnapshotVersion) return null;
-      return Map<String, dynamic>.from(decoded as Map);
+      return Map<String, dynamic>.from(decoded);
     } catch (_) {
       return null;
     }
@@ -105,6 +119,7 @@ class ExploreSnapshotStore {
       final part = File('${file.path}.part');
       await part.writeAsString(encoded, flush: true);
       await part.rename(file.path);
+      await _synchronizeOwners();
     } catch (_) {}
   }
 
@@ -115,6 +130,7 @@ class ExploreSnapshotStore {
       if (await file.exists()) await file.delete();
       final part = File('${file.path}.part');
       if (await part.exists()) await part.delete();
+      await _synchronizeOwners();
     } catch (_) {}
   }
 
@@ -123,6 +139,7 @@ class ExploreSnapshotStore {
     try {
       final dir = Directory('$_baseDir/$sourceKey');
       if (await dir.exists()) await dir.delete(recursive: true);
+      await _synchronizeOwners();
     } catch (_) {}
   }
 
@@ -130,12 +147,14 @@ class ExploreSnapshotStore {
   Future<void> clearAll() async {
     try {
       final dir = Directory(_baseDir);
-      if (!await dir.exists()) return;
-      await for (final entity in dir.list()) {
-        try {
-          await entity.delete(recursive: true);
-        } catch (_) {}
+      if (await dir.exists()) {
+        await for (final entity in dir.list()) {
+          try {
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
       }
+      await _synchronizeOwners();
     } catch (_) {}
   }
 }

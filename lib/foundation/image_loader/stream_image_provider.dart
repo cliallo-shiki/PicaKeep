@@ -10,6 +10,7 @@ class StreamImageLoadResult {
     required this.stream,
     this.expectedTotalBytes,
     this.cancel,
+    this.onDecodeFailure,
   });
 
   final Stream<List<int>> stream;
@@ -17,6 +18,9 @@ class StreamImageLoadResult {
 
   /// Discard a response whose headers arrived before a consumer was admitted.
   final Future<void> Function()? cancel;
+
+  /// 已读完的字节不可解码时，由实际来源决定是否可以重新读取。
+  final Future<bool> Function()? onDecodeFailure;
 }
 
 class StreamImageAbortSignal {
@@ -38,6 +42,11 @@ class StreamImageProvider extends BaseImageProvider<StreamImageProvider> {
   final FutureOr<StreamImageLoadResult> Function()? loadWithProgress;
   final String imageKey;
   final StreamImageAbortSignal? abortSignal;
+  StreamImageLoadResult? _lastLoad;
+
+  @override
+  Future<bool> recoverDecodeFailure(Object error) async =>
+      await _lastLoad?.onDecodeFailure?.call() ?? false;
 
   StreamImageProvider(this.loader, this.imageKey, {this.abortSignal})
       : loadWithProgress = null;
@@ -67,6 +76,7 @@ class StreamImageProvider extends BaseImageProvider<StreamImageProvider> {
     final result = loadWithProgress == null
         ? StreamImageLoadResult(stream: await loader!())
         : await loadWithProgress!();
+    _lastLoad = result;
     try {
       limits?.check(result.expectedTotalBytes ?? 0);
     } catch (_) {

@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
+
 import 'dart:ui' as ui;
 
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
@@ -17,6 +18,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
+import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/original_image_operations.dart';
@@ -31,6 +33,8 @@ import 'package:share_plus_platform_interface/method_channel/method_channel_shar
 import 'package:share_plus_platform_interface/share_plus_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart' as sqlite_loader;
+
+import 'support/cover_lifecycle_fixture.dart';
 
 class _TaskPaths extends PathProviderPlatform {
   _TaskPaths(this.root);
@@ -167,10 +171,22 @@ Future<void> _until(WidgetTester tester, bool Function() condition,
   expect(condition(), isTrue, reason: reason);
 }
 
+/// The width cases run with the Ahem test font, where the `E1 : P1` badge is
+/// much wider than on a real device. The bottom toolbar already overflowed
+/// before 051 removed the 48 px 1:1 button (149 px at 320 and 69 px at 400);
+/// the removal must reduce that overflow, never increase it.
+double? _overflowPixels(Object? exception) {
+  final match =
+      RegExp(r'overflowed by ([\d.]+) pixels').firstMatch('$exception');
+  return match == null ? null : double.parse(match.group(1)!);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory root;
+  late List<File> baseOriginals;
   late List<File> originals;
+  var caseSerial = 0;
   late Appdata previousAppdata;
   late FileSelectorPlatform previousFileSelector;
   late SharePlatform previousShare;
@@ -219,7 +235,7 @@ void main() {
       }
       return null;
     });
-    originals = [];
+    baseOriginals = [];
     for (var i = 0; i < _colors.length; i++) {
       final recorder = ui.PictureRecorder();
       Canvas(recorder).drawRect(
@@ -229,13 +245,13 @@ void main() {
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
       image.dispose();
       picture.dispose();
-      final file = File('${root.path}/original-$i.png');
+      final file = File('${root.path}/base-original-$i.png');
       await file.writeAsBytes(bytes!.buffer.asUint8List());
-      originals.add(file);
+      baseOriginals.add(file);
     }
   });
 
-  setUp(() {
+  setUp(() async {
     appdata.settings = List.of(Appdata().settings);
     appdata.settings[0] = '0';
     appdata.settings[7] = '0';
@@ -246,14 +262,21 @@ void main() {
     appdata.settings[55] = '0';
     appdata.settings[76] = '0';
     appdata.implicitData[1] = '0';
-    // Every test in this file decodes the same four task-owned PNG paths, so
-    // the provider key (and therefore the SDK image cache entry) repeats across
-    // tests. A previous test's reader release disposes its codec, and a later
-    // test that re-resolves the still-cached provider then reads that retired
-    // codec ("Original reader codec has been disposed"). Retire the decoded
-    // entries between tests so each one decodes its own provider instance.
+    // Give every test its own four file paths. The reader session caches
+    // decoders by path; reusing one path across tests lets a later decode
+    // resolve a completer whose codec the previous reader already disposed
+    // ("Original reader codec has been disposed"). Unique paths isolate the
+    // codec lifetime per test instead of relying on cache-clear timing.
+    final caseRoot =
+        await Directory('${root.path}/case-${caseSerial++}').create();
+    originals = [
+      for (var i = 0; i < baseOriginals.length; i++)
+        await baseOriginals[i].copy('${caseRoot.path}/original-$i.png'),
+    ];
+    // Still retire any entries an earlier test left live in the SDK cache.
     PaintingBinding.instance.imageCache.clear();
     PaintingBinding.instance.imageCache.clearLiveImages();
+    BaseImageProvider.clearCache();
     saveDialog = _TaskSaveDialog(File(
         '${root.path}/saved-${DateTime.now().microsecondsSinceEpoch}.png'));
     FileSelectorPlatform.instance = saveDialog;
@@ -270,6 +293,7 @@ void main() {
         .setMockMethodCallHandler(MethodChannelShare.channel, null);
     HistoryManager().dispose();
     LocalFavoritesManager().dispose();
+    await closeCoverLifecycleFixture();
     setManagedDataRootOverride(null);
     appdata = previousAppdata;
     if (await root.exists()) await root.delete(recursive: true);
@@ -278,8 +302,9 @@ void main() {
   Future<ComicReadingPageLogic> open(WidgetTester tester, _TaskReadingData data,
       String layout, ReaderDisplayMode mode,
       {int initialPage = 1,
-      ReaderLargeImagePolicy policy = ReaderLargeImagePolicy.safeWhole}) async {
-    tester.view.physicalSize = const Size(1200, 900);
+      ReaderLargeImagePolicy policy = ReaderLargeImagePolicy.safeWhole,
+      Size size = const Size(1200, 900)}) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     appdata.settings[9] = layout;
     appdata.settings[readerImagePipelineSettingIndex] =
@@ -315,8 +340,28 @@ void main() {
     return logic;
   }
 
+  /// The four task-owned PNG paths are reused by every reader in this file.
+  /// Retire both image caches and give the async source release a real-zone
+  /// turn, so the next test cannot resolve a completer whose codec was already
+  /// disposed by the reader it just closed (the `codec disposed` flake).
+  Future<void> retireImageCaches(WidgetTester tester) async {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    BaseImageProvider.clearCache();
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)));
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+  }
+
   Future<void> close(WidgetTester tester, ComicReadingPageLogic logic,
       _TaskReadingData data) async {
+    // Quiesce in-flight image work before unmounting. Disposing a codec while
+    // getNextFrame is pending reports "codec has been disposed" through the
+    // image resource service, which is unrelated to the operation under test.
+    await _pump(tester, frames: 4);
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 15)));
     await tester.pumpWidget(const SizedBox());
     await _until(
         tester,
@@ -337,14 +382,16 @@ void main() {
     logic.focusNode.dispose();
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
+    await retireImageCaches(tester);
     expect(tester.takeException(), isNull);
   }
 
   for (final layout in ['1', '4', '5']) {
     for (final mode in ReaderDisplayMode.values) {
       testWidgets(
-          'full reader layout $layout ${mode.name}: native button and ten exits release original sources',
+          'full reader layout $layout ${mode.name}: native pixels action and ten exits release original sources',
           (tester) async {
+        appdata.settings[50] = 'cn';
         for (var iteration = 0; iteration < 10; iteration++) {
           final data = _TaskReadingData(
               originals, 'lifecycle-$layout-${mode.name}-$iteration');
@@ -352,9 +399,39 @@ void main() {
           logic.tools = true;
           logic.update();
           await _pump(tester);
+          if (iteration == 0) {
+            // 1:1 moved from the bottom toolbar into reading settings. Scope
+            // the absence check to the toolbar so the settings row's identical
+            // icon cannot mask a leftover toolbar button.
+            final bottom =
+                find.byKey(const ValueKey('reader-bottom-toolbar'));
+            expect(bottom, findsOneWidget);
+            expect(
+                find.descendant(
+                    of: bottom, matching: find.byIcon(Icons.zoom_in_map)),
+                findsNothing,
+                reason: 'the native-pixels button must leave the toolbar');
+            expect(
+                find.descendant(
+                    of: bottom, matching: find.byTooltip('原始像素')),
+                findsNothing,
+                reason: 'its tooltip must leave with the button');
+            for (final icon in [
+              Icons.fullscreen,
+              Icons.favorite_outline,
+              Icons.timer_sharp,
+              Icons.format_list_numbered,
+              Icons.save_alt,
+              Icons.share,
+            ]) {
+              expect(find.descendant(of: bottom, matching: find.byIcon(icon)),
+                  findsWidgets,
+                  reason: '$icon must remain reachable on the toolbar');
+            }
+          }
           final before = logic.photoViewController;
           final sourceCount = data.sources.length;
-          await tester.tap(find.byIcon(Icons.zoom_in_map));
+          logic.showNativePixels();
           await _pump(tester);
           final scaleKey =
               layout == '4' ? -logic.index : logic.activePhotoControllerIndex;
@@ -400,6 +477,13 @@ void main() {
           expect(selected.page, 0);
           expect(selected.episode, 1);
           final originalId = data.workId;
+          // Let the visible page finish decoding before navigating away. A
+          // page jump retires the previous provider; if a frame request is
+          // still pending it surfaces as the known "codec has been disposed"
+          // image-cache flake instead of exercising the operation.
+          await _pump(tester, frames: 4);
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)));
           logic.pageController.jumpToPage(2);
           logic.order = 2;
           data.workId = 'other-work';
@@ -563,6 +647,64 @@ void main() {
       await close(tester, logic, data);
       expect(operationSources.every((source) => source.disposed), isTrue);
       expect(ReaderPageFileLease.activeLeaseCount, 0);
+    });
+  }
+
+  // Width coverage runs after the operation/selection workflows: these two
+  // readers are the last users of the same four original files, so retiring
+  // their decoded entries cannot race a later share test.
+  for (final size in [const Size(320, 640), const Size(400, 800)]) {
+    testWidgets(
+        'bottom toolbar keeps the remaining actions without new overflow at $size',
+        (tester) async {
+      appdata.settings[50] = 'cn';
+      final data = _TaskReadingData(
+          originals, 'toolbar-${size.width.round()}x${size.height.round()}');
+      final logic = await open(
+          tester, data, '1', ReaderDisplayMode.sharpFirst,
+          policy: ReaderLargeImagePolicy.strictOriginal, size: size);
+      logic.tools = true;
+      logic.update();
+      await _pump(tester);
+      final bottom = find.byKey(const ValueKey('reader-bottom-toolbar'));
+      expect(bottom, findsOneWidget);
+      for (final icon in [
+        Icons.fullscreen,
+        Icons.favorite_outline,
+        Icons.timer_sharp,
+        Icons.format_list_numbered,
+        Icons.save_alt,
+        Icons.share,
+      ]) {
+        expect(find.descendant(of: bottom, matching: find.byIcon(icon)),
+            findsWidgets,
+            reason: '$icon must remain reachable at $size');
+      }
+      expect(find.descendant(of: bottom, matching: find.byIcon(Icons.zoom_in_map)),
+          findsNothing);
+      expect(find.descendant(of: bottom, matching: find.byTooltip('原始像素')),
+          findsNothing);
+      final overflow = tester.takeException();
+      if (overflow != null) {
+        // This Row already overflowed before 051 under the wide Ahem font. The
+        // 149/69 baseline is DERIVED from the post-change 101/21 plus the 48 px
+        // button that was removed; it was not measured by checking out the old
+        // toolbar. A new button or a wider label would push the value past the
+        // recorded post-change cap.
+        final pixels = _overflowPixels(overflow);
+        expect(pixels, isNotNull,
+            reason: 'only the known bottom-toolbar overflow is tolerated: '
+                '$overflow');
+        final cap = (size.width <= 320 ? 101.0 : 21.0);
+        expect(pixels!, lessThanOrEqualTo(cap + .1),
+            reason: 'the 1:1 removal must not add toolbar overflow at $size');
+      }
+      await close(tester, logic, data);
+      // Width cases run last, but make the codec hand-off explicit: they add
+      // two more readers over the same files and must not poison any suite that
+      // appends tests after this loop.
+      await retireImageCaches(tester);
+      expect(tester.takeException(), isNull);
     });
   }
 }

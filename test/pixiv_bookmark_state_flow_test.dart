@@ -160,7 +160,17 @@ void main() {
 
     expect(targets, [false]);
     expect(find.byIcon(Icons.bookmark_border), findsOneWidget);
-    expect(find.byIcon(Icons.bookmark), findsNothing);
+    // 041：收藏图标改成空心/实心双图标交叉淡入，实心层仍在树里、靠 Opacity
+    // 隐藏，所以这里断言「不可见」而不是「不存在」。
+    expect(
+        tester
+            .widget<Opacity>(find
+                .ancestor(
+                    of: find.byIcon(Icons.bookmark),
+                    matching: find.byType(Opacity))
+                .first)
+            .opacity,
+        0);
     expect(find.text('收藏'), findsOneWidget);
 
     final addAction = find.ancestor(

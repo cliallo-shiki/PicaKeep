@@ -19,6 +19,10 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   /// input (for example ZIP's directory). This is not a catalog-cache budget.
   int get readerInputOverheadBytes => 0;
 
+  /// 仅在字节已取到但解码失败时调用。封面可失效坏缓存或切换来源；
+  /// 每次展示最多重试一次，网络/权限/预算错误不触发此恢复。
+  Future<bool> recoverDecodeFailure(Object error) async => false;
+
   @override
   ImageStreamCompleter loadImage(T key, ImageDecoderCallback decode) {
     final chunkEvents = StreamController<ImageChunkEvent>();
@@ -32,8 +36,10 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
   Future<ui.Codec> _loadBufferAsync(
     T key,
     StreamController<ImageChunkEvent> chunkEvents,
-    ImageDecoderCallback decode,
-  ) async {
+    ImageDecoderCallback decode, {
+    bool allowRecovery = true,
+  }) async {
+    var decoding = false;
     try {
       Uint8List? data;
       var fromRawCache = false;
@@ -95,6 +101,7 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
         rethrow;
       }
       final encoded = data;
+      decoding = true;
       final buffer = await observeReaderImageStage(ReaderImageStage.decode,
           () => ui.ImmutableBuffer.fromUint8List(encoded));
       // 子类可通过 targetDecodeWidth 指定按宽缩放解码（如封面缩略图），
@@ -126,12 +133,25 @@ abstract class BaseImageProvider<T extends BaseImageProvider<T>>
       return await observeReaderImageStage(
           ReaderImageStage.decode, () => decode(buffer));
     } catch (e) {
+      if (decoding && allowRecovery) {
+        var recovered = false;
+        try {
+          recovered = await recoverDecodeFailure(e);
+        } catch (_) {
+          // 恢复失败继续报告原解码错误，下一次可见请求仍可重新尝试。
+        }
+        if (recovered) {
+          evictKey(key.key);
+          return await _loadBufferAsync(key, chunkEvents, decode,
+              allowRecovery: false);
+        }
+      }
       scheduleMicrotask(() {
         PaintingBinding.instance.imageCache.evict(key);
       });
       rethrow;
     } finally {
-      chunkEvents.close();
+      if (!chunkEvents.isClosed) chunkEvents.close();
     }
   }
 

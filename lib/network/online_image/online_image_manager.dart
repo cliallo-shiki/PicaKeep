@@ -33,10 +33,21 @@ class OnlineImageManager {
   @visibleForTesting
   OnlineImageManager.forTesting(this._dio);
   static final OnlineImageManager instance = OnlineImageManager._();
+
+  /// Read-only diagnostic mapping for preview logs. Never changes retry paths.
+  static int? httpStatusOf(Object error) =>
+      error is DioException ? error.response?.statusCode : null;
+
   final Dio _dio;
   final _inFlight = <String, _ImageTransfer>{};
   final _revisions = <String, int>{};
   int _nextRevision = 0;
+
+  /// 封面生命周期使用同一磁盘身份接管现有字节，避免另存一份图片。
+  String cacheIdentityFor(String url, {Map<String, String>? headers,
+      bool followRedirects = true, int maximumBytes = OnlineImageCache.maxInputBytes}) =>
+      _key(url, headers, null, maximumBytes,
+          followRedirects: followRedirects);
 
   String _baseKey(String url, Map<String, String>? headers, String? identity,
       int maximumBytes,

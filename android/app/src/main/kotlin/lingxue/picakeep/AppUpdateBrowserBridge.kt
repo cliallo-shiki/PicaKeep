@@ -51,6 +51,7 @@ class AppUpdateBrowserBridge private constructor(
         private const val CANCELLED = "verification_cancelled"
         private const val TIMEOUT = "verification_timeout"
         private const val LIMIT = 16384
+        private const val TAG = "PicaKeepUpdate"
         private val control = Regex("[\\p{Cc}]")
 
         fun connect(activity: Activity, messenger: BinaryMessenger) =
@@ -63,8 +64,10 @@ class AppUpdateBrowserBridge private constructor(
             val allowed = listOf("dmpdmp.com", "lanosso.com").any {
                 host == it || host.endsWith(".$it")
             } || (referer && host == "lingyusheng.lanzoul.com")
+            // Lanoss CDNs hand off downloads on non-443 ports (observed :446);
+            // https + trusted host is the security boundary, not the port.
             if (parsed.scheme != "https" || parsed.rawUserInfo != null ||
-                parsed.port !in listOf(-1, 443) || !allowed ||
+                parsed.port == 0 || !allowed ||
                 parsed.rawAuthority?.endsWith(":") == true) null
             else Uri.parse(parsed.toASCIIString()).takeIf { it.toString().length <= LIMIT }
         } catch (_: Exception) { null }
@@ -83,10 +86,13 @@ class AppUpdateBrowserBridge private constructor(
         var lastDocument: Uri,
         var result: MethodChannel.Result?,
     ) {
+        private val startedAt = System.currentTimeMillis()
         var committed: String? = null
         var webView: WebView? = null
         var dialog: Dialog? = null
         var timeout: Runnable? = null
+
+        fun elapsedMs() = System.currentTimeMillis() - startedAt
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -164,7 +170,9 @@ class AppUpdateBrowserBridge private constructor(
         active = session
         try {
             show(owner, session)
-            session.timeout = Runnable { fail(session, TIMEOUT, "蓝奏云网页验证超时，请重试或使用浏览器下载") }
+            session.timeout = Runnable {
+                fail(session, TIMEOUT, "蓝奏云网页验证超时，请重试或使用浏览器下载", "watchdog_40s")
+            }
                 .also { handler.postDelayed(it, 40000L) }
             val cookieManager = CookieManager.getInstance()
             cookieManager.setAcceptCookie(true)
@@ -177,14 +185,14 @@ class AppUpdateBrowserBridge private constructor(
                     // Cookie header pairs are separate Set-Cookie calls, scoped to initial URL.
                     cookieManager.setCookie(initial.toString(), "$cookie; Path=/; Secure") { accepted ->
                         if (active === session) {
-                            if (!accepted) fail(session, FAILURE, "无法准备网页验证，请重试或使用浏览器下载")
+                            if (!accepted) fail(session, FAILURE, "无法准备网页验证，请重试或使用浏览器下载", "cookie_rejected")
                             else if (--remaining == 0) load(session)
                         }
                     }
                 }
             }
         } catch (_: Exception) {
-            fail(session, FAILURE, "无法打开系统网页验证，请启用系统WebView或使用浏览器下载")
+            fail(session, FAILURE, "无法打开系统网页验证，请启用系统WebView或使用浏览器下载", "webview_create")
         }
     }
 
@@ -194,7 +202,7 @@ class AppUpdateBrowserBridge private constructor(
                 session.webView?.loadUrl(session.initial.toString(),
                     mapOf("Referer" to session.lastDocument.toString()))
             } catch (_: Exception) {
-                fail(session, FAILURE, "无法加载蓝奏云验证页面，请重试或使用浏览器下载")
+                fail(session, FAILURE, "无法加载蓝奏云验证页面，请重试或使用浏览器下载", "load_url")
             }
         }
     }
@@ -305,8 +313,21 @@ class AppUpdateBrowserBridge private constructor(
         private fun navigation(raw: String?): Boolean {
             if (active !== session) return true
             if (raw != null && trusted(raw) != null) return false
-            fail(session, FAILURE, "网页验证遇到不受支持的跳转，请使用浏览器下载")
+            fail(session, FAILURE, "网页验证遇到不受支持的跳转，请使用浏览器下载",
+                "navigation_untrusted_${registrable(raw)}")
             return true
+        }
+
+        /** Shape only: scheme, port, ASCII-ness and last two host labels. */
+        private fun registrable(raw: String?): String {
+            if (raw == null) return "null"
+            val ascii = raw.all { it.code in 0x21..0x7e }
+            val parsed = runCatching { URI(raw) }.getOrNull()
+                ?: return "parsefail_ascii=$ascii"
+            val labels = (parsed.host ?: "").lowercase(Locale.ROOT)
+                .split('.').filter { it.isNotEmpty() }
+            val host = if (labels.size >= 2) labels.takeLast(2).joinToString(".") else "single"
+            return "${parsed.scheme}_${parsed.port}_${host}_ascii=$ascii"
         }
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean =
             if (request.isForMainFrame) navigation(request.url.toString())
@@ -318,13 +339,14 @@ class AppUpdateBrowserBridge private constructor(
                 (request.isForMainFrame && trusted(request.url.toString()) == null)
             if (!blocked) return null
             if (request.isForMainFrame) handler.post {
-                fail(session, FAILURE, "网页验证遇到不受支持的跳转，请使用浏览器下载")
+                fail(session, FAILURE, "网页验证遇到不受支持的跳转，请使用浏览器下载", "intercept_main_frame")
             }
             return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(),
                 ByteArrayInputStream(ByteArray(0)))
         }
         override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
             if (!navigation(url)) {
+                android.util.Log.i(TAG, "page_started elapsed_ms=${session.elapsedMs()}")
                 session.committed = null
                 progress.visibility = View.VISIBLE
             }
@@ -337,23 +359,31 @@ class AppUpdateBrowserBridge private constructor(
             if (session.committed == url && view?.url == url) {
                 trusted(url)?.let { session.lastDocument = it }
             }
+            android.util.Log.i(TAG,
+                "page_finished elapsed_ms=${session.elapsedMs()} committed=${session.committed != null}")
             progress.visibility = View.INVISIBLE
         }
         override fun onReceivedSslError(view: WebView?, ssl: SslErrorHandler, error: SslError?) {
             ssl.cancel()
-            fail(session, FAILURE, "网页验证证书无效，请稍后重试或使用浏览器下载")
+            fail(session, FAILURE, "网页验证证书无效，请稍后重试或使用浏览器下载", "ssl_error")
         }
         override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError?) {
-            if (request.isForMainFrame) fail(session, FAILURE, "网页验证网络失败，请重试或使用浏览器下载")
+            if (request.isForMainFrame) {
+                fail(session, FAILURE, "网页验证网络失败，请重试或使用浏览器下载",
+                    "network_error_${error?.errorCode}")
+            }
         }
         override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest, response: WebResourceResponse?) {
-            if (request.isForMainFrame) fail(session, FAILURE, "网页验证暂时不可用，请稍后重试或使用浏览器下载")
+            if (request.isForMainFrame) {
+                fail(session, FAILURE, "网页验证暂时不可用，请稍后重试或使用浏览器下载",
+                    "http_error_${response?.statusCode}")
+            }
         }
         override fun onReceivedHttpAuthRequest(view: WebView?, auth: HttpAuthHandler, host: String?, realm: String?) {
             auth.cancel()
         }
         override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-            fail(session, FAILURE, "系统网页组件已结束，请重试或使用浏览器下载")
+            fail(session, FAILURE, "系统网页组件已结束，请重试或使用浏览器下载", "render_process_gone")
             return true
         }
     }
@@ -364,26 +394,29 @@ class AppUpdateBrowserBridge private constructor(
             val url = raw?.let { trusted(it) }
             val referer = trusted(session.lastDocument.toString(), referer = true)
             if (url == null || referer == null) {
-                fail(session, FAILURE, "网页未提供受信下载链接，请使用浏览器下载")
+                fail(session, FAILURE, "网页未提供受信下载链接，请使用浏览器下载", "download_untrusted")
                 return
             }
             val headers = mutableMapOf("User-Agent" to session.userAgent, "Referer" to referer.toString())
             val cookie = CookieManager.getInstance().getCookie(url.toString())
             if (!cookie.isNullOrEmpty()) {
                 if (header(cookie) == null) {
-                    fail(session, FAILURE, "网页验证凭据无效，请重新获取下载链接")
+                    fail(session, FAILURE, "网页验证凭据无效，请重新获取下载链接", "download_cookie")
                     return
                 }
                 headers["Cookie"] = cookie
             }
             finish(session, mapOf("url" to url.toString(), "headers" to headers), null, null)
         } catch (_: Exception) {
-            fail(session, FAILURE, "无法完成网页验证，请重试或使用浏览器下载")
+            fail(session, FAILURE, "无法完成网页验证，请重试或使用浏览器下载", "download_exception")
         }
     }
 
-    private fun fail(session: Session, code: String, message: String) =
+    /** Stage names are fixed literals; URLs, cookies and bodies never reach logs. */
+    private fun fail(session: Session, code: String, message: String, stage: String = "unknown") {
+        android.util.Log.i(TAG, "browser_verify_fail code=$code stage=$stage")
         finish(session, null, code, message)
+    }
 
     private fun finish(session: Session, payload: Map<String, Any>?, code: String?, message: String?) {
         if (active !== session) return
@@ -409,6 +442,7 @@ class AppUpdateBrowserBridge private constructor(
         }
         session.webView = null
         // System WebView may persist normal site cookies. Never clear its global store/cache.
+        if (code == null) android.util.Log.i(TAG, "browser_verify_ok elapsed_ms=${session.elapsedMs()}")
         runCatching {
             if (code != null) result?.error(code, message, null) else result?.success(payload)
         }
@@ -417,7 +451,7 @@ class AppUpdateBrowserBridge private constructor(
     override fun close() {
         if (closed) return
         closed = true
-        active?.let { fail(it, CANCELLED, "页面已关闭，网页验证已取消") }
+        active?.let { fail(it, CANCELLED, "页面已关闭，网页验证已取消", "activity_closed") }
         channel.setMethodCallHandler(null)
         handler.removeCallbacksAndMessages(null)
         activity = null

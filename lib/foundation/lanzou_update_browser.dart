@@ -80,6 +80,8 @@ Future<LanzouBrowserResult> verifyLanzouUpdateInApp(
     if (error.code == 'verification_timeout') {
       throw const AppUpdateException('蓝奏云网页验证超时，请重试或使用浏览器下载');
     }
+    // Never forward arbitrary platform text: it could carry URLs or cookies.
+    // The cause is logged natively as a fixed stage name instead.
     throw const AppUpdateException('蓝奏云网页验证未完成，请重试或使用浏览器下载');
   } on MissingPluginException {
     throw const AppUpdateException('当前版本不支持应用内验证，请重启新安装包或使用浏览器下载');

@@ -1,28 +1,25 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/history_cover.dart';
+import 'package:picakeep/components/work_cover_image.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/download.dart';
-import 'package:picakeep/foundation/download_author_resolver.dart';
-import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
-import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/tools/translations.dart';
-import 'package:picakeep/tools/read_history_helper.dart';
-import 'package:picakeep/tools/history_cover.dart';
-import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'accounts/account_page_route.dart';
 import 'tool_display_config.dart';
+import 'history_open.dart';
 import 'history_page.dart';
 import 'image_favorites.dart';
 import 'app_capabilities_page.dart';
@@ -32,6 +29,8 @@ import 'tools.dart';
 import 'download_page.dart';
 import 'downloading/downloading_page.dart';
 import 'local_library_page.dart';
+import 'lost_downloads_page.dart';
+import 'me_page_download_count_loader.dart';
 import 'online_comic/eh_comic_page_v2.dart';
 import 'online_comic/nhentai_comic_page_v2.dart';
 import 'online_comic/jm_comic_page_v2.dart';
@@ -73,6 +72,29 @@ class _MePageCachedState {
 }
 
 class _MePageState extends State<MePage> {
+  bool _clearingCache = false;
+
+  Future<void> _confirmClearCache() async {
+    if (_clearingCache) return;
+    _clearingCache = true;
+    try {
+      final cleared = await confirmCacheCleanup(context,
+          title: '清除缓存',
+          description: '清理可回收的图片和阅读缓存。历史、收藏等记录、本地封面和正在使用的文件保留。',
+          onConfirmed: eraseCache);
+      if (cleared && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('清理完成，已保留受保护和正在使用的文件')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('清理未完成，请稍后重试')));
+      }
+    } finally {
+      _clearingCache = false;
+    }
+  }
   static const Duration _historyLoadDelay = Duration.zero;
   static const Duration _historyCoverRevealDelay =
       kDebugMode ? Duration(milliseconds: 420) : Duration.zero;
@@ -97,7 +119,7 @@ class _MePageState extends State<MePage> {
   /// [HistoryManager.recentLimit] 条用于卡片预览，计数会卡在 20。
   int _historyTotal = 0;
   bool _historyLoaded = false;
-  bool _loadingDownloadCount = false;
+  late final MePageDownloadCountLoader _downloadCountLoader;
   bool _localLibraryCountLoaded = false;
   bool _loadingRemoteSummary = false;
   bool _remoteSummaryResolved = false;
@@ -115,6 +137,27 @@ class _MePageState extends State<MePage> {
   void initState() {
     super.initState();
     AppStartupTrace.log('MePage.initState');
+    _downloadCountLoader = MePageDownloadCountLoader(
+      sourceVersion: () => (
+        App.dataPath,
+        App.localDataVersion.value,
+        DownloadManager().databaseReadGeneration,
+        appdata.settings.join('\u0000'),
+      ),
+      resolve: _resolveDownloadCount,
+      onValue: (total) {
+        if (!mounted) return;
+        // A read that followed a path switch already covers the refresh timer
+        // scheduled by that switch's notification.
+        _downloadCountLoadTimer?.cancel();
+        _downloadCountLoadTimer = null;
+        setState(() => _downloadCount = total);
+        _cacheCurrentState();
+      },
+      onError: (error, stack) {
+        Log.warning('MePage', 'load download count failed: $error');
+      },
+    );
     _restoreCachedState();
     StateController.putSimpleController(() {
       if (!mounted) {
@@ -127,8 +170,6 @@ class _MePageState extends State<MePage> {
     App.serviceConfigVersion.addListener(_handleServiceStateChanged);
     App.serviceRuntimeVersion.addListener(_handleServiceStateChanged);
     App.toolDisplayConfigVersion.addListener(_handleToolDisplayConfigChanged);
-    OnlineDownloadManager.instance.version
-        .addListener(_handleDownloadVersionChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppStartupTrace.log('MePage.firstPostFrame');
       if (!mounted) {
@@ -142,14 +183,13 @@ class _MePageState extends State<MePage> {
   @override
   void dispose() {
     _cacheCurrentState();
+    _downloadCountLoader.dispose();
     _cancelScheduledLoads();
     App.localDataVersion.removeListener(_handleLocalDataChanged);
     App.serviceConfigVersion.removeListener(_handleServiceStateChanged);
     App.serviceRuntimeVersion.removeListener(_handleServiceStateChanged);
     App.toolDisplayConfigVersion
         .removeListener(_handleToolDisplayConfigChanged);
-    OnlineDownloadManager.instance.version
-        .removeListener(_handleDownloadVersionChanged);
     StateController.remove<SimpleController>("me_page");
     super.dispose();
   }
@@ -250,10 +290,6 @@ class _MePageState extends State<MePage> {
     _scheduleProgressiveLoads(forceRefresh: true);
   }
 
-  void _handleDownloadVersionChanged() {
-    if (mounted) setState(() {});
-  }
-
   void _handleServiceStateChanged() {
     _remoteSummaryLoadTimer?.cancel();
     _remoteSummaryLoadTimer = Timer(
@@ -316,10 +352,8 @@ class _MePageState extends State<MePage> {
       }
       final manager = DownloadManager();
       await manager.init();
-      return manager
-          .getAll()
-          .where((item) => !isPixivDownloadRecord(item))
-          .length;
+      final items = await manager.getAllAsync();
+      return items.where((item) => !isPixivDownloadRecord(item)).length;
     }
 
     if (forceRefresh) {
@@ -336,25 +370,8 @@ class _MePageState extends State<MePage> {
         .length;
   }
 
-  Future<void> _loadDownloadCount({bool forceRefresh = false}) async {
-    if (_loadingDownloadCount) {
-      return;
-    }
-    _loadingDownloadCount = true;
-    try {
-      final total = await _resolveDownloadCount(forceRefresh: forceRefresh);
-      if (mounted) {
-        setState(() {
-          _downloadCount = total;
-        });
-        _cacheCurrentState();
-      }
-    } catch (e) {
-      print('[PicaKeep] MePage: load download count failed: $e');
-    } finally {
-      _loadingDownloadCount = false;
-    }
-  }
+  Future<void> _loadDownloadCount({bool forceRefresh = false}) =>
+      _downloadCountLoader.load(forceRefresh: forceRefresh);
 
   Future<void> _loadLocalLibraryCount({bool forceRefresh = false}) async {
     try {
@@ -789,59 +806,6 @@ class _MePageState extends State<MePage> {
     );
   }
 
-  File _coverFile(History item) {
-    final cover = item.cover.trim();
-    if (cover.isNotEmpty && (cover.startsWith('/') || cover.contains(':\\'))) {
-      return File(cover);
-    }
-    try {
-      final file =
-          DownloadManager().getCoverFromCandidates(item.candidateDownloadIds());
-      if (file.existsSync()) {
-        return file;
-      }
-    } catch (_) {}
-    final localComic = LocalLibraryManager()
-        .findCachedByCandidates(item.candidateDownloadIds());
-    if (localComic != null) {
-      final coverPath = resolveLocalComicCoverPath(
-        localComic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      if (coverPath.isNotEmpty) {
-        return File(coverPath);
-      }
-    }
-    return File('');
-  }
-
-  ImageProvider<Object>? _coverImageProvider(History item) {
-    final cover = item.cover.trim();
-    if (cover.startsWith('http://') || cover.startsWith('https://')) {
-      // 同 HistoryPage：按源补鉴权头并走 OnlineImageManager 缓存，
-      // 否则 Pixiv 这类有防盗链的源只会显示占位图。
-      return onlineCoverProvider(
-        url: cover,
-        headers: historyCoverHeaders(item),
-      );
-    }
-    if (cover.isNotEmpty && (cover.startsWith('/') || cover.contains(':\\'))) {
-      return FileImage(File(cover));
-    }
-    final localComic = LocalLibraryManager()
-        .findCachedByCandidates(item.candidateDownloadIds());
-    if (localComic != null) {
-      final coverPath = resolveLocalComicCoverPath(
-        localComic,
-        legacyTargets: item.candidateDownloadIds(),
-      );
-      if (coverPath.isNotEmpty) {
-        return FileImage(File(coverPath));
-      }
-    }
-    return null;
-  }
-
   @override
   Widget build(BuildContext context) {
     return SizedBox.expand(
@@ -993,98 +957,38 @@ class _MePageState extends State<MePage> {
   }
 
   Widget _buildCoverImage(BuildContext context, History item) {
-    final imageProvider = _coverImageProvider(item);
-    if (imageProvider != null) {
-      return Image(
-        image: imageProvider,
-        width: 96,
-        height: 128,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-          if (wasSynchronouslyLoaded || frame != null) {
-            return child;
-          }
-          return _historyPlaceholder(context);
-        },
-        errorBuilder: (context, error, stackTrace) {
-          return _historyPlaceholder(context);
-        },
-      );
-    }
-
-    final cover = _coverFile(item);
-    if (!cover.existsSync()) {
-      return _historyPlaceholder(context);
-    }
-    return Image.file(
-      cover,
-      width: 96,
-      height: 128,
-      fit: BoxFit.cover,
-      filterQuality: FilterQuality.medium,
-      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
-        if (wasSynchronouslyLoaded || frame != null) {
-          return child;
-        }
-        return _historyPlaceholder(context);
-      },
-      errorBuilder: (context, error, stackTrace) {
-        return _historyPlaceholder(context);
+    return HistoryCoverBuilder(
+      key: ValueKey(item.target),
+      item: item,
+      builder: (context, provider) {
+        if (provider == null) return _historyPlaceholder(context);
+        return WorkCoverImage(
+          provider: provider,
+          width: 96,
+          height: 128,
+          placeholderBuilder: _historyPlaceholder,
+        );
       },
     );
   }
 
-  void _openComicFromHistory(BuildContext context, History history) async {
-    try {
-      final localLibraryManager = LocalLibraryManager();
-      DownloadedItem? comic = await localLibraryManager
-          .findByCandidates(history.candidateDownloadIds());
-      if (comic == null &&
-          await localLibraryManager.shouldUseDirectCurrentDownloadManager()) {
-        final dm = DownloadManager();
-        await dm.init();
-        comic = await dm
-            .getComicOrNullFromCandidates(history.candidateDownloadIds());
-      }
-      comic ??= await const RemoteLibraryDataSource()
-          .findByCandidates(history.candidateDownloadIds());
-      if (comic != null) {
-        if (!context.mounted) return;
-        await ensureHistoryBeforeRead(
-          comic,
-          legacyTargets: history.candidateDownloadIds(),
-        );
-        if (mounted) {
-          setState(() {
-            final cover = resolveLocalComicCover(
-              comic!,
-              legacyTargets: history.candidateDownloadIds(),
-            );
-            history.target = comic.id;
-            history.title = comic.name;
-            history.subtitle = resolveDownloadedAuthors(comic).join(', ');
-            if (cover.existsSync()) {
-              history.cover = cover.path;
-            }
-          });
-          _cacheCurrentState();
-        }
-        if (!context.mounted) return;
-        await App.pushInner(
-          () => comic!.createReadingPage(ep: history.ep, page: history.page),
-        );
-      } else if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("未找到该漫画".tl)),
-        );
-      }
-    } catch (e) {
-      print('[PicaKeep] MePage: _openComicFromHistory failed: $e');
-    }
+  Future<void> _openComicFromHistory(
+      BuildContext context, History history) async {
+    await openHistoryTarget(context, history);
+    if (!mounted) return;
+    // 最近 20 条 + 总数按 db 重查（阅读会更新 time/ep，卡片排序需刷新）。
+    await _loadHistoryPreview();
   }
 
   Widget _buildDownloadingCard(BuildContext context) {
+    // 下载进度只影响队列摘要，不能每次通知都重建历史封面横条。
+    return ValueListenableBuilder<int>(
+      valueListenable: OnlineDownloadManager.instance.version,
+      builder: (context, _, __) => _buildDownloadingSummary(context),
+    );
+  }
+
+  Widget _buildDownloadingSummary(BuildContext context) {
     final manager = OnlineDownloadManager.instance;
     final activeTasks = manager.tasks
         .where((t) => !t.completed && !t.cancelled && t.error == null)
@@ -1276,30 +1180,14 @@ class _MePageState extends State<MePage> {
           return () => Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => const TrashPage()),
               );
-        case clearCacheToolId:
-          return () {
-            unawaited(eraseCache().then((_) {
-              if (!context.mounted) {
-                return;
-              }
-              final messenger = ScaffoldMessenger.of(context);
-              messenger.hideCurrentSnackBar();
-              messenger.showSnackBar(
-                SnackBar(
-                  content: Text('缓存已清理'.tl),
-                  duration: const Duration(seconds: 1),
-                ),
+        case lostDownloadsToolId:
+          // 084：不补这个 case 时 `quickLabel` 会在快捷区留一个点不动的 chip
+          // （未知 id 在这里 return null）。
+          return () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const LostDownloadsPage()),
               );
-            }));
-            final messenger = ScaffoldMessenger.of(context);
-            messenger.hideCurrentSnackBar();
-            messenger.showSnackBar(
-              SnackBar(
-                content: Text('正在清理缓存'.tl),
-                duration: const Duration(seconds: 10),
-              ),
-            );
-          };
+        case clearCacheToolId:
+          return () => unawaited(_confirmClearCache());
         default:
           return null;
       }

@@ -1,10 +1,25 @@
 import 'dart:io' as io;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:picakeep/foundation/image_loader/jm_streaming_encoder.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
-import 'package:test/test.dart';
+
+class _CollectSink implements Sink<List<int>> {
+  // copy: true because the PNG path reuses its pending IDAT buffer; a real
+  // IOSink consumes each chunk synchronously.
+  final _builder = BytesBuilder(copy: true);
+
+  @override
+  void add(List<int> data) => _builder.add(data);
+
+  @override
+  void close() {}
+
+  Uint8List takeBytes() => _builder.takeBytes();
+}
 
 Uint8List _noise(int width, int height) {
   final bytes = Uint8List(width * height * 4);
@@ -228,6 +243,8 @@ void _expectTypedCap(Uint8List source, int width, int height, int segments,
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test('tiny height keeps all rows in last segment, straight alpha and views',
       () {
     const width = 7, height = 3, segments = 20;
@@ -404,4 +421,154 @@ void main() {
             .having((e) => e.width, 'width', width)
             .having((e) => e.height, 'height', height)));
   });
+
+  Uint8List compressible(int width, int height) {
+    final bytes = Uint8List(width * height * 4);
+    for (var y = 0; y < height; ++y) {
+      for (var x = 0; x < width; ++x) {
+        final offset = (y * width + x) * 4;
+        bytes[offset] = x & 255;
+        bytes[offset + 1] = y & 255;
+        bytes[offset + 2] = 40;
+        bytes[offset + 3] = 255;
+      }
+    }
+    return bytes;
+  }
+
+  test(
+      'PNG capacity is the zlib deflateBound hard bound and finish is zero-copy',
+      () {
+    const width = 600, height = 800;
+    final capacity = jmStreamingPngCapacity(width, height);
+    // F = 4WH + H includes one filter byte per row; deflateBound then adds the
+    // zlib framing and one 12-byte IDAT chunk header per 64 KiB.
+    const filtered = 4 * width * height + height;
+    const bound =
+        filtered + (filtered >> 12) + (filtered >> 14) + (filtered >> 25) + 13;
+    expect(capacity, bound + 57 + ((bound + 65535) ~/ 65536) * 12,
+        reason: 'capacity formula must stay a hard upper bound, not a guess');
+    final source = compressible(width, height);
+    final result = encodeJmReorderedRgba(source,
+        width: width,
+        height: height,
+        segments: 10,
+        encoding: JmDownloadImageEncoding.losslessPng,
+        maximumOutputBytes: capacity);
+    expect(result.length, lessThanOrEqualTo(capacity));
+    expect(result.length, lessThan(result.buffer.lengthInBytes),
+        reason: 'compressible content must not fill the hard bound');
+    expect(result.buffer.lengthInBytes, capacity,
+        reason: 'finish() must return a zero-copy view of the bounded buffer');
+    expect(img.decodePng(result), isNotNull);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('3000x3600 noisy PNG stays within the zlib deflateBound', () {
+    const width = 3000, height = 3600;
+    final capacity = jmStreamingPngCapacity(width, height);
+    expect(capacity, 43224774);
+    final source = _noise(width, height);
+    final result = encodeJmReorderedRgba(source,
+        width: width,
+        height: height,
+        segments: 10,
+        encoding: JmDownloadImageEncoding.losslessPng,
+        maximumOutputBytes: capacity);
+    expect(result.length, lessThanOrEqualTo(capacity));
+    // Noise is expected to sit almost exactly on zlib's deflateBound; that is
+    // the design, not a bug. Only exceeding the capacity would be a failure.
+    expect(capacity - result.length, lessThanOrEqualTo(64 << 10));
+    expect(result.buffer.lengthInBytes, capacity);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('JPEG scratch is the real strip workspace and validates width', () {
+    expect(jmJpegScratchBytes(3000), lessThanOrEqualTo(768 << 10));
+    expect(jmJpegScratchBytes(60000), 32 * 60000 + (640 << 10));
+    expect(() => jmJpegScratchBytes(0), throwsArgumentError);
+    expect(() => jmJpegScratchBytes(65536), throwsArgumentError);
+  });
+
+  test('3000x3600 worst-case JPEG stays under the calibrated output cap', () {
+    const width = 3000, height = 3600;
+    final cap = jpegOutputCap(width, height);
+    expect(cap, 49648576);
+    final source = _noise(width, height);
+    for (var i = 3; i < source.length; i += 4) {
+      source[i] = 255;
+    }
+    final builder = _CollectSink();
+    encodeJmReorderedRgbaToSink(source,
+        width: width,
+        height: height,
+        segments: 10,
+        encoding: JmDownloadImageEncoding.legacyJpeg,
+        maximumOutputBytes: cap,
+        output: builder);
+    final bytes = builder.takeBytes();
+    expect(bytes.length, lessThanOrEqualTo(cap));
+    expect(cap - bytes.length, greaterThanOrEqualTo(cap ~/ 10),
+        reason:
+            '4.5 B/px must leave at least ten percent headroom for this page');
+    // Both independent decoders must accept the 3000-wide strip stream.
+    final decoded = img.decodeJpg(bytes);
+    expect(decoded, isNotNull);
+    expect([decoded!.width, decoded.height], [width, height]);
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('Flutter decodes the 3000-wide strip JPEG stream', () async {
+    const width = 3000, height = 8;
+    final source = _noise(width, height);
+    final cap = jpegOutputCap(width, height);
+    final builder = _CollectSink();
+    encodeJmReorderedRgbaToSink(source,
+        width: width,
+        height: height,
+        segments: 1,
+        encoding: JmDownloadImageEncoding.legacyJpeg,
+        maximumOutputBytes: cap,
+        output: builder);
+    final bytes = builder.takeBytes();
+    expect(img.decodeJpg(bytes), isNotNull);
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      expect([descriptor.width, descriptor.height], [width, height]);
+      codec = await descriptor.instantiateCodec();
+      image = (await codec.getNextFrame()).image;
+      expect([image.width, image.height], [width, height]);
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer.dispose();
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('memory and sink encoders are byte-identical', () {
+    for (final mode in JmDownloadImageEncoding.values) {
+      const width = 257, height = 273;
+      final source = _noise(width, height);
+      final cap = mode == JmDownloadImageEncoding.legacyJpeg
+          ? jpegOutputCap(width, height)
+          : jmStreamingPngCapacity(width, height);
+      final builder = _CollectSink();
+      encodeJmReorderedRgbaToSink(source,
+          width: width,
+          height: height,
+          segments: 10,
+          encoding: mode,
+          maximumOutputBytes: cap,
+          output: builder);
+      final memory = encodeJmReorderedRgba(source,
+          width: width,
+          height: height,
+          segments: 10,
+          encoding: mode,
+          maximumOutputBytes: cap);
+      expect(builder.takeBytes(), orderedEquals(memory), reason: mode.value);
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

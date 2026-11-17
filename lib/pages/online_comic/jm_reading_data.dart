@@ -69,6 +69,8 @@ class JmReadingData extends ReadingData {
       scrambleId: kJmScrambleId,
       pictureName: fileName.replaceFirst(RegExp(r'\.[^.]+$'), ''),
       abortSignal: abortSignal,
+      // 056：阅读按**当前设置**实时生效；已缓存页不会再走重组。
+      maximumWorkingBytes: readJmRecombineMemoryLimit(appdata.settings).bytes,
     );
   }
 

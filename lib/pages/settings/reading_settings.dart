@@ -63,6 +63,8 @@ class ReadingSettings extends StatelessWidget {
         title: "夜间模式降低图片亮度".tl,
         settingsIndex: 18,
       ),
+      // 059：全局设置页提供五档；阅读器内面板只有三档（同一个 settings[81]）。
+      const ReaderBackgroundSettingTile(),
       SelectSetting(
         title: "预加载".tl,
         settingsIndex: 28,

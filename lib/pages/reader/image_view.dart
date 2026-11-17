@@ -34,10 +34,10 @@ extension ImageExt on ComicReadingPage {
   Widget buildComicView(
       ComicReadingPageLogic logic, BuildContext context, String target) {
     ScrollExtension.futurePosition = null;
-    final decoration = BoxDecoration(
-        color: useDarkBackground
-            ? Colors.black
-            : Theme.of(context).colorScheme.surface);
+    // 059：背景色只换来源，同一个 BoxDecoration 仍复用到 5 处
+    // （single 外层 / double 外层 / double gallery / continuous / 每页）。
+    final background = _readerBackgroundThemeOf(context);
+    final decoration = BoxDecoration(color: background.background);
     logic.configureReaderCacheLimits();
     logic.syncContinuousChapterGesture();
     final continuousEpisode = logic.order;

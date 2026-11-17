@@ -455,9 +455,12 @@ void main() {
       // tr**，却没有任何一行命中四排版选择器。旧判据只看"容器存在"（且把它算
       // 成"容器存在 + 零数据行"），会把 `div#gdt` 这类详情页容器也算进来，
       // 于是"拿到非列表页"被误报成"页面结构已变化"。
+      // 行内必须仍是画廊结构（`/g/` 链接 + `glink`）：034 之后没有画廊形状的
+      // 提示行不再计入容器行数，用它做夹具会让"真改版"红线落空。
       final parsed = parseEhGalleryList(
         '<html><body><table class="itg">'
-        '<tr><td>unknown layout</td></tr></table></body></html>',
+        '<tr><td><a href="/g/8/1234abcd/"><div class="glink">改版标题</div></a></td></tr>'
+        '</table></body></html>',
         responseUri: 'https://e-hentai.org/?p=0',
       );
       expect(parsed.galleries, isEmpty);
@@ -465,6 +468,28 @@ void main() {
       expect(parsed.containerRowCount, greaterThan(0));
       expect(parsed.containerFound, isTrue);
       expect(parsed.isParseFailure, isTrue);
+    });
+
+    test('只有表头行（table.itg gltc）：不是结构变化（P01 反例）', () {
+      final parsed = parseEhGalleryList(
+        '<table class="itg gltc"><tr><th>Title</th></tr></table>',
+        responseUri: 'https://e-hentai.org/?f_search=synthetic',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
+    });
+
+    test('只有 table.ptt 页码表：不是结构变化（P02 反例）', () {
+      final parsed = parseEhGalleryList(
+        '<p>No hits found</p><table class="ptt"><tr><td>1</td></tr></table>',
+        responseUri: 'https://e-hentai.org/?f_search=synthetic',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
     });
 
     test('容器存在但里面一行都没有：不是结构变化（真无结果）', () {

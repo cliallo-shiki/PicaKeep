@@ -23,6 +23,7 @@ import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
+import 'package:picakeep/pages/online_common/waterfall_columns.dart';
 import 'pixiv_author_page_v2.dart';
 import 'pixiv_comments_section.dart';
 import 'pixiv_detail_shell.dart';
@@ -895,20 +896,25 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
         ),
       ),
       if (works.isNotEmpty)
-        SliverMasonryGrid.count(
-          key: ValueKey('pixiv-related-grid-${feed.workId}'),
-          crossAxisCount: 2,
-          childCount: works.length,
-          itemBuilder: (context, index) => OnlineRecommendationCard(
-            key: ValueKey('pixiv-related-${works[index].id}'),
-            source: source,
-            comic: works[index],
-            bookmarks: _bookmarks,
-            actionsEnabled: active && feed.isCurrent,
-            blockedBy: blocking?.call(works[index]),
-            feedbackCurrent: feedbackCurrent,
-            onAccountsChanged: _load,
-            onOpenDetail: () => _openWork(works[index], recommendation: true),
+        KeyedSubtree(
+          // 顺序 Key 防"下一轮推荐替换条目后" masonry 的列高缓存错位
+          // （缓存按 child index 对齐，见 local_library_illust_view 的教训）。
+          key: WaterfallOrderKey([for (final work in works) work.id]),
+          child: SliverMasonryGrid.count(
+            key: ValueKey('pixiv-related-grid-${feed.workId}'),
+            crossAxisCount: readWaterfallColumns(),
+            childCount: works.length,
+            itemBuilder: (context, index) => OnlineRecommendationCard(
+              key: ValueKey('pixiv-related-${works[index].id}'),
+              source: source,
+              comic: works[index],
+              bookmarks: _bookmarks,
+              actionsEnabled: active && feed.isCurrent,
+              blockedBy: blocking?.call(works[index]),
+              feedbackCurrent: feedbackCurrent,
+              onAccountsChanged: _load,
+              onOpenDetail: () => _openWork(works[index], recommendation: true),
+            ),
           ),
         ),
       SliverToBoxAdapter(

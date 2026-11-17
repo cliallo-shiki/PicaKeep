@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
@@ -21,16 +22,16 @@ import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/explore_selection_state.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
-import 'package:picakeep/foundation/online_cover_pin_store.dart';
 import 'package:picakeep/network/base_comic.dart';
-import 'package:picakeep/network/online_image/online_image_cache.dart';
 import 'package:picakeep/pages/explore/explore_category_panel.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
 import 'package:picakeep/pages/explore/explore_keep_alive_switcher.dart';
 import 'package:picakeep/pages/explore/explore_result_page.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
+import 'package:picakeep/pages/explore/explore_source_pager.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 
@@ -46,7 +47,8 @@ enum ExploreTabKind { recommend, ranking, category }
 /// `_ExplorePageState._onCachePolicyChanged`（切走该档位时清盘）与
 /// `_ExploreFeedState`（首次加载读、加载完成写）。放其中一边、另一边抄一份，
 /// 正是本计划要消灭的那类"两份算法"。
-bool _snapshotPolicyIsPersistent() => normalizeExploreCachePolicy(
+bool _snapshotPolicyIsPersistent() =>
+    normalizeExploreCachePolicy(
         exploreCachePolicySettingIndex < appdata.settings.length
             ? appdata.settings[exploreCachePolicySettingIndex]
             : null) ==
@@ -67,6 +69,7 @@ class _ExplorePageState extends State<ExplorePage>
   final _sourceKinds = <String, ExploreTabKind>{};
   final _sourceContexts = <String, (String, bool)>{};
   final _sourcePanes = <String, _SourceExplorePane>{};
+  List<String> _sourceProjection = const [];
   int _displayRevision = 0;
   String? _sourceKey;
   ExploreTabKind _kind = _sessionKind;
@@ -106,8 +109,7 @@ class _ExplorePageState extends State<ExplorePage>
     // 用**当前档位**判断而非"旧档位"，因此重复通知是幂等的；实际写盘放在
     // 微任务里，监听器内不做 I/O（改档发生在设置页，不该被一次目录删除卡住）。
     if (!_snapshotPolicyIsPersistent()) {
-      unawaited(Future<void>.microtask(
-          ExploreSnapshotStore.instance.clearAll));
+      unawaited(Future<void>.microtask(ExploreSnapshotStore.instance.clearAll));
     }
   }
 
@@ -144,8 +146,19 @@ class _ExplorePageState extends State<ExplorePage>
     }
 
     if (_keepsExplorePanes) {
-      // 保活档：只清真正变化的源，其余 pane 原样留着。
-      if (changed.isEmpty) return;
+      final registry = ExploreBindings.instance?.registry;
+      final projection = registry == null
+          ? const <String>[]
+          : _orderedSources(registry)
+              .map((source) => source.descriptor.sourceKey)
+              .toList();
+      final structureChanged = projection.length != _sourceProjection.length ||
+          projection
+              .asMap()
+              .entries
+              .any((entry) => _sourceProjection[entry.key] != entry.value);
+      // 顺序/可见性是 UI 投影，不属于账号指纹；保存配置也必须即时更新页签。
+      if (changed.isEmpty && !structureChanged) return;
       _visited.removeWhere((key) => key != _sourceKey && changed.contains(key));
       for (final key in changed) {
         _sourcePanes.remove(key);
@@ -153,8 +166,9 @@ class _ExplorePageState extends State<ExplorePage>
     } else {
       _visited.removeWhere((key) => key != _sourceKey && changed.contains(key));
       _sourcePanes.clear();
+      // 关闭档保留原来的显示刷新语义；保活档不把无关源一起推进代际。
+      _displayRevision++;
     }
-    _displayRevision++;
     setState(() {});
   }
 
@@ -182,6 +196,51 @@ class _ExplorePageState extends State<ExplorePage>
     });
   }
 
+  /// 统一的来源选择入口：**点页签、内容区横滑、以及 build 里的兜底重选**
+  /// 三路输入都只走这里，`_sourceKey` 是唯一权威。
+  ///
+  /// 为什么必须在页面这一层收敛：`TabController.index` 只是"当前有序可用来源"
+  /// 的投影。若允许页签/滑动各改一份状态，来源停用或重排后就会出现"页签指着 A、
+  /// 内容却是 B"。这里同时把「本次会话记住哪个源」与「该源上次选的内部页签」
+  /// 一并落定，避免下一次 build 再猜一遍。
+  void _selectSource(String sourceKey) {
+    if (!mounted || _sourceKey == sourceKey) return;
+    // `describe` 对未知/已停用/不可见的源返回 null：停用源的残留回调
+    // （例如迟到的手势或已卸载页签）不得把选择改到一个已消失的源上。
+    final descriptor = ExploreBindings.instance?.registry.describe(sourceKey);
+    if (descriptor == null) return;
+    setState(() {
+      _sourceKey = sourceKey;
+      _sessionSourceKey = sourceKey;
+      _sourceKinds.putIfAbsent(sourceKey, () => _storedKind(descriptor));
+      _kind = _sourceKinds[sourceKey]!;
+    });
+  }
+
+  /// 「邻页马上会被看到」——**只实体化内容，不改选中源**。
+  ///
+  /// 横滑时 `PageView` 真的会把邻页滑进视口；若邻页还是空盒子，用户会看到一整页
+  /// 空白滑进来。所以在拖动一开始就把邻页加进已访问集合，让它按正常路径建 pane
+  /// 并发起首次加载。
+  ///
+  /// **不写 `_sourceKey`**：取消拖动（松手回弹）不需要回滚任何状态，选中源始终
+  /// 只由 [onSelected] 改。代价是"拖了又取消"会多一次请求，但结果留在保活 pane
+  /// 里，下次真进入该源时不再重复请求。
+  ///
+  /// **也不写 `_sourceKinds`**：实体化 / 邻页预取**不等于选择**。这里若顺手
+  /// `putIfAbsent(_storedKind(...))`，等于把"当前页此刻的内部页签"冒充成"该源
+  /// 记住的页签"，之后真正进入该源时 `_selectSource` 的 `putIfAbsent` 变成 no-op，
+  /// 用户会停在自己从没选过的页签上（实测：横滑预览哔咔 → 在禁漫切到「分类」→
+  /// 点进哔咔，哔咔的「分类」胶囊未选中、目录不渲染）。
+  /// 内部页签只由 [_selectSource]（首次真正进入该源）与 [_selectKind]（用户点页签）
+  /// 落定；预览构造 pane 时的临时 kind 见 [_paneFor]（不落定、也不写这张表）。
+  void _markVisited(String sourceKey) {
+    if (!mounted || _visited.contains(sourceKey)) return;
+    final descriptor = ExploreBindings.instance?.registry.describe(sourceKey);
+    if (descriptor == null) return;
+    setState(() => _visited.add(sourceKey));
+  }
+
   ExploreTabKind _storedKind(ExploreSourceDescriptor descriptor) {
     if (descriptor.sourceKey != 'pixiv') return _kind;
     final stored = selectionForDescriptor(
@@ -200,11 +259,20 @@ class _ExplorePageState extends State<ExplorePage>
     final key = source.descriptor.sourceKey;
     if (!_visited.contains(key)) return const SizedBox.shrink();
     final active = key == _sourceKey;
-    final kind = _sourceKinds[key] ?? _storedKind(source.descriptor);
     final cached = _sourcePanes[key];
-    if (cached != null &&
+    final reuseCached = cached != null &&
         identical(cached.registry, registry) &&
-        identical(cached.descriptor, source.descriptor) &&
+        identical(cached.descriptor, source.descriptor);
+    // 内部页签的**落定**只有两处：`_selectSource`（第一次真正进入该源）与
+    // `_selectKind`（用户点胶囊）。`_sourceKinds` 里没有记录 ⇒ 这一页只是被
+    // `onNeighborVisible` **预览**实体化过（横滑滑进来又滑回去），还没有选择。
+    // 预览期间沿用已建 pane 的 kind，而不是每帧按当前页的 `_kind` 现算：
+    // 否则用户在 A 源把页签切到「分类」，隔壁**没被选中**的 B 预览 pane 会跟着
+    // 重建成分类、顺手多打一次目录请求（纯预取副作用）。预览不落定，选择才落定。
+    final settled = _sourceKinds[key];
+    final kind =
+        settled ?? (reuseCached ? cached.kind : _storedKind(source.descriptor));
+    if (reuseCached &&
         cached.active == active &&
         cached.kind == kind &&
         cached.loggedIn == source.loggedIn) {
@@ -229,17 +297,27 @@ class _ExplorePageState extends State<ExplorePage>
     return Material(child: _buildPage(context));
   }
 
+  List<ExploreSourceState> _orderedSources(ExploreRegistry registry) =>
+      ComicSourceSettings.fromSettings(appdata.settings).orderPages(
+          _kind == ExploreTabKind.category ? 'category' : 'sources',
+          registry.listSourceStates(),
+          (source) => source.descriptor.sourceKey);
+
   Widget _buildPage(BuildContext context) {
     final registry = ExploreBindings.instance?.registry;
     if (registry == null) {
       return exploreErrorView(
           error: '探索能力尚未初始化', onRetry: () async => _verifyContext());
     }
-    final config = ComicSourceSettings.fromSettings(appdata.settings);
-    final sources = config.orderPages(
-        _kind == ExploreTabKind.category ? 'category' : 'sources',
-        registry.listSourceStates(),
-        (source) => source.descriptor.sourceKey);
+    final sources = _orderedSources(registry);
+    _sourceProjection = [
+      for (final source in sources) source.descriptor.sourceKey
+    ];
+    final available = _sourceProjection.toSet();
+    _visited.removeWhere((key) => !available.contains(key));
+    _sourcePanes.removeWhere((key, _) => !available.contains(key));
+    _sourceContexts.removeWhere((key, _) => !available.contains(key));
+    _sourceKinds.removeWhere((key, _) => !available.contains(key));
     for (final source in sources) {
       final key = source.descriptor.sourceKey;
       final identity =
@@ -264,11 +342,13 @@ class _ExplorePageState extends State<ExplorePage>
     final activeSource = sources
         .where((source) => source.descriptor.sourceKey == _sourceKey)
         .first;
+    // 只有"当前选中的源"在 build 里的兜底重选会落定页签：它是本轮真正的选择
+    // （首帧、或来源被停用/重排后落到新源），语义等同 [_selectSource] 的一次调用。
+    // 邻页预览**不走这里** —— 它只进 `_visited`，页签留到第一次真正进入时再落定
+    // （见 [_markVisited] / [_paneFor]）。
     _sourceKinds.putIfAbsent(
         _sourceKey!, () => _storedKind(activeSource.descriptor));
     _kind = _sourceKinds[_sourceKey!]!;
-    final index =
-        sources.indexWhere((s) => s.descriptor.sourceKey == _sourceKey);
     // 源页签要跟主导航顶栏留出一点距离：`NaviPane` 的内容区是
     // `MediaQuery.removePadding(removeTop: …)` 之后的区域（状态栏那一段由导航壳的
     // 顶栏负责），所以本页自己必须补这一档 —— 否则页签会直接贴顶栏下沿，
@@ -278,43 +358,30 @@ class _ExplorePageState extends State<ExplorePage>
         : (MediaQuery.of(context).padding.top / 3)
             .clamp(8.0, 16.0)
             .roundToDouble();
-    return DefaultTabController(
-      length: sources.length,
-      initialIndex: index,
-      child: Column(children: [
-        Padding(
-          padding: EdgeInsets.only(top: topGap),
-          child: TabBar(
-            isScrollable: true,
-            tabAlignment: TabAlignment.start,
-            onTap: (i) {
-              if (_sourceKey == sources[i].descriptor.sourceKey) return;
-              setState(() {
-                _sourceKey = sources[i].descriptor.sourceKey;
-                _sessionSourceKey = _sourceKey;
-                final source = sources[i];
-                _sourceKinds[_sourceKey!] ??= _storedKind(source.descriptor);
-                _kind = _sourceKinds[_sourceKey!]!;
-              });
-            },
-            tabs: [
-              for (final source in sources)
-                Tab(
-                    height: 42,
-                    // 「（未登录）」只在**该源确实需要登录才有内容**时才加。
-                    // `requiresLogin == false` 的源（Pixiv / Komiic）游客也能浏览
-                    // 推荐与榜单，打上"未登录"会让人以为页签点进去是空的。
-                    text: (source.loggedIn || !source.descriptor.requiresLogin)
-                        ? source.descriptor.name
-                        : '${source.descriptor.name}（未登录）')
-            ],
+    final byKey = <String, ExploreSourceState>{
+      for (final source in sources) source.descriptor.sourceKey: source,
+    };
+    return ExploreSourcePager(
+      // 外层分页器自持 controller：`sourceKey` 才是权威选择，页签下标只是它在
+      // 「当前有序可用来源」上的投影。旧实现用 `DefaultTabController` +
+      // `initialIndex`，顺序/长度一变就与真实选择脱节，且内容区不能横滑。
+      sources: [
+        for (final source in sources)
+          ExploreSourceTabData(
+            sourceKey: source.descriptor.sourceKey,
+            // 「（未登录）」只在**该源确实需要登录才有内容**时才加。
+            // `requiresLogin == false` 的源（Pixiv / Komiic）游客也能浏览
+            // 推荐与榜单，打上"未登录"会让人以为页签点进去是空的。
+            label: (source.loggedIn || !source.descriptor.requiresLogin)
+                ? source.descriptor.name
+                : '${source.descriptor.name}（未登录）',
           ),
-        ),
-        Expanded(
-            child: ExploreKeepAliveSwitcher(index: index, children: [
-          for (final source in sources) _paneFor(registry, source),
-        ])),
-      ]),
+      ],
+      selectedKey: _sourceKey!,
+      onSelected: _selectSource,
+      onNeighborVisible: _markVisited,
+      topGap: topGap,
+      itemBuilder: (_, sourceKey) => _paneFor(registry, byKey[sourceKey]!),
     );
   }
 }
@@ -1112,11 +1179,16 @@ class _FloatingCapsule extends StatelessWidget {
                   vertical: floating ? 6 : 8,
                 ),
                 child: DefaultTextStyle(
-                  style: TextStyle(
+                  // DefaultTextStyle 是替换语义，裸 TextStyle 会连外层 fontFamily 一起丢掉，
+                  // 所以改用 merge：只覆盖下面的字号/字重/颜色，继承字体族等其余属性。
+                  // 本修法依赖祖先 DefaultTextStyle 携带 fontFamily（当前由外层
+                  // Material 的 bodyMedium 提供）；胶囊若移出 Material 或换掉其
+                  // textStyle，豆腐块会复发。
+                  style: DefaultTextStyle.of(context).style.merge(TextStyle(
                     fontSize: floating ? 13 : 14,
                     fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                     color: foreground,
-                  ),
+                  )),
                   child: Center(widthFactor: 1, heightFactor: 1, child: child),
                 ),
               ),
@@ -1161,6 +1233,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   ExploreError? _error;
   bool _loading = true;
   int _generation = 0;
+
   /// 是否已尝试过快照恢复。只允许**首次** load 尝试一次，刷新一律走网络。
   ///
   /// 不用 `preserveContent` 代劳：那个参数表达的是"保留可见内容的重载"，
@@ -1218,9 +1291,10 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     final optionId = widget.options.first ?? '';
     final source = ComicSource.find(sourceKey);
     final data = source?.data;
-    final userId =
-        (data != null ? (data['userId'] ?? data['user_id'])?.toString() : null) ??
-            'anon';
+    final userId = (data != null
+            ? (data['userId'] ?? data['user_id'])?.toString()
+            : null) ??
+        'anon';
     return '$sourceKey|$entryId|$optionId|$userId';
   }
 
@@ -1304,8 +1378,6 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     unawaited(_load(allowRestore: true));
   }
 
-
-
   void _onBlockingChanged() {
     _controller?.applyBlockingResolver(buildExploreBlockingResolver());
     if (mounted) setState(() {});
@@ -1354,9 +1426,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   ///
   /// [allowRestore] 是**白名单**：只有"本次实例的首次加载"（`initState`，以及
   /// 榜单首帧 options 就位后的 `didUpdateWidget`）才允许读快照。它默认 false，
-  /// 因为 `_load` 有 7 个调用点，其中「下拉刷新」会读回页面自己刚写的那份快照
-  /// （零网络请求、用户以为刷新了），「详情页返回 / 账号变更重载」则会把**陈旧
-  /// 快照盖在新内容上**。把"允许读盘"从"靠状态推断"变成"靠调用方声明"。
+  /// 因为 `_load` 有 4 个调用点，其中「下拉刷新」会读回页面自己刚写的那份快照
+  /// （零网络请求、用户以为刷新了），「账号变更重载」则会把**陈旧快照盖在新内容上**。
+  /// 把"允许读盘"从"靠状态推断"变成"靠调用方声明"。
   Future<void> _load({
     bool preserveContent = false,
     bool allowRestore = false,
@@ -1446,7 +1518,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     //
     // `_restoreAttempted` 由"命中才置位"改为"**进分支即置位**"，配合两道门：
     //   - [allowRestore]：只有 `initState` 与 options 就位后的 `didUpdateWidget`
-    //     传 true。刷新/详情页返回/账号变更一律不读盘。
+    //     传 true。刷新/账号变更一律不读盘。
     //   - `_snapshotOptionReady()`：榜单类入口的 options 来自 `_SourceExplorePane`，
     //     首帧可能还是空 —— 那时 `_snapshotId()` 拼出的 `optionId` 与写盘时不同、
     //     必然读不中。**首帧根本进不了这个分支**，所以"options 未就位的轮次不消耗
@@ -1524,20 +1596,19 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       _retainedRecommendationState = null;
       _loading = false;
     });
-    // 档位 '2'（跨重启持久）时保存快照并 pin 封面。
+    // 档位 '2'（跨重启持久）时保存快照及其作品关联。
     //
     // 恢复命中的那一轮**跳过**：盘上那份就是刚读出来的同一份，再序列化原子写一遍
-    // 加一次 O(条目数) 的封面磁盘查表是纯浪费。恢复路径没有产生新条目、也没有新的
+    // 恢复路径没有产生新条目、也没有新的
     // 游标语义（重铸出的新 handle 与旧 handle 在下次启动时都要再重铸，两者等价）。
-    // 真正该写盘的下一轮完整 `_load`（刷新 / 从头刷新 / 详情页返回）照常写。
+    // 真正该写盘的下一轮完整 `_load`（刷新 / 从头刷新 / 上下文变更）照常写。
     if (!restoredFromSnapshot) {
-      unawaited(_maybeSaveSnapshotAndPinCovers(controller));
+      unawaited(_maybeSaveSnapshot(controller));
     }
   }
 
-  /// 若当前缓存档位为持久（`'2'`），把控制器序列化为快照并 pin 封面。
-  Future<void> _maybeSaveSnapshotAndPinCovers(
-      ExploreListController controller) async {
+  /// 持久档只保存业务快照，字节保留由快照存储对账给统一封面账本。
+  Future<void> _maybeSaveSnapshot(ExploreListController controller) async {
     // 写盘与读盘用**同一个**判定（`'2'` 专属）：档位 `'1'` 也写的话，
     // 用户先选 `'1'` 落一份、再改到 `'2'` 重启，读到的可能是 `'1'` 时代
     // 那份没有保证的产物。读写对称，不存在"谁写谁读"的口径分歧。
@@ -1554,22 +1625,11 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     // 等于对绝大多数快照恒判废。摘要只由已落盘的身份/站点/启用态决定。
     await ExploreSnapshotStore.instance.save(snapshotId, {
       'meta': {'contextDigest': _currentContextDigest()},
+      if (DeclarativeSources.runtimes[widget.descriptor.sourceKey]
+          case final runtime?)
+        'sourceInstallationId': runtime.installationId,
       ...snapshot,
     });
-    // Pin 封面：对列表里每个 item 的 cover URL 查磁盘缓存，若已缓存则 pin。
-    final items = controller.state.items;
-    final paths = <String>[];
-    for (final item in items) {
-      final cover = item.comic.cover;
-      if (cover.isEmpty) continue;
-      final entry = await OnlineImageCache.instance.get(cover);
-      if (entry != null && await entry.file.exists()) {
-        paths.add(entry.file.path);
-      }
-    }
-    if (paths.isNotEmpty) {
-      await OnlineCoverPinStore.instance.pinAll(paths);
-    }
   }
 
   void _showRefreshError(ExploreError error) {
@@ -1689,6 +1749,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       key: ValueKey((source.key, item.comic.id)),
       source: source,
       comic: item.comic,
+      requestCategory: source.key == 'pixiv'
+          ? CoverOwnerKind.illustrationExplore
+          : CoverOwnerKind.comicExplore,
       blockedBy: item.blockedBy,
       bookmarks: _bookmarks,
       actionsEnabled: !_loading,
@@ -1699,7 +1762,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
           unawaited(_load(preserveContent: true));
         }
       },
-      onDataRefresh: () => _load(preserveContent: true),
+      // 详情返回时保留当前 feed 和滚动控制器；卡片只校验所选作品的收藏权威态，
+      // 整页重载只属于显式刷新或上下文变更。
       detailSessionBuilder: () => _detailSession(
         source,
         items.map((item) => item.comic).toList(),
@@ -1829,6 +1893,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
         child: OnlineComicListItem(
             source: source,
             comic: comic,
+            requestCategory: source.key == 'pixiv'
+                ? CoverOwnerKind.illustrationExplore
+                : CoverOwnerKind.comicExplore,
             onTap: source.key != 'pixiv'
                 ? null
                 : () async {
@@ -1848,9 +1915,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
                                 .map((item) => item.comic)
                                 .toList(),
                             paginated: section == null));
-                    if (mounted && _contextMatches) {
-                      await _load(preserveContent: true);
-                    }
+                    // 详情返回必须保留当前 feed 和滚动位置；路由恢复只处理真实的
+                    // 账号或来源上下文变化。
                   },
             highlighted: blockedBy != null,
             trailing: blockedBy == null ? null : Text('已屏蔽：$blockedBy')));

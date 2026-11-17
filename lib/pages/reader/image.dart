@@ -377,10 +377,7 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
       devicePixelRatio,
     );
 
-    var brightness = Theme.of(context).brightness;
-    if (appdata.appSettings.useDarkBackground) {
-      brightness = Brightness.dark;
-    }
+    final background = _readerBackgroundThemeOf(context);
 
     if (_imageInfo != null) {
       final imageSize = Size(
@@ -445,9 +442,9 @@ class _ComicImageState extends State<ComicImage> with WidgetsBindingObserver {
           child: SizedBox.square(
             dimension: 24,
             child: CircularProgressIndicator(
-              backgroundColor: brightness == Brightness.dark
-                  ? Colors.white24
-                  : Colors.black12,
+              backgroundColor:
+                  background.isDark ? Colors.white24 : Colors.black12,
+              color: background.foreground,
               strokeWidth: 2,
               value: progressValue,
             ),

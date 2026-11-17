@@ -32,11 +32,11 @@ import 'package:picakeep/foundation/trash.dart';
 import 'package:picakeep/foundation/ui_mode.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'downloading/downloading_page.dart';
+import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/library_view_selector.dart';
-import 'package:picakeep/components/selection_frame_geometry.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/archive_password_dialog.dart';
 import 'package:picakeep/components/window_frame.dart';
@@ -424,6 +424,7 @@ class _DownloadedPageComicTile extends DownloadedComicTile {
     super.imageProvider,
     super.readingHistoryOverride,
     super.isFavoriteOverride,
+    super.coverObservationId,
     required super.type,
     required super.tag,
     required super.size,
@@ -536,11 +537,44 @@ class DownloadPageLogic extends StateController {
   _DownloadedLoadIssue? _loadIssue;
   DateTime? _lastManualRemoteRefreshAt;
 
+  /// 退出多选：清掉选择态并通知界面刷新。
+  ///
+  /// 三处共用同一份清空写法（顶栏 ✕ 关闭按钮、系统返回键、以及将来任何新入口）：
+  /// 以前这段只以内联形式写在 `_buildAppbar` 的 `IconButton.onPressed` 里，
+  /// 返回键要复用就只能复制一遍，两份迟早漂移（漏 `update()` 那条分支就会
+  /// "数据清了但界面还显示已选 N 个"）。
+  ///
+  /// 逐项含义：
+  /// - `selecting = false`：退出多选栏；
+  /// - `selectedNum = 0`：计数归零（顶栏标题与 FAB 都读它）；
+  /// - 逐位置置 false（不是 `selected = []`）：保留列表长度，下一次长按/点选
+  ///   仍按原位置写，不会因为长度变短而越界；
+  /// - `update()`：`StateBuilder` 的重建信号，非 setState。
+  void exitSelection() {
+    selecting = false;
+    selectedNum = 0;
+    for (int i = 0; i < selected.length; i++) {
+      selected[i] = false;
+    }
+    update();
+  }
+
   @override
   void refresh() {
     if (_isDeletingItems) {
       _forceRemoteRefreshOnNextReload = true;
       return;
+    }
+    if (CoverObservation.enabled) {
+      CoverObservation.record(
+        'download-page',
+        'refresh',
+        detail: _view.name,
+        count: baseComics.length,
+        versions: 'local=${App.localDataVersion.value} '
+            'svcCfg=${App.serviceConfigVersion.value} '
+            'svcRun=${App.serviceRuntimeVersion.value}',
+      );
     }
     searchMode = false;
     selecting = false;
@@ -637,6 +671,9 @@ class _DownloadPageState extends State<DownloadPage>
     final route = ModalRoute.of(context);
     final isCurrent = route?.isCurrent ?? false;
     if (!isCurrent) {
+      if (_wasCurrentRoute && CoverObservation.enabled) {
+        CoverObservation.record('download-page', 'route', detail: 'inactive');
+      }
       _wasCurrentRoute = false;
       return;
     }
@@ -644,6 +681,9 @@ class _DownloadPageState extends State<DownloadPage>
       return;
     }
     _wasCurrentRoute = true;
+    if (CoverObservation.enabled) {
+      CoverObservation.record('download-page', 'route', detail: 'active');
+    }
     RemoteLibraryEventChannel.instance.onRemotePageActivated();
     if (_hasActivatedOnce) {
       return;
@@ -673,6 +713,16 @@ class _DownloadPageState extends State<DownloadPage>
 
   @override
   Widget build(BuildContext context) {
+    if (CoverObservation.enabled) {
+      CoverObservation.record(
+        'download-page',
+        'build',
+        count: _logic?.baseComics.length,
+        versions: 'local=${App.localDataVersion.value} '
+            'svcCfg=${App.serviceConfigVersion.value} '
+            'svcRun=${App.serviceRuntimeVersion.value}',
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _syncCurrentRouteState();
@@ -741,7 +791,20 @@ class _DownloadPageState extends State<DownloadPage>
           );
         }
         return PopScope(
-          canPop: !logic.isDeleteOperationRunning,
+          // 返回键三态优先级：**删除进行中 > 多选中 > 正常退出**。
+          // - 删除中：`canPop: false` 且回调里什么都不做（删除进度浮层正盖着页面，
+          //   这时退出会让进度与"是否删完"无从确认）；
+          // - 多选中：`canPop: false`，回调里先退出多选、**不 pop**——用户说的是
+          //   「选中状态下返回一次应该是退出多选状态」，再按一次才退页面；
+          // - 否则：`canPop: true`，交给系统正常返回。
+          canPop: !logic.isDeleteOperationRunning && logic.selectedNum == 0,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) return;
+            if (logic.isDeleteOperationRunning) return;
+            if (logic.selectedNum > 0) {
+              logic.exitSelection();
+            }
+          },
           child: page,
         );
       },
@@ -871,20 +934,26 @@ class _DownloadPageState extends State<DownloadPage>
         child: _buildEmptyState(context, logic),
       );
     }
-    return SliverGrid(
-      delegate: SliverChildBuilderDelegate(
-        childCount: comics.length,
-        addAutomaticKeepAlives: false,
-        addRepaintBoundaries: true,
-        addSemanticIndexes: false,
-        (context, index) {
-          return _buildItem(context, logic, index);
-        },
-      ),
-      gridDelegate: SliverGridDelegateWithComics(
-        false,
-        null,
-        appdata.settings[44],
+    // 065：左右各 4 的 SliverPadding + item 的 `ComicSelectionFrame` margin 4，
+    // 使屏边 = 8，与收藏夹的 `GridView.padding(left/right: 4)` + margin 4 一致。
+    // 网格 delegate（item 仍 164、卡片 160）不动，`layout.dart` 零改动。
+    return SliverPadding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      sliver: SliverGrid(
+        delegate: SliverChildBuilderDelegate(
+          childCount: comics.length,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: true,
+          addSemanticIndexes: false,
+          (context, index) {
+            return _buildItem(context, logic, index);
+          },
+        ),
+        gridDelegate: SliverGridDelegateWithComics(
+          false,
+          null,
+          appdata.settings[44],
+        ),
       ),
     );
   }
@@ -896,129 +965,82 @@ class _DownloadPageState extends State<DownloadPage>
     final isRootItem = item is RemoteLibraryRootItem;
     final coverProvider = logic.coverImageProviderFor(item);
     final coverFile = coverProvider == null ? logic.coverFor(item) : File('');
-    final colorScheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.all(2),
+    return ComicSelectionFrame(
+      selected: selected,
+      radius: kComicSelectionFrameRadius,
+      // `frameKey` 挂内层 `DecoratedBox`（不含 margin），因此它的 Rect 与
+      // `download-card-*` 的 `ClipRRect` 完全相等。**常驻**：未选中时也在树里，
+      // 只把颜色置透明 —— 不要用它判断"是否选中"。
+      frameKey: ValueKey('download-selection-${item.id}'),
       child: ClipRRect(
-        borderRadius: const BorderRadius.all(Radius.circular(16)),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: _DownloadedPageComicTile(
-                // 43 号：这里必须用"**历史 / 收藏的原始身份 id**"，不能用 `item.id`。
-                //
-                // 老体系的 `id` 就是裸 id（`jm123`），与阅读历史里存的目标 id 一致；
-                // 而新本地库（`LocalLibraryComicItem`）的 `id` 是**复合形态**
-                // （`local_download::current_download::jm123`）—— 直接用它会让
-                // **阅读历史与收藏标记双双失效**
-                //（`comic_tile.dart:112` 拿 `comicID` 去 `HistoryManager().findSync`）。
-                //
-                // 新库条目取 `originalId`（db 里的原始记录 id，如 `jm123`）
-                // ——**不是** `favoriteTarget`：后者是各源的"来源标识号"，
-                // 例如 jm 会被剥掉前缀变成 `123`（见 `_favoriteTargetForDownloaded`），
-                // 与历史键并非同一口径。收藏侧由 `isFavoriteOverride` 单独提供。
-                comicId:
-                    item is LocalLibraryComicItem ? item.originalId : item.id,
-                name: item.name,
-                author: viewModel.author,
-                imagePath: coverFile,
-                imageProvider: coverProvider,
-                readingHistoryOverride: viewModel.readingHistoryOverride,
-                isFavoriteOverride: viewModel.isFavoriteOverride,
-                type: viewModel.type,
-                tag: viewModel.tags,
-                onTap: () async {
-                  if (logic.selecting) {
-                    logic.selected[index] = !logic.selected[index];
-                    logic.selected[index]
-                        ? logic.selectedNum++
-                        : logic.selectedNum--;
-                    if (logic.selectedNum == 0) {
-                      logic.selecting = false;
-                    }
-                    logic.update();
-                  } else if (isRootItem) {
-                    _toComicInfoPage(item);
-                  } else if (item is RemoteLibraryComicItem &&
-                      item.needsArchivePassword) {
-                    final unlockedItem =
-                        await _ensureRemoteArchiveUnlockedFor(context, item);
-                    if (!context.mounted) {
-                      return;
-                    }
-                    if (unlockedItem != null) {
-                      logic.refresh();
-                      _showInfo(
-                        index,
-                        logic,
-                        context,
-                        itemOverride: unlockedItem,
-                      );
-                    }
-                  } else {
-                    _showInfo(index, logic, context);
-                  }
-                },
-                size: viewModel.size,
-                onLongTap: () {
-                  if (logic.selecting) return;
-                  logic.selected[index] = true;
-                  logic.selectedNum++;
-                  logic.selecting = true;
-                  logic.update();
-                },
-                onSecondaryTap: (details) {
-                  _showDesktopMenu(context, logic, index, details);
-                },
-              ),
-            ),
-            if (selected)
-              // 007：选中层必须**内缩 [kSelectionInset]**，不能 `Positioned.fill`。
-              //
-              // 几何原因：本 Stack 位于 `ClipRRect(circular(16))`（`:901-902`）**内部**，
-              // 而装饰层的 `Border.all(1.6)` 以路径中线为基准向两侧各铺 0.8px ——
-              // 向外的 0.8px 落在裁切范围之外被**整条切掉**，直边处只剩约 0.8px、
-              // 圆角处更窄甚至被吃掉；且装饰层原圆角同为 16，与外轮廓逐像素重合，
-              // 框与卡片之间**零留白**（用户原话「没包住、没有内边距」）。
-              //
-              // 内缩后：描边完整落在裁切范围内（外沿到 13.8 < 16，圆角处不被吃），
-              // 且框与卡片外轮廓之间露出 3px 卡片底色形成留白。
-              // 圆角同步 -3（16 → 13）以保持视觉同心。
-              // 数值经 `selection_frame_geometry.dart` 与队列页共享（007 步骤 5）。
-              Positioned(
-                top: kSelectionInset,
-                left: kSelectionInset,
-                right: kSelectionInset,
-                bottom: kSelectionInset,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    key: ValueKey('download-selection-${item.id}'),
-                    decoration: BoxDecoration(
-                      color: colorScheme.primary.withValues(alpha: 0.22),
-                      border: Border.all(
-                        color: colorScheme.primary,
-                        width: 1.6,
-                      ),
-                      borderRadius: const BorderRadius.all(
-                        Radius.circular(kSelectionRadius),
-                      ),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            colorScheme.primary.withValues(alpha: 0.14),
-                            colorScheme.primary.withValues(alpha: 0.28),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
+        key: ValueKey('download-card-${item.id}'),
+        borderRadius: const BorderRadius.all(
+          Radius.circular(kComicSelectionFrameRadius),
+        ),
+        child: _DownloadedPageComicTile(
+          coverObservationId: CoverObservation.enabled ? item.id : null,
+          // 43 号：这里必须用"**历史 / 收藏的原始身份 id**"，不能用 `item.id`。
+          //
+          // 老体系的 `id` 就是裸 id（`jm123`），与阅读历史里存的目标 id 一致；
+          // 而新本地库（`LocalLibraryComicItem`）的 `id` 是**复合形态**
+          // （`local_download::current_download::jm123`）—— 直接用它会让
+          // **阅读历史与收藏标记双双失效**
+          //（`comic_tile.dart:112` 拿 `comicID` 去 `HistoryManager().findSync`）。
+          //
+          // 新库条目取 `originalId`（db 里的原始记录 id，如 `jm123`）
+          // ——**不是** `favoriteTarget`：后者是各源的"来源标识号"，
+          // 例如 jm 会被剥掉前缀变成 `123`（见 `_favoriteTargetForDownloaded`），
+          // 与历史键并非同一口径。收藏侧由 `isFavoriteOverride` 单独提供。
+          comicId: item is LocalLibraryComicItem ? item.originalId : item.id,
+          name: item.name,
+          author: viewModel.author,
+          imagePath: coverFile,
+          imageProvider: coverProvider,
+          readingHistoryOverride: viewModel.readingHistoryOverride,
+          isFavoriteOverride: viewModel.isFavoriteOverride,
+          type: viewModel.type,
+          tag: viewModel.tags,
+          onTap: () async {
+            if (logic.selecting) {
+              logic.selected[index] = !logic.selected[index];
+              logic.selected[index] ? logic.selectedNum++ : logic.selectedNum--;
+              if (logic.selectedNum == 0) {
+                logic.selecting = false;
+              }
+              logic.update();
+            } else if (isRootItem) {
+              _toComicInfoPage(item);
+            } else if (item is RemoteLibraryComicItem &&
+                item.needsArchivePassword) {
+              final unlockedItem =
+                  await _ensureRemoteArchiveUnlockedFor(context, item);
+              if (!context.mounted) {
+                return;
+              }
+              if (unlockedItem != null) {
+                logic.refresh();
+                _showInfo(
+                  index,
+                  logic,
+                  context,
+                  itemOverride: unlockedItem,
+                );
+              }
+            } else {
+              _showInfo(index, logic, context);
+            }
+          },
+          size: viewModel.size,
+          onLongTap: () {
+            if (logic.selecting) return;
+            logic.selected[index] = true;
+            logic.selectedNum++;
+            logic.selecting = true;
+            logic.update();
+          },
+          onSecondaryTap: (details) {
+            _showDesktopMenu(context, logic, index, details);
+          },
         ),
       ),
     );
@@ -1199,6 +1221,16 @@ class _DownloadPageState extends State<DownloadPage>
     DownloadedItem? itemOverride,
   }) {
     final item = itemOverride ?? logic.comics[index];
+    if (CoverObservation.enabled) {
+      CoverObservation.beginAction('download-sheet');
+      // 关闭态连 detail 参数都不求值：保持"仅观察不改变任何行为"的严格口径。
+      CoverObservation.record(
+        'download-page',
+        'sheet',
+        detail: UiMode.m1(context) ? 'open-m1' : 'open-side',
+        subject: CoverObservation.digest(item.id),
+      );
+    }
     if (UiMode.m1(context)) {
       final screenHeight = MediaQuery.of(context).size.height;
       final maxSize = screenHeight > 0
@@ -1241,7 +1273,17 @@ class _DownloadPageState extends State<DownloadPage>
             },
           );
         },
-      ).whenComplete(sheetController.dispose);
+      ).whenComplete(() {
+        if (CoverObservation.enabled) {
+          CoverObservation.record(
+            'download-page',
+            'sheet',
+            detail: 'close-m1',
+            subject: CoverObservation.digest(item.id),
+          );
+        }
+        sheetController.dispose();
+      });
     } else {
       showSideBar(
         App.globalContext ?? context,
@@ -1370,14 +1412,8 @@ class _DownloadPageState extends State<DownloadPage>
           : null,
       leading: logic.selecting
           ? IconButton(
-              onPressed: () {
-                logic.selecting = false;
-                logic.selectedNum = 0;
-                for (int i = 0; i < logic.selected.length; i++) {
-                  logic.selected[i] = false;
-                }
-                logic.update();
-              },
+              // 与系统返回键共用 `exitSelection()`（见它的注释：三处一份写法）。
+              onPressed: () => logic.exitSelection(),
               icon: const Icon(Icons.close),
             )
           : null,
@@ -1702,7 +1738,9 @@ class _DownloadPageState extends State<DownloadPage>
       }
       logic.update();
     }
-    if(context.mounted) showLocalFavoriteResultFeedback(context,result,batch: true);
+    if (context.mounted) {
+      showLocalFavoriteResultFeedback(context, result, batch: true);
+    }
   }
 
   Widget _buildEmptyState(BuildContext context, DownloadPageLogic logic) {

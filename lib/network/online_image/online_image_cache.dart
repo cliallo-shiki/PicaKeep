@@ -9,6 +9,7 @@ import 'package:picakeep/foundation/image_loader/reader_image_observation.dart';
 import 'package:picakeep/foundation/image_pipeline/derived_image_store.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/online_cover_pin_store.dart';
+import 'package:picakeep/foundation/cover_cache_guard.dart';
 
 class OnlineImageCacheEntry {
   const OnlineImageCacheEntry({
@@ -233,9 +234,7 @@ class OnlineImageCache {
       }
       // Retire old metadata before changing the body: metadata failure must
       // never make new bytes match a stale record with coincidentally equal size.
-      if (await _metaFile(key).exists()) await _metaFile(key).delete();
       checkCancelled();
-      await part.rename(file.path);
     } catch (error, stack) {
       // This is the cache/writer boundary. An upstream fetch error already
       // recorded by the body contract is not overwritten (innermost wins), and
@@ -262,9 +261,13 @@ class OnlineImageCache {
         }),
         flush: true,
       );
-      if (await _metaFile(key).exists()) await _metaFile(key).delete();
       checkCancelled();
-      await metaPart.rename(_metaFile(key).path);
+      await CoverCacheGuard.publish(file.path, () async {
+        checkCancelled();
+        if (await _metaFile(key).exists()) await _metaFile(key).delete();
+        await part.rename(file.path);
+        await metaPart.rename(_metaFile(key).path);
+      });
       await disk.finishWorkspace();
       final previous = _diskFiles[file.path];
       _diskFiles[file.path] = disk;
@@ -274,6 +277,7 @@ class OnlineImageCache {
         observeReaderImageFailure(ReaderImageStage.cache, error, stack);
       }
       if (await metaPart.exists()) await metaPart.delete();
+      if (await part.exists()) await part.delete();
       await disk.abort();
       rethrow;
     } finally {
@@ -287,7 +291,7 @@ class OnlineImageCache {
             DateTime.now().difference(_lastTrim!) >
                 const Duration(seconds: 30))) {
       _lastTrim = DateTime.now();
-      _trimInFlight = trim(maxBytes: 256 * 1024 * 1024)
+      _trimInFlight = ImageDiskQuota.shared.refresh()
           .whenComplete(() => _trimInFlight = null);
     }
     return file;
@@ -327,16 +331,18 @@ class OnlineImageCache {
         break;
       }
       if (_leases.containsKey(item.file.path)) continue;
-      if (OnlineCoverPinStore.instance.isPinned(item.file.path)) continue;
+      if (OnlineCoverPinStore.instance.isProtected(item.file.path)) continue;
       try {
-        await item.file.delete();
+        final managed = await CoverCacheGuard.delete(item.file.path);
+        if (managed == false) continue;
+        if (managed == null) await item.file.delete();
         total -= item.size;
         final basename = item.file.uri.pathSegments.last;
         final key = basename.contains('.')
             ? basename.substring(0, basename.lastIndexOf('.'))
             : basename;
         final meta = _metaFile(key);
-        if (await meta.exists()) {
+        if (managed == null && await meta.exists()) {
           await meta.delete();
         }
       } catch (_) {}

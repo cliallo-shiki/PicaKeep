@@ -163,12 +163,21 @@ class ComicReadingPageLogic extends StateController {
     nativePixelScales[key] = scale;
   }
 
-  void showNativePixels() {
-    final controller = photoViewController;
+  /// The native scale of the page the settings action would zoom: continuous
+  /// mode publishes to `-index`, every other layout to the active pan
+  /// controller. Read-only: it never creates a controller nor starts loading.
+  double? get nativePixelScale {
     final scaleKey = readingMethod == ReadingMethod.topToBottomContinuously
         ? -index
         : activePhotoControllerIndex;
-    final scale = nativePixelScales[scaleKey];
+    return nativePixelScales[scaleKey];
+  }
+
+  void showNativePixels() {
+    // Keep the old order: take the controller first, then read the scale.
+    // Reordering would change when an absent page creates its controller.
+    final controller = photoViewController;
+    final scale = nativePixelScale;
     if (scale != null) controller.scale = scale;
   }
 
@@ -608,6 +617,93 @@ class ComicReadingPageLogic extends StateController {
     } else {
       pageController.jumpToPage(pageController.page!.round() - 1);
     }
+  }
+
+  /// 上次成功拖条定位的视图身份。换章、换数据或替换控制器后重新定位；
+  /// 不把未挂载或失败的跳转记成成功，也不改公共 index setter 的语义。
+  int? _scrubSlot;
+  int? _scrubOrder;
+  Object? _scrubController;
+  ReadingData? _scrubData;
+
+  /// 页码 1-based → PageView 槽位，与通用 jumpToPage 保持同一映射。
+  int _pageViewSlot(int page) {
+    if (!readingMethod.isTwoPage) return page;
+    return singlePageForFirstScreen ? page ~/ 2 + 1 : (page + 1) ~/ 2;
+  }
+
+  bool _pageViewIsAtScrubSlot(int slot) {
+    if (!pageController.hasClients) return false;
+    final position = pageController.position;
+    if (!position.hasPixels ||
+        !position.hasContentDimensions ||
+        position.isScrollingNotifier.value) return false;
+    final page = pageController.page;
+    // round() 会把半页拖动当成已到位，并让旧 drag/ballistic 接着滚走。
+    return page != null && (page - slot).abs() <= 1e-6;
+  }
+
+  bool _continuousIsAtScrubPage(int page) {
+    if (!itemScrollController.isAttached || !scrollController.hasClients) {
+      return false;
+    }
+    final position = scrollController.position;
+    if (!position.hasPixels ||
+        !position.hasContentDimensions ||
+        position.isScrollingNotifier.value) return false;
+    // 同一张长图内手滚后 index 仍相同；只有页首实际对齐且滚动停稳才算在位。
+    return itemScrollListener.itemPositions.value.any((item) =>
+        item.index == page - 1 &&
+        item.itemLeadingEdge.abs() <= 1e-6 &&
+        item.itemTrailingEdge > 0);
+  }
+
+  /// 仅供底部 CustomSlider 连续 onChanged 使用的直接定位入口（06 §5.7.1）。
+  ///
+  /// 每个 move 立即响应最新目标；mouse/touch 共用单页、双页、首屏单页、
+  /// 反向和 continuous 的既有映射。重复 move 只省掉确实已停稳的移动，
+  /// 同槽位的另一页码仍须更新 index。通用 jumpToPage/jumpByDeviceType
+  /// 及章节入口的预跳、动画和微任务时序保持原样。
+  void scrubToPage(int page) {
+    if (length <= 0) return;
+    // 父 Listener 会先为 footer down 建立章节手势；即使是同目标 move，
+    // 也必须先取消它，避免章尾上拖积累 release 进度后误进下一章。
+    invalidateContinuousChapterGesture();
+    final target = page.clamp(1, length);
+    final continuous = readingMethod == ReadingMethod.topToBottomContinuously;
+    final slot = continuous ? target : _pageViewSlot(target);
+    final controller = continuous ? itemScrollController : pageController;
+    final sameView = _scrubSlot == slot &&
+        _scrubOrder == order &&
+        identical(_scrubController, controller) &&
+        identical(_scrubData, data);
+    final onTarget = continuous
+        ? _continuousIsAtScrubPage(target)
+        : _pageViewIsAtScrubSlot(slot);
+    if (!sameView || !onTarget) {
+      // 先清记录：未挂载或 jump 抛错时，下次相同目标仍可重试。
+      _scrubSlot = null;
+      _scrubOrder = null;
+      _scrubController = null;
+      _scrubData = null;
+      var moved = false;
+      if (continuous) {
+        if (itemScrollController.isAttached) {
+          itemScrollController.jumpTo(index: target - 1);
+          moved = true;
+        }
+      } else if (pageController.hasClients) {
+        pageController.jumpToPage(slot);
+        moved = true;
+      }
+      if (moved) {
+        _scrubSlot = slot;
+        _scrubOrder = order;
+        _scrubController = controller;
+        _scrubData = data;
+      }
+    }
+    if (index != target) index = target;
   }
 
   void jumpToPage(int i, [bool updateWidget = false]) {

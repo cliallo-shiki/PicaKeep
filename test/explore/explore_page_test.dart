@@ -29,19 +29,24 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_provider.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
+import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/explore/explore_page.dart';
-import 'package:picakeep/pages/explore/explore_keep_alive_switcher.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 让 `App.init()` 在测试里拿到临时目录（与仓库内其它 widget 测试同款接缝）。
 class _Paths extends PathProviderPlatform {
@@ -240,8 +245,7 @@ List<ExploreSection> _okSections() => const <ExploreSection>[
 /// 它们已从 `ChoiceChip` 换成**自绘胶囊**（与右侧入口同一套外观，背景画在
 /// 普通 `Container` 上，浮层淡出时不会留残影），所以按 `explore-tab-<文案>`
 /// 定位。**只有"怎么找控件"变了**，各用例的语义断言未动。
-Finder exploreTab(String label) =>
-    find.byKey(ValueKey('explore-tab-$label'));
+Finder exploreTab(String label) => find.byKey(ValueKey('explore-tab-$label'));
 
 /// 只含 [ExplorePage] 的最小 MaterialApp；[textScale] 用于放大字号。
 Widget _exploreApp({
@@ -431,8 +435,15 @@ void main() {
     });
 
     /// 注册四个 fake 源并注入进程级实例；返回 key → provider 便于计数断言。
+    ///
+    /// [sourceEnabled] / [orderSources] 对应生产装配（`ExploreBindings.install`）里
+    /// 由 `ComicSourceSettings` 驱动的两个钩子：来源停用与顺序都只经这两个钩子进入
+    /// 页面。测试必须走同一对钩子，否则"停用/重排"用例测的是测试自己的分支。
     Map<String, _PageFakeProvider> installFakeBindings({
       List<ExploreSection>? overviewSections,
+      bool Function(String key)? sourceEnabled,
+      List<ExploreSourceDescriptor> Function(List<ExploreSourceDescriptor>)?
+          orderSources,
     }) {
       const specs = <(String, String, bool)>[
         ('jm', '禁漫', true),
@@ -440,7 +451,10 @@ void main() {
         ('ehentai', 'E-Hentai', false),
         ('nhentai', 'Nhentai', false),
       ];
-      final registry = ExploreRegistry();
+      final registry = ExploreRegistry(
+        sourceEnabled: sourceEnabled,
+        orderSources: orderSources,
+      );
       final providers = <String, _PageFakeProvider>{};
       for (final spec in specs) {
         providers[spec.$1] = _PageFakeProvider(
@@ -479,19 +493,68 @@ void main() {
     Finder chipFinder(String label) =>
         find.byKey(ValueKey('explore-tab-$label'));
 
+    /// 断言 [target] 已挂载、命中数唯一、且**中心点落在测试窗口内**，否则立刻
+    /// `fail()`。用于替换"点之前先 `tester.ensureVisible`"这一旧写法。
+    ///
+    /// 为什么不能再用 `ensureVisible`：它沿祖先链把**每一层** enclosing `Scrollable`
+    /// 都滚一遍（`Scrollable.ensureVisible` 的 while 循环），而工具栏里的胶囊 /
+    /// 入口按钮在 `Stack` 的 `Positioned(top: 0)` 浮层里，往上第一个 Scrollable
+    /// 正是来源分页器的横向 `PageView`。每层走
+    /// `ScrollPosition.ensureVisible(alignment: 0, duration: 0)` ⇒
+    /// `jumpTo(getOffsetToReveal(目标, 0))`，**位移量等于目标左边缘的 x**：
+    ///
+    /// * 入口按钮（`Expanded` + 右对齐）左边缘在 800 宽下约 700、360 宽下约 260
+    ///   ⇒ 要求走 0.87 / 0.72 页，`PageScrollPhysics` 归到第 1 页并发出 `ScrollEnd`，
+    ///   分页器据此把物理页提交成 `onSelected` —— **开一次榜期菜单就等于换一次来源**
+    ///   （实测 `TabBar.index`/`PageView.page` 被推成 0→1→2，是「切榜期」「月排行」
+    ///   「52dp」三条用例失败的根因，与产品逻辑无关）。
+    /// * 页签胶囊靠左（左边缘约 12），位移只有十来像素、归一后仍是本页，**侥幸**
+    ///   无副作用；但"侥幸"取决于它当时排在哪，换个布局（`Wrap` 换行、超窄屏）就会
+    ///   变成上面那种换源。所以这里一并去掉，改判"本来就在可点位置"。
+    ///
+    /// 也不能靠 `tester.tap` 的 "would not hit test" 警告兜底：它只打印、不让用例
+    /// 失败。这里换成显式 `fail()`，"控件不在可见区"永远是硬红，绝不静默滚走来源。
+    void requireVisible(WidgetTester tester, Finder target, String what) {
+      final matched = target.evaluate().length;
+      if (matched != 1) {
+        fail(matched == 0
+            ? '$what 不在控件树上（未挂载或已 offstage），拒绝盲点'
+            : '$what 命中 $matched 个控件（期望恰好 1 个），拒绝盲点');
+      }
+      final logicalSize =
+          tester.view.physicalSize / tester.view.devicePixelRatio;
+      final window = Offset.zero & logicalSize;
+      final center = tester.getCenter(target);
+      if (!window.contains(center)) {
+        fail('$what 的中心 $center 不在测试窗口 $window 内，拒绝盲点');
+      }
+    }
+
     Future<void> tapChip(WidgetTester tester, String label) async {
       final target = chipFinder(label);
-      await tester.ensureVisible(target);
+      requireVisible(tester, target, '页签胶囊「$label」');
       await tester.tap(target);
       await tester.pumpAndSettle();
     }
 
+    /// 通过右侧入口菜单改榜期 / 换推荐入口。
+    ///
+    /// 与 [tapChip] 同一条纪律：**不做** `ensureVisible`（它会把外层来源 `PageView`
+    /// 滚到第 1 页并提交换源），改用 [requireVisible] 硬校验；菜单弹出后再确认真的
+    /// 拿到了菜单项，避免"点了按钮但其实没开菜单"被当成 no-op 悄悄吞掉。
     Future<void> selectOption(WidgetTester tester, String label) async {
       final menu = find.byType(PopupMenuButton<String>);
-      await tester.ensureVisible(menu);
+      requireVisible(tester, menu, '入口菜单按钮');
       await tester.tap(menu);
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(PopupMenuItem<String>, label));
+      if (find.byType(PopupMenuItem<String>).evaluate().isEmpty) {
+        fail('点了入口按钮但菜单没有打开（无 PopupMenuItem<String>），无法选择「$label」');
+      }
+      final item = find.widgetWithText(PopupMenuItem<String>, label);
+      if (item.evaluate().isEmpty) {
+        fail('菜单已打开，但里面没有「$label」这一项');
+      }
+      await tester.tap(item);
       await tester.pumpAndSettle();
     }
 
@@ -500,8 +563,7 @@ void main() {
       // `ChoiceChip.selected` 可读）。
       final semantics = tester.widget<Semantics>(
         find
-            .descendant(
-                of: chipFinder(label), matching: find.byType(Semantics))
+            .descendant(of: chipFinder(label), matching: find.byType(Semantics))
             .first,
       );
       return semantics.properties.selected ?? false;
@@ -521,13 +583,77 @@ void main() {
     ///
     /// 这是"哪个源被选中"的**唯一真相**：既证明了选中态，也证明了选中的
     /// 确实是那个源，而不是只看文案是否存在。
+    ///
+    /// 外层已改成自持 controller 的 `ExploreSourcePager`（不再有
+    /// `DefaultTabController`），所以这里**只认 `tabBar.controller`**：
+    /// 若它变成 null，说明有人把外层退回默认 controller，那正是要拦的回归。
     String selectedSourceLabel(WidgetTester tester) {
       final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-      final index = (tabBar.controller ??
-              DefaultTabController.of(tester.element(find.byType(TabBar))))
-          .index;
+      final controller = tabBar.controller;
+      expect(controller, isNotNull,
+          reason: '外层必须自持 controller（`sourceKey` 才是权威选择）');
+      final index = controller!.index;
       expect(index, inInclusiveRange(0, tabBar.tabs.length - 1));
       return (tabBar.tabs[index] as Tab).text!;
+    }
+
+    /// 分页器内部那把 `PageView` 的 controller —— "跟手"与否只看它的 `page`。
+    PageController sourcePager(WidgetTester tester) =>
+        tester.widget<PageView>(find.byType(PageView)).controller!;
+
+    /// 空转到 [predicate] 成立（最多 [rounds] 帧），**不**做墙钟超时、也**不**是
+    /// 固定延时：满足条件就立刻停，条件不满足才把有界帧数走完（随后断言照常判红）。
+    ///
+    /// 用它是因为"邻页实体化 / 换源落页 / 首次加载回包"都由**帧后回调**推动
+    /// （`_markVisited` → `setState` → 下一帧建 pane → pane 的 `initState` 里发请求），
+    /// 写死 `pump()` 次数等于把实现细节钉进断言里，而 `pumpAndSettle` 在有挂起
+    /// 慢请求（`pendingOverview`）的用例里根本不会收敛。
+    Future<void> pumpUntil(WidgetTester tester, bool Function() predicate,
+        {int rounds = 24}) async {
+      for (var i = 0; i < rounds && !predicate(); i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+    }
+
+    /// 把**会话级选择**（库级 `_sessionSourceKey` / `_sessionKind`）通过真实 UI
+    /// 置到「[source] · [chip]」，然后彻底卸载页面。
+    ///
+    /// 为什么需要：这两个值是**库级**变量，跨用例泄漏是**产品契约**（页面重建仍
+    /// 记住上次的源与内部页签）。但有些用例的前提是"该源从未被真正进入过"或
+    /// "当前源停在推荐"，泄漏值会把前提悄悄换掉，而且换得毫无痕迹：
+    ///
+    /// * 上一个用例最后真实滑进过哔咔 ⇒ `_sessionSourceKey = 'picacg'`，
+    ///   下一个用例首帧就落在哔咔上，`_buildPage` 的兜底重选立刻
+    ///   `_sourceKinds['picacg'] = _storedKind(...)` —— 于是"第一次真正进入哔咔"
+    ///   这个前提已经不存在了，测出来的当然是"它保住了旧 kind"。
+    /// * 上一个用例停在「分类」⇒ `_sessionKind = category`，下一个用例的兜底源
+    ///   直接按分类落定，请求发的是 directory 而不是 overview。
+    ///
+    /// 这里刻意**只**用真实交互（点源页签 + 点内部页签）改这两个值：不碰私有变量、
+    /// 不新增生产侧测试 seam。随后 `pumpWidget(SizedBox.shrink())` 把整棵页面卸载，
+    /// 让 `_sourceKinds` / `_visited` / `_sourcePanes` 这些**实例**字段随 State 一起
+    /// 消失（它们本来就不跨页面实例），下一个用例装全新 registry 时计数从 0 开始。
+    ///
+    /// 注意它**不**清 `appdata.settings`、不清任何 provider 的请求列表、不清缓存：
+    /// "记住上次选择"和"保活已访源"两条契约都原样保留（本 helper 只是把起点
+    /// 摆到用例声明的状态上）。
+    Future<void> primeSessionSelection(
+      WidgetTester tester, {
+      String source = '禁漫',
+      String chip = '推荐',
+    }) async {
+      installFakeBindings();
+      await pumpExplorePage(tester);
+      await tapSourceTab(tester, source);
+      await tapChip(tester, chip);
+      expect(selectedSourceLabel(tester), source,
+          reason: '前置：会话选择必须真的落到「$source」');
+      expect(chipSelected(tester, chip), isTrue,
+          reason: '前置：内部页签必须真的落到「$chip」');
+      // 彻底卸载：下一个用例要拿到全新的 ExplorePage State。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(find.byType(TabBar), findsNothing, reason: '前置：旧页面必须已卸载');
     }
 
     testWidgets('四源可达：源条上四个源标签都在，未登录源带「（未登录）」后缀', (tester) async {
@@ -685,6 +811,11 @@ void main() {
       final before = jm.comicsRequests.length;
 
       await selectOption(tester, '月排行');
+      // 强回归：榜期菜单是**当前源内部**的操作，不得把来源也换掉。
+      // 曾经的实现是 `selectOption` 里先 `ensureVisible`，它沿祖先链把外层来源
+      // `PageView` 滚到第 1 页，`PageScrollPhysics` 归位后的 `ScrollEnd` 被分页器
+      // 当成"用户滑到了下一个源"而提交选择 —— 于是这一行以前读到的不是「禁漫」。
+      expect(selectedSourceLabel(tester), '禁漫', reason: '换榜期不得改变选中来源');
 
       expect(jm.comicsRequests.length, before + 1, reason: '换榜期恰好新增一次请求');
       expect(jm.comicsRequests.last.options.first, 'mv_m');
@@ -769,6 +900,8 @@ void main() {
       await tapChip(tester, '推荐');
       expect(find.text('条目 1'), findsOneWidget);
       await tapChip(tester, '榜单');
+      // 强回归：推荐↔榜单往返同样是当前源内部操作，来源不得被换掉。
+      expect(selectedSourceLabel(tester), '禁漫', reason: '内部页签往返不得改变选中来源');
       expect(find.text('月排行'), findsOneWidget);
       expect(find.text('条目 mv_m-1'), findsOneWidget);
       expect(providers['jm']!.overviewRequests, hasLength(overviewBefore));
@@ -784,6 +917,10 @@ void main() {
       final jmBefore = providers['jm']!.directoryRequests.length;
       expect(find.text('目录项 1'), findsOneWidget);
       await tapSourceTab(tester, '哔咔');
+      // 强回归：真正进入哔咔后，选中态必须落在**哔咔自己的**胶囊上。
+      // 曾经的实现里 `_markVisited`（邻页实体化）会把"此刻禁漫的页签"写进
+      // `_sourceKinds['picacg']`，导致哔咔停在「推荐」：胶囊未选中、目录不渲染。
+      expect(selectedSourceLabel(tester), '哔咔', reason: '必须真的切到了哔咔');
       expect(chipSelected(tester, '分类'), isTrue);
       expect(providers['picacg']!.directoryRequests, hasLength(1));
       expect(find.text('目录项 1'), findsOneWidget);
@@ -861,29 +998,60 @@ void main() {
       await tapChip(tester, '推荐');
       final pending = Completer<ExploreResult<ExploreOverview>>();
       providers['jm']!.pendingOverview = pending;
-      await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
-      await tester.pump(const Duration(seconds: 1));
-      await tester.ensureVisible(sourceTab('哔咔'));
-      await tester.tap(sourceTab('哔咔'));
-      await tester.pump(const Duration(seconds: 1));
-      await tester.pump();
-      expect(find.text('目标源内容'), findsOneWidget);
-      pending.complete(const ExploreSuccess(
-          ExploreOverview(sourceKey: 'jm', entryId: 'jm.home', sections: [
-        ExploreSection(
-            id: 'late',
-            title: '迟到分区',
-            entryId: 'jm.home',
-            items: [_FakeComic('late', '迟到源内容')]),
-      ])));
-      await tester.pumpAndSettle();
-      expect(find.text('迟到源内容'), findsNothing);
-      expect(find.text('目标源内容'), findsOneWidget);
-      final before = providers['jm']!.overviewRequests.length;
-      await tapSourceTab(tester, '禁漫');
-      expect(find.text('迟到源内容'), findsOneWidget);
-      expect(providers['jm']!.overviewRequests, hasLength(before));
-      expect(tester.takeException(), isNull);
+      // 闸门必须有兜底释放：中途任何断言失败都不能把这发慢请求永远挂着，
+      // 否则后续 `pumpAndSettle` 之类会一直等它（红的位置还会漂到别的用例）。
+      void releaseGate() {
+        if (pending.isCompleted) return;
+        pending.complete(const ExploreSuccess(
+            ExploreOverview(sourceKey: 'jm', entryId: 'jm.home', sections: [
+          ExploreSection(
+              id: 'late',
+              title: '迟到分区',
+              entryId: 'jm.home',
+              items: [_FakeComic('late', '迟到源内容')]),
+        ])));
+      }
+
+      try {
+        await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.ensureVisible(sourceTab('哔咔'));
+        await tester.tap(sourceTab('哔咔'));
+        // 这里原来的 `pump(1s) + pump()` 是**固定延时**：`pump(1s)` 只跑**一帧**，
+        // `TabController` 的 300ms 动画在这一帧里直接跳到终点（于是 `index` 立刻
+        // 变成 1），但 `_warpToSelection` 里的 `animateToPage` 是**这一帧才开始**的
+        // 一个 ticker，它还没被 tick 过 ⇒ `PageView.page` 仍是 0。这不代表产品错位，
+        // 只代表"断言时动画还没跑"。改成有界谓词等待——等事实成立、不等时间过去：
+        // 目标内容真的进了视口，且物理页已落到 `TabBar` 报告的下标。
+        // 这里不能用 `pumpAndSettle`：下拉刷新的 `RefreshIndicator` 在请求挂起期间
+        // 一直在转，永远不会收敛。40 帧 ≈ 2 × `kTabScrollDuration`(300ms)。
+        await pumpUntil(tester, () {
+          final index =
+              tester.widget<TabBar>(find.byType(TabBar)).controller!.index;
+          return find.text('目标源内容').evaluate().isNotEmpty &&
+              (sourcePager(tester).page! - index).abs() < 1e-6;
+        }, rounds: 40);
+        expect(find.text('目标源内容'), findsOneWidget);
+        // 强回归：切源后"选择 / 页签下标 / 物理页"三者必须一致。
+        // 旧写法只 `pump(1s)` 一帧就断言内容可见，于是"页签已指向哔咔、物理页
+        // 还停在禁漫"这种真实错位读不出来（目标内容确实被预览实体化过，文案是绿的）。
+        final tabIndex =
+            tester.widget<TabBar>(find.byType(TabBar)).controller!.index;
+        expect(selectedSourceLabel(tester), '哔咔', reason: '必须真的切到了哔咔');
+        expect(sourcePager(tester).page, closeTo(tabIndex.toDouble(), 1e-6),
+            reason: '物理页必须停在 `TabBar` 报告的源，不能停在旧页');
+        releaseGate();
+        await tester.pumpAndSettle();
+        expect(find.text('迟到源内容'), findsNothing);
+        expect(find.text('目标源内容'), findsOneWidget);
+        final before = providers['jm']!.overviewRequests.length;
+        await tapSourceTab(tester, '禁漫');
+        expect(find.text('迟到源内容'), findsOneWidget);
+        expect(providers['jm']!.overviewRequests, hasLength(before));
+        expect(tester.takeException(), isNull);
+      } finally {
+        releaseGate();
+      }
     });
 
     testWidgets('普通字号推荐与榜单控制条不超过52dp，榜期仍可操作', (tester) async {
@@ -896,6 +1064,11 @@ void main() {
       await tapChip(tester, '榜单');
       expect(tester.getSize(toolbar).height, lessThanOrEqualTo(52));
       await selectOption(tester, '月排行');
+      // 强回归：窄屏上"打开榜期菜单 → 选一项"同样不得把来源页滑走。
+      // 曾经的 `selectOption` 先 `ensureVisible(menu)`，而入口胶囊右对齐、左边缘在
+      // 360 宽下约 258 ⇒ `getOffsetToReveal(…, 0)` 要求走 0.72 页，`PageScrollPhysics`
+      // 归到第 1 页并提交选择 —— 于是这里读完榜期文案后来源已经错了。
+      expect(selectedSourceLabel(tester), '禁漫', reason: '换榜期不得改变选中来源');
       expect(find.text('月排行'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -903,8 +1076,9 @@ void main() {
     /// 胶囊最外层的 `DecoratedBox` —— 浮层的**背景就画在它身上**
     /// （不是 `Ink.decoration`，见 `_FloatingCapsule` 的注释）。
     DecoratedBox capsuleBox(WidgetTester tester, Finder capsule) =>
-        tester.widget<DecoratedBox>(
-            find.descendant(of: capsule, matching: find.byType(DecoratedBox)).first);
+        tester.widget<DecoratedBox>(find
+            .descendant(of: capsule, matching: find.byType(DecoratedBox))
+            .first);
 
     BoxDecoration capsuleDecor(WidgetTester tester, Finder capsule) =>
         capsuleBox(tester, capsule).decoration as BoxDecoration;
@@ -937,26 +1111,24 @@ void main() {
 
       // ① 顶部：首行必须在浮层**下方**开始（不能像现状那样被按钮压住）。
       final itemTopAtTop = tester.getTopLeft(find.text('示例条目 0')).dy;
-      expect(itemTopAtTop,
-          greaterThanOrEqualTo(tester.getBottomLeft(toolbar).dy),
+      expect(
+          itemTopAtTop, greaterThanOrEqualTo(tester.getBottomLeft(toolbar).dy),
           reason: '顶端内容首行必须从停泊区下方开始，不能被浮层压住');
       final dock = contentTopGap(tester);
-      expect(dock, greaterThanOrEqualTo(28),
-          reason: '顶端要留出停泊区');
+      expect(dock, greaterThanOrEqualTo(28), reason: '顶端要留出停泊区');
 
       // ② 向下滚：避让同步归零（027 被推翻的是"固定占位"，这里必须收干净）。
       controller.jumpTo(200);
       await tester.pumpAndSettle();
       final scrolledTop =
           tester.getTopLeft(find.byType(OnlineComicListItem).first).dy;
-      expect(scrolledTop, lessThan(itemTopAtTop),
-          reason: '滚下去之后停泊区归零，内容整体顶上去');
+      expect(scrolledTop, lessThan(itemTopAtTop), reason: '滚下去之后停泊区归零，内容整体顶上去');
 
       // ③ 回顶：避让恢复，首行回到原位。
       controller.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.text('示例条目 0')).dy,
-          closeTo(itemTopAtTop, 0.5),
+      expect(
+          tester.getTopLeft(find.text('示例条目 0')).dy, closeTo(itemTopAtTop, 0.5),
           reason: '回滚到顶要恢复停泊区');
       expect(contentTopGap(tester), closeTo(dock, 0.5));
       expect(tester.takeException(), isNull);
@@ -1164,7 +1336,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('切源有渐变位移，动画帧不反复构建卡片', (tester) async {
+    testWidgets('切源有横向滑动过渡，动画帧不反复构建卡片', (tester) async {
       final providers = installFakeBindings();
       final comics = [
         _BuildProbeComic('jm-probe', '源一'),
@@ -1183,27 +1355,30 @@ void main() {
       await tapSourceTab(tester, '禁漫');
       await tapChip(tester, '推荐');
       await tapSourceTab(tester, '哔咔');
+      // 外层来源 PageView：过渡是否跟手就看它的 page。
+      final pager = tester.widget<PageView>(find.byType(PageView)).controller!;
+      expect(pager.page, 1.0);
       final requests = providers.values.fold(0, (sum, p) => sum + p.callCount);
+
       await tester.tap(sourceTab('禁漫'));
-      await tester.pump();
-      final deck = find.byType(ExploreKeepAliveSwitcher).first;
-      final fade = find
-          .descendant(of: deck, matching: find.byType(FadeTransition))
-          .first;
-      final slide = find
-          .descendant(of: deck, matching: find.byType(SlideTransition))
-          .first;
-      expect(tester.widget<FadeTransition>(fade).opacity.value, lessThan(1));
-      expect(
-          tester.widget<SlideTransition>(slide).position.value.dx, lessThan(0));
+      // 过渡是内容区 PageView 横向滑动，不是淡入淡出：
+      // 中途必须停在两页之间，否则就是"瞬切"。
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      final mid = pager.page!;
+      expect(mid, greaterThan(0.0), reason: '切源必须真的滑过去');
+      expect(mid, lessThan(1.0), reason: '中途不得已经到位');
+
       final reads = comics.map((comic) => comic.titleReads).toList();
       for (var i = 0; i < 5; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
-      expect(comics.map((comic) => comic.titleReads), reads);
-      expect(tester.widget<FadeTransition>(fade).opacity.value, 1);
-      expect(tester.widget<SlideTransition>(slide).position.value, Offset.zero);
-      expect(providers.values.fold(0, (sum, p) => sum + p.callCount), requests);
+      expect(pager.page, 0.0, reason: '过渡结束必须落到目标页');
+      expect(comics.map((comic) => comic.titleReads), reads,
+          reason: '动画帧不得重建已经加载的卡片');
+      expect(providers.values.fold(0, (sum, p) => sum + p.callCount), requests,
+          reason: '过渡本身不得产生任何请求');
       expect(tester.takeException(), isNull);
     });
 
@@ -1306,6 +1481,669 @@ void main() {
         expect(tester.takeException(), isNull);
       });
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    //  外层来源分页器（S4）：跟手横滑 / 邻页实体化 / 停用与重排
+    // ─────────────────────────────────────────────────────────────────────────
+
+    testWidgets('内容区横滑切源：跟手不改写选择，过半松手只落一页且不重复请求', (tester) async {
+      final providers = installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      final jmBefore = providers['jm']!.overviewRequests.length;
+      final pica = providers['picacg']!;
+
+      final gesture =
+          await tester.startGesture(tester.getCenter(find.byType(PageView)));
+      await gesture.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(-80, 0));
+      await tester.pump();
+
+      final dragging = sourcePager(tester).page!;
+      expect(dragging, greaterThan(0.05), reason: '内容必须真的跟手指走（不是松手后才换页）');
+      expect(dragging, lessThan(0.5), reason: '用例前提：此时还没过半');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '拖动中不得改写选择');
+      // 邻页已滑进视口 ⇒ 必须已经实体化，否则用户看到一整页空白。
+      await pumpUntil(tester, () => pica.overviewRequests.isNotEmpty);
+      expect(pica.overviewRequests, hasLength(1), reason: '邻页一开始滑入就要按正常路径首次加载');
+
+      await gesture.moveBy(const Offset(-300, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(selectedSourceLabel(tester), '哔咔', reason: '过半松手落到目标源');
+      expect(sourcePager(tester).page, 1.0);
+      expect(pica.overviewRequests, hasLength(1), reason: '落页不得再请求一次（实体化那次就够）');
+      expect(providers['jm']!.overviewRequests, hasLength(jmBefore),
+          reason: '滑走不得触发旧源重载');
+
+      // 回切：不请求、内容还在。
+      await tapSourceTab(tester, '禁漫');
+      expect(selectedSourceLabel(tester), '禁漫');
+      expect(providers['jm']!.overviewRequests, hasLength(jmBefore),
+          reason: '已访源回切不得重新请求');
+      expect(find.text('条目 1'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('横滑取消：选择始终不变，已实体化的邻页留在保活里且不重复请求', (tester) async {
+      final providers = installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      final jmBefore = providers['jm']!.overviewRequests.length;
+      final pica = providers['picacg']!;
+
+      final gesture =
+          await tester.startGesture(tester.getCenter(find.byType(PageView)));
+      await gesture.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(-80, 0));
+      await tester.pump();
+      await pumpUntil(tester, () => pica.overviewRequests.isNotEmpty);
+      expect(pica.overviewRequests, hasLength(1));
+
+      // 拖回去再松手：回弹到原页。
+      await gesture.moveBy(const Offset(140, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(selectedSourceLabel(tester), '禁漫', reason: '取消拖动不得留下选择');
+      expect(sourcePager(tester).page, 0.0, reason: '必须回弹到原页');
+      expect(providers['jm']!.overviewRequests, hasLength(jmBefore));
+      expect(pica.overviewRequests, hasLength(1),
+          reason: '取消不回滚已实体化的邻页，也不得重复请求');
+
+      // 再真的滑过去：内容直接可用（不再多打一次请求）。
+      await tester.drag(find.byType(PageView), const Offset(-320, 0));
+      await tester.pumpAndSettle();
+      expect(selectedSourceLabel(tester), '哔咔');
+      expect(pica.overviewRequests, hasLength(1),
+          reason: '取消时那次实体化就是它唯一一次首屏请求');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('预览过的邻源在真进入时用自己的内部页签，不继承当前源、也不多拉目录', (tester) async {
+      // 这条用例钉的是**生产语义**，不是 helper 夹具：
+      // ① 横滑把哔咔滑进来又回弹（`onNeighborVisible` 实体化 ⇒ 它就是"预览过"）；
+      // ② 取消后仍停在禁漫，在**禁漫**上把页签切到「分类」—— 这一步过去会把
+      //    「推荐」写进 `_sourceKinds['picacg']`（`_markVisited` 顺手
+      //    `putIfAbsent(_storedKind())`），也可能让预览 pane 跟着重建成分类、
+      //    白拉一次目录；
+      // ③ 第一次真正进入哔咔：它必须落在**自己的**分类页签上，且目录只请求一次。
+      //
+      // 前置：会话选择必须先从真实 UI 摆到「禁漫·推荐」。上一条用例（横滑取消）
+      // 最后真的滑进了哔咔，库级 `_sessionSourceKey` 会留成 `'picacg'` ——
+      // 若不复位，本用例首帧就落在哔咔、`_buildPage` 的兜底重选当场把
+      // `_sourceKinds['picacg']` 落成「推荐」，后面的"第一次真正进入哔咔"
+      // 就变成了"回到已选择的源"，测的完全是另一件事。
+      await primeSessionSelection(tester, source: '禁漫', chip: '推荐');
+      final providers = installFakeBindings();
+      final pica = providers['picacg']!;
+      final jm = providers['jm']!;
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      // 强断言"起点干净"：新装 registry 的哔咔从未被请求过，当前就是禁漫·推荐。
+      expect(pica.overviewRequests, isEmpty, reason: '前置：哔咔还没被访问过');
+      expect(pica.directoryRequests, isEmpty, reason: '前置：哔咔还没被访问过');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '前置：起始源是禁漫');
+      expect(chipSelected(tester, '推荐'), isTrue, reason: '前置：起始页签是推荐');
+      final jmOverviewBefore = jm.overviewRequests.length;
+
+      final gesture =
+          await tester.startGesture(tester.getCenter(find.byType(PageView)));
+      await gesture.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(-80, 0));
+      await tester.pump();
+      // 前提：邻源已滑进视口并完成首屏预取（这条路径由生产代码的
+      // `onNeighborVisible` 推动，不是测试手动激活的）。
+      await pumpUntil(tester, () => pica.overviewRequests.isNotEmpty);
+      expect(pica.overviewRequests, hasLength(1), reason: '预览必须实体化并首次加载');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '拖动中还没换源');
+
+      // 回弹取消：选择始终留在禁漫。
+      await gesture.moveBy(const Offset(140, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(selectedSourceLabel(tester), '禁漫', reason: '取消预览不得留下选择');
+      expect(sourcePager(tester).page, 0.0, reason: '必须回弹到原页');
+      expect(pica.directoryRequests, isEmpty, reason: '预览态是推荐页，不该拉目录');
+
+      // 在**禁漫**上切到「分类」：预览中的哔咔不得跟着变、更不得顺手拉目录。
+      await tapChip(tester, '分类');
+      await tester.pumpAndSettle();
+      expect(selectedSourceLabel(tester), '禁漫', reason: '切内部页签不得换源');
+      expect(pica.directoryRequests, isEmpty,
+          reason: '自己没被选中时不得因为"隔壁切了页签"去拉目录');
+      expect(pica.overviewRequests, hasLength(1),
+          reason: '预览 pane 不得因当前源换页签而重建成分类');
+
+      // 第一次真正进入哔咔：用自己的页签（分类），目录恰好一次。
+      await tapSourceTab(tester, '哔咔');
+      await tester.pumpAndSettle();
+      expect(selectedSourceLabel(tester), '哔咔', reason: '必须真的切到了哔咔');
+      expect(chipSelected(tester, '分类'), isTrue,
+          reason: '首次进入该源要落定在「选择那一刻」的页签（分类），不能被预览期的推荐钉死');
+      expect(pica.directoryRequests, hasLength(1), reason: '目录只请求一次');
+      expect(find.text('目录项 1'), findsOneWidget);
+
+      // 回切禁漫：不重新请求，也不重复拉目录。
+      expect(jm.directoryRequests, hasLength(1), reason: '禁漫的分类目录只请求一次');
+      await tapSourceTab(tester, '禁漫');
+      expect(selectedSourceLabel(tester), '禁漫');
+      expect(chipSelected(tester, '分类'), isTrue);
+      expect(jm.directoryRequests, hasLength(1), reason: '已访源回切不得重新请求目录');
+      expect(jm.overviewRequests, hasLength(jmOverviewBefore),
+          reason: '禁漫推荐页只在最初加载一次（预览/切页签/回切都不得触发重载）');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('页面重建仍记住会话选择：源与内部页签都不丢', (tester) async {
+      // 这条守的是**运行时契约**本身：库级 `_sessionSourceKey` / `_sessionKind`
+      // 存在的意义就是"切 tab、重建页面后回到上次看到的地方"。
+      // [primeSessionSelection] 只断言"选择落到了指定位置"，随后就卸载页面；
+      // 若将来有人为了隔离用例而把这两个库级变量改成"每次新建页面就清空"，
+      // 上面那些用例照样绿，用户体验却退化成"每次都回到第一个源"。
+      // 所以这里显式走一遍：选到「哔咔·分类」→ 卸载 → 重建，必须还在那儿。
+      final providers = installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '哔咔');
+      await tapChip(tester, '分类');
+      expect(selectedSourceLabel(tester), '哔咔');
+      expect(chipSelected(tester, '分类'), isTrue);
+      expect(find.text('目录项 1'), findsOneWidget);
+
+      // 卸载整棵页面（State 里的 `_visited` / `_sourceKinds` 全没了）。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      expect(find.byType(TabBar), findsNothing);
+
+      // 用**同一个** registry 重建页面：新 State，但库级会话选择还在。
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      expect(selectedSourceLabel(tester), '哔咔', reason: '重建后必须回到上次的源');
+      expect(chipSelected(tester, '分类'), isTrue, reason: '重建后必须回到上次的内部页签');
+      expect(find.text('目录项 1'), findsOneWidget, reason: '重建后要能直接渲染上次的内容');
+      expect(providers['picacg']!.directoryRequests, isNotEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('当前源被停用：按剩余有序源兜底到首个，并换掉旧 controller', (tester) async {
+      // 前置：会话选择先摆到「禁漫·推荐」。上面两条用例会把库级会话留在
+      // 「哔咔 / 分类」（横滑取消最后真的滑进了哔咔，预览用例又在禁漫上切过分类），
+      // 那样本用例首帧就在哔咔·分类上，兜底后 `_storedKind` 给出 category ⇒
+      // 哔咔发的是 **directory** 而不是 overview，"兜底后的源要真的加载"这条
+      // overview 断言就成了假前提（实际失败信息是 overviewRequests == []）。
+      await primeSessionSelection(tester, source: '禁漫', chip: '推荐');
+      final disabled = <String>{};
+      final providers = installFakeBindings(
+        sourceEnabled: (key) => !disabled.contains(key),
+      );
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      // 强断言"起点干净"：哔咔未被访问过、当前就是禁漫·推荐。
+      expect(providers['picacg']!.overviewRequests, isEmpty,
+          reason: '前置：哔咔还没被访问过');
+      expect(providers['picacg']!.directoryRequests, isEmpty,
+          reason: '前置：哔咔还没被访问过');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '前置：起始源是禁漫');
+      expect(chipSelected(tester, '推荐'), isTrue, reason: '前置：起始页签是推荐');
+      final jmRequests = providers['jm']!.overviewRequests.length;
+      final before = tester.widget<TabBar>(find.byType(TabBar)).controller!;
+
+      // 停用当前源（生产里由设置页落盘后广播；这里直接走同一个通知入口）。
+      disabled.add('jm');
+      ComicSource.notifyAvailabilityChanged('jm');
+      await tester.pumpAndSettle();
+
+      expect(find.byType(Tab), findsNWidgets(3), reason: '停用的源必须从页签里消失');
+      expect(find.text('禁漫'), findsNothing);
+      expect(selectedSourceLabel(tester), '哔咔', reason: '选中源停用后按剩余有序源落到首个可用源');
+      expect(sourcePager(tester).page, 0.0, reason: '下标是投影，必须跟着新顺序归零');
+      expect(providers['picacg']!.overviewRequests, isNotEmpty,
+          reason: '兜底后的源要真的加载');
+      expect(providers['jm']!.overviewRequests, hasLength(jmRequests),
+          reason: '停用之后不得再对被停用的源发请求');
+
+      final after = tester.widget<TabBar>(find.byType(TabBar)).controller!;
+      expect(identical(after, before), isFalse,
+          reason: 'length 变了必须换 controller');
+      expect(after.length, 3);
+      expect(before.animation, isNull, reason: '旧 controller 必须被 dispose 释放');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('来源重排：下标重新投影到同一选中源，内容不串台', (tester) async {
+      final order = <String>['jm', 'picacg', 'ehentai', 'nhentai'];
+      final providers = installFakeBindings(
+        orderSources: (sources) => <ExploreSourceDescriptor>[
+          for (final key in order)
+            ...sources.where((source) => source.sourceKey == key),
+        ],
+      );
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      expect(selectedSourceLabel(tester), '禁漫');
+      expect(tester.widget<TabBar>(find.byType(TabBar)).controller!.index, 0);
+      final before = tester.widget<TabBar>(find.byType(TabBar)).controller!;
+
+      // 把禁漫挪到最后（生产里只在设置页发生）。
+      order
+        ..clear()
+        ..addAll(const ['picacg', 'ehentai', 'nhentai', 'jm']);
+      ComicSource.notifyAvailabilityChanged();
+      await tester.pumpAndSettle();
+
+      final tabs = tester.widget<TabBar>(find.byType(TabBar));
+      expect([for (final tab in tabs.tabs) (tab as Tab).text],
+          ['哔咔', 'E-Hentai（未登录）', 'Nhentai（未登录）', '禁漫']);
+      expect(selectedSourceLabel(tester), '禁漫', reason: '重排只换位置，选中源必须还是同一个');
+      expect(tabs.controller!.index, 3, reason: '下标必须按新顺序重新投影');
+      expect(identical(tabs.controller, before), isFalse,
+          reason: '顺序变了必须显式重建 controller');
+      expect(before.animation, isNull, reason: '旧 controller 必须被释放');
+      expect(find.text('条目 1'), findsOneWidget, reason: '内容必须还是禁漫的');
+      expect(providers['jm']!.overviewRequests, isNotEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final policy in [
+      exploreCachePolicySession,
+      exploreCachePolicyPersistent
+    ]) {
+      testWidgets('保活档 $policy：真实保存排序立即投影，账号失效与移除只影响目标源', (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final savedSlots = {
+          comicSourceSettingsIndex: appdata.settings[comicSourceSettingsIndex],
+          exploreCachePolicySettingIndex:
+              appdata.settings[exploreCachePolicySettingIndex],
+        };
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox());
+          await tester.runAsync(() async {
+            await ComicSourcePreferences.save(savedSlots);
+            await ExploreSnapshotStore.instance.clearAll();
+          });
+        });
+        ComicSource.sources.add(ComicSource.named(
+          key: 'ehentai',
+          name: 'E-Hentai',
+          data: {'token': 'token-eh'},
+        ));
+        final providers = installFakeBindings(
+          sourceEnabled: (key) =>
+              ComicSourceSettings.fromSettings(appdata.settings).isEnabled(key),
+          orderSources: (sources) =>
+              ComicSourceSettings.fromSettings(appdata.settings)
+                  .orderPages('sources', sources, (source) => source.sourceKey),
+        );
+        providers['ehentai']!.loggedIn = true;
+        for (final entry in providers.entries) {
+          entry.value.overviewSections = [
+            ExploreSection(
+                id: '${entry.key}-many',
+                title: '${entry.key} 推荐',
+                entryId: '${entry.key}.home',
+                items: List.generate(
+                    40,
+                    (i) =>
+                        _FakeComic('${entry.key}-$i', '${entry.key} 内容 $i'))),
+          ];
+        }
+        final config = ComicSourceSettings(
+          enabled: {for (final key in providers.keys) key: true},
+          pageOrder: {
+            'sources': ['jm', 'picacg', 'ehentai', 'nhentai']
+          },
+        );
+        await tester.runAsync(() async {
+          await ExploreSnapshotStore.instance.clearAll();
+          await ComicSourcePreferences.save({
+            comicSourceSettingsIndex: config.encode(),
+            exploreCachePolicySettingIndex: policy,
+          });
+        });
+        expect(appdata.settings[exploreCachePolicySettingIndex], policy);
+        useScreen(tester, const Size(430, 800));
+        await tester.pumpWidget(_exploreApp());
+
+        // `ExploreKeepAliveSwitcher` 会用 `KeyedSubtree(key: children[i].key)`
+        // 把每个内容页再包一层，key 与内容页**完全相同**；`_ExploreFeed` 自己也带
+        // 着 `ValueKey('$key.home')`。于是 `find.byKey` 会同时命中「外壳」与「内容」，
+        // `tester.state(...)` / 后代搜索就变成 "Too many elements"。
+        // 这里排除 `KeyedSubtree` 外壳，只留真正的内容页；生产 key 一个字不改。
+        Finder feed(String key) => find.byWidgetPredicate(
+              (widget) =>
+                  widget is! KeyedSubtree &&
+                  widget.key == ValueKey('$key.home'),
+              skipOffstage: false,
+            );
+        Finder pane(String key) => find.byKey(
+            ValueKey<(ExploreRegistry, String, (String, bool)?)>((
+              ExploreBindings.instance!.registry,
+              key,
+              (providers[key]!.contextFingerprint, providers[key]!.loggedIn),
+            )),
+            skipOffstage: false);
+        Finder scroller(String key) => find.descendant(
+            of: feed(key),
+            matching: find.byWidgetPredicate(
+                (widget) =>
+                    widget is Scrollable &&
+                    axisDirectionToAxis(widget.axisDirection) == Axis.vertical,
+                skipOffstage: false),
+            skipOffstage: false);
+        Future<void> selectReady(String key, String label) async {
+          await tester.ensureVisible(sourceTab(label));
+          await tester.tap(sourceTab(label));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          await tester.pump();
+          await tester.ensureVisible(chipFinder('推荐'));
+          await tester.tap(chipFinder('推荐'));
+          for (var frame = 0; frame < 200; frame++) {
+            await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 2)));
+            await tester.pump(const Duration(milliseconds: 16));
+            if (scroller(key).evaluate().isNotEmpty) break;
+          }
+          expect(scroller(key), findsOneWidget,
+              reason: '真实 $key feed 应加载并挂载滚动视口');
+          await tester.pumpAndSettle();
+          expect(selectedSourceLabel(tester), label);
+        }
+
+        await selectReady('jm', '禁漫');
+        await tester.drag(scroller('jm'), const Offset(0, -250));
+        await tester.pumpAndSettle();
+        await selectReady('picacg', '哔咔');
+        await tester.drag(scroller('picacg'), const Offset(0, -400));
+        await tester.pumpAndSettle();
+        await selectReady('ehentai', 'E-Hentai');
+        final oldC = tester.state(pane('ehentai'));
+        final oldCFeed = tester.state(feed('ehentai'));
+        await selectReady('picacg', '哔咔');
+
+        final initialStates = <String, (State, State)>{
+          for (final key in ['jm', 'picacg'])
+            key: (tester.state(pane(key)), tester.state(feed(key))),
+        };
+        final observedStates = <String, Set<State>>{
+          for (final key in initialStates.keys)
+            key: {initialStates[key]!.$1, initialStates[key]!.$2},
+        };
+        final positions = {
+          for (final key in initialStates.keys)
+            key: tester.state<ScrollableState>(scroller(key)).position,
+        };
+        final offsets = {
+          for (final entry in positions.entries) entry.key: entry.value.pixels
+        };
+        final requests = {
+          for (final key in initialStates.keys) key: providers[key]!.callCount
+        };
+        final generations = {
+          for (final key in initialStates.keys)
+            key: ComicSource.find(key)!.onlineGeneration
+        };
+        expect(offsets['jm'], greaterThan(100));
+        expect(offsets['picacg'], greaterThan(100));
+        void expectRetained() {
+          for (final key in initialStates.keys) {
+            final states = (tester.state(pane(key)), tester.state(feed(key)));
+            observedStates[key]!
+              ..add(states.$1)
+              ..add(states.$2);
+            expect(states.$1, same(initialStates[key]!.$1));
+            expect(states.$2, same(initialStates[key]!.$2));
+            expect(observedStates[key], hasLength(2),
+                reason: '$key pane/feed 初始化实例数不能增加');
+            expect(
+                observedStates[key]!.where((state) => !state.mounted), isEmpty,
+                reason: '$key 未失效，pane/feed 的 dispose 次数必须仍为 0');
+            final position =
+                tester.state<ScrollableState>(scroller(key)).position;
+            expect(position, same(positions[key]));
+            expect(position.pixels, closeTo(offsets[key]!, 1e-6),
+                reason: '$key 非零滚动位置必须严格保持');
+            expect(providers[key]!.callCount, requests[key],
+                reason: '$key 不能因其他来源重排/失效而重请求');
+            expect(ComicSource.find(key)!.onlineGeneration, generations[key]);
+          }
+          expect(selectedSourceLabel(tester), '哔咔');
+        }
+
+        final before = tester.widget<TabBar>(find.byType(TabBar)).controller!;
+        config.pageOrder['sources'] = ['ehentai', 'nhentai', 'picacg', 'jm'];
+        // 生产保存只改 pageOrder，contentChanged=false；不另发通知或手动触发重建。
+        await tester.runAsync(() => ComicSourcePreferences.saveConfig(config));
+        await tester.pumpAndSettle();
+        final tabs = tester.widget<TabBar>(find.byType(TabBar));
+        expect([for (final tab in tabs.tabs) (tab as Tab).text],
+            ['E-Hentai', 'Nhentai（未登录）', '哔咔', '禁漫']);
+        expect(tabs.controller!.index, 2);
+        expect(sourcePager(tester).page, 2.0);
+        expect(tabs.controller, isNot(same(before)));
+        expect(before.animation, isNull);
+        expectRetained();
+
+        final cRequests = providers['ehentai']!.callCount;
+        providers['ehentai']!.accountVersion = 'account-2';
+        ComicSource.find('ehentai')!.data['token'] = 'token-eh-account-2';
+        ComicSource.notifyAvailabilityChanged('ehentai');
+        await tester.pumpAndSettle();
+        expect(oldC.mounted, isFalse);
+        expect(oldCFeed.mounted, isFalse, reason: '真正变化账号的旧 feed 必须销毁');
+        expectRetained();
+        await selectReady('ehentai', 'E-Hentai');
+        final newC = tester.state(pane('ehentai'));
+        expect(newC, isNot(same(oldC)));
+        expect(providers['ehentai']!.callCount, greaterThan(cRequests),
+            reason: '真正变化账号的来源必须按新身份重新加载');
+        await selectReady('picacg', '哔咔');
+        expectRetained();
+
+        config.enabled['ehentai'] = false;
+        await tester.runAsync(() => ComicSourcePreferences.saveConfig(config));
+        await tester.pumpAndSettle();
+        expect(find.text('E-Hentai'), findsNothing);
+        expect(newC.mounted, isFalse);
+        expectRetained();
+        config.pageVisibility['sources/nhentai'] = false;
+        await tester.runAsync(() => ComicSourcePreferences.saveConfig(config));
+        await tester.pumpAndSettle();
+        expect(find.byType(Tab), findsNWidgets(2));
+        expectRetained();
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('已访源在后台被账号变更判废：迟到结果不得冒出来，回切按新账号重拉', (tester) async {
+      final providers = installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      final jm = providers['jm']!;
+
+      // 让禁漫挂着一个"旧账号"的慢请求，然后滑到哔咔 —— 禁漫进保活、请求仍在飞。
+      final pending = Completer<ExploreResult<ExploreOverview>>();
+      jm.pendingOverview = pending;
+      await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(milliseconds: 300));
+      // 刷新圈还在转（请求挂着），这一段**不能用 `pumpAndSettle`**：它会一直不收敛。
+      await tester.drag(find.byType(PageView), const Offset(-320, 0));
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 120));
+      }
+      expect(selectedSourceLabel(tester), '哔咔');
+
+      // 后台换账号并广播：禁漫被判废（虽然它现在不可见）。
+      jm.accountVersion = 'account-2';
+      jm.pendingOverview = null;
+      jm.overviewSections = const [
+        ExploreSection(
+            id: 'new',
+            title: '新账号推荐',
+            entryId: 'jm.home',
+            items: [_FakeComic('new', '新账号内容')])
+      ];
+      ComicSource.notifyAvailabilityChanged('jm');
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 120));
+      }
+      expect(selectedSourceLabel(tester), '哔咔', reason: '后台源判废不得改变当前选择');
+
+      // 旧账号的响应此刻才回来：必须被丢弃（连隐藏页里都不许留）。
+      pending.complete(const ExploreSuccess(
+          ExploreOverview(sourceKey: 'jm', entryId: 'jm.home', sections: [
+        ExploreSection(
+            id: 'old',
+            title: '旧账号推荐',
+            entryId: 'jm.home',
+            items: [_FakeComic('old', '禁止展示的旧账号结果')]),
+      ])));
+      await tester.pumpAndSettle();
+      expect(find.text('禁止展示的旧账号结果', skipOffstage: false), findsNothing,
+          reason: '判废后的迟到结果不得写回任何一层（含保活页）');
+
+      // 回切：必须按新账号重新拉一次，展示新内容。
+      final before = jm.overviewRequests.length;
+      await tapSourceTab(tester, '禁漫');
+      expect(jm.overviewRequests.length, greaterThan(before),
+          reason: '判废的源回切必须重新请求（不是复用旧 pane）');
+      expect(find.text('新账号内容'), findsOneWidget);
+      expect(find.text('禁止展示的旧账号结果', skipOffstage: false), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('全部源停用：显示既有空态，不渲染页签也不崩', (tester) async {
+      final disabled = <String>{};
+      installFakeBindings(sourceEnabled: (key) => !disabled.contains(key));
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+
+      disabled.addAll(const ['jm', 'picacg', 'ehentai', 'nhentai']);
+      ComicSource.notifyAvailabilityChanged();
+      await tester.pumpAndSettle();
+
+      expect(find.text('没有可用的探索源'), findsOneWidget);
+      expect(find.byType(TabBar), findsNothing,
+          reason: '没有来源时不得渲染空的分页器（TabController.length 必须 ≥ 1）');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('单源：只有一个页签，横滑不产生任何切换', (tester) async {
+      final disabled = <String>{'picacg', 'ehentai', 'nhentai'};
+      final providers = installFakeBindings(
+        sourceEnabled: (key) => !disabled.contains(key),
+      );
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapChip(tester, '推荐');
+
+      expect(find.byType(Tab), findsOneWidget);
+      expect(selectedSourceLabel(tester), '禁漫');
+      final requests = providers['jm']!.overviewRequests.length;
+
+      await tester.drag(find.byType(PageView), const Offset(-300, 0));
+      await tester.pumpAndSettle();
+
+      expect(selectedSourceLabel(tester), '禁漫');
+      expect(sourcePager(tester).page, 0.0, reason: '单源没有邻页可去');
+      expect(providers['jm']!.overviewRequests, hasLength(requests));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('长来源名 + 320x640 + 2 倍字号：页签横向滚动可选中且不溢出', (tester) async {
+      final providers = installFakeBindings();
+      // 挂在**第二个**源上：首个源的长页签本来就贴左沿，测不到"必须先滚动"。
+      // 用已登录的 picacg，页签文案不带「（未登录）」后缀。
+      const longName = '一个特别特别长的来源名字用来验证横向滚动与省略';
+      providers['picacg']!.descriptor = _descriptorFor('picacg', longName);
+      await pumpExplorePage(tester, size: const Size(320, 640), textScale: 2);
+      // 显式落到首个源：`_sessionSourceKey` 是跨用例保留的库级变量，不点一次
+      // 就可能停在上一个用例选中的源上，页签条也会跟着被滚到别处。
+      await tapSourceTab(tester, '禁漫');
+
+      expect(tester.takeException(), isNull,
+          reason: '320x640 + 2 倍字号不得 overflow');
+      final tabBar = find.byType(TabBar);
+      expect(tester.getRect(tabBar).width, lessThanOrEqualTo(320),
+          reason: '页签条不得撑出屏幕');
+      expect(tester.getRect(find.byType(PageView)).height, greaterThan(0),
+          reason: '内容区必须还有可用高度');
+
+      // 长名字必须能滚到并点中（不是被裁掉后无法触达）。
+      final target = sourceTab(longName);
+      final beforeDx = tester.getTopLeft(target).dx;
+      expect(beforeDx, greaterThan(0), reason: '用例前提：该页签一开始被前面的页签挤到右边');
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      final rect = tester.getRect(target);
+      expect(rect.left, lessThan(beforeDx), reason: '页签条必须先横向滚过去');
+      expect(rect.left, greaterThanOrEqualTo(-0.5));
+      // 超长页签本身可能比屏幕还宽，所以点它的**可见部分**而不是几何中心。
+      final tapX = rect.left + 16;
+      expect(tapX, lessThan(320), reason: '可见部分必须落在屏内');
+      await tester.tapAt(Offset(tapX, rect.center.dy));
+      await tester.pumpAndSettle();
+      expect(selectedSourceLabel(tester), longName);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('横屏 720x360 大字号：页签与内容区几何都不为负、不重叠', (tester) async {
+      installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(720, 360), textScale: 1.5);
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+
+      final tabBar = tester.getRect(find.byType(TabBar));
+      final view = tester.getRect(find.byType(PageView));
+      expect(tabBar.height, inInclusiveRange(40, 56),
+          reason: '页签条高度沿用既有 42dp 页签（+指示器），不随字号膨胀');
+      expect(view.top, greaterThanOrEqualTo(tabBar.bottom - 0.5),
+          reason: '内容区必须在页签下方，不得压上去');
+      expect(view.height, greaterThan(200), reason: '横屏下内容区仍要够高');
+      expect(view.bottom, lessThanOrEqualTo(360 + 0.5));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('手势优先级：斜向拖动只滚列表、不换源；页签条横向拖动只滚页签', (tester) async {
+      installFakeBindings(overviewSections: [
+        ExploreSection(
+            id: 'many',
+            title: '推荐内容',
+            entryId: 'jm.home',
+            items: List.generate(30, (i) => _FakeComic('item-$i', '示例条目 $i'))),
+      ]);
+      await pumpExplorePage(tester, size: const Size(320, 640));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      final list = tester.widget<ListView>(find.byType(ListView)).controller!;
+      expect(list.offset, 0);
+
+      // 主要朝上的斜向拖动：内层竖向列表先消费，页面不得跟着换源。
+      await tester.drag(find.byType(ListView), const Offset(-30, -200));
+      await tester.pumpAndSettle();
+      expect(list.offset, greaterThan(0), reason: '竖向列表必须真的滚起来');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '斜向拖动不得被外层当成换源');
+      expect(sourcePager(tester).page, 0.0);
+
+      // 页签条自身的横向拖动：只滚页签，不换源（窄屏上 4 个页签一定超宽）。
+      final longTab = sourceTab('E-Hentai（未登录）');
+      final beforeDx = tester.getTopLeft(longTab).dx;
+      await tester.drag(find.byType(TabBar), const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(longTab).dx, lessThan(beforeDx),
+          reason: '页签条必须先消费横向手势（滚动而不是切页）');
+      expect(selectedSourceLabel(tester), '禁漫', reason: '滚页签不得改写选择');
+      expect(sourcePager(tester).page, 0.0, reason: '滚页签不得带动内容区');
+      expect(tester.takeException(), isNull);
+    });
 
     const qaDirectory = String.fromEnvironment('EXPLORE_QA_DIR');
     testWidgets('中性数据视觉验收截图', (tester) async {

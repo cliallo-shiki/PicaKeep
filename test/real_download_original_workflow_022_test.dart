@@ -38,6 +38,8 @@ import 'package:share_plus_platform_interface/share_plus_platform_interface.dart
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart' as sqlite_loader;
 
+import 'support/cover_lifecycle_fixture.dart';
+
 const _jpegDigest =
     'd5dec8bd5d19d8170b21a725c4b4e025751f1b22ed9ac6f62293c51e83aef690';
 const _zipDigest =
@@ -192,6 +194,7 @@ void main() {
     }
     HistoryManager().dispose();
     LocalFavoritesManager().dispose();
+    await closeCoverLifecycleFixture();
     setManagedDataRootOverride(null);
     appdata = oldAppdata;
     PathProviderPlatform.instance = oldPaths;
@@ -381,7 +384,9 @@ void main() {
           for (var i = 0; i < 12; i++) {
             await pump(tester);
           }
-          await tester.tap(find.byIcon(Icons.zoom_in_map));
+          // The 1:1 entry moved from the toolbar into reading settings; this
+          // workflow still exercises the same controller-scale action.
+          logic.showNativePixels();
           for (var i = 0; i < 24; i++) {
             await pump(tester);
           }

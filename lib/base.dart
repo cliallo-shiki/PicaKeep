@@ -1,6 +1,7 @@
 import 'package:picakeep/foundation/pixiv_library.dart';
 // ignore_for_file: depend_on_referenced_packages
 
+import 'dart:async';
 import 'dart:convert';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'dart:io';
@@ -12,6 +13,7 @@ import 'foundation/ai/ai_settings.dart';
 import 'foundation/app.dart';
 import 'foundation/comic_source_settings.dart';
 import 'foundation/jm_download_image_encoding.dart';
+import 'foundation/jm_recombine_memory.dart';
 import 'foundation/favorite_query_display.dart';
 import 'foundation/app_runtime_mode.dart';
 import 'foundation/illust_card_info_config.dart';
@@ -24,9 +26,13 @@ import 'foundation/explore/explore_selection_state.dart';
 import 'foundation/pixiv_download_naming.dart';
 import 'foundation/pixiv_bookmark_feedback_settings.dart';
 import 'foundation/pixiv_detail_feed_settings.dart';
+import 'foundation/reader_background.dart';
 import 'foundation/reader_image_quality.dart';
 import 'foundation/history.dart';
-import 'foundation/local_favorites.dart';
+import 'foundation/history_open_mode.dart';
+import 'foundation/local_favorite_group_service.dart';
+import 'foundation/settings_commit_coordinator.dart';
+import 'tools/io_tools.dart' as io_tools;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'foundation/def.dart';
@@ -126,7 +132,7 @@ class Appdata {
     "0", //78
     "6", //79
     "1", //80
-    "0", //81
+    "2", //81 readerBackground: 0=白(旧值)/1=黑(旧值)/2=跟随深色(默认)/3=主题色/4=自定义[#RRGGBB]
     "111111", //82
     "1", //83
     "0", //84
@@ -217,11 +223,55 @@ class Appdata {
     '5', //169 pixivRelatedBatchSize: 相关推荐自定义每轮数量（1..18），Pixiv 模式保留此值
     pixivRelatedModePixiv, //170 pixivRelatedMode: 默认由 Pixiv 返回，custom 使用 169
     '', //171 versioned comic source management
-    'png-lossless', //172 JM download image encoding; task snapshots this value
+    'jpeg-original100', //172 JM download image encoding; default = original project JPEG q100; task snapshots this value
     'type-content-source', //173 favorite query display field order
     '0', //174 request Chinese AI reasoning; independent of thinking/display
     '0', //175 explore page cache policy: 0=off 1=session 2=persistent，见 foundation/explore/explore_cache_policy.dart
+    '0', //176 aiCapabilityReadAppLogs 读取应用日志（默认关闭；049 号计划）
+    '', //177 保留：048 衍生的「下载后自动刷新」计划（049 已预留，本计划不占号）
+    '0', //178 historyOpenMode 历史记录点击打开方式：0=详情页优先（默认，与 044 一致）/1=直接阅读/2=每次询问；见 foundation/history_open_mode.dart（052）
+    '128', //179 JM image recombine memory ceiling (MiB), default 128; 见 foundation/jm_recombine_memory.dart（056）
+    '0', //180 AI 默认提示词标签迁移版本：0=未处理，1=本机已完成「解id」等内置项补装；见 foundation/ai/ai_prompt_tags.dart（06 S1）
   ];
+
+  /// 当前设置数组的默认值（长度即“本版本完整数组”的长度）。
+  ///
+  /// 缓存一份，避免每处补齐/比对都新建一个 [Appdata]（那会连带建历史库管理器）。
+  static List<String> get defaultSettingsValues =>
+      _cachedDefaultSettings ??= Appdata().settings;
+  static List<String>? _cachedDefaultSettings;
+
+  /// 冷读恢复失败时保留原错误；AI 标签初始化必须先 await ensureSettingsReady。
+  Object? settingsReadinessError;
+  bool get settingsReady => settingsReadinessError == null;
+
+  Future<void> ensureSettingsReady({
+    SettingsCommitResetToken? resetToken,
+  }) async {
+    try {
+      await settingsCommit.recoverPending(resetToken: resetToken);
+      if (resetToken == null) settingsReadinessError = null;
+    } catch (error) {
+      settingsReadinessError = error;
+      rethrow;
+    }
+  }
+
+  /// 设置提交的唯一入口：disk 权威、prefs 镜像、按 settings 文件路径串行。
+  ///
+  /// 为什么挂在 `Appdata` 上：调用方（AI 标签控制器、来源偏好、导入导出）本来
+  /// 就拿得到 `appdata`，不必再引入全局单例；而队列/待恢复状态本身挂在**规范化
+  /// 文件路径**上（见 [SettingsCommitCoordinator]），所以重建 `Appdata` 也不会
+  /// 产生第二个写者。
+  ///
+  /// `late final` + 字段初始化器：首次访问时才建，且此时 `App.dataPath` 可能尚未
+  /// 就绪——协调器对此是容错的（降级为只写 prefs），不会在构造期抛异常。
+  late final SettingsCommitCoordinator settingsCommit =
+      SettingsCommitCoordinator(
+    settingsPath: () => '${App.dataPath}/settings',
+    readLiveSettings: () => settings,
+    defaultsProvider: () => defaultSettingsValues,
+  );
 
   List<String> implicitData = [
     "1;;",
@@ -262,15 +312,34 @@ class Appdata {
     return modes.indexOf(settings[1]);
   }
 
-  void setSearchMode(int mode) async {
+  /// 切换搜索模式（settings[1]）。
+  ///
+  /// 06 S1：改走共享设置提交协调器——只提交槽 1 的 patch，与最新 disk 权威合并，
+  /// 成功后由协调器发布 live。**不再**直接用整份内存数组覆盖 prefs，否则会回滚
+  /// 别人刚提交成功、而本地快照还没看到的设置。
+  ///
+  /// 返回值可等待：调用方需要“落盘成功才提示成功”时 await 它；不需要时忽略即可
+  /// （失败会以异常形式从返回的 Future 冒出来，而不是静默丢写）。
+  Future<void> setSearchMode(int mode) {
     var modes = ["dd", "da", "ld", "vd"];
-    settings[1] = modes[mode];
-    var s = await SharedPreferences.getInstance();
-    await s.setStringList("settings", settings);
+    if (mode < 0 || mode >= modes.length) {
+      throw RangeError.range(mode, 0, modes.length - 1, 'mode');
+    }
+    return settingsCommit.commitPatch({1: modes[mode]}, reason: 'searchMode');
   }
 
-  Future<void> readSettings(SharedPreferences s) async {
+  Future<void> readSettings(
+    SharedPreferences s, {
+    SettingsCommitResetToken? resetToken,
+  }) async {
     _ensureCurrentSettingsLength();
+    Object? pendingRecoveryError;
+    try {
+      await ensureSettingsReady(resetToken: resetToken);
+    } catch (error) {
+      pendingRecoveryError = error;
+      AppStartupTrace.log('appdata.readSettings.pendingRecoveryFailed: $error');
+    }
     var settingsFile = File("${App.dataPath}/settings");
     List<String> st;
     if (settingsFile.existsSync()) {
@@ -283,8 +352,17 @@ class Appdata {
     } else {
       st = s.getStringList("settings") ?? [];
     }
+    final unknownPromptTagState =
+        pendingRecoveryError != null && settingsCommit.protectedSlotsUnknown;
+    if (pendingRecoveryError != null && !unknownPromptTagState) {
+      // 合法 prepared/committed 记录的 phase 能证明应使用旧槽或新槽。
+      st = settingsCommit.applyProvisionalProtectedSlots(st);
+    }
     final hadMissingSettings = st.length < settings.length;
     for (int i = 0; i < st.length && i < settings.length; i++) {
+      if (unknownPromptTagState && settingsPromptTagFamilySlots.contains(i)) {
+        continue;
+      }
       settings[i] = st[i].toString();
     }
     final loadedSettings = List<String>.from(settings);
@@ -434,6 +512,27 @@ class Appdata {
     // 与导入路径 `readDataFromJson` 共用同一个归一化函数 —— **两处都要接**。
     settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
         st.elementAtOrNull(exploreCachePolicySettingIndex));
+    // 049：读取应用日志开关（settings[176]）同样走归一化，旧盘缺失/空串都落 `'0'`。
+    settings[aiCapabilityReadAppLogsSettingIndex] =
+        normalizeAiCapabilityReadAppLogs(
+            st.elementAtOrNull(aiCapabilityReadAppLogsSettingIndex));
+    // 052：历史点击打开方式（方案 A = settings[178]）三档归一化；与导入路径共用同一函数。
+    settings[historyOpenModeSettingIndex] = normalizeHistoryOpenMode(
+        st.elementAtOrNull(historyOpenModeSettingIndex));
+    // 056：JM 图片重组内存上限（settings[179]）三档归一化；旧盘缺失/空串落 128。
+    settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
+        st.elementAtOrNull(jmRecombineMemorySettingIndex));
+    // 059：阅读器背景色（settings[81]）五档归一化。旧 0/1 原样保留不迁移，
+    // 只有缺失/空/非法值才落 '2'（跟随深色）。
+    settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
+        st.elementAtOrNull(readerBackgroundSettingIndex));
+    // 冷读：把 settings[75] 应用到 runtime 的受管根指针。
+    //
+    // 06 §5.4：这一步只允许“幂等初始化”，不能重开在飞上下文。冷读发生在任何
+    // 收藏上下文打开之前（main → readEssentialData → readSettings），此刻
+    // `LocalFavoriteGroupService` 还没 ready，所以这里不申请 root 租约、也不
+    // 触碰任何已打开的句柄，只把指针设成盘上值；真正的换根一律走
+    // `LocalFavoriteGroupService.requestManagedDataRootSwitch`（导入、设置页）。
     setManagedDataSourceMode(settings[managedDataSourceModeSettingIndex]);
     _syncArchiveRuntimeSettings();
     var settingsChanged = hadMissingSettings;
@@ -443,7 +542,19 @@ class Appdata {
         break;
       }
     }
-    if (settingsChanged) {
+    // 仅在恢复依据足够时登记归一化前快照；未知标签 journal 不能伪造已提交基线。
+    if (!unknownPromptTagState) {
+      settingsCommit.registerColdReadBaseline(
+        loadedSettings,
+        resetToken: resetToken,
+      );
+    }
+    if (pendingRecoveryError != null) {
+      LogManager.addLog(LogLevel.warning, 'Appdata.readSettings',
+          '设置待恢复记录尚未完成，标签 readiness 未就绪：$pendingRecoveryError');
+      return;
+    }
+    if (settingsChanged && resetToken == null) {
       await updateSettings();
     }
   }
@@ -477,7 +588,16 @@ class Appdata {
     return updateSettings();
   }
 
-  Future<void> updateSettings([bool syncData = true]) async {
+  Future<void> updateSettings([bool syncData = true]) =>
+      _updateSettings(syncData);
+
+  Future<void> _updateSettings(bool syncData) async {
+    // 06 S1：**在第一次 await 之前**同步捕获“本次快照相对已发布基线的非保护槽
+    // 变更”。捕获之后再入队：排队期间别的代码可能又改了 live，那部分属于下一次
+    // 提交，不能算进这一次（否则会把“别人还没提交的新值”当成自己的写下去）。
+    //
+    // 受保护三槽（132/137/180）永远不进 delta：它们的写权限只属于标签提交协议。
+    final delta = settingsCommit.captureSnapshotDelta();
     // Settings may still be an old, short array when a component writes before
     // normal startup/import. Capture missing legacy facts before appending the
     // new defaults, and preserve every value already present.
@@ -524,20 +644,45 @@ class Appdata {
     // `_ensureCurrentSettingsLength` 补进来的是空串而不是 `'0'` —— 不在这里
     // 归一化，那个空串会一直留在盘上（读的时候虽然也会被归一化，但"盘上值
     // 与默认值不一致"是后续误判的来源）。
-    settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
-        settings[exploreCachePolicySettingIndex]);
+    settings[exploreCachePolicySettingIndex] =
+        normalizeExploreCachePolicy(settings[exploreCachePolicySettingIndex]);
+    settings[aiCapabilityReadAppLogsSettingIndex] =
+        normalizeAiCapabilityReadAppLogs(
+            settings[aiCapabilityReadAppLogsSettingIndex]);
+    settings[historyOpenModeSettingIndex] =
+        normalizeHistoryOpenMode(settings[historyOpenModeSettingIndex]);
+    settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
+        settings[jmRecombineMemorySettingIndex]);
+    // 059：写回也走同一归一化，短数组补进来的空串不会长期留在盘上。
+    settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
+        settings[readerBackgroundSettingIndex]);
     _syncArchiveRuntimeSettings();
-    // 落盘是尽力而为：设置本身已经写在内存的 settings 与 SharedPreferences 里，
-    // 仅因 dataPath 未就绪或目录不可写就抛异常，会把"改一个开关"升级成崩溃。
-    try {
-      var settingsFile = File("${App.dataPath}/settings");
-      await settingsFile.writeAsString(jsonEncode(settings));
-    } catch (_) {}
+    // 归一化也可能改到某些槽（例如老盘里的空串被补成默认值），这些同样属于
+    // 本次改动，必须一并提交；否则盘上会留下“内存已归一化、文件还是脏值”的
+    // 分裂状态。
+    //
+    // **必须替换，不能累加**：归一化可能是把 live 改回**已发布权威**（例如 174 被
+    // 写成 `'true'`、规范成 `'0'`）。这种槽在第二次 capture 里会被判定“与权威一致”
+    // 而从 pending 中**移除**，所以它返回的权威 pending 已经不含该槽；`addAll` 只会
+    // 往里加，于是首次捕获的 `'true'` 留在 delta 里、原样写盘——规范化反而被绕过。
+    //
+    // 替换不丢别的调用方的差量：capture 返回的是共享 pending 的**完整副本**（含此前
+    // 捕获但尚未成功落盘的本地差量），而两次 capture 之间没有 `await`，live 不会被
+    // peer 插入改写。这正是“第一次 await 之前同步捕获”这条不变量成立的前提。
+    delta
+      ..clear()
+      ..addAll(settingsCommit.captureSnapshotDelta());
     if (syncData) {}
-    final prefs = await SharedPreferences.getInstance();
-    if (!await prefs.setStringList("settings", settings)) {
-      throw StateError("设置保存失败");
-    }
+    // 实际落盘交给共享协调器：只提交 delta 涉及的槽，与最新 disk 权威合并，
+    // disk 同目录替换 + flush，再写 prefs 镜像，成功后发布 live。
+    //
+    // 与改动前“尽力而为写盘、prefs 失败才抛”的差别：这里 disk 写失败会回滚本次
+    // 涉及的槽并抛 [SettingsCommitException]（继承 StateError），不再静默吞掉
+    // ——“改完开关看起来成功、重启却回到旧值”正是本次要消灭的分裂。
+    await settingsCommit.commitCapturedSnapshot(
+      delta,
+      reason: 'updateSettings',
+    );
   }
 
   void _ensureCurrentSettingsLength() {
@@ -563,11 +708,13 @@ class Appdata {
     await writeHistory();
   }
 
-  Future<bool> readEssentialData() async {
+  Future<bool> readEssentialData({
+    SettingsCommitResetToken? resetToken,
+  }) async {
     var s = await SharedPreferences.getInstance();
     try {
       AppStartupTrace.log('appdata.readEssentialData.start');
-      await readSettings(s);
+      await readSettings(s, resetToken: resetToken);
       if (s.getStringList("firstUse") != null) {
         var st = s.getStringList("firstUse")!;
         for (int i = 0; i < st.length; i++) {
@@ -600,9 +747,9 @@ class Appdata {
     }
   }
 
-  Future<bool> readData() async {
+  Future<bool> readData({SettingsCommitResetToken? resetToken}) async {
     try {
-      final result = await readEssentialData();
+      final result = await readEssentialData(resetToken: resetToken);
       await readDeferredData();
       return result;
     } catch (e) {
@@ -757,6 +904,12 @@ class Appdata {
           newSettings.elementAtOrNull(pixivRelatedModeSettingIndex));
       settings[comicSourceSettingsIndex] =
           normalizeComicSourceSettings(settings);
+      // 导入路径里的 settings[75] 只做**幂等指针应用**，不在这里重开收藏上下文：
+      // 真正的换根由 F2 的 root 租约（导入侧 `requestManagedDataRootSwitch`）
+      // 或设置页入口负责，顺序是“租约冻结 → settle → 纯设置提交 → 换 runtime”。
+      // 本函数（旧 JSON 恢复路径）只可能在无在飞上下文时被调用，因此这里是安全的
+      // 初始化；若收藏上下文已经打开，`requestManagedDataRootSwitch` 会重新应用
+      // 同一值（幂等），不会出现“先持久新 mode 再发现旧操作没结束”。
       setManagedDataSourceMode(settings[managedDataSourceModeSettingIndex]);
       settings[22] = downloadPath;
       settings[13] = authRequired;
@@ -783,9 +936,29 @@ class Appdata {
           normalizeAiChineseReasoningEnabled(
               settings[aiChineseReasoningSettingIndex]);
       // 与 readSettings 同一行：导入路径也必须归一化（漏一处就会出现"导入后不生效"）。
-      settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
-          settings[exploreCachePolicySettingIndex]);
-      writeData(false);
+      settings[exploreCachePolicySettingIndex] =
+          normalizeExploreCachePolicy(settings[exploreCachePolicySettingIndex]);
+      settings[aiCapabilityReadAppLogsSettingIndex] =
+          normalizeAiCapabilityReadAppLogs(
+              settings[aiCapabilityReadAppLogsSettingIndex]);
+      // 052：历史点击打开方式与 readSettings 共用同一归一化函数。
+      settings[historyOpenModeSettingIndex] =
+          normalizeHistoryOpenMode(settings[historyOpenModeSettingIndex]);
+      // 056：导入按备份值覆盖；缺失（052 之前的包）或非法值回落 128。
+      settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
+          newSettings.elementAtOrNull(jmRecombineMemorySettingIndex));
+      // 059：阅读器背景色与 readSettings 共用同一归一化；81 属于导入前缀
+      // 0..94，旧包会覆盖本机档位（既有前缀导入语义，不改白名单）。
+      settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
+          settings[readerBackgroundSettingIndex]);
+      // 导入/恢复后，live 已经是“合并结果”的候选基线；先登记再落盘，避免
+      // `writeData` 的 delta 把整份数组当成“本次改动”（那会回滚别人成功写的槽）。
+      settingsCommit.registerColdReadBaseline(settings);
+      // 不 await：`readDataFromJson` 是同步契约（既有调用方/测试按 bool 判断）。
+      // 落盘失败会通过 [SettingsCommitCoordinator] 的阻断态与日志暴露，不会把
+      // 半提交状态当成功——但这条旧 JSON 恢复路径本身不是 06 的导入入口，
+      // 正式导入走 `UserDataTransfer` + `commitPatch`。
+      unawaited(writeData(false));
       return true;
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Appdata.readDataFromJson",
@@ -810,7 +983,13 @@ Appdata _createAppdata() {
   final data = Appdata();
   AiPromptTagSettingsController.instance.configureStorage(
     settingsProvider: () => data.settings,
+    ensureStorageReady: () => data.ensureSettingsReady(),
     persistSettings: () => data.updateSettings(),
+    // 06 S1：受保护三槽（132/137/180，含 136）的唯一提交入口。协调器负责
+    // prepare/commit 两阶段、失败只撤本操作三槽、成功后才发布 live；
+    // 标签控制器随后只读回并 notify，不再自己写这三槽。
+    commitPromptTagSettings: (changes) =>
+        data.settingsCommit.commitPromptTagPatch(changes),
   );
   return data;
 }
@@ -826,21 +1005,32 @@ class ReaderSettings {
   String readingBounds = '';
 }
 
-Future<void> eraseCache(
-    {List<String>? types, bool onlyExpired = false}) async {}
+Future<void> eraseCache({List<String>? types, bool onlyExpired = false}) =>
+    io_tools.eraseCache();
 
 Future<void> clearAppdata() async {
-  var s = await SharedPreferences.getInstance();
-  await s.clear();
-  var settingsFile = File("${App.dataPath}/settings");
-  if (await settingsFile.exists()) {
-    await settingsFile.delete();
-  }
-  appdata.history.clearHistory();
-  appdata = _createAppdata();
-  await appdata.readData();
-  await eraseCache();
-  await LocalFavoritesManager().clearAll();
+  // 06：组服务先冻结结构写入、恢复 pending，再依序清 legacy 与组上下文；
+  // 设置重置在同一冻结窗口内执行。错误向上传播，不承诺跨库失败可以整体回滚。
+  await LocalFavoriteGroupService.instance.runAppdataReset(
+    persistResetCallback: () async {
+      await appdata.settingsCommit.resetForAppDataClear(
+        duringReset: (resetToken) async {
+          var s = await SharedPreferences.getInstance();
+          if (!await s.clear()) {
+            throw StateError('SharedPreferences 清理失败，应用数据重置未完成');
+          }
+          var settingsFile = File("${App.dataPath}/settings");
+          if (await settingsFile.exists()) {
+            await settingsFile.delete();
+          }
+          appdata.history.clearHistory();
+          appdata = _createAppdata();
+          await appdata.readData(resetToken: resetToken);
+          await eraseCache();
+        },
+      );
+    },
+  );
 }
 
 class _Settings {
@@ -904,12 +1094,6 @@ class _Settings {
 
   set flipPageWithClick(bool value) {
     appdata.settings[0] = value ? "1" : "0";
-  }
-
-  bool get useDarkBackground => appdata.settings[81] == "1";
-
-  set useDarkBackground(bool value) {
-    appdata.settings[81] = value ? "1" : "0";
   }
 
   bool get fullyHideBlockedWorks => appdata.settings[83] == "1";

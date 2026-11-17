@@ -22,6 +22,7 @@ import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
 import 'declarative_source_workflow_test.dart' show fixture;
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.path);
@@ -130,6 +131,7 @@ void main() {
     DeclarativeSources.runtimes.clear();
     PathProviderPlatform.instance = paths;
     await OnlineDownloadManager.instance.persistQueue();
+    await closeCoverLifecycleFixture();
     await root.delete(recursive: true);
   });
   test(
