@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/eh_network/eh_brief_models.dart';
 
 /// Shared by preparation and committed-result dialogs. All edits produce a
@@ -110,6 +111,15 @@ class SearchOptionsForm extends StatelessWidget {
             title: const Text('包含已删除画廊'),
             value: eh.expunged,
             onChanged: (v) => editEh(deleted: v)),
+        // 只改草稿；持久化在提交点（结果页确认 / 首页发起搜索）统一写入，
+        // 因此这里取消对话框天然回滚，不写任何全局状态。
+        SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('忽略站点过滤器'),
+            subtitle: const Text(ehSiteFilterBypassDescription),
+            value: query.bypassSiteFilters,
+            onChanged: (v) =>
+                onChanged(query.copyWith(bypassSiteFilters: v))),
         if (eh.validationError != null)
           Text(eh.validationError!,
               style: TextStyle(color: Theme.of(context).colorScheme.error))

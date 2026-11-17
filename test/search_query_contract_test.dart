@@ -65,19 +65,154 @@ void main() {
         endPages: filters.endPages,
         minStars: filters.minStars,
         expunged: 1);
+    // 默认路径（开关关闭）：只有条件参数，与 036 之前逐字一致。
     expect(uri.queryParameters, {
       'f_search': 'sample & # + 中文 "full color"',
       'f_cats': '1017',
       'f_spf': '0',
       'f_spt': '20',
       'f_srdd': '0',
-      'f_sh': 'on'
+      'f_sh': 'on',
     });
+    // 打开开关后才追加三旁路参数。
+    expect(
+        buildEhSearchUri(
+                'https://e-hentai.org', 'sample & # + 中文 "full color"',
+                fCats: filters.fCats,
+                startPages: filters.startPages,
+                endPages: filters.endPages,
+                minStars: filters.minStars,
+                expunged: 1,
+                bypassSiteFilters: true)
+            .queryParameters,
+        {
+          'f_search': 'sample & # + 中文 "full color"',
+          'f_cats': '1017',
+          'f_spf': '0',
+          'f_spt': '20',
+          'f_srdd': '0',
+          'f_sh': 'on',
+          'f_sft': 'on',
+          'f_sfu': 'on',
+          'f_sfl': 'on',
+        });
+    // 默认无筛选参数时恰好只有 f_search；打开后为 f_search + 三参数。
     expect(
         buildEhSearchUri('https://e-hentai.org', 'sample')
-            .queryParameters
-            .length,
-        1);
+            .queryParameters,
+        {'f_search': 'sample'});
+    expect(
+        buildEhSearchUri('https://e-hentai.org', 'sample',
+                bypassSiteFilters: true)
+            .queryParameters,
+        {
+          'f_search': 'sample',
+          'f_sft': 'on',
+          'f_sfu': 'on',
+          'f_sfl': 'on',
+        });
+  });
+  test('EH site bypass is opt-in and defaults to off', () {
+    final params =
+        buildEhSearchUri('https://e-hentai.org', 'sample').queryParameters;
+    expect(params.containsKey('f_sft'), isFalse);
+    expect(params.containsKey('f_sfu'), isFalse);
+    expect(params.containsKey('f_sfl'), isFalse);
+    final optedIn = buildEhSearchUri('https://e-hentai.org', 'sample',
+            bypassSiteFilters: true)
+        .queryParameters;
+    expect(optedIn['f_sft'], 'on');
+    expect(optedIn['f_sfu'], 'on');
+    expect(optedIn['f_sfl'], 'on');
+    expect(ehSiteFilterBypassParams, {
+      'f_sft': 'on',
+      'f_sfu': 'on',
+      'f_sfl': 'on',
+    });
+  });
+  test('EH search keeps original filter order and appends bypass only when on',
+      () {
+    List<String> keys(Uri uri) =>
+        uri.query.split('&').map((segment) => segment.split('=').first).toList();
+    expect(
+        keys(buildEhSearchUri(
+          'https://e-hentai.org',
+          'sample',
+          fCats: 1017,
+          startPages: 0,
+          endPages: 20,
+          minStars: 0,
+          expunged: 1,
+        )),
+        [
+          'f_search',
+          'f_cats',
+          'f_spf',
+          'f_spt',
+          'f_srdd',
+          'f_sh',
+        ]);
+    expect(
+        keys(buildEhSearchUri(
+          'https://e-hentai.org',
+          'sample',
+          fCats: 1017,
+          startPages: 0,
+          endPages: 20,
+          minStars: 0,
+          expunged: 1,
+          bypassSiteFilters: true,
+        )),
+        [
+          'f_search',
+          'f_cats',
+          'f_spf',
+          'f_spt',
+          'f_srdd',
+          'f_sh',
+          'f_sft',
+          'f_sfu',
+          'f_sfl',
+        ]);
+  });
+  test('EH search preserves pure expressions verbatim; bypass is opt-in', () {
+    const expression = 'artist:"dokuneko noil" language:chinese';
+    final params =
+        buildEhSearchUri('https://e-hentai.org', expression).queryParameters;
+    expect(params['f_search'], expression);
+    expect(params.containsKey('f_sft'), isFalse);
+    final optedIn = buildEhSearchUri('https://e-hentai.org', expression,
+            bypassSiteFilters: true)
+        .queryParameters;
+    expect(optedIn['f_search'], expression);
+    expect(optedIn['f_sft'], 'on');
+    expect(optedIn['f_sfu'], 'on');
+    expect(optedIn['f_sfl'], 'on');
+  });
+  test('EH search alias normalization is unaffected by bypass params', () {
+    final params = buildEhSearchUri(
+            'https://e-hentai.org', 'artist:"sample | alternate"',
+            bypassSiteFilters: true)
+        .queryParameters;
+    expect(params['f_search'], 'artist:"sample\$"');
+    expect(params['f_sft'], 'on');
+    expect(params['f_sfu'], 'on');
+    expect(params['f_sfl'], 'on');
+  });
+  test('EH cursor bypass patch preserves existing params and is idempotent', () {
+    final original = Uri.parse('https://e-hentai.org/?f_search=x&next=2');
+    final once = applyEhSiteFilterBypass(original);
+    expect(once.queryParameters['f_search'], 'x');
+    expect(once.queryParameters['next'], '2');
+    expect(once.queryParameters['f_sft'], 'on');
+    expect(once.queryParameters['f_sfu'], 'on');
+    expect(once.queryParameters['f_sfl'], 'on');
+    expect(applyEhSiteFilterBypass(once), once);
+    // 已带三参数（哪怕不是 on）时覆盖为 on。
+    final stale = applyEhSiteFilterBypass(
+        Uri.parse('https://e-hentai.org/?f_search=x&f_sft=off'));
+    expect(stale.queryParameters['f_sft'], 'on');
+    expect(stale.queryParameters['f_search'], 'x');
   });
   test('EH aliases are narrow and bare pipes never index missing namespace',
       () {

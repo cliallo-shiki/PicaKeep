@@ -15,6 +15,34 @@ String ehSiteApi(String? link, {required String fallback}) =>
         ? 'https://exhentai.org/api.php'
         : 'https://api.e-hentai.org/api.php';
 
+/// EH 封面 URL 归一（仅服务 [EhGalleryBrief.cover] 与列表卡片）。
+///
+/// 详情、下载器、AI 封面与详情预览各自保留既有的 `replaceFirst` 逻辑；本函数
+/// 是列表侧的唯一共享实现，不新增第五份副本：
+/// - 空串 → 空串；
+/// - `//host/...` → `https://host/...`；
+/// - host 为 `s.exhentai.org`（大小写不敏感）→ `https://ehgt.org/...`；
+/// - `http://ehgt.org` → `https://ehgt.org`（避免明文）；
+/// - 其他 host / 相对路径原样返回（只 trim）；
+/// - 用 `uri.replace` 保留 port / fragment / userInfo / query / path。
+String normalizeEhCoverUrl(String url) {
+  final raw = url.trim();
+  if (raw.isEmpty) return '';
+  final withScheme = raw.startsWith('//') ? 'https:$raw' : raw;
+  final uri = Uri.tryParse(withScheme);
+  if (uri == null) return withScheme;
+  final host = uri.host.toLowerCase();
+  final needsHostReplace = host == 's.exhentai.org';
+  final needsHttps = uri.scheme == 'http' && host == 'ehgt.org';
+  if (needsHostReplace) {
+    return uri.replace(scheme: 'https', host: 'ehgt.org').toString();
+  }
+  if (needsHttps) {
+    return uri.replace(scheme: 'https').toString();
+  }
+  return withScheme;
+}
+
 /// 站点选择（`settings[20]`）的**唯一来源**：'0' = 表站，其余 = 里站。
 ///
 /// 收敛前有四处独立口径：`EhNetwork.ehBaseUrl` / `ehApiUrl`、

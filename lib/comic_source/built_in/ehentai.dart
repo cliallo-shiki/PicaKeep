@@ -5,6 +5,7 @@ import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/favorite_source_id.dart' as source_id_rules;
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
@@ -25,8 +26,16 @@ import 'package:picakeep/pages/online_comic/eh_login_page.dart';
 // ═══════════════════════════════════════════════════════════════════════════
 
 class _EhGalleryLoader {
-  _EhGalleryLoader({required this.firstPageLoader});
+  _EhGalleryLoader({
+    required this.firstPageLoader,
+    this.bypassSiteFilters = false,
+  });
   final Future<Res<Galleries>> Function() firstPageLoader;
+
+  /// 续页是否补站点过滤旁路参数。只给搜索会话置 true：站点 `#dnext` 游标
+  /// 不保证携带首页的 `f_sft/f_sfu/f_sfl`，第 2 页起必须幂等补齐；收藏夹等
+  /// 其它列表保持站点原样。
+  final bool bypassSiteFilters;
   final _pages = <int, List<EhGalleryBrief>>{};
   final _urls = <int, String>{};
   int? _lastPage;
@@ -49,7 +58,9 @@ class _EhGalleryLoader {
     }
     final result = page == 1
         ? await firstPageLoader()
-        : await _searchRequest(_urls[page]!);
+        : await _searchRequest(bypassSiteFilters
+            ? applyEhSiteFilterBypass(Uri.parse(_urls[page]!)).toString()
+            : _urls[page]!);
     if (result.error) return Res.fromErrorRes(result);
     final signature = result.data.galleries.map((c) => c.id).join('|');
     if (signature.isNotEmpty &&
@@ -83,6 +94,13 @@ class _EhGalleryLoader {
 /// not alter production networking and receives the exact encoded request URI.
 @visibleForTesting
 Future<Res<Galleries>> Function(String uri)? ehSearchRequestForTesting;
+
+/// 收藏链路没有可注入的公开入口：用默认构造断言确认 `_EhGalleryLoader`
+/// 只在显式传 `bypassSiteFilters: true` 时才给续页加参。
+@visibleForTesting
+bool ehGalleryLoaderBypassesSiteFiltersByDefaultForTesting() =>
+    _EhGalleryLoader(firstPageLoader: () => throw UnimplementedError())
+        .bypassSiteFilters;
 Future<Res<Galleries>> _searchRequest(String uri) =>
     ehSearchRequestForTesting?.call(uri) ?? EhNetwork().getGalleries(uri);
 
@@ -170,7 +188,11 @@ final ComicSource ehentai = ComicSource.named(
       // 搜索与详情必须落在同一个站点，否则会变成"搜索走表站、点进去走里站"。
       final siteBase = ehSelectedSiteOrigin(
           publicSite: ehPublicSiteSelected(appdata.settings[20]));
+      // 首屏与续页必须用同一个开关值：续页由 loader 的 `bypassSiteFilters`
+      // 决定，首屏由请求构造决定，两者都取自本次查询（默认关闭）。
+      final bypass = query.bypassSiteFilters;
       final loader = _EhGalleryLoader(
+        bypassSiteFilters: bypass,
         firstPageLoader: () => _searchRequest(buildEhSearchUri(
           siteBase,
           query.effectiveKeyword,
@@ -179,6 +201,7 @@ final ComicSource ehentai = ComicSource.named(
           endPages: filters.endPages,
           minStars: minStars,
           expunged: filters.expunged ? 1 : null,
+          bypassSiteFilters: bypass,
         ).toString()),
       );
       return (page, {bool refresh = false}) => loader(page, refresh: refresh);
@@ -194,8 +217,13 @@ final ComicSource ehentai = ComicSource.named(
     // A stateless one-page call cannot carry another result route's cursor.
     loadPage: (keyword, page, option) async {
       if (page != 1) return const Res.error('EH 翻页需使用查询会话');
+      // 兼容入口没有草稿，按持久化开关播种，避免旧调用方走一行代码的路径时
+      // 开关静默失效。
       final query = SearchQuery(
-          sourceKey: 'ehentai', inputKeyword: keyword, option: option);
+          sourceKey: 'ehentai',
+          inputKeyword: keyword,
+          option: option,
+          bypassSiteFilters: readEhSiteFilterBypass());
       return ehentai.searchPageData!.openSession(query)(page);
     },
   ),

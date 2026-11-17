@@ -90,6 +90,7 @@ class NhentaiComicPageV2 extends BaseOnlineComicPage<NhentaiComic> {
     if (data.recommendations.isEmpty) return null;
     return data.recommendations
         .map((c) => OnlineComicRecommendation(
+              id: c.id,
               title: c.title,
               cover: c.cover,
               subTitle: c.lang,
@@ -371,7 +372,9 @@ class NhentaiComicPageV2 extends BaseOnlineComicPage<NhentaiComic> {
     if (result.platformSubmitted) {
       final nowFavorite = result.platformTarget ?? wasFavorite;
       data.favorite = nowFavorite;
-      showOperationFeedback(context, nowFavorite ? '已加入网络收藏' : '已取消网络收藏');
+      showOperationFeedback(
+          context, nowFavorite ? '已加入网络收藏' : '已取消网络收藏',
+          favoriteTarget: nowFavorite);
     }
     final localResult = result.localResult;
     if (localResult != null) {

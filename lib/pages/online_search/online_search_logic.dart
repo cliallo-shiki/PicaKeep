@@ -3,6 +3,7 @@ import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 
@@ -30,7 +31,10 @@ class OnlineSearchLogic {
           option: source.key == 'picacg'
               ? ComicSourceSettings.fromSettings(appdata.settings)
                   .picacgDefaultSort
-              : source.searchPageData?.defaultOption ?? '');
+              : source.searchPageData?.defaultOption ?? '',
+          // 草稿的兜底就是这里；打开设置页回来、切到 EH 源时草稿自带持久化值。
+          bypassSiteFilters:
+              source.key == 'ehentai' && readEhSiteFilterBypass(source: source));
   SearchQuery prepare(ComicSource source, SearchQuery query) {
     final data = source.searchPageData;
     if (data == null || !source.isEnabled) {
@@ -92,6 +96,8 @@ class OnlineSearchLogic {
             ? query.language
             : SearchLanguage.defaultPreference,
         ehFilters: filters,
+        // 非 EH 源强制清掉脏草稿，与 ehFilters 的重置同口径。
+        bypassSiteFilters: data.supportsEhFilters && query.bypassSiteFilters,
         effectiveKeyword: keyword);
   }
 

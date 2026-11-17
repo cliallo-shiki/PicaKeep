@@ -1,12 +1,12 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'online_common/online_comic_list_item.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
-import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
-import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/eh_login_page.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -195,10 +195,8 @@ class _EhSubscriptionComicsState extends State<EhSubscriptionComics> {
       'User-Agent': EhNetwork.ehUA,
       'Referer': EhNetwork().ehBaseUrl,
     };
-    return StreamImageProvider.withProgress(
-      () => OnlineImageManager.instance.getImage(gallery.cover, headers: headers),
-      gallery.cover,
-    );
+    return onlineCoverProvider(url: gallery.cover, headers: headers,
+        identity: CoverIdentity.fromSource('ehentai', gallery.link));
   }
 
   Widget _buildErrorView(BuildContext context, String message) {

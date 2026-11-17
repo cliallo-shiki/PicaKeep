@@ -1,12 +1,15 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/res.dart';
@@ -111,6 +114,46 @@ void main() {
     expect(item.toJson(), json);
     appdata.settings[78] = '0';
     expect(item.name, 'Main');
+  });
+
+  testWidgets('EH site bypass switch writes the shared source data key',
+      (tester) async {
+    appdata.settings = Appdata().settings;
+    ComicSource.sources
+      ..clear()
+      ..addAll(ComicSource.builtIn);
+    final source = ComicSource.require('ehentai');
+    source.data.remove(ehSiteFilterBypassDataKey);
+    addTearDown(() => source.data.remove(ehSiteFilterBypassDataKey));
+    tester.view.physicalSize = const ui.Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(
+            body: SingleChildScrollView(child: ComicSourcesSettings()))));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('E-Hentai'));
+    await tester.tap(find.text('E-Hentai'));
+    await tester.pumpAndSettle();
+    final tile = find.widgetWithText(SwitchListTile, '忽略站点过滤器');
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+    expect(tile, findsOneWidget);
+    expect(readEhSiteFilterBypass(source: source), isFalse);
+    // 文件写入接缝换成即时完成：本用例只验证"开关 → 共享源数据键"的链路，
+    // 真实落盘与回滚由 eh_site_filter_bypass_test 覆盖。
+    final realWrite = source.writeDataFile;
+    source.writeDataFile = (_, __) async {};
+    addTearDown(() => source.writeDataFile = realWrite);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(source.data[ehSiteFilterBypassDataKey], '1');
+    expect(readEhSiteFilterBypass(source: source), isTrue);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(source.data[ehSiteFilterBypassDataKey], '0');
+    expect(readEhSiteFilterBypass(source: source), isFalse);
   });
 
   testWidgets('profile loading can retry and choose do-not-modify durably',

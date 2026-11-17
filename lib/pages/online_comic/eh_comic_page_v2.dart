@@ -326,7 +326,9 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
         ? (result.platformTarget ?? true)
         : platformFav;
     if (result.platformSubmitted) {
-      showOperationFeedback(context, platformNow ? '已加入网络收藏' : '已取消网络收藏');
+      showOperationFeedback(
+          context, platformNow ? '已加入网络收藏' : '已取消网络收藏',
+          favoriteTarget: platformNow);
     }
     final localResult = result.localResult;
     if (localResult != null) {

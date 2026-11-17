@@ -6,6 +6,7 @@
 library;
 
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/eh_network/eh_site.dart';
 
 /// ehentai 搜索结果 / 收藏列表用的轻量条目。
 ///
@@ -38,8 +39,10 @@ class EhGalleryBrief extends BaseComic {
     this.starsKnown = true,
   });
 
+  /// 列表/探索卡片的封面 URL：只在这里做 host/scheme 归一，[coverPath]
+  /// 与 [toJson] 永远保留解析出的原值（旧收藏/历史记录不回溯）。
   @override
-  String get cover => coverPath;
+  String get cover => normalizeEhCoverUrl(coverPath);
 
   @override
   String get description => time;

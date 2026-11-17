@@ -5,6 +5,7 @@ import 'package:picakeep/base.dart' show appdata;
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/foundation/query_collections.dart';
@@ -122,6 +123,16 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
   }
 
   void _changed() {
+    // 设置页改了开关 → 源可用性广播 → 页面上仍留存的 EH 草稿要跟随持久化值，
+    // 否则内联选项会显示旧值。
+    final source = _source;
+    final draft = _drafts[source?.key];
+    if (source != null && draft != null) {
+      final persisted = readEhSiteFilterBypass(source: source);
+      if (draft.bypassSiteFilters != persisted) {
+        _drafts[source.key] = draft.copyWith(bypassSiteFilters: persisted);
+      }
+    }
     if (mounted) setState(() {});
   }
 
@@ -173,6 +184,17 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
       _message(e.message);
       return;
     }
+    // 首页内联勾选也遵循「下一次搜索生效 + 重启保持」：提交时落盘。
+    // 写失败只提示，不阻断本次搜索（行为已由 query 携带）。
+    if (query.bypassSiteFilters != readEhSiteFilterBypass(source: source)) {
+      try {
+        await writeEhSiteFilterBypass(source, query.bypassSiteFilters,
+            notify: false);
+      } catch (error) {
+        if (mounted) _message('开关保存失败：$error');
+      }
+    }
+    if (!mounted) return;
     _submitting = true;
     FocusScope.of(context).unfocus();
     try {

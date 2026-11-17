@@ -19,6 +19,7 @@ class EhParsedGalleryList {
     required this.failedRowCount,
     this.containerFound = false,
     this.containerRowCount = 0,
+    this.documentGalleryLinkCount = 0,
   });
 
   final List<EhGalleryBrief> galleries;
@@ -26,10 +27,11 @@ class EhParsedGalleryList {
   /// 下一页游标（已按响应地址解析成绝对 URL）；null 表示没有下一页。
   final String? next;
 
-  /// 识别到的列表行数（含被屏蔽 / 解析失败的坏行）。
+  /// 识别到的**候选**列表行数（画廊形状的行；含解析失败的坏行；
+  /// 提示行 / 广告行不计入，见 [isEhCandidateGalleryRow]）。
   final int rawRowCount;
 
-  /// 识别到但解析失败的行数。
+  /// **候选**行中解析失败的行数。
   final int failedRowCount;
 
   /// 页面里**存在**列表容器（`table.itg` / `div.gl1t` / 榜单的 `table.ptt`）。
@@ -38,18 +40,41 @@ class EhParsedGalleryList {
   /// "容器在、我们却一行都没解析出来"（结构变了）。后者必须报解析失败，
   /// 否则界面会显示"没有内容"，把**解析故障伪装成空结果**。
   ///
-  /// **不含 `div#gdt`**：那是画廊**详情页**容器，出现在列表请求里恰恰说明
-  /// "拿到的不是列表页"，把它当作"容器存在"是历史误报的来源（见 file 头部注释）。
+  /// **不含 `div#gdt`**：那是画廊**详情页**缩略图容器，出现在列表请求里往往
+  /// 说明"拿到的不是列表页"，把它当作"容器存在"是历史误报的来源（见 file
+  /// 头部注释）。注意 `#gdt` 在列表页也会作为结果标题容器出现，所以**只用**
+  /// [classifyEhListPage] 的 `#gn` 判详情页，不能单凭 `#gdt`。
   final bool containerFound;
 
-  /// 探测到的列表容器内，`tr` 候选行总数（含表头行与解析失败的坏行）。
+  /// 探测到的列表容器内，**候选**行总数（含解析失败的坏行）。
   ///
   /// [rawRowCount] 只统计**命中四排版选择器**的行；本字段统计"容器里到底有
-  /// 没有行"。二者一起构成"结构变了"的**因果**判据：只有在同一个容器内部
-  /// "有行可读、却一行都读不出"才是真改版；容器为空（真实无结果页）不是。
+  /// 没有可读的行"。二者一起构成"结构变了"的**因果**判据：只有在同一个容器
+  /// 内部"有行可读、却一行都读不出"才是真改版；容器为空（真实无结果页）不是。
+  ///
+  /// **口径（收紧后）**：只看 `table.itg` / `div.gl1t`，排除表头行
+  /// （[isEhListHeaderRow]），且必须是**候选行**（[isEhCandidateGalleryRow]：
+  /// 有 `/g/\d+/<hex>` 链接或 `div.glink`）。提示行 / 广告行不计入——否则
+  /// 登录态空结果页（表体内只有一行「No hits found」）会被误判成改版。
+  /// `table.ptt` 是分页导航，其中的 `tr` 是页码而非画廊数据行，同样不计入。
+  /// `table.ptt` 仍参与 [containerFound] 的宽口径探测。
   final int containerRowCount;
 
+  /// 整篇文档中**画廊链接**（`a[href]` 的 path 匹配 `/g/\d+/<hex>/?`）的数量。
+  ///
+  /// 这是**文档级**判据的原料：站点可以换 class、换层级、换表格，但列表页
+  /// 不可能不输出画廊链接；反过来，无结果页本来就没有任何画廊链接。
+  /// 数量只与 0 比较，**不与画廊条数比较**：一行 compact 数据行的封面与标题
+  /// 各是一条 `/g/` 链接，真实页面里本值约为画廊数的 2 倍，精确条数无意义。
+  ///
+  /// **与 [containerRowCount] 正交**：后者回答「我们认识的容器里有没有行」，
+  /// 本字段回答「页面里有没有画廊链接」，不依赖任何容器选择器。
+  final int documentGalleryLinkCount;
+
   /// 识别到数据行却**全部**解析失败 —— 必须报 parse，不能伪装成空列表。
+  ///
+  /// [rawRowCount] 只含候选行，提示行不会让它为真：登录态空结果页因此
+  /// 不会走这条分支。
   bool get allRowsFailed => rawRowCount > 0 && galleries.isEmpty;
 
   /// 该页是"解析失败"而不是"真的没有内容"。
@@ -57,17 +82,33 @@ class EhParsedGalleryList {
   /// 判据（收紧后）：**同一容器内的矛盾**。
   ///
   /// - [allRowsFailed]：命中了排版选择器、拿到行，但每行都取不到字段；
-  /// - `containerRowCount > 0`：容器里明明有 `tr`，却没有任何一行命中四排版
-  ///   选择器（站点换了表格类名/层级）。
+  /// - `containerRowCount > 0`：容器里明明有**画廊形状**的行，却没有任何一行
+  ///   命中四排版选择器（站点换了表格类名/层级）。
   ///
-  /// 两者都要求"容器里真的有行"。真正的无结果页（容器都不存在，或容器为空）
-  /// 因此不再被误报成"页面结构已变化"。
+  /// 两者都要求"容器里真的有数据行"。真正的无结果页（容器都不存在、容器为空、
+  /// 只有表头行、只有 `table.ptt` 页码行、**表体内只有提示行/广告行**）因此
+  /// 不再被误报成"页面结构已变化"。
+  ///
+  /// - `documentGalleryLinkCount > 0 && galleries.isEmpty`：**文档级**兜底——
+  ///   整篇文档里有画廊链接，却一条都没解析出来。前两条都依赖 `table.itg` /
+  ///   `div.gl1t` 探测；站点把容器类名整体换掉时前两条同时失效
+  ///   （`rawRowCount = 0`、`containerRowCount = 0`、`containerFound = false`），
+  ///   只有这一条还能报出真改版。
   ///
   /// **只在此处**放宽是不够的：真正"拿到别的页面"（详情页 / 论坛跳转页）应由
   /// 请求层的 [classifyEhListPage] 前置识别按**落点**拦掉，而不是指望解析器
   /// 从正文反推。两条防线各管各的：这里管"容器在、行读不出"，那里管"落点不对"。
+  ///
+  /// 第三条为什么安全：
+  /// - 与 `galleries.isEmpty` 取与，解析成功时它恒为假，不会因页面链接多而误报；
+  /// - 请求层已用 `#gn` 拦掉详情页（[classifyEhListPage] 的 P6）；即便详情页
+  ///   被误送进来，`div#gdt` 里的缩略图链接是 `/s/<hash>/<gid>-<n>`，
+  ///   path 不匹配画廊形态，本字段仍为 0；
+  /// - 登录态空结果页没有任何画廊链接，本字段为 0，第三条不触发。
   bool get isParseFailure =>
-      allRowsFailed || (rawRowCount == 0 && containerRowCount > 0);
+      allRowsFailed ||
+      (rawRowCount == 0 && containerRowCount > 0) ||
+      (documentGalleryLinkCount > 0 && galleries.isEmpty);
 }
 
 /// EH 列表页解析（四种布局 + 榜单名次列）。
@@ -103,6 +144,8 @@ EhParsedGalleryList parseEhGalleryList(
   // 升级到行为不同的版本就会静默归零。后代选择器语义等价且无此依赖。
   for (var item in document.querySelectorAll('table.itg.gltc tr')) {
     if (isEhListHeaderRow(item)) continue;
+    // 提示行/广告行没有画廊形状：在计数之前跳过，避免空结果页被当成改版。
+    if (!isEhCandidateGalleryRow(item)) continue;
     rawRows++;
     try {
       final brief = parseEhCompactRow(item, responseUri);
@@ -119,6 +162,8 @@ EhParsedGalleryList parseEhGalleryList(
 
   // ── Thumbnail mode（gl1t）──────────────────────────────────────────────
   for (var item in document.querySelectorAll('div.gl1t')) {
+    // 卡片本身就是"行"：无画廊链接/无 glink 的占位卡片不计入。
+    if (!isEhCandidateGalleryRow(item)) continue;
     rawRows++;
     try {
       final title = item.querySelector('a')?.text ?? 'Unknown';
@@ -158,6 +203,7 @@ EhParsedGalleryList parseEhGalleryList(
   // ── Extended mode（glte）───────────────────────────────────────────────
   for (var item in document.querySelectorAll('table.itg.glte tr')) {
     if (isEhListHeaderRow(item)) continue;
+    if (!isEhCandidateGalleryRow(item)) continue;
     rawRows++;
     try {
       final title =
@@ -212,6 +258,7 @@ EhParsedGalleryList parseEhGalleryList(
   // ── minimal mode（gltm）────────────────────────────────────────────────
   for (var item in document.querySelectorAll('table.itg.gltm tr')) {
     if (isEhListHeaderRow(item)) continue;
+    if (!isEhCandidateGalleryRow(item)) continue;
     rawRows++;
     try {
       final title =
@@ -267,8 +314,33 @@ EhParsedGalleryList parseEhGalleryList(
       document.querySelectorAll('table.itg, div.gl1t, table.ptt');
   final containerFound = containers.isNotEmpty;
   // 容器内 `tr` 候选行数：与 rawRows 一起构成"同容器内矛盾"的因果判据。
-  final containerRowCount = containers
+  //
+  // 只统计**真正承载画廊行**的容器（`table.itg` / `div.gl1t`），且排除表头行：
+  // - `table.ptt` 是分页导航，它的 `tr` 是页码不是画廊；算进来会让
+  //   「No hits found + 页码表」的空结果页被判成结构变化（P02）；
+  // - 表头行（`<th>` / `.glhide`）没有画廊数据；算进来会让「只有表头的
+  //   收藏夹空文件夹 / 空搜索结果页」被判成结构变化（P01）。
+  // `containerFound` 不受影响：它仍是宽口径（含 `table.ptt`），回答的是
+  // "页面像不像列表页"。
+  final rowContainers = document.querySelectorAll('table.itg, div.gl1t');
+  final containerRowCount = rowContainers
       .expand((container) => container.querySelectorAll('tr'))
+      .where((row) => !isEhListHeaderRow(row))
+      .where(isEhCandidateGalleryRow)
+      .length;
+
+  // 文档级兜底判据的原料：整篇文档中形如 `/g/<gid>/<hex>` 的链接数。
+  //
+  // 只查 `a[href]` 再比较 `uri.path`，不直接对整段 HTML 跑正则：正文里
+  // 脚本/注释中的字符串不是真正的列表链接，按 DOM 链接取才是「页面里可点的
+  // 画廊入口」这一语义。只比较 path、**不要求 host**：站点给的是相对地址
+  // `/g/1/aaaa/`，host 合法性由 [normalizeEhGalleryBrief] 负责，两层职责不重叠。
+  final documentGalleryLinkCount = document
+      .querySelectorAll('a[href]')
+      .where((anchor) {
+        final uri = Uri.tryParse(anchor.attributes['href'] ?? '');
+        return uri != null && _ehGalleryPathPattern.hasMatch(uri.path);
+      })
       .length;
 
   return EhParsedGalleryList(
@@ -278,6 +350,7 @@ EhParsedGalleryList parseEhGalleryList(
     failedRowCount: failedRows,
     containerFound: containerFound,
     containerRowCount: containerRowCount,
+    documentGalleryLinkCount: documentGalleryLinkCount,
   );
 }
 
@@ -294,25 +367,49 @@ enum EhListPageKind {
 
   /// 拿到的是论坛/API 端点或自环落地页 —— 仍是登录态问题的表现。
   unexpectedEndpoint,
+
+  /// 拿到的不是登录问题，而是**传输/访问层**异常：封禁页、CF 拦截页、
+  /// 纯空白正文、连 HTML 壳都不完整的截断响应。
+  ///
+  /// 与 [loginRequired] 分开是本次修复的**核心语义**：短 ≠ 没登录。
+  /// 请求层把它映射成 `ResErrorCode.network`，文案不含「登录」。
+  network,
 }
 
 /// 判定列表请求的落点，**纯函数**（不触网、不依赖 Flutter）。
 ///
-/// [minContentLength] 是"合理列表页正文下限"：真实零结果页实测 5372 字节，
-/// 故下限取 2048 足够宽松——它只为拦住"空/明显截断"的响应，不参与正常判定。
+/// **判定顺序 = 证据强度顺序，先命中先返回**：
+/// 落点（URI）→ 正文结构 → 状态码 → 正文文案。正文**长度只做日志**，
+/// 不参与「未登录」判定——「短」不等于「没登录」。
+///
+/// [minShellLength] 是「HTML 壳下限」：只在**完全没有结构标记、没有空结果文案、
+/// 没有登录表单签名**时，用来拦住「连 HTML 壳都不完整」的传输截断。
+/// 默认 512：真实零结果页 5398 字符（`025-evidence/public-capture.json` 的
+/// `Characters`；样本纯 ASCII，故字符数与字节数相同），远高于该下限。
+///
+/// **`statusCode` 判据在生产大多不可达**：[requestWithUri] 的 `dio.get` 未设
+/// `validateStatus`，dio 5.4.1 默认只接受 200–299，4xx 会抛 `DioException`
+/// 落到请求层的 catch 分支，走不到这里。此处的状态码分支是**纯函数契约**
+/// 与 `followRedirects: false` 实现的兜底，不是生产 403 的拦截点。
 ///
 /// 注意：`?poni=no` 自环在 dio 侧就会被判成 Redirect loop 落到 network 分支，
-/// 这里对它的识别是**兜底**（例如 `followRedirects: false` 的实现下能拿到该
-/// 地址的响应）。两条路径都归到"登录态/非列表页"，不冲突。
+/// 这里对它的识别是**兜底**。两条路径都归到"登录态/非列表页"，不冲突。
 EhListPageKind classifyEhListPage({
   required String finalUri,
   required String body,
   int? statusCode,
-  int minContentLength = 2048,
+  int minShellLength = 512,
 }) {
   final uri = Uri.tryParse(finalUri);
   if (uri == null) return EhListPageKind.unexpectedEndpoint;
 
+  // ── P2：落点级登录证据（最强）─────────────────────────────────────────
+  // 站点的登录跳转页；即使正文很短也保有最高优先级。
+  if (uri.path.contains('bounce_login.php')) {
+    return EhListPageKind.loginRequired;
+  }
+
+  // ── P3/P4/P5：落错端点 ────────────────────────────────────────────────
   final host = uri.host.toLowerCase();
   // 论坛跳转：里站无 cookie 时 302 到 forums；`remoteapi.php` 是同一链路的
   // API 落点。两者都不是列表页。
@@ -322,24 +419,78 @@ EhListPageKind classifyEhListPage({
   if (uri.path.contains('remoteapi.php')) {
     return EhListPageKind.unexpectedEndpoint;
   }
-  if (uri.queryParameters.containsKey('poni')) {
+  // 只认 `?poni=no` 自环；注释原先写的是 `?poni=no`，旧实现却匹配任意
+  // `poni` 键，口径宽于证据，收窄到精确值。
+  if (uri.queryParameters['poni'] == 'no') {
     return EhListPageKind.unexpectedEndpoint;
   }
 
-  // 站点明确要求登录/跳登录页。
-  if (uri.path.contains('bounce_login.php')) {
+  // ── P6：详情页标题容器（`#gn` 专属）→ 落错页 ──────────────────────────
+  // 先于结构判据：详情页里若偶发表格，结构判据会把它放过。
+  //
+  // **刻意不单独用 `id="gdt"` 判定**：`#gdt` 也出现在严格列表页里
+  // （`<div id="gdt">Search results for "..."</div>`，见
+  // `test/eh_list_page_guard_test.dart` 的真实形态夹具与站点实测），
+  // 只按 `#gdt` 判会把正常列表页当成详情页。`#gn` 才是详情页专属标题。
+  if (body.contains('id="gn"')) {
+    return EhListPageKind.unexpectedEndpoint;
+  }
+
+  // ── P7：结构命中 → 列表页 ─────────────────────────────────────────────
+  // 是否改版交给解析器（`isParseFailure`）。结构优先于长度。
+  final hasListStructure = body.contains('table.itg') ||
+      body.contains('div.gl1t') ||
+      body.contains('table.ptt');
+
+  // ── P8：真空结果 ──────────────────────────────────────────────────────
+  // 公开样本 `025-evidence/public-empty.html` 既无列表容器，也含该文案。
+  final hasNoHits = body.contains('No hits found');
+
+  if (hasListStructure) return EhListPageKind.normal;
+  if (hasNoHits) return EhListPageKind.normal;
+
+  // ── P9/P10：状态码（排在长度之前，短 4xx 不会落进登录分支）────────────
+  if (statusCode != null) {
+    if (statusCode == 401) return EhListPageKind.loginRequired;
+    if (statusCode == 403) return EhListPageKind.unexpectedEndpoint;
+    if (statusCode >= 500) return EhListPageKind.network;
+    if (statusCode >= 300 && statusCode < 400) {
+      // 跳转链未完成：拿到的不是最终列表页。
+      return EhListPageKind.unexpectedEndpoint;
+    }
+    if (statusCode >= 400 && statusCode < 500) {
+      return EhListPageKind.unexpectedEndpoint;
+    }
+  }
+
+  // ── P11：正文级登录证据（唯一允许"由正文判登录"的方式）───────────────
+  if (body.contains('ipb_member_id') || body.contains('ipb_pass_hash')) {
     return EhListPageKind.loginRequired;
   }
 
-  // 空/过短正文：拿到的不是列表页（详情页不会这么短，列表页必然远超下限）。
-  if (body.trim().isEmpty) return EhListPageKind.loginRequired;
-  if (body.length < minContentLength) return EhListPageKind.loginRequired;
-
-  // 3xx/4xx：明确没拿到内容页；dio 默认不抛（validateStatus 放行）时靠这里兜。
-  if (statusCode != null && (statusCode >= 300 && statusCode < 500)) {
-    return EhListPageKind.unexpectedEndpoint;
+  // ── P12：封禁 / 拦截 → 网络或访问问题，**不是**登录失效 ───────────────
+  // 只匹配正文：`cf-mitigated` 是响应头，分类器拿不到。
+  const blockedMarkers = [
+    'Access restricted',
+    'temporarily banned',
+    'Just a moment',
+    'cf-browser-verification',
+  ];
+  for (final marker in blockedMarkers) {
+    if (body.contains(marker)) return EhListPageKind.network;
   }
 
+  // ── P13：纯空白正文 → 传输异常，不是登录证据 ──────────────────────────
+  // 生产路径上 `data.isEmpty` 已先抛异常，此处只覆盖纯函数契约。
+  if (body.trim().isEmpty) return EhListPageKind.network;
+
+  // ── P14：连 HTML 壳都不完整 → 传输截断 ────────────────────────────────
+  // 长度只作**壳下限**的辅助条件，且必须同时没有任何结构/文案证据
+  // （上面已按 P7/P8/P11 早退）。
+  if (body.length < minShellLength) return EhListPageKind.network;
+
+  // ── P15：交给解析器 ───────────────────────────────────────────────────
+  // 长正文但无结构：无容器 → 真空结果；有容器 → 由 isParseFailure 判改版。
   return EhListPageKind.normal;
 }
 
@@ -371,6 +522,31 @@ bool isEhListHeaderRow(dom.Element row) {
   // querySelector('.glhide') 查的是整行后代，会把每一行数据都误判成表头。
   if (row.querySelector('a[href*="/g/"]') != null) return false;
   return row.querySelector('.glhide') != null;
+}
+
+/// 该节点是否**像一条画廊数据行**（候选行）。
+///
+/// 判据只看**结构形状**，不看文案：站点把「No hits found」本地化、改成
+/// 提示块、或者往表体里塞广告/占位行时，这些行都不会有 `/g/<gid>/<token>`
+/// 链接，因此不会被当成数据行。
+///
+/// 与 [isEhListHeaderRow] 的关系：表头判据回答「这行是不是数据」，本判据
+/// 回答「这节点像不像画廊」。二者都通过的节点才计入
+/// [EhParsedGalleryList.rawRowCount] / `failedRowCount` / `containerRowCount`。
+///
+/// 链接按 `uri.path` 比较、**不要求 host**：站点给的是相对地址（`/g/1/aaaa/`），
+/// host 合法性由 [normalizeEhGalleryBrief] 负责，两层职责不重叠。
+/// `div.glink` 是第二入口：站点把 `href` 改成 JS 伪链接时，只要标题格还在，
+/// 这行仍是候选行——这是「真改版仍要能报出来」的保险。
+bool isEhCandidateGalleryRow(dom.Element node) {
+  if (node.querySelector('div.glink') != null) return true;
+  for (final anchor in node.querySelectorAll('a[href]')) {
+    final href = anchor.attributes['href'] ?? '';
+    final uri = Uri.tryParse(href);
+    if (uri == null) continue;
+    if (_ehGalleryPathPattern.hasMatch(uri.path)) return true;
+  }
+  return false;
 }
 
 /// 解析 compact 表格的一行（按特征，不按列下标）。
@@ -519,7 +695,7 @@ EhGalleryBrief? normalizeEhGalleryBrief(
       uri.hasScheme ? uri : Uri.tryParse(responseUri)?.resolve(raw) ?? uri;
   final host = resolved.host.toLowerCase();
   if (!isAllowedEhHost(host)) return null;
-  if (!RegExp(r'^/g/\d+/[0-9a-fA-F]+/?$').hasMatch(resolved.path)) return null;
+  if (!_ehGalleryPathPattern.hasMatch(resolved.path)) return null;
 
   if (!uri.hasScheme) {
     brief.link = resolved.toString();
@@ -542,8 +718,15 @@ bool _hasEhGalleryShape(String link) {
   if (value.isEmpty || value == 'null') return false;
   final uri = Uri.tryParse(value);
   if (uri == null || !isAllowedEhHost(uri.host.toLowerCase())) return false;
-  return RegExp(r'^/g/\d+/[0-9a-fA-F]+/?$').hasMatch(uri.path);
+  return _ehGalleryPathPattern.hasMatch(uri.path);
 }
+
+/// 画廊 URL 的 path 形态：`/g/<数字 gid>/<十六进制 token>[/]`。
+///
+/// 全文件共四处在用（候选行判据、列表解析的文档级计数、brief 归一化校验、
+/// 兼容包装的形状校验），抽成常量只为保证口径**永远一致**——判据之间对
+/// 「什么算画廊链接」有分歧时，正例会静默变成反例。
+final RegExp _ehGalleryPathPattern = RegExp(r'^/g/\d+/[0-9a-fA-F]+/?$');
 
 double? _starsFromPosition(String position) {
   final match = RegExp(r'background-position:\s*(-?\d+)px\s+(-?\d+)px')

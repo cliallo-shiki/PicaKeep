@@ -79,8 +79,9 @@ const detailPageHtml = '''
 /// 表格下**直接**是 `<tr>`，没有 `tbody`。
 ///
 /// [dataRowCount] 默认 25（实测条数）；[withAdRow] 默认 true——真实页面第 14 行是
-/// 一条无 `/g/` 链接、无 `th`、无 `.glhide` 的广告行，它合理地进 `rawRowCount`
-/// 又解析失败。
+/// 一条无 `/g/` 链接、无 `th`、无 `.glhide` 的广告行。它**不是候选行**
+/// （没有画廊形状），按 `isEhCandidateGalleryRow` 不计入 `rawRowCount` /
+/// `failedRowCount`。
 String compactRealShapeHtml({int dataRowCount = 25, bool withAdRow = true}) {
   final rows = StringBuffer();
   for (var i = 0; i < dataRowCount; i++) {
@@ -119,6 +120,67 @@ $rows$ad</table>
 /// （含 html5lib 的隐式 `tbody` 补全），避免测试自己搭假 DOM 而掩盖真实差异。
 Element _firstRow(String html) =>
     html_parser.parse(html).querySelector('tr')!;
+
+/// **登录态空结果页**（用户 2026-10-17 真机日志 `len=7042` 的等价复刻）。
+///
+/// 与游客空页的区别：登录态正文更长（头顶导航 / 账户区），且 `table.itg.gltc`
+/// **存在**——只是里面只有一行无 `/g/` 链接、无 `div.glink` 的提示行。
+/// 旧实现把这行当数据行 → `rows=1 failed=1 containerRows=1` → `isParseFailure`
+/// 为真 → 界面报"页面结构可能已变化"。候选行判据下它是提示行，计数为 0。
+///
+/// 正文必须 ≥ 512 字符（[classifyEhListPage] 的壳下限），否则分类器会走 P14
+/// 判成 network，联动断言看似通过实则没测到 P7。尾部用注释填充凑长度。
+const loggedInEmptyPage = '''
+<html><head><title>E-Hentai Galleries: The Free Hentai Doujinshi, Manga and Image Gallery System</title></head>
+<body>
+<div id="nb"><div id="searchbox"><form><input name="f_search"></form></div></div>
+<div id="gd"><div id="gdt">Search results for "artist:\\"dokuneko noil\\" language:chinese"</div></div>
+<table class="itc"><tr><td><div class="cs ct2">Doujinshi</div></td></tr></table>
+<table class="itg gltc">
+<tr><th></th><th>Published</th><th>Title</th><th class="glhide">Uploader</th></tr>
+<tr><td colspan="5" style="text-align:center">No hits found.</td></tr>
+</table>
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+</body></html>
+''';
+
+/// 站点把 `table.itg` 换成 `table.newlist`（表头行 + 带 `/g/` 链接的数据行）。
+///
+/// 前两条判据在这里同时失效：四排版选择器（`table.itg.gltc` / `div.gl1t` /
+/// `table.itg.glte` / `table.itg.gltm`）全不命中 → `rawRowCount = 0`；容器探测
+/// （`table.itg` / `div.gl1t` / `table.ptt`）也全不命中 → `containerRowCount = 0`、
+/// `containerFound = false`。唯一能报出改版的就是文档级画廊链接数。
+///
+/// 正文必须 ≥ 512 字符（[classifyEhListPage] 的壳下限），且不含
+/// `table.itg` / `div.gl1t` / `table.ptt` 字样（否则容器探测会重新命中）。
+/// 尾部用注释填充凑长度（027 已验证的做法），也不摆 `id="gn"`。
+const renamedContainerPage = '''
+<html><head><title>E-Hentai Galleries: The Free Hentai Doujinshi, Manga and Image Gallery System</title></head>
+<body>
+<div id="nb"><div id="searchbox"><form><input name="f_search"></form></div></div>
+<div id="gd"><div id="gdt">Search results for "test"</div></div>
+<table class="newlist">
+<tr><th>Title</th><th>Uploader</th></tr>
+<tr>
+  <td><a href="/g/5000001/0a0b0c0d/"><div class="glink">改版后的标题 1</div></a></td>
+  <td>uploader1</td>
+</tr>
+<tr>
+  <td><a href="/g/5000002/0a0b0c0e/"><div class="glink">改版后的标题 2</div></a></td>
+  <td>uploader2</td>
+</tr>
+</table>
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+<!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad --><!-- pad -->
+</body></html>
+''';
 
 void main() {
   group('EH 列表解析回放（真实形态）', () {
@@ -159,11 +221,12 @@ void main() {
       );
       expect(parsed.galleries, hasLength(25));
       expect(parsed.isParseFailure, isFalse);
-      // 表头行既不进 rawRowCount 也不进 failedRowCount（004 契约）：
-      // 26 = 25 条数据行 + 1 条广告行。
-      expect(parsed.rawRowCount, 26);
-      // 唯一失败行是那条广告行（无 /g/ 链接、无 th、无 .glhide），属正常。
-      expect(parsed.failedRowCount, 1);
+      // 表头行既不进 rawRowCount 也不进 failedRowCount（004 契约）；
+      // 广告行无 `/g/` 链接，按候选行判据不计入（034 口径）。
+      // 25 = 25 条数据行。
+      expect(parsed.rawRowCount, 25);
+      // 失败计数只反映候选行：广告行不是候选行，不再 +1。
+      expect(parsed.failedRowCount, 0);
       expect(parsed.allRowsFailed, isFalse);
       // 顺带锁住字段取值层没有被行筛除的修法波及。
       final first = parsed.galleries.first;
@@ -173,11 +236,15 @@ void main() {
       expect(first.pages, 12);
       expect(first.time, '2026-10-16 00:15');
       expect(first.tags, contains('artist:foo0'));
+      // 每行封面 + 标题各一条 `/g/` 链接 → 计数 ≈ 2 × 25；只锁 >= 行数，
+      // 不锁精确值（站点可以再加/减一条链接，判据与精确条数无关）。
+      expect(parsed.documentGalleryLinkCount, greaterThanOrEqualTo(25));
+      expect(parsed.isParseFailure, isFalse);
     });
 
     test('真实形态去掉广告行：rawRowCount 随夹具内容变为 25、失败 0', () {
-      // 上一条的 `failedRowCount == 1` 来自夹具里那条广告行，不是解析缺陷。
-      // 去掉它即验证"失败计数只反映夹具实际内容"。
+      // 带广告行时也是 25/0（广告行不是候选行）；本条锁住"失败计数只反映
+      // 候选行实际内容"，而非夹具里有没有广告。
       final parsed = parseEhGalleryList(
         compactRealShapeHtml(withAdRow: false),
         responseUri: 'https://e-hentai.org/?f_search=test',
@@ -238,6 +305,8 @@ void main() {
       expect(parsed.rawRowCount, 0);
       // 关键：`div#gdt` 已移出列表容器探测。
       expect(parsed.containerFound, isFalse);
+      // `#gdt` 缩略图是 `/s/<hash>/<gid>-<n>` 链接，不匹配 `/g/` 形态。
+      expect(parsed.documentGalleryLinkCount, 0);
       expect(parsed.isParseFailure, isFalse);
     });
 
@@ -252,16 +321,124 @@ void main() {
       expect(parsed.isParseFailure, isFalse);
     });
 
-    test('容器里有行但全部不匹配排版选择器 → 仍报结构变化', () {
-      // `table.itg` 里的行不是 `gltc/glte/gltm` 任一排版：容器有 tr、零命中，
-      // 这正是"站点改了表格类名/层级"的特征，必须报错。
+    test('只有表头行（table.itg gltc）→ 不是结构变化（P01）', () {
+      // 收藏夹空文件夹 / 过滤后全屏蔽 / 只有表头的空搜索结果页。
+      // 表头不是数据行，容器里实际没有可读行。
       final parsed = parseEhGalleryList(
-        '<html><body><table class="itg"><tr><td>unknown layout</td></tr></table></body></html>',
+        '<html><body><table class="itg gltc"><tr><th>Title</th></tr>'
+        '</table></body></html>',
+        responseUri: 'https://e-hentai.org/?f_search=synthetic',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
+    });
+
+    test('只有 table.ptt 页码表 → 不是结构变化（P02）', () {
+      // 页码行既无 th、无 /g/、无 .glhide，`isEhListHeaderRow` 认不出它；
+      // 必须靠"行计数只看 table.itg/div.gl1t"把它排除。
+      final parsed = parseEhGalleryList(
+        '<p>No hits found</p><table class="ptt"><tr><td>1</td></tr></table>',
+        responseUri: 'https://e-hentai.org/?f_search=synthetic',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.isParseFailure, isFalse);
+    });
+
+    test('容器里有候选行但全部不匹配排版选择器 → 仍报结构变化', () {
+      // 站点把 gltc/glte/gltm 类名换掉，但行里仍是画廊结构（有 /g/ 链接与
+      // glink）。容器有候选行、零命中，这正是"站点改了表格类名/层级"的特征，
+      // 必须报错。（旧夹具有行但无画廊链接，在候选行判据下是提示行，语义失效。）
+      final parsed = parseEhGalleryList(
+        '<html><body><table class="itg">'
+        '<tr><td><a href="/g/8/1234abcd/"><div class="glink">改版标题</div></a></td></tr>'
+        '</table></body></html>',
+        responseUri: 'https://e-hentai.org/?p=0',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.rawRowCount, 0); // 没命中四排版选择器
+      expect(parsed.containerRowCount, 1); // 但容器里有候选行
+      expect(parsed.isParseFailure, isTrue); // ← 真改版红线
+    });
+
+    test('容器类名被改（table.itg → table.newlist）：文档级链接仍报真改版', () {
+      // 前两条判据在这里同时失效：四排版选择器全不命中，容器探测也全不命中。
+      // 唯一能报出改版的就是文档级画廊链接数（035 新增的第三条 OR）。
+      final parsed = parseEhGalleryList(
+        renamedContainerPage,
+        responseUri: 'https://e-hentai.org/?f_search=test',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.rawRowCount, 0); // 四排版选择器全不命中
+      expect(parsed.containerFound, isFalse); // 容器探测也失效
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.documentGalleryLinkCount, greaterThan(0)); // ← 新判据的唯一证据
+      expect(parsed.isParseFailure, isTrue); // ← 本计划的核心断言
+    });
+
+    test('容器类名被改的页面仍能通过落点分类器（不是被 P14 误判 network）', () {
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: renamedContainerPage,
+          statusCode: 200,
+        ),
+        EhListPageKind.normal,
+      );
+    });
+
+    test('登录态空结果页（表体内只有提示行）→ 空列表，不是解析失败', () {
+      // 用户真机日志：rows=1 failed=1 containerFound=true containerRows=1，
+      // 界面因此报"画廊列表解析失败"。提示行没有画廊形状，应被候选行判据跳过。
+      final parsed = parseEhGalleryList(
+        loggedInEmptyPage,
+        responseUri:
+            'https://e-hentai.org/?f_search=artist%3A%22dokuneko+noil%22+language%3Achinese&f_cats=0',
+      );
+      expect(parsed.galleries, isEmpty);
+      expect(parsed.rawRowCount, 0);
+      expect(parsed.failedRowCount, 0);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.containerRowCount, 0);
+      expect(parsed.documentGalleryLinkCount, 0); // 无任何 /g/ 链接
+      expect(parsed.isParseFailure, isFalse); // ← 本计划的核心断言
+      // 分类器联动：夹具必须够长，否则会走 P14 被判 network，断言假绿。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=x',
+          body: loggedInEmptyPage,
+          statusCode: 200,
+        ),
+        EhListPageKind.normal,
+      );
+    });
+
+    test('候选行在、标题为空 → 仍然解析失败（反向红线）', () {
+      final parsed = parseEhGalleryList(
+        '<html><body><table class="itg gltc">'
+        '<tr><th>Title</th></tr>'
+        '<tr><td><a href="/g/7/abcdef01/"><div class="glink"></div></a></td></tr>'
+        '</table></body></html>',
+        responseUri: 'https://e-hentai.org/?f_search=synthetic',
+      );
+      expect(parsed.rawRowCount, 1);
+      expect(parsed.failedRowCount, 1);
+      expect(parsed.allRowsFailed, isTrue);
+      expect(parsed.isParseFailure, isTrue); // ← 反向红线
+    });
+
+    test('缩略图排版：无链接卡片不计入', () {
+      final parsed = parseEhGalleryList(
+        '<html><body><div class="gl1t"><div class="gl5t">占位卡片</div></div></body></html>',
         responseUri: 'https://e-hentai.org/?p=0',
       );
       expect(parsed.rawRowCount, 0);
-      expect(parsed.containerRowCount, greaterThan(0));
-      expect(parsed.isParseFailure, isTrue);
+      expect(parsed.failedRowCount, 0);
+      expect(parsed.containerFound, isTrue);
+      expect(parsed.isParseFailure, isFalse);
     });
   });
 
@@ -283,7 +460,7 @@ void main() {
       );
     });
 
-    test('?poni=no 自环落点归为非列表页', () {
+    test('?poni=no 自环落点归为非列表页（`poni` 其它取值不触发）', () {
       expect(
         classifyEhListPage(
           finalUri: 'https://exhentai.org/?poni=no',
@@ -291,9 +468,18 @@ void main() {
         ),
         EhListPageKind.unexpectedEndpoint,
       );
+      // 收窄后：`poni` 键存在但值不是 `no` 不再算自环，交给结构/解析器。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://exhentai.org/?poni=1',
+          body: '<table class="itg gltc"><tr><td>x</td></tr></table>'
+              '${'<!-- pad -->' * 60}',
+        ),
+        EhListPageKind.normal,
+      );
     });
 
-    test('登录跳转页与空/过短正文归为需要登录', () {
+    test('登录跳转页落点仍归为需要登录（正文再短也不降级）', () {
       expect(
         classifyEhListPage(
           finalUri: 'https://e-hentai.org/bounce_login.php',
@@ -301,28 +487,121 @@ void main() {
         ),
         EhListPageKind.loginRequired,
       );
+      // 反例 2：短正文 + bounce_login 落点 → 仍是真实登录失效。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/bounce_login.php',
+          body: '<html>short</html>',
+        ),
+        EhListPageKind.loginRequired,
+      );
+    });
+
+    test('空/短正文不再是登录证据 → network（P13/P14）', () {
       expect(
         classifyEhListPage(
           finalUri: 'https://e-hentai.org/?f_search=test',
           body: '',
         ),
-        EhListPageKind.loginRequired,
+        isNot(EhListPageKind.loginRequired),
+      );
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: '',
+        ),
+        EhListPageKind.network,
       );
       expect(
         classifyEhListPage(
           finalUri: 'https://e-hentai.org/?f_search=test',
           body: 'short',
         ),
+        EhListPageKind.network,
+      );
+      // 反例 1：短正文 + 封禁关键词 → network（P12），绝不能是 loginRequired。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/',
+          body: '<html><body>Access restricted for this IP</body></html>',
+          statusCode: 200,
+        ),
+        EhListPageKind.network,
+      );
+      // 无关键词的短正文同样只说明"壳不完整"，不是登录失效。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=t',
+          body: '<html>short</html>',
+        ),
+        EhListPageKind.network,
+      );
+    });
+
+    test('短正文 + 登录表单签名 → loginRequired（P11）', () {
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: '<form><input name="ipb_member_id"></form>',
+        ),
+        EhListPageKind.loginRequired,
+      );
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: '<form><input name="ipb_pass_hash"></form>',
+        ),
         EhListPageKind.loginRequired,
       );
     });
 
+    test('结构优先于长度：正文仅 ~1500 字符但含列表表格 → normal', () {
+      final body = '<html><body>${'<p>pad</p>' * 120}'
+          '<table class="itg gltc"><tr><td>x</td></tr></table>'
+          '</body></html>';
+      expect(body.length, lessThan(2048));
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: body,
+          statusCode: 200,
+        ),
+        EhListPageKind.normal,
+      );
+    });
+
+    test('详情页落错（`#gn` 标题）→ unexpectedEndpoint（P6）', () {
+      final body = '<div id="gdt"></div><div id="gn">Only one hit</div>'
+          '${'<!-- pad -->' * 60}';
+      expect(body.length, greaterThanOrEqualTo(512));
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: body,
+        ),
+        EhListPageKind.unexpectedEndpoint,
+      );
+    });
+
+    test('列表页里的 `div#gdt` 结果标题不算详情页（P6 只认 `#gn`）', () {
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: '<div id="gdt">Search results for "test"</div>'
+              '<table class="itg gltc"><tr><td>x</td></tr></table>'
+              '${'<!-- pad -->' * 60}',
+        ),
+        EhListPageKind.normal,
+      );
+    });
+
     test('正常列表页（含真实零结果页体量）归为 normal', () {
-      // 实测零结果页 5372 字节 → 下限 2048 不会把它误判成异常页。
+      // 实测零结果页 5398 字符（`025-evidence/public-capture.json`）→ 壳下限
+      // 512 不会把它误判成异常页。
       expect(
         classifyEhListPage(
           finalUri: 'https://e-hentai.org/?f_search=zzzz',
-          body: 'x' * 5372,
+          body: 'x' * 5398,
           statusCode: 200,
         ),
         EhListPageKind.normal,
@@ -335,9 +614,17 @@ void main() {
         ),
         EhListPageKind.normal,
       );
+      // `No hits found` 且无容器：真空结果，不是异常页。
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=zzzz',
+          body: '<p>No hits found</p>',
+        ),
+        EhListPageKind.normal,
+      );
     });
 
-    test('3xx/4xx 归为非列表页', () {
+    test('3xx/4xx/5xx 状态码按 P9/P10 分类', () {
       expect(
         classifyEhListPage(
           finalUri: 'https://e-hentai.org/?f_search=test',
@@ -345,6 +632,30 @@ void main() {
           statusCode: 403,
         ),
         EhListPageKind.unexpectedEndpoint,
+      );
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: 'x' * 4000,
+          statusCode: 401,
+        ),
+        EhListPageKind.loginRequired,
+      );
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: 'x' * 4000,
+          statusCode: 302,
+        ),
+        EhListPageKind.unexpectedEndpoint,
+      );
+      expect(
+        classifyEhListPage(
+          finalUri: 'https://e-hentai.org/?f_search=test',
+          body: 'x' * 4000,
+          statusCode: 502,
+        ),
+        EhListPageKind.network,
       );
     });
   });
@@ -378,8 +689,9 @@ void main() {
     });
 
     test('广告行（无 th、无 glhide、无画廊链接）→ 不是表头', () {
-      // 真实页面第 14 行。它应进 rawRowCount 且解析失败（即 failedRowCount +1），
-      // 不能被这里当成表头静默跳过，否则诊断日志会失真。
+      // 真实页面第 14 行。它不是候选行（无 `/g/` 链接、无 `div.glink`），
+      // 因此不进 rawRowCount / failedRowCount；但这里只锁「表头判据」，
+      // 两条判据正交，不要为了候选语义改 isEhListHeaderRow。
       final row = _firstRow(
         '<table class="itg gltc"><tr><td colspan="5">'
         "(adsbyjuicy = window.adsbyjuicy || []).push({'adzone':671616});"

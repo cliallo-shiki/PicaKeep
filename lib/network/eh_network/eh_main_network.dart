@@ -12,6 +12,7 @@ import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/comic_preview.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/app_dio.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
@@ -240,8 +241,9 @@ class EhNetwork {
     bool useCache = false,
     CancelToken? cancelToken,
     /// 本次请求**期望**拿到一个列表页。开启时会做"非预期页面"前置识别
-    /// （论坛跳转 / remoteapi.php / ?poni=no / 空或过短正文 / 3xx-4xx），
-    /// 命中即按登录态或网络错误返回，不把详情页/跳转页交给解析器。
+    /// （论坛跳转 / remoteapi.php / ?poni=no / 详情页 / 封禁页 / 空壳正文 /
+    /// 3xx-4xx），命中即按登录态或网络错误返回，不把详情页/跳转页交给解析器。
+    /// 正文长度**不再**单独判登录（见 `classifyEhListPage`）。
     ///
     /// 默认关闭：详情页、showKey、api 等请求的正常正文形态与列表页不同，
     /// 统一开这层识别会误伤。
@@ -313,20 +315,39 @@ class EhNetwork {
       // 历史缺陷：这类页面（详情页 / 论坛跳转页）会被交给列表解析器，命中
       // "有容器却零数据行"的宽判定后报"页面结构已变化"——把登录态问题说成改版。
       if (requireListPage) {
+        // 只打 path，不打完整 query（含用户搜索词）；正文只截前 80 字符，
+        // 用于事后区分「短 IP 页 / CF 挑战页 / 节点截断」。长度**只做日志**：
+        // 分类器的登录判据已不再由长度决定（见 `classifyEhListPage`）。
+        LogManager.addLog(
+          LogLevel.info,
+          'EH List',
+          'classify path=${Uri.tryParse(finalUri)?.path} '
+              'status=${res.statusCode} len=${data.length} '
+              'head=${data.length <= 80 ? data : data.substring(0, 80)}',
+        );
         final kind = classifyEhListPage(
           finalUri: finalUri,
           body: data,
           statusCode: res.statusCode,
         );
-        if (kind != EhListPageKind.normal) {
-          final loginish = kind == EhListPageKind.loginRequired;
+        if (kind == EhListPageKind.loginRequired) {
           return Res(
             null,
-            errorMessage: loginish
-                ? '未登录或登录已失效，请重新登录后再试（里站需要有效 Cookie）'
+            errorMessage: '未登录或登录已失效，请重新登录后再试（里站需要有效 Cookie）',
+            errorCode: ResErrorCode.loginRequired,
+            statusCode: res.statusCode,
+          );
+        }
+        if (kind != EhListPageKind.normal) {
+          // `network`：封禁/拦截/截断空壳——**不是**登录失效，文案不得含「登录」。
+          // `unexpectedEndpoint`：落到了论坛/API/自环/详情页，仍提示检查登录态。
+          final networkish = kind == EhListPageKind.network;
+          return Res(
+            null,
+            errorMessage: networkish
+                ? '站点返回的响应不完整（网络或访问受限），请稍后重试或更换网络节点'
                 : '站点返回了非列表页（通常是登录态失效或站点跳转），请重新登录后再试',
-            errorCode:
-                loginish ? ResErrorCode.loginRequired : ResErrorCode.network,
+            errorCode: ResErrorCode.network,
             statusCode: res.statusCode,
           );
         }
@@ -567,7 +588,15 @@ class EhNetwork {
       );
       // 解析故障必须**报错**，不能伪装成"空列表"：
       // - 识别到数据行却全部失败（行结构变了）；
-      // - 页面里有列表容器却一行都没识别出来（布局不再匹配）。
+      // - 页面里有列表容器却一行都没识别出来（布局不再匹配）；
+      // - 整篇文档里有画廊链接却一条都没解析出来（**文档级**兜底，容器类名
+      //   被整体换掉时前两条同时失效，只有这一条还能报出真改版）。
+      // `containerRows` 是「容器内的**候选**行数」（画廊形状的行）：只有表头的
+      // 空文件夹、只有 `table.ptt` 页码表的空结果页、表体内只有一行提示的
+      // 登录态空结果页都计为 0，不会再被报成改版。
+      // `documentGalleryLinks` 是整篇文档的 `/g/` 链接数（只与 0 比较）：
+      // 它与 `containerRows=0` 一起出现，才说明"页面有内容但布局全不匹配"，
+      // 与"登录态空结果页"在日志里可分辨。
       // 早先这里无条件返回成功，界面因此只显示"没有内容"，把解析故障说成
       // 空结果（用户真机反馈"EH 加载不出任何内容"）。
       if (parsed.isParseFailure) {
@@ -578,6 +607,7 @@ class EhNetwork {
               'failed=${parsed.failedRowCount} '
               'containerFound=${parsed.containerFound} '
               'containerRows=${parsed.containerRowCount} '
+              'documentGalleryLinks=${parsed.documentGalleryLinkCount} '
               'finalUri=${res.data.finalUri} '
               'bodyLength=${res.data.body.length} url=$url',
         );
@@ -1333,12 +1363,15 @@ class EhNetwork {
       appdata.searchHistory.add(keyword);
       appdata.writeHistory();
     }
+    // 分类浏览 / 标签目录 / AI 在线搜索都走这里，跟随同一个 EH 源偏好。
+    // 默认关闭时请求与 036 之前逐字一致。
     final requestUrl = buildEhSearchUri(ehBaseUrl, keyword,
             fCats: fCats,
             startPages: startPages,
             endPages: endPages,
             minStars: minStars,
-            expunged: expunged)
+            expunged: expunged,
+            bypassSiteFilters: readEhSiteFilterBypass())
         .toString();
     return getGalleries(requestUrl);
   }

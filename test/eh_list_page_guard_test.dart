@@ -74,10 +74,13 @@ class _FixedWire implements HttpClientAdapter {
 /// 于是"用 `querySelector('.glhide')` 判表头"这个缺陷在本文件里**永远测不出来**——
 /// 夹具与实现共享了同一个错误假设。
 ///
-/// **必须超过 `classifyEhListPage` 的正文下限（2048 字节）**：真实搜索页是
-/// 6 万字节量级（零结果页也有 5372 字节），几百字节的响应在分类器看来与
-/// "登录跳转页"无法区分。夹具因此带上真实的页头/页脚外壳，否则这条用例
-/// 测的就不是"守卫不过度拦截列表页"，而是"夹具太短被当异常页"。
+/// **夹具带真实页壳**：真实搜索页是 6 万字符量级（零结果页也有 5398 字符）。
+/// 分类器已不再按长度判登录（长度只作"HTML 壳下限"的辅助条件），但夹具仍
+/// 保持真实形态，避免测试夹具与分类器判据共享同一个错误假设。
+///
+/// 注意本夹具含 `<div id="gdt">Search results for "test"</div>`：`#gdt`
+/// **不是**详情页专属（实测列表页也有该结果标题容器），分类器只把 `#gn`
+/// 当作详情页标题。这条用例同时锁住该口径。
 final String _realShapeListPage = '''
 <html><head><title>Search Results</title></head><body>
 <div id="nb"><div id="logo"><a href="/"><img src="https://ehgt.org/logo.png"></a></div>
@@ -96,6 +99,34 @@ final String _realShapeListPage = '''
 </tr>
 </table>
 <table class="ptt"><tr><td><a href="/?p=1">1</a></td><td><a href="/?p=2">2</a></td></tr></table>
+<div id="footer">${'<p>e-hentai.org — gallery index. Powered by the E-Hentai codebase. This site does not host any files.</p>' * 12}</div>
+</body></html>
+''';
+
+/// 站点把容器类名整体换掉（`table.itg` → `table.newlist`）。
+///
+/// 结构判据（P7）与解析器的容器探测都依赖 `table.itg` / `div.gl1t` /
+/// `table.ptt`，所以这里**一个都不能出现**；页型靠 P15（长正文、无结构）
+/// 落到 normal，再由解析器的文档级链接判据报 parse。夹具必须保持真实页壳，
+/// 否则会先撞上分类器 P14（正文壳下限）而测不到解析分支。
+final String _renamedContainerPage = '''
+<html><head><title>Search Results</title></head><body>
+<div id="nb"><div id="logo"><a href="/"><img src="https://ehgt.org/logo.png"></a></div>
+<div id="searchbox"><form><input name="f_search"><input type="submit" value="Search"></form></div>
+<div id="nbar">${'<a href="/">Home</a><a href="/favorites.php">Favorites</a><a href="/watched">Watched</a>' * 8}</div>
+</div>
+<div id="gd"><div id="gdt">Search results for "test"</div></div>
+<table class="newlist">
+<tr><th>Title</th><th>Uploader</th></tr>
+<tr>
+  <td><a href="/g/5000001/0a0b0c0d/"><div class="glink">改版后的标题 1</div></a></td>
+  <td>uploader1</td>
+</tr>
+<tr>
+  <td><a href="/g/5000002/0a0b0c0e/"><div class="glink">改版后的标题 2</div></a></td>
+  <td>uploader2</td>
+</tr>
+</table>
 <div id="footer">${'<p>e-hentai.org — gallery index. Powered by the E-Hentai codebase. This site does not host any files.</p>' * 12}</div>
 </body></html>
 ''';
@@ -132,18 +163,23 @@ void main() {
 
   tearDown(() => EhNetwork().dioFactoryOverride = null);
 
-  test('过短正文（登录跳转页特征）→ loginRequired，不是 parse', () async {
+  test('短的非登录正文 → network，且文案不含"登录"（不再误判登录失效）',
+      () async {
     // 注意不能用完全空的 body：那条路径在更早的 `data.isEmpty` 分支就被
     // 抛成 network 错误（上游既有行为），走不到分类器。这里用"非空但过短"
     // 覆盖真正的分类分支。
+    //
+    // 旧行为：`:336` 的 `body.length < 2048 → loginRequired` 让任何短响应
+    // 都显示"未登录或登录已失效"。长度不是登录证据——真实的登录失效由
+    // `bounce_login.php` 落点与登录表单签名接住。
     EhNetwork().dioFactoryOverride = (_) => Dio()
       ..httpClientAdapter = _FixedWire('<html>short</html>');
     final res =
         await EhNetwork().getGalleries('https://e-hentai.org/?f_search=test');
     expect(res.error, isTrue);
-    expect(res.errorCode, ResErrorCode.loginRequired,
+    expect(res.errorCode, ResErrorCode.network,
         reason: res.errorMessage ?? '');
-    expect(res.errorMessage, contains('登录'));
+    expect(res.errorMessage, isNot(contains('登录')));
   });
 
   test('403 非列表页 → 明确错误，绝不再是 parse"结构已变化"', () async {
@@ -172,5 +208,16 @@ void main() {
     // "整行是表头"，该行会被静默丢弃，上面两条断言同时崩。
     expect(res.data.galleries.single.uploader, 'uploader');
     expect(res.data.galleries.single.pages, 12);
+  });
+
+  test('容器类名被整体换掉 → 文档级判据报 parse，不静默显示空结果', () async {
+    // 落点分类器对长正文、无列表结构的页面返回 normal（P15），解析器因此
+    // 拿到页面；此时前两条判据同时失效，只有新增的第三条能报出真改版。
+    EhNetwork().dioFactoryOverride = (_) => Dio()
+      ..httpClientAdapter = _FixedWire(_renamedContainerPage);
+    final res =
+        await EhNetwork().getGalleries('https://e-hentai.org/?f_search=test');
+    expect(res.error, isTrue);
+    expect(res.errorCode, ResErrorCode.parse, reason: res.errorMessage ?? '');
   });
 }

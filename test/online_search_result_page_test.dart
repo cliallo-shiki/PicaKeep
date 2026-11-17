@@ -18,6 +18,7 @@ import 'package:picakeep/pages/online_search/online_search_page.dart';
 import 'package:picakeep/pages/online_search/online_search_logic.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/network/base_comic.dart';
@@ -363,6 +364,13 @@ void main() {
   Res<List<BaseComic>> ok(List<BaseComic> items, {dynamic subData}) =>
       Res<List<BaseComic>>(items, subData: subData);
 
+  /// 028:搜索结果页已无「继续加载」按钮,首屏不足一屏会自动续页。凡是用例
+  /// 只想验证“第 1 页已到、不要多请求”,就必须让第 1 页本身可滚动。
+  /// 8 条 × 164dp = 1312dp 内容,默认 800dp 视图(400×800/400×900)下
+  /// `maxScrollExtent > 0`,自动续页不触发。首条 id 仍是 `1`,标题 `comic-1`。
+  List<BaseComic> scrollablePage(int page) =>
+      List<BaseComic>.generate(8, (i) => _FakeComic('$page-$i'));
+
   // ───────────────────────────────────────────────────────────────────────────
   //  A01 初始选项规范化
   // ───────────────────────────────────────────────────────────────────────────
@@ -432,7 +440,7 @@ void main() {
       await pumpPage(tester, source, option: 'a1');
       expect(handle.requests.single.option, 'a1');
 
-      handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      handle.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openOptionDialog(tester);
@@ -494,7 +502,7 @@ void main() {
       await pumpPage(tester, source, option: '');
       expect(handle.requests.single.option, '');
 
-      handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      handle.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openOptionDialog(tester);
@@ -517,7 +525,7 @@ void main() {
 
       await pumpPage(tester, source, option: 'doujinshi');
       expect(handle.requests.single.option, 'doujinshi');
-      handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      handle.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openOptionDialog(tester);
@@ -596,7 +604,7 @@ void main() {
       useSources(<ComicSource>[source]);
 
       await pumpPage(tester, source, size: const Size(360, 800));
-      handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      handle.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester, wide: false);
@@ -645,7 +653,7 @@ void main() {
       useSources(sources);
 
       await pumpPage(tester, sources.first, size: const Size(400, 900));
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -755,7 +763,7 @@ void main() {
 
     testWidgets('改选后取消不改变配置、不新增请求、不动历史', (tester) async {
       await pumpPage(tester, sources.first, option: 'a1');
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -771,7 +779,7 @@ void main() {
 
     testWidgets('点遮罩关闭不改配置', (tester) async {
       await pumpPage(tester, sources.first, option: 'a1');
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -785,7 +793,7 @@ void main() {
 
     testWidgets('系统返回关闭不改配置', (tester) async {
       await pumpPage(tester, sources.first, option: 'a1');
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -798,7 +806,7 @@ void main() {
 
     testWidgets('确认当前源不重搜且保留非默认选项', (tester) async {
       await pumpPage(tester, sources.first, option: 'a1');
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -840,7 +848,7 @@ void main() {
     useSources(sources);
 
     await pumpPage(tester, sources.first, keyword: 'blue', option: 'a1');
-    alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+    alpha.complete(0, ok(scrollablePage(1)));
     await tester.pump();
 
     await openSourceDialog(tester);
@@ -880,7 +888,7 @@ void main() {
     useSources(<ComicSource>[source]);
 
     await pumpPage(tester, source, option: 'a1');
-    handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+    handle.complete(0, ok(scrollablePage(1)));
     await tester.pump();
 
     // 加载态(请求挂起)也能打开配置入口
@@ -927,7 +935,7 @@ void main() {
     useSources(sources);
 
     await pumpPage(tester, sources.first, keyword: 'alpha-kw', option: 'a1');
-    alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+    alpha.complete(0, ok(scrollablePage(1)));
     await tester.pump();
 
     await tester.enterText(find.byType(TextField), 'draft-kw');
@@ -1241,7 +1249,7 @@ void main() {
       expect(find.byType(CircularProgressIndicator), findsNothing);
     });
 
-    testWidgets('加载更多失败保留既有条目与页码,再次触底仍请求同一页', (tester) async {
+    testWidgets('加载更多失败保留既有条目与页码,再次触底不再自动重发,显式重试才重发', (tester) async {
       final handle = _Handle('alpha');
       final source = _buildSource(
         key: 'alpha',
@@ -1272,10 +1280,132 @@ void main() {
       // 既有条目仍在列表里(滚动位置可能让首项离屏,故按列表项计数断言)
       expect(find.byType(OnlineComicListItem), findsWidgets);
 
+      // 失败态下再次触底:不得自动重发(033 的行为变更)。
+      final beforeRetry = handle.requests.length;
       await tester.drag(find.byType(ListView), const Offset(0, -3000));
       await tester.pump();
-      expect(handle.requests, hasLength(3));
+      expect(handle.requests.length, beforeRetry,
+          reason: '续页失败后滚动触底不得自动重发同一页');
       expect(handle.requests.last.page, 2);
+
+      // 显式重试才重发:错误条「重试」走 `_search(loadMore: true, targetPage: _failedPage)`。
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(handle.requests, hasLength(beforeRetry + 1));
+      expect(handle.requests.last.page, 2);
+    });
+
+    // 028:首屏失败不得再被「继续加载」带进“重试永远打第 2 页”的死路。
+    testWidgets('首屏失败无继续加载按钮,重试回第 1 页', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => page == 1
+            ? const Res<List<BaseComic>>.error('boom')
+            : ok(<BaseComic>[_FakeComic('2')], subData: 2);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+
+      expect(find.text('boom'), findsOneWidget);
+      expect(find.text('继续加载'), findsNothing);
+      expect(handle.requests.map((r) => r.page), [1],
+          reason: '错误态下自动续页必须退出');
+
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.map((r) => r.page), [1, 1],
+          reason: '首屏从未成功,重试只能新建第 1 页请求,不得跳到第 2 页');
+      expect(find.text('boom'), findsOneWidget,
+          reason: '本用例第 1 页恒失败,重试后仍应停在错误条');
+    });
+
+    testWidgets('持续空页时自动续页最多 3 次后停止并提示', (tester) async {
+      final requests = <int>[];
+      final source = ComicSource.named(
+          key: 'fixture',
+          name: 'Fixture',
+          requiresLogin: false,
+          searchPageData: SearchPageData(
+              stopsOnEmptyPage: false,
+              loadPage: (k, p, o) async {
+                requests.add(p);
+                return const Res<List<BaseComic>>(<BaseComic>[]);
+              }));
+      useSources([source]);
+
+      await pumpPage(tester, source);
+      await tester.pumpAndSettle();
+
+      expect(requests, [1, 2, 3, 4],
+          reason: '首屏 1 次 + 自动续页上限 3 次,之后不得再发');
+      expect(find.text('已自动续页多次仍无可用结果，请调整筛选或重新搜索'),
+          findsOneWidget);
+    });
+
+    testWidgets('短列表自动续页直到可滚动', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      await tester.pumpAndSettle();
+
+      // 每页 2 条、末页 3:4 条仍不足一屏,自动续到第 3 页(6 条)才可滚动。
+      expect(handle.requests.map((r) => r.page), [1, 2, 3]);
+      expect(find.text('comic-2-0'), findsOneWidget);
+      expect(find.text('comic-2-1'), findsOneWidget);
+      expect(find.text('comic-3-0'), findsOneWidget);
+      expect(find.text('继续加载'), findsNothing);
+    });
+
+    testWidgets('短列表到末页即停', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 2);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.map((r) => r.page), [1, 2],
+          reason: '_segmentEnd == _maxPage 后自动续页停止');
+      expect(find.text('comic-2-1'), findsOneWidget);
+    });
+
+    // 028:锁住 `_allowedItems.isEmpty` 分支。隐藏屏蔽作品关闭时列表渲染占位卡、
+    // 可滚动,但 `_handleScroll` 在 `_allowedItems.isEmpty` 处早退 —— 只靠滚动
+    // 永远到不了第 2 页,必须由自动续页接管。
+    testWidgets('全屏蔽但未隐藏时也自动续页', (tester) async {
+      final handle = _Handle('alpha')
+        ..responder = (_, page, __) async => ok(
+            List.generate(
+                2, (i) => _FakeComic('$page-$i', title: 'blocked $page-$i')),
+            subData: 2);
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+      appdata.settings[83] = '0';
+      appdata.blockingKeyword.add('blocked');
+      addTearDown(appdata.blockingKeyword.clear);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      await tester.pumpAndSettle();
+
+      expect(handle.requests.map((r) => r.page), [1, 2],
+          reason: '第 1 页全屏蔽且隐藏关闭时,`_allowedItems.isEmpty` 触发自动续页');
+      expect(find.byType(BlockedComicPlaceholder), findsWidgets);
+      expect(find.text('blocked 2-0'), findsNothing,
+          reason: '第 2 页条目同样被屏蔽,渲染为占位卡而不是标题');
+
+      // 解除屏蔽后两个页的条目都应回显(证明第 2 页确实已加载)。
+      appdata.blockingKeyword.clear();
+      QueryCollections.changes.value++;
+      await tester.pumpAndSettle();
+      expect(find.text('blocked 2-0'), findsOneWidget);
     });
   });
 
@@ -1301,7 +1431,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
     await tester.pump();
 
-    handle.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+    handle.complete(0, ok(scrollablePage(1)));
     await tester.pump();
     await tester.pump();
     // 无 setState after dispose / 未处理异常即通过
@@ -1459,7 +1589,7 @@ void main() {
       useSources(sources);
 
       await pumpPage(tester, sources.first, size: const Size(400, 900));
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       await openSourceDialog(tester);
@@ -1499,7 +1629,7 @@ void main() {
       useSources(sources);
 
       await pumpPage(tester, sources.first, size: const Size(400, 900));
-      alpha.complete(0, ok(<BaseComic>[_FakeComic('1')]));
+      alpha.complete(0, ok(scrollablePage(1)));
       await tester.pump();
 
       // 同一帧内连点两次入口
@@ -1561,12 +1691,60 @@ void main() {
       expect(requests.first.queryParameters['f_spf'], '0');
       expect(requests.first.queryParameters['f_srdd'], '0');
       expect(requests.first.queryParameters['f_sh'], 'on');
+      // 037：默认关闭——首屏与续页都不含三参数。站点给出的 next 链接本就不带，
+      // 续页请求必须与它逐字一致。
+      for (final param in ['f_sft', 'f_sfu', 'f_sfl']) {
+        expect(requests.first.queryParameters.containsKey(param), isFalse);
+        expect(requests.last.queryParameters.containsKey(param), isFalse);
+      }
+      // 续页 URL 与站点给出的 next 逐字一致（只有 f_search + next）。
+      expect(requests.last.queryParameters,
+          {'f_search': 'sample & + 中文', 'next': '2'});
+      // 收藏等其它链路默认不旁路（收藏 loader 未显式开启）。
+      expect(ehGalleryLoaderBypassesSiteFiltersByDefaultForTesting(), isFalse);
       expect(appdata.searchHistory, isEmpty);
       final count = requests.length;
       await a(1);
       expect(requests.length, count);
       await a(1, refresh: true);
       expect(requests.length, count + 1);
+    });
+    test('EH bypass opt-in appends the three params to first and next pages',
+        () async {
+      final requests = <Uri>[];
+      ehSearchRequestForTesting = (address) async {
+        final uri = Uri.parse(address);
+        requests.add(uri);
+        final word = uri.queryParameters['f_search'] ?? '';
+        final isNext = uri.queryParameters.containsKey('next');
+        final gid = isNext ? '2' : '1';
+        final html =
+            '<table class="itg gltc"><tr class="gtr0"><td><div class="cn">Manga</div></td><td><div id="posted_1">2020-01-01 00:00</div></td><td><a href="/g/$gid/abcd/"><div class="glink">sample</div></a></td><td>sample uploader</td></tr></table>'
+            '${isNext ? '' : '<a id="dnext" href="/?f_search=${Uri.encodeComponent(word)}&amp;next=2">next</a>'}';
+        final parsed = parseEhGalleryList(html, responseUri: address);
+        return Res(Galleries()
+          ..galleries = parsed.galleries
+          ..next = parsed.next);
+      };
+      addTearDown(() => ehSearchRequestForTesting = null);
+      // 037：开关打开 = 持久化键为 '1'，查询草稿由它播种。
+      ehentai.data[ehSiteFilterBypassDataKey] = '1';
+      addTearDown(() => ehentai.data.remove(ehSiteFilterBypassDataKey));
+      final data = ehentai.searchPageData!;
+      final session = data.openSession(SearchQuery(
+          sourceKey: 'ehentai',
+          inputKeyword: 'sample',
+          bypassSiteFilters: readEhSiteFilterBypass(source: ehentai)));
+      expect((await session(1)).error, isFalse);
+      expect((await session(2)).error, isFalse);
+      expect(requests, hasLength(2));
+      // 首屏带三参数；站点 next 链接故意不含，续页由 loader 幂等补齐，
+      // 且 next 原值不被改写。
+      for (final param in ['f_sft', 'f_sfu', 'f_sfl']) {
+        expect(requests.first.queryParameters[param], 'on');
+        expect(requests.last.queryParameters[param], 'on');
+      }
+      expect(requests.last.queryParameters['next'], '2');
     });
     testWidgets(
         'pagination cached previous page and ordinary detail pop issue zero requests',
@@ -1596,7 +1774,7 @@ void main() {
       expect(find.text('comic-1'), findsOneWidget);
       expect(handle.requests.length, 2);
     });
-    testWidgets('fully hidden page retains real next and manual continue',
+    testWidgets('fully hidden page retains real next and auto-continues',
         (tester) async {
       final handle = _Handle('alpha')
         ..responder = (_, page, __) async => ok([
@@ -1608,13 +1786,11 @@ void main() {
       appdata.settings[83] = '1';
       appdata.blockingKeyword.add('blocked');
       await pumpPage(tester, source);
+      // 首帧可见结果为空 → 自动续页接管,不再有「继续加载」按钮(028)。
       await tester.pumpAndSettle();
-      expect(find.text('本页结果已被屏蔽'), findsOneWidget);
-      expect(handle.requests.length, 1);
-      await tester.tap(find.text('继续加载'));
-      await tester.pumpAndSettle();
+      expect(find.text('继续加载'), findsNothing);
       expect(find.text('visible sample'), findsOneWidget);
-      expect(handle.requests.length, 2);
+      expect(handle.requests.map((r) => r.page), [1, 2]);
       appdata.blockingKeyword.clear();
       QueryCollections.changes.value++;
       await tester.pumpAndSettle();
@@ -1749,9 +1925,16 @@ void main() {
     useSources([source]);
     await pumpPage(tester, source);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('继续加载'));
-    await tester.pumpAndSettle();
+    // 8 条 × 164dp 首屏即可滚动,自动续页不会触发(028);改为显式滚到底
+    // 走 `_handleScroll` 的常规续页,拿到第 2 页。
     final list = tester.widget<ListView>(find.byType(ListView));
+    list.controller!.jumpTo(list.controller!.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    // 每次续页后内容变长,再滚一次到底才会继续推进到第 3 页
+    // (原先靠反复点「继续加载」拿到 3 页)。
+    list.controller!.jumpTo(list.controller!.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(handle.requests.map((r) => r.page), [1, 2, 3]);
     list.controller!.jumpTo(8 * 164 + 20);
     await tester.pump();
     final requests = handle.requests.length;
@@ -1768,6 +1951,11 @@ void main() {
     // `_toggleMode` 里"按可见作品反查所属 raw 页"的重算 —— 该能力差是计划
     // 明确记录并留给后续计划的。这里锁住的是它**没有**变的部分:展示的仍是
     // 切换前就已加载的缓存 raw 页,且一次请求都没发。
+    // 033 起 `_displayChanged` 以「当前偏移」作锚点兜底(不再回顶):切到分页后
+    // 列表从 24 条缩到 8 条,兜底偏移被 clamp 到新上限,视口停在条目 3-1..3-5
+    // 一线,3-0 离屏。这里先拉回顶部再断言,锁的仍是「缓存页仍在、未重取」。
+    tester.widget<ListView>(find.byType(ListView)).controller!.jumpTo(0);
+    await tester.pump();
     expect(find.text('comic-3-0'), findsOneWidget);
     expect(handle.requests.length, requests);
     appdata.settings[25] = '0';
@@ -1964,7 +2152,7 @@ void main() {
     expect((await session(2)).subData, 2);
   });
   testWidgets(
-      'Round 19 remote empty page with real next only continues on manual action',
+      'Round 19 remote empty page with real next auto-continues',
       (tester) async {
     final requests = <int>[];
     final source = ComicSource.named(
@@ -1981,11 +2169,10 @@ void main() {
     useSources([source]);
     await pumpPage(tester, source);
     await tester.pumpAndSettle();
-    expect(requests, [1]);
-    expect(find.text('继续加载'), findsOneWidget);
-    await tester.tap(find.text('继续加载'));
-    await tester.pumpAndSettle();
+    // 第 1 页远端空页 + `stopsOnEmptyPage: false` + 仍有 next:
+    // 自动续页接管,第 2 页拿到 `subData: 2` 后停止(028)。
     expect(requests, [1, 2]);
+    expect(find.text('继续加载'), findsNothing);
     expect(find.text('comic-2'), findsOneWidget);
   });
   testWidgets(
@@ -1996,18 +2183,21 @@ void main() {
         _buildSource(key: 'fixture', name: 'Fixture', handle: oldHandle);
     useSources([first]);
     await pumpPage(tester, first);
-    final newHandle = _Handle('fixture');
+    // 028:新传输的第 1 页必须可滚动,否则自动续页会再发第 2 页请求,
+    // 而该请求没有应答者会把 `pumpAndSettle` 拖到超时。这里直接由 responder 应答。
+    final newHandle = _Handle('fixture')
+      ..responder = (_, page, __) async => ok(scrollablePage(page));
     final replacement =
         _buildSource(key: 'fixture', name: 'Fixture v2', handle: newHandle);
     useSources([replacement]);
     ComicSource.notifyAvailabilityChanged('fixture');
     await tester.pump();
-    expect(newHandle.requests, hasLength(1));
+    expect(newHandle.requests, isNotEmpty);
+    expect(newHandle.requests.first.page, 1);
     oldHandle.complete(0, ok([_FakeComic('old')]));
-    newHandle.complete(0, ok([_FakeComic('new')]));
     await tester.pumpAndSettle();
     expect(find.text('comic-old'), findsNothing);
-    expect(find.text('comic-new'), findsOneWidget);
+    expect(find.text('comic-1-0'), findsOneWidget);
   });
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -2032,10 +2222,9 @@ void main() {
       useSources([source]);
 
       await pumpPage(tester, source);
+      // perPage = 2,两行约 328dp,不足一屏 → 首帧后自动续第 2 页(028)。
       await tester.pumpAndSettle();
       expect(find.text('comic-1-0'), findsOneWidget);
-      await tester.tap(find.text('继续加载'));
-      await tester.pumpAndSettle();
       expect(handle.requests.map((r) => r.page), [1, 2]);
       final requests = handle.requests.length;
 
@@ -2062,8 +2251,7 @@ void main() {
       useSources([source]);
 
       await pumpPage(tester, source);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('继续加载'));
+      // 同甲:短列表由自动续页补到第 2 页,不再有「继续加载」(028)。
       await tester.pumpAndSettle();
       expect(handle.requests.map((r) => r.page), [1, 2]);
       final requests = handle.requests.length;
@@ -2076,12 +2264,19 @@ void main() {
       Navigator.of(tester.element(find.text('detail-1-0'))).pop();
       await tester.pumpAndSettle();
 
-      expect(handle.requests.length, requests + 1,
+      // 028:重搜回第 1 页后,短列表会让自动续页再补页,因此这里只锁
+      // “新会话从第 1 页开始”这一段请求序列,不锁精确总数。
+      expect(handle.requests.length, greaterThan(requests),
           reason: '真换账号必须判废并重搜，修复不得宽到把这条也放过');
-      expect(handle.requests.last.page, 1);
+      final afterReauth = handle.requests.skip(requests).map((r) => r.page).toList();
+      expect(afterReauth.first, 1,
+          reason: '重搜必须从第 1 页开始');
+      expect(afterReauth, contains(1));
       expect(handle.requests.last.keyword, 'kw');
-      expect(find.text('comic-2-0'), findsNothing,
-          reason: '重搜从第 1 页开始，旧的第 2 页不该留在列表里');
+      // 旧的 raw 页在重搜时已被清空;当前列表里的 comic-2-0 只可能来自重搜后
+      // 自动续页重新请求的第 2 页,与本用例锁定的“会话判废”无冲突。
+      expect(find.text('comic-1-0'), findsOneWidget,
+          reason: '重搜后第 1 页条目重新渲染');
     });
 
     testWidgets('丙 分页模式第 3 页进详情返回仍在第 3 页且 raw 页缓存未被清',
@@ -2381,8 +2576,7 @@ void main() {
       appdata.settings[25] = '0';
 
       await pumpPage(tester, source);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('继续加载'));
+      // 每页 2 条不足一屏 → 第 2 页由自动续页加载(028)。
       await tester.pumpAndSettle();
       expect(find.text('comic-1-0'), findsOneWidget);
       expect(find.text('comic-2-0'), findsOneWidget);
@@ -2398,6 +2592,179 @@ void main() {
       expect(find.text('comic-1-0'), findsNothing,
           reason: '分页模式只渲染当前页');
       expect(handle.requests.length, requests, reason: '改模式不得重取');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  //  A21 续页失败不重发与锚点恢复（033）
+  // ---------------------------------------------------------------------------
+
+  group('A21 续页失败不重发与锚点恢复', () {
+    // 12 条 × 164dp ≈ 1968dp，视图 800dp，首帧即可滚动（`maxScrollExtent > 0`），
+    // 因此不会触发返回/布局后的自动续页；`subData: 1` 让 `_maxPage == 1`，
+    // `_handleScroll` 在 `_segmentEnd >= _maxPage` 处直接返回，任何测试内的
+    // `jumpTo` 都不会顺带续页，测量对象只有第 1 页。
+    // 标题带尾随分号:屏蔽词按 contains 匹配,`item 1;` 不会前缀命中
+    // `item 10;`/`item 11;`,保证「只藏一条」的构造成立。
+    _Handle buildHandle() => _Handle('alpha')
+      ..responder = (_, page, __) async => ok(
+          List.generate(
+              12, (i) => _FakeComic('$page-$i', title: 'item $i;')),
+          subData: 1);
+
+    testWidgets('D4 显示设置变化后按列表内边距精确恢复位置', (tester) async {
+      final handle = buildHandle();
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      await tester.pump();
+      expect(handle.requests.map((r) => r.page), [1],
+          reason: '本用例不应触发续页，测量对象只有第 1 页');
+
+      final controller = tester
+          .widget<ListView>(find.byType(ListView))
+          .controller!;
+      // 880 = 8(padding) + 5×164 + 52：锚在第 6 条(1-5)内部 52dp 处。
+      controller.jumpTo(880);
+      await tester.pump();
+
+      // 让**锚点之前**的条目被移出可见集合：开启「隐藏屏蔽作品」并屏蔽条目 1
+      // (id `1-1`)，它从 `_visibleItems` 消失，锚点 1-5 在重建后从 index 5
+      // 前移到 index 4 —— 前置高度少了 164dp。
+      // 屏蔽词必须只命中目标条目：`comic-1-1` 会同时前缀命中 `comic-1-10/11`，
+      // 因此这里用带尾随分号的唯一标题。
+      final oldHide = appdata.settings[83];
+      addTearDown(() => appdata.settings[83] = oldHide);
+      appdata.settings[83] = '1';
+      appdata.blockingKeyword.add('item 1;');
+      App.notifyDisplaySettingsChanged();
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('item 1;'), findsNothing,
+          reason: '前置条目必须真的被隐藏，否则本用例退化为单次往返');
+      // 新实现:8 + 4×164 + 52 = 716。
+      // 旧实现在同一序列下也得到 716（捕获少扣 8、恢复少加 8 互相抵消,
+      // 锚点 id 与 inset 成对使用）。因此 offset 断言**不能**区分 D4 修复,
+      // 它锁的是「按锚点重新定位、且不回顶、不发请求」这三件事。
+      expect(controller.offset, moreOrLessEquals(716, epsilon: 0.01));
+      expect(find.text('item 5;'), findsOneWidget);
+      expect(handle.requests.map((r) => r.page), [1],
+          reason: '锚点恢复不得产生任何网络请求');
+    });
+
+    testWidgets('R3 锚点 id 在重建后丢失时保留当前偏移，不回顶', (tester) async {
+      final originalHide = appdata.settings[83];
+      addTearDown(() => appdata.settings[83] = originalHide);
+      appdata.settings[83] = '0'; // 默认不隐藏屏蔽项:占位卡仍参与列表
+
+      final handle = buildHandle();
+      final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+      useSources([source]);
+
+      await pumpPage(tester, source, size: const Size(400, 800));
+      await tester.pump();
+      expect(handle.requests.map((r) => r.page), [1]);
+
+      final controller = tester
+          .widget<ListView>(find.byType(ListView))
+          .controller!;
+      controller.jumpTo(880);
+      await tester.pump();
+
+      // 把「当前锚定的那一条」从 `_visibleItems` 里移除:
+      // 开启「隐藏屏蔽作品」并让屏蔽词命中条目 5(id `1-5`)。
+      // 捕获时锚点是 (id: 1-5, inset 52);重建后 1-5 不在 `_visibleItems`,
+      // `_restoreAnchor` 的循环不会命中 —— 这正是旧实现 `jumpTo(0)` 的那一格。
+      appdata.settings[83] = '1';
+      appdata.blockingKeyword.add('item 5;');
+      App.notifyDisplaySettingsChanged();
+      await tester.pump();
+      await tester.pump();
+
+      expect(controller.offset, greaterThan(0),
+          reason: '锚点丢失时不得 jumpTo(0)（旧实现此处为 0）');
+      expect(controller.offset, moreOrLessEquals(880, epsilon: 0.01),
+          reason: '兜底应保留用户原偏移，只在列表变短时由 clamp 压到新上限');
+      expect(handle.requests.map((r) => r.page), [1],
+          reason: '锚点丢失不是重载，不得产生网络请求');
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  //  A22 搜索选项弹窗宽度
+  // ───────────────────────────────────────────────────────────────────────────
+
+  group('A22 搜索选项弹窗宽度', () {
+    // 038:外宽 = min(600, 屏宽 - 48)。Dialog 的 render object 链顶部是
+    // AnimatedPadding,尺寸等于整个遮罩区,量 AlertDialog 本身拿不到对话框
+    // 矩形;真正承载对话框的是 Dialog 内部那个 Material,且它是 AlertDialog
+    // 子树里最靠前的 Material(按钮内部的 Material 在它之后)。
+    double dialogWidth(WidgetTester tester) => tester
+        .getSize(find
+            .descendant(
+                of: find.byType(AlertDialog), matching: find.byType(Material))
+            .first)
+        .width;
+
+    // 内容盒由 038 加了 ValueKey,量的是 AlertDialog 给的 content 区宽度
+    // (不含 M3 的 contentPadding 左右各 24)。
+    double contentWidth(WidgetTester tester) => tester
+        .getSize(find.byKey(const ValueKey('search-options-content')))
+        .width;
+
+    Future<void> openOptionsAt(WidgetTester tester, Size size) async {
+      final handle = _Handle('alpha');
+      final source = _buildSource(
+        key: 'alpha',
+        name: 'Alpha',
+        handle: handle,
+        options: _twoOptions,
+      );
+      useSources(<ComicSource>[source]);
+      await pumpPage(tester, source, size: size);
+      handle.complete(0, ok(scrollablePage(1)));
+      await tester.pump();
+      // 400dp 起顶栏保留图标入口,399dp 及以下折叠进「更多」菜单。
+      await openOptionDialog(tester, wide: size.width >= 400);
+      expect(find.byType(AlertDialog), findsOneWidget);
+    }
+
+    testWidgets('900dp 封顶 600,内容 552,不随屏宽继续放大', (tester) async {
+      await openOptionsAt(tester, const Size(900, 900));
+
+      expect(dialogWidth(tester), 600,
+          reason: 'constraints.maxWidth 必须硬封顶,否则外宽会涨到 648+');
+      expect(contentWidth(tester), 552,
+          reason: 'content = 外宽 - contentPadding 24×2');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('411dp 自适应为 363,内容 315', (tester) async {
+      await openOptionsAt(tester, const Size(411, 900));
+
+      expect(dialogWidth(tester), 363, reason: '411 - 24×2 = 363');
+      expect(contentWidth(tester), 315);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('360dp 自适应为 312,内容 264,不溢出', (tester) async {
+      await openOptionsAt(tester, const Size(360, 900));
+
+      expect(dialogWidth(tester), 312,
+          reason: '旧实现此处只有 280(360 - 默认 inset 40×2)');
+      expect(contentWidth(tester), 264);
+      expect(tester.takeException(), isNull,
+          reason: '窄屏下表单 Wrap 折行,不得 RenderFlex overflow');
+    });
+
+    testWidgets('320dp 自适应为 272,不溢出', (tester) async {
+      await openOptionsAt(tester, const Size(320, 900));
+
+      expect(dialogWidth(tester), 272, reason: '旧实现此处只有 240');
+      expect(contentWidth(tester), 224);
+      expect(tester.takeException(), isNull);
     });
   });
 }

@@ -66,11 +66,17 @@ class SearchQuery {
       this.option = '',
       this.language = SearchLanguage.defaultPreference,
       this.ehFilters = const EhSearchFilters(),
+      this.bypassSiteFilters = false,
       String? effectiveKeyword})
       : _effectiveKeyword = effectiveKeyword;
   final String sourceKey, inputKeyword, option;
   final SearchLanguage language;
   final EhSearchFilters ehFilters;
+
+  /// EH 站点过滤器旁路开关（默认关闭）。放在顶层而不是 [EhSearchFilters]：
+  /// `OnlineSearchLogic.prepare` 在选「同人/漫画/3星/4星」时会重建 filters，
+  /// 只搬五个筛选字段，放在里面的开关会被静默丢掉。
+  final bool bypassSiteFilters;
   final String? _effectiveKeyword;
   String get effectiveKeyword => _effectiveKeyword ?? inputKeyword;
   String get displayLabel => inputKeyword.isEmpty ? '筛选搜索' : inputKeyword;
@@ -80,6 +86,7 @@ class SearchQuery {
           String? option,
           SearchLanguage? language,
           EhSearchFilters? ehFilters,
+          bool? bypassSiteFilters,
           String? effectiveKeyword}) =>
       SearchQuery(
           sourceKey: sourceKey ?? this.sourceKey,
@@ -87,6 +94,7 @@ class SearchQuery {
           option: option ?? this.option,
           language: language ?? this.language,
           ehFilters: ehFilters ?? this.ehFilters,
+          bypassSiteFilters: bypassSiteFilters ?? this.bypassSiteFilters,
           effectiveKeyword: effectiveKeyword);
   String get fingerprint => jsonEncode([
         sourceKey,
@@ -94,6 +102,9 @@ class SearchQuery {
         effectiveKeyword,
         option,
         language.name,
+        // 开关变化必须让两条查询不相等，否则结果页「确认且值变化才重搜」
+        // 会把只改了开关的确认当成无变化而提前 return。
+        bypassSiteFilters,
         ehFilters.toJson()
       ]);
   @override

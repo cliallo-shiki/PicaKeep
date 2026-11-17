@@ -1,9 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
+import 'package:picakeep/components/comics_page_selector.dart';
+import 'package:picakeep/foundation/comics_list_mode.dart';
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/pages/illust_scroll_anchor.dart';
 import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
+import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
+import 'package:picakeep/pages/online_common/waterfall_columns.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'search_options_form.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -182,6 +190,25 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
   final _logic = OnlineSearchLogic();
   final _scrollController = ScrollController();
+
+  /// 真实边界锚（067）：只服务 Pixiv 瀑布流分支。
+  ///
+  /// 注入页面的 `_scrollController` 而不是自建 —— 本页的触底续页、
+  /// 悬浮按钮显隐都挂在那一个 controller 上，自建一个永远不会滚动的
+  /// controller 会让 `capture` 恒返回 null（`IllustScrollAnchor` 已支持注入）。
+  late final _illustAnchor =
+      IllustScrollAnchor(controller: _scrollController);
+
+  /// 瀑布流滚动视图的 Key：`capture` 需要滚动视图**自己的** RenderBox 算视口。
+  ///
+  /// 不能用 `MediaQuery.padding.top + searchBarHeight` 拼：`searchBarHeight` 是
+  /// build 内局部量，Scaffold 还可能叠加安全区；RenderBox 与 `capture` 内部的
+  /// `localToGlobal` 才是同一坐标系。
+  final _scrollViewKey = GlobalKey(debugLabel: 'pixiv-search-scroll');
+
+  /// 瀑布流卡片的收藏态控制器（与探索页同形：`shared()` 只共享 state store，
+  /// controller 本身是新实例并在构造里 `addListener`，**必须**在 dispose 释放）。
+  final _bookmarks = RecommendationBookmarkController.shared();
   late final _keywordController = TextEditingController(text: widget.keyword);
   final _items = <BaseComic>[];
 
@@ -197,18 +224,28 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   int _segmentStart = 1;
   int _segmentEnd = 1;
   int? _failedPage;
+
+  /// 连续自动续页次数。新搜索归零；某次续页产生可见且可滚动的列表时归零。
+  /// 上限用于防止“远端持续返回空页 + next”时的瞬时连发。
+  int _autoContinueCount = 0;
   int? _navigationPage;
   List<BaseComic> _lastRenderedItems = const [];
   ({String id, double inset})? _captureAnchor() {
     if (!_scrollController.hasClients || _lastRenderedItems.isEmpty) {
       return null;
     }
-    var offset = _scrollController.offset;
+    // ListView 的垂直内边距把第一条推到 8dp 之后,不扣掉这个原点,
+    // 捕获与恢复会各偏 8dp(来回一次再偏一次),且永远对齐不到条目边界。
+    const listPadding = 8.0;
+    var offset = _scrollController.offset - listPadding;
     for (final comic in _lastRenderedItems) {
       final height = _itemHeight(comic);
-      if (offset < height) return (id: comic.id, inset: offset);
+      if (offset < height) {
+        return (id: comic.id, inset: offset < 0 ? 0.0 : offset);
+      }
       offset -= height;
     }
+    // 视口顶已经越过最后一条:锚到最后一条、内缩 0(原样保留)。
     return (id: _lastRenderedItems.last.id, inset: 0);
   }
 
@@ -221,9 +258,11 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           !_scrollController.hasClients) {
         return;
       }
+      // 未命中时保持调用方给的兜底,而不是掉回 0:
+      // 锚点丢失(条目被屏蔽/翻译改变导致 id 不在列表里)不得表现为"回到顶部"。
       var offset = fallback;
       if (anchor != null) {
-        var sum = 0.0;
+        var sum = 8.0; // 与 `_captureAnchor` 的 listPadding 同源,见步骤 3。
         for (final comic in _visibleItems) {
           if (comic.id == anchor.id) {
             offset = sum + anchor.inset;
@@ -238,7 +277,14 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   }
 
   int _identity = 0;
-  bool get _paginated => appdata.settings[25] == '1';
+  bool get _paginated => readComicsListMode() == ComicsListMode.paginated;
+
+  /// 只有 Pixiv 走瀑布流；其它源必须逐字保留原有 `ListView`。
+  ///
+  /// 参照 019 轮 012 的教训：只判"入口类型/是否推荐"会把其它源静默改版。
+  /// 这里是**唯一出口**，不允许在 build 里再散落 `key == 'pixiv'` 的判断。
+  bool get _isPixivWaterfall => _source.key.toLowerCase() == 'pixiv';
+
   int _sourceIdentity(ComicSource source) => Object.hash(
       source.key,
       identical(ComicSource.find(source.key), source),
@@ -267,7 +313,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _option = resolveSearchOptionForSource(_source, widget.option);
     _query = widget.query ??
         SearchQuery(
-            sourceKey: _source.key, inputKeyword: _keyword, option: _option);
+            sourceKey: _source.key,
+            inputKeyword: _keyword,
+            option: _option,
+            // query 为空的兜底路径也跟随持久化开关（正常路径由 widget.query 注入）。
+            bypassSiteFilters:
+                _source.key == 'ehentai' && readEhSiteFilterBypass(source: _source));
     _identity = _sourceIdentity(_source);
     _scrollController.addListener(_handleScroll);
     _scrollController.addListener(_handleFabVisibility);
@@ -288,23 +339,81 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _pageOffsets.clear();
     _scrollController.removeListener(_handleScroll);
     _scrollController.removeListener(_handleFabVisibility);
+    // 注入形态：不会二次释放 `_scrollController`（由本页自己 dispose）。
+    _illustAnchor.dispose();
+    // `shared()` 共享的只是 `PixivBookmarkStateStore`，controller 本身是新实例
+    // 且构造时 addListener，不释放会留监听与状态条目（探索页/作者页都显式释放）。
+    _bookmarks.dispose();
     _scrollController.dispose();
     _keywordController.dispose();
     super.dispose();
   }
 
+  /// 取瀑布流锚点：viewport 用滚动视图自己的 RenderBox（全局坐标）。
+  ({String id, double y, double offset})? _captureWaterfallAnchor() {
+    final box = _scrollViewKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final top = box.localToGlobal(Offset.zero).dy;
+    return _illustAnchor.capture(
+      [for (final c in _lastRenderedItems) c.id],
+      top,
+      top + box.size.height,
+    );
+  }
+
   void _displayChanged() {
+    if (_isPixivWaterfall) {
+      // 真实边界锚：瀑布流每条高度不同，固定高度反推必错位。
+      final anchor = _captureWaterfallAnchor();
+      final generation = _searchGeneration;
+      if (mounted) {
+        setState(() {
+          _rebuildItems();
+        });
+        _illustAnchor.restore(
+          anchor,
+          // 判据必须含"查询代次未变"与"仍在瀑布流分支"：否则切源/重搜后的
+          // 旧回调会把新列表拉回去。
+          isCurrent: () =>
+              mounted &&
+              generation == _searchGeneration &&
+              _isPixivWaterfall &&
+              _scrollController.hasClients,
+        );
+      }
+      return;
+    }
     final anchor = _captureAnchor();
+    // 必须在 setState 之前取偏移:重建后布局可能被修改,
+    // 之后再读就不是用户看到的位置了。
+    final fallback =
+        _scrollController.hasClients ? _scrollController.offset : 0.0;
     if (mounted) {
       setState(() {
         _rebuildItems();
       });
-      _restoreAnchor(anchor);
+      _restoreAnchor(anchor, fallback: fallback);
     }
   }
 
+  /// 登录/换号返回：只重读当前列表的收藏态，**不重搜**。
+  ///
+  /// 搜索结果本身与登录态无关；新账号的爱心由卡片按新 account 调
+  /// `ensureConfirmedState` 重新解析（store 里没有该 account 的条目）。
+  void _onAccountsChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _availabilityChanged() {
-    if (!mounted || _identity == _sourceIdentity(_source)) return;
+    if (!mounted) return;
+    // 设置页改了开关后，本次尚未重搜的查询也要跟随持久化值；本页自己的
+    // 提交写入用 notify: false，不会走到这里。
+    if (_source.key == 'ehentai' &&
+        _query.bypassSiteFilters != readEhSiteFilterBypass(source: _source)) {
+      _query = _query.copyWith(
+          bypassSiteFilters: readEhSiteFilterBypass(source: _source));
+    }
+    if (_identity == _sourceIdentity(_source)) return;
     _searchGeneration++;
     final registered = ComicSource.find(_source.key);
     if (registered == null ||
@@ -351,7 +460,11 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   }
 
   void _handleScroll() {
-    if (_paginated || _loading || _allowedItems.isEmpty) return;
+    // 失败态只允许用户显式重试:错误条「重试」或重新提交搜索。
+    // 不早退的话,续页失败后列表仍在原位、`_allowedItems` 非空,
+    // 任何一次触底/布局通知都会把同一个失败页再发一遍。
+    if (_paginated || _loading || _error != null) return;
+    if (_allowedItems.isEmpty) return;
     if (_maxPage != null && _segmentEnd >= _maxPage!) return;
     final pos = _scrollController.position;
     if (pos.pixels >= pos.maxScrollExtent - 420) {
@@ -387,6 +500,26 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     if (!_scrollController.hasClients) return;
     if (_scrollController.position.pixels == 0) return;
     _scrollController.jumpTo(0);
+  }
+
+  /// 错误条「重试」。
+  ///
+  /// 连续模式下，首屏从未成功（`_furthestPage == 0`）或失败页已越过
+  /// “已成功页 + 1”（游标链已断）时，只能从第 1 页新建请求；
+  /// 否则重试原失败页，保留已加载条目。
+  /// 分页模式不做“回第 1 页”分流：用户可能从第 1 页直接跳到第 10 页，
+  /// `failed(10) > _furthestPage(1) + 1` 是正常的跳页结果，不是游标断裂。
+  void _retryFailedPage() {
+    final failed = _failedPage;
+    if (failed == null || _furthestPage == 0) {
+      unawaited(_search());
+      return;
+    }
+    if (!_paginated && failed > _furthestPage + 1) {
+      unawaited(_search());
+      return;
+    }
+    unawaited(_search(loadMore: true, targetPage: failed));
   }
 
   Future<void> _search({bool loadMore = false, int? targetPage}) async {
@@ -448,6 +581,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         // `userScrollDirection`,那条通知根本不会来)。写在这个 setState 里而不是
         // 外面,是为了让"清空 + 复位"落在同一次重建上。
         _showFab = true;
+        // 新搜索复位自动续页计数:续页路径不得清它,否则持续空页会无限连发。
+        _autoContinueCount = 0;
       }
     });
     if (!loadMore) {
@@ -512,6 +647,37 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
         operationId: operationId,
       ),
     );
+    unawaited(_maybeAutoContinue());
+  }
+
+  /// 自动续页：按钮删除后，用户“无法自己继续”的三类场景由这里接管。
+  ///
+  /// 必须在 post-frame 里判断：刚 setState 完的列表还没有完成布局，
+  /// 此时 `maxScrollExtent` 仍是上一帧的值，直接判断会误判“不可滚动”。
+  Future<void> _maybeAutoContinue() async {
+    final generation = _searchGeneration;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || generation != _searchGeneration) return;
+    if (_paginated || _loading || _error != null) return;
+    if (_maxPage != null && _segmentEnd >= _maxPage!) return;
+    // 当前段确实成功过，否则下一帧也只会打一个无游标的页（EH 尤其如此）。
+    if (_furthestPage < _segmentEnd) return;
+
+    final needsFill = _visibleItems.isEmpty ||
+        _allowedItems.isEmpty ||
+        !_scrollController.hasClients ||
+        _scrollController.position.maxScrollExtent <= 0;
+    if (!needsFill) {
+      _autoContinueCount = 0;
+      return;
+    }
+
+    if (_autoContinueCount >= 3) {
+      _showMessage('已自动续页多次仍无可用结果，请调整筛选或重新搜索');
+      return;
+    }
+    _autoContinueCount++;
+    await _search(loadMore: true);
   }
 
   Future<void> _openComic(BaseComic comic) async {
@@ -566,19 +732,25 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     _items.clear();
     if (_paginated) {
       _items.addAll(_rawPages[_page] ?? const []);
-      return;
+    } else {
+      var start = _page, end = _page;
+      while (_rawPages.containsKey(start - 1)) {
+        start--;
+      }
+      while (_rawPages.containsKey(end + 1)) {
+        end++;
+      }
+      _segmentStart = start;
+      _segmentEnd = end;
+      for (var p = start; p <= end; p++) {
+        _items.addAll(_rawPages[p] ?? const []);
+      }
     }
-    var start = _page, end = _page;
-    while (_rawPages.containsKey(start - 1)) {
-      start--;
-    }
-    while (_rawPages.containsKey(end + 1)) {
-      end++;
-    }
-    _segmentStart = start;
-    _segmentEnd = end;
-    for (var p = start; p <= end; p++) {
-      _items.addAll(_rawPages[p] ?? const []);
+    // 锚点 Key 只增不删（`IllustScrollAnchor` 内部是 `putIfAbsent`），连续模式
+    // 翻十来页后头部会攒下上百个 GlobalKey。条目集合每变一次顺手清一次；不要
+    // 每帧调（这已经是"集合变化"的唯一入口）。
+    if (_isPixivWaterfall) {
+      _illustAnchor.retain([for (final c in _items) c.id]);
     }
   }
 
@@ -610,31 +782,6 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     }
     if (!mounted || _page != page || !_scrollController.hasClients) return;
     _restoreAnchor(null, fallback: _pageOffsets[page] ?? 0);
-  }
-
-  Future<void> _jumpPage() async {
-    var pageText = '';
-    final page = await showDialog<int>(
-        context: context,
-        builder: (context) => AlertDialog(
-                title: const Text('跳到页码'),
-                content: TextField(
-                    onChanged: (value) => pageText = value,
-                    keyboardType: TextInputType.number),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context),
-                      child: const Text('取消')),
-                  FilledButton(
-                      onPressed: () {
-                        final p = int.tryParse(pageText);
-                        if (p != null && p >= 1 && p <= _maxPage!) {
-                          Navigator.pop(context, p);
-                        }
-                      },
-                      child: const Text('确认'))
-                ]));
-    if (page != null) await _goPage(page);
   }
 
   /// 悬浮按钮的动作:**提交输入框内容**;关键词没变时**重跑当前查询**。
@@ -754,8 +901,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           builder: (context) => StatefulBuilder(
               builder: (context, update) => AlertDialog(
                       title: const Text('搜索选项'),
+                      // 外宽 = min(600, 屏宽 - 48)：水平 inset 从默认 40 降到
+                      // 24，省下的 32dp 给小屏；maxWidth 封顶，避免桌面端被
+                      // 内容撑到「屏宽 - 80」。
+                      insetPadding: const EdgeInsets.symmetric(
+                          horizontal: 24, vertical: 24),
+                      constraints: const BoxConstraints(
+                          minWidth: 280, maxWidth: 600),
                       content: SizedBox(
-                          width: 480,
+                          key: const ValueKey('search-options-content'),
+                          width: double.maxFinite,
                           child: SingleChildScrollView(
                               child: Form(
                                   key: formKey,
@@ -807,6 +962,18 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           picked == _query ||
           picked.sourceKey != _source.key) {
         return;
+      }
+      // 先落盘、后 setState、后重搜。写入用 notify: false，避免源可用性广播
+      // 触发一次多余的并发首屏请求（本页监听 availabilityChanges）。
+      if (picked.bypassSiteFilters !=
+          readEhSiteFilterBypass(source: _source)) {
+        try {
+          await writeEhSiteFilterBypass(_source, picked.bypassSiteFilters,
+              notify: false);
+        } catch (error) {
+          if (mounted) _showMessage('开关保存失败：$error');
+          return;
+        }
       }
       setState(() {
         _query = picked;
@@ -888,39 +1055,123 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     ];
   }
 
-  Widget _buildPageControls({bool side = false}) {
-    final controls = Wrap(
-        alignment: WrapAlignment.center,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 8,
-        children: [
-          IconButton(
-              tooltip: '上一页',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              onPressed:
-                  !_loading && _page > 1 ? () => _goPage(_page - 1) : null,
-              icon: const Icon(Icons.chevron_left)),
-          Text(_maxPage == null ? '第 $_page 页' : '$_page / $_maxPage 页'),
-          if (_maxPage != null &&
-              (_source.searchPageData?.supportsRandomAccess ?? false))
-            TextButton(
-                onPressed: _loading ? null : _jumpPage,
-                child: const Text('跳页')),
-          IconButton(
-              tooltip: '下一页',
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              onPressed: !_loading && (_maxPage == null || _page < _maxPage!)
-                  ? () => _goPage(_page + 1)
-                  : null,
-              icon: const Icon(Icons.chevron_right))
-        ]);
-    return SafeArea(
-        top: false,
-        child: side
-            ? SingleChildScrollView(
-                padding: const EdgeInsets.only(bottom: 16), child: controls)
-            : controls);
+  /// Pixiv 搜索结果瀑布流（067）。
+  ///
+  /// 与既有 `ListView.builder` **同层**：空态/错误条/页控件/侧栏都留在外层，
+  /// 两个分支共用，所以这里只负责"有结果的列表本身"。
+  Widget _buildPixivWaterfall(List<BaseComic> items) {
+    final source = _source;
+    final columns = readWaterfallColumns();
+    // ── 为什么条目 key 必须带索引（M1，067 复查）──────────────────────────
+    // 连续模式 `_rebuildItems` 跨页直接 `addAll`，**不去重**；Pixiv 搜索翻页
+    // 返回同一作品时，同一帧里会出现两条同 id 的条目。若两者都用
+    // `_illustAnchor.keyFor(id)`（同一个 GlobalKey 实例），Flutter 会直接抛
+    // `Multiple widgets used the same GlobalKey` —— 整页白屏。
+    //
+    // 因此：**条目唯一 key = `'<id>#<index>'`**（外层 `ValueKey`），
+    // `IllustScrollAnchor` 的 `keyFor(id)` 退到**里层**：同 id 重复时只有第一个
+    // 真正绑定 render box，于是 `capture` 找到的就是"首个同 id 条目"——
+    // 这正是锚点要的语义（重复条目代表同一作品，停在哪条都算停在该作品上）。
+    String itemKeyOf(int index) => '${items[index].id}#$index';
+    final keyIndex = <Key, int>{};
+    for (var i = 0; i < items.length; i++) {
+      keyIndex[ValueKey(itemKeyOf(i))] = i;
+    }
+    // 锚点 GlobalKey **只挂在每个 id 的首次出现**上：
+    // `_illustAnchor.keyFor(id)` 对同一 id 恒返回同一实例，若两条同 id 条目都
+    // 挂它，依旧会 `Multiple widgets used the same GlobalKey`。只挂首条，
+    // 既保证唯一性，又让 `capture` 找到"首个同 id 条目"（锚点要的语义）。
+    final anchored = <String>{};
+    final anchorKeyAt = <int, GlobalKey>{};
+    for (var i = 0; i < items.length; i++) {
+      if (anchored.add(items[i].id)) {
+        anchorKeyAt[i] = _illustAnchor.keyFor(items[i].id);
+      }
+    }
+    return CustomScrollView(
+      // 供 `_captureWaterfallAnchor` 取精确视口（RenderBox 全局坐标）。
+      key: _scrollViewKey,
+      // 与既有 `_handleScroll` / `_maybeAutoContinue` 同一个 controller。
+      controller: _scrollController,
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+          sliver: KeyedSubtree(
+            key: WaterfallOrderKey([for (final c in items) c.id]),
+            child: SliverMasonryGrid(
+              key: const ValueKey('pixiv-search-masonry'),
+              gridDelegate: SliverSimpleGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns),
+              delegate: SliverChildBuilderDelegate(
+                (context, index) => _pixivWaterfallItem(source, items[index],
+                    itemKeyOf(index), anchorKeyAt[index]),
+                childCount: items.length,
+                // `SliverMasonryGrid.count` 没有 findChildIndexCallback
+                // （0.7.0 源码 39-53 行），所以这里用主构造 + 显式回调；
+                // 回调必须与条目 key **同源**（同一个 `itemKeyOf`），否则查不到
+                // 索引、masonry 会退化成"按旧 index 复用"。
+                findChildIndexCallback: (key) => keyIndex[key],
+              ),
+            ),
+          ),
+        ),
+        if (_loading)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+          ),
+      ],
+    );
   }
+
+  Widget _pixivWaterfallItem(ComicSource source, BaseComic comic,
+      String itemKey, GlobalKey? anchorKey) {
+    // 外层：唯一 key（含索引），防同 id 重复条目撞 GlobalKey。
+    // 里层：`anchorKey` —— 只有该 id **首次出现**的那一条会拿到非空 GlobalKey，
+    // 因此锚点仍然按 id 找首个匹配，且不会出现"两条挂同一个 GlobalKey"。
+    // 卡片自身的 ValueKey 挂最里层，供测试定位。
+    final content = needsBlockingTranslation(comic)
+        // 占位高固定 164：与 `BlockedComicPlaceholder` /
+        // `TagBlockingPendingPlaceholder` 的既有默认值一致。瀑布流下**不按
+        // 比例算** —— 翻译表未就绪时按比例占位会在加载完成后跳变。
+        ? const TagBlockingPendingPlaceholder(height: 164)
+        : OnlineRecommendationCard(
+            key: ValueKey('pixiv-search-item-${comic.id}'),
+            source: source,
+            comic: comic,
+            bookmarks: _bookmarks,
+            onAccountsChanged: _onAccountsChanged,
+            blockedBy: _blocking(comic),
+            actionsEnabled: !_loading,
+            feedbackCurrent: true,
+            onOpenDetail: () => _openComic(comic),
+            // 不传 detailSessionBuilder：本页 `_openComic` 已构造 search
+            // 作用域的 session。
+          );
+    return KeyedSubtree(
+      key: ValueKey(itemKey),
+      child: anchorKey == null ? content : KeyedSubtree(key: anchorKey, child: content),
+    );
+  }
+
+  /// 只有 Pixiv 分支包反馈宿主；非 Pixiv 原样返回 `child`，避免改变既有语义。
+  ///
+  /// 位置必须是 `Expanded` 的 child（那个 `Row`）**外面**：`bottomOffset` 与轻胶囊
+  /// 定位依赖它拿到的可用高度，塞进 sliver 会随滚动一起走；也不能包在 `Expanded`
+  /// 外面 —— `Expanded` 必须是 `Row` 的直接子节点，外包会破坏 flex。
+  Widget _wrapPixivFeedback(Widget child) => _isPixivWaterfall
+      ? PixivBookmarkFeedbackHost(
+          identity: (
+            _source.key,
+            pixivDetailAccountIdentity(_source),
+            _searchGeneration
+          ),
+          child: child,
+        )
+      : child;
 
   @override
   Widget build(BuildContext context) {
@@ -1009,9 +1260,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                                 ))),
                       ),
                       TextButton.icon(
-                        onPressed: () => _failedPage == null
-                            ? _search()
-                            : _search(loadMore: true, targetPage: _failedPage),
+                        onPressed: _retryFailedPage,
                         icon: const Icon(Icons.refresh),
                         label: const Text('重试'),
                       ),
@@ -1023,7 +1272,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                     padding: const EdgeInsets.all(8),
                     child: Text('当前连续内容从第 $_segmentStart 页开始')),
               Expanded(
-                child: Row(
+                // 只有 Pixiv 分支包宿主；非 Pixiv 原样返回 Row，避免改变既有语义。
+                child: _wrapPixivFeedback(Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
@@ -1033,50 +1283,65 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                               ? Center(
                                   child: Text(
                                       _items.isNotEmpty ? '本页结果已被屏蔽' : '无结果'))
-                              : ListView.builder(
-                                  controller: _scrollController,
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 8),
-                                  itemCount:
-                                      visibleItems.length + (_loading ? 1 : 0),
-                                  itemBuilder: (context, index) {
-                                    if (index >= visibleItems.length) {
-                                      return const Padding(
-                                        padding: EdgeInsets.all(16),
-                                        child: Center(
-                                            child: CircularProgressIndicator()),
-                                      );
-                                    }
-                                    final comic = visibleItems[index];
-                                    if (_blocking(comic) != null) {
-                                      return BlockedComicPlaceholder(
-                                          height: _itemHeight(comic));
-                                    }
-                                    // 卡片由公共组件渲染：它内部按当前源取配置
-                                    // （readSearchComicTileDisplayConfig(source.key)），
-                                    // 切源后当前 build 立即用新值，无需额外监听
-                                    // （_source 变化一定伴随 setState）。
-                                    return OnlineComicListItem(
-                                      source: _source,
-                                      comic: comic,
-                                      onTap: () => _openComic(comic),
-                                    );
-                                  },
-                                )),
-                      if (_paginated && appdata.settings[64] == '1')
+                              : _isPixivWaterfall
+                                  ? _buildPixivWaterfall(visibleItems)
+                                  : ListView.builder(
+                                      controller: _scrollController,
+                                      padding: const EdgeInsets.symmetric(
+                                          vertical: 8),
+                                      itemCount: visibleItems.length +
+                                          (_loading ? 1 : 0),
+                                      itemBuilder: (context, index) {
+                                        if (index >= visibleItems.length) {
+                                          return const Padding(
+                                            padding: EdgeInsets.all(16),
+                                            child: Center(
+                                                child:
+                                                    CircularProgressIndicator()),
+                                          );
+                                        }
+                                        final comic = visibleItems[index];
+                                        if (_blocking(comic) != null) {
+                                          return BlockedComicPlaceholder(
+                                              height: _itemHeight(comic));
+                                        }
+                                        // 卡片由公共组件渲染：它内部按当前源取配置
+                                        // （readSearchComicTileDisplayConfig(source.key)），
+                                        // 切源后当前 build 立即用新值，无需额外监听
+                                        // （_source 变化一定伴随 setState）。
+                                        return OnlineComicListItem(
+                                          source: _source,
+                                          comic: comic,
+                                          onTap: () => _openComic(comic),
+                                        );
+                                      },
+                                    )),
+                      if (_paginated && readSidePageSelectorEnabled())
                         SizedBox(
-                            width: 72, child: _buildPageControls(side: true)),
-                    ]),
+                            width: 72,
+                            child: ComicsPageSelector(
+                                currentPage: _page,
+                                maxPage: _maxPage,
+                                supportsRandomAccess: _source.searchPageData
+                                        ?.supportsRandomAccess ??
+                                    false,
+                                loading: _loading,
+                                side: true,
+                                onPrevious: () => _goPage(_page - 1),
+                                onNext: () => _goPage(_page + 1),
+                                onJump: _goPage)),
+                    ])),
               ),
-              if (_paginated && appdata.settings[64] != '1')
-                _buildPageControls(),
-              if (!_paginated &&
-                  !_loading &&
-                  (_maxPage == null || _segmentEnd < _maxPage!))
-                TextButton.icon(
-                    onPressed: () => _search(loadMore: true),
-                    icon: const Icon(Icons.expand_more),
-                    label: const Text('继续加载')),
+              if (_paginated && !readSidePageSelectorEnabled())
+                ComicsPageSelector(
+                    currentPage: _page,
+                    maxPage: _maxPage,
+                    supportsRandomAccess:
+                        _source.searchPageData?.supportsRandomAccess ?? false,
+                    loading: _loading,
+                    onPrevious: () => _goPage(_page - 1),
+                    onNext: () => _goPage(_page + 1),
+                    onJump: _goPage),
             ],
           ),
         );
