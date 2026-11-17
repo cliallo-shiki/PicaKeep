@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/ai_result_cover.dart';
 import 'package:picakeep/components/scrollable_list/scrollable_positioned_list.dart';
 import 'package:picakeep/foundation/ai/ai_attachments.dart';
 import 'package:picakeep/foundation/ai/ai_conversation.dart';
@@ -1807,6 +1808,22 @@ class _AiChatPageState extends State<AiChatPage>
       // 刚进入页面就发送时读到空标签列表或错误的长期生效开关。
       await _promptTagSettings.initialize();
       if (owner.isDisposed || owner.conversationId != ownerId) return;
+      // 初始化会以可观察阻断态正常完成，发送必须在触碰草稿或附件前确认就绪。
+      if (!_promptTagSettings.isInitialized) {
+        if (mounted &&
+            identical(_controller, owner) &&
+            submission == _composerSubmissionSerial) {
+          final reason = _promptTagSettings.defaultsMigrationBlockedReason ??
+              '提示词标签尚未就绪'.tl;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('$reason\n'
+                  '${'设置尚未就绪，草稿已保留；请前往设置 → AI → 提示词标签查看错误。'.tl}'),
+            ),
+          );
+        }
+        return;
+      }
       // 结构化选中集合：面板点选的普通标签/来源/本地限定，与手输文本里的 #标签名
       // 并行合并，由 AiConversationController.send() 内部统一去重（结构化选中 ∪ 文本识别）。
       // 15轮05号计划：在 _clearPromptPanelState() 之前冻结（照上方冻结惯例）。
@@ -2520,14 +2537,20 @@ class _AiChatPageState extends State<AiChatPage>
                                   ),
                                   isDense: true,
                                 ),
-                                maxLines: compactComposer ? 1 : 3,
+                                // 030 计划：AI 输入框支持多行折行输入。
+                                // 回车键显式绑定为换行（不再经 onSubmitted 发送），
+                                // 发送只走右侧发送按钮与长按立即引导这两条路径；
+                                // `_send()` 只读 controller 文本，不依赖 onSubmitted。
+                                keyboardType: TextInputType.multiline,
+                                // 矮屏也必须能折行：只把高度上限收窄，不能退回单行
+                                // （单行 + newline 动作 = 换行不可见）。
+                                maxLines: compactComposer ? 3 : 6,
                                 minLines: 1,
-                                textInputAction: TextInputAction.send,
+                                textInputAction: TextInputAction.newline,
                                 onChanged: (_) {
                                   _composerDraftRevision++;
                                   _saveDraft();
                                 },
-                                onSubmitted: (_) => _send(),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -4072,23 +4095,8 @@ class _CompactResultCard extends StatelessWidget {
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
-              child: item.coverUrl.isEmpty
-                  ? SizedBox(
-                      width: width,
-                      height: coverHeight,
-                      child: const Icon(Icons.image_not_supported_outlined),
-                    )
-                  : Image.network(
-                      item.coverUrl,
-                      width: width,
-                      height: coverHeight,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => SizedBox(
-                        width: width,
-                        height: coverHeight,
-                        child: const Icon(Icons.image_not_supported_outlined),
-                      ),
-                    ),
+              child:
+                  AiResultCover(item: item, width: width, height: coverHeight),
             ),
             const SizedBox(height: 4),
             Text(

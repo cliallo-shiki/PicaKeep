@@ -17,12 +17,13 @@
 library;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/pages/local_library_illust_card.dart';
+import 'package:picakeep/pages/online_common/waterfall_columns.dart'
+    show WaterfallOrderKey;
 import 'package:picakeep/tools/translations.dart';
 
 /// 瀑布流的列间距（主轴与交叉轴同值）。
@@ -171,7 +172,7 @@ class LocalLibraryIllustSlivers extends StatelessWidget {
               // scroll extent. Reset only when the ordered identities change;
               // cover arrivals and ordinary parent rebuilds keep the layout.
               sliver: KeyedSubtree(
-                key: _IllustOrderKey([
+                key: WaterfallOrderKey([
                   for (final entry in entries) entry.id,
                 ]),
                 child: SliverMasonryGrid(
@@ -204,19 +205,6 @@ class LocalLibraryIllustSlivers extends StatelessWidget {
     }
     return '还没有下载过 Pixiv 插画，可在详情页选择「插画」下载'.tl;
   }
-}
-
-class _IllustOrderKey extends LocalKey {
-  const _IllustOrderKey(this.ids);
-
-  final List<String> ids;
-
-  @override
-  bool operator ==(Object other) =>
-      other is _IllustOrderKey && listEquals(ids, other.ids);
-
-  @override
-  int get hashCode => Object.hashAll(ids);
 }
 
 class _IllustLayoutDelegate extends SliverChildBuilderDelegate {

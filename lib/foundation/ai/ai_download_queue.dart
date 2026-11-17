@@ -9,6 +9,7 @@ import 'package:picakeep/network/jm_network/jm_network.dart';
 import 'package:picakeep/network/nhentai_network/nhentai_main_network.dart';
 import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'ai_result_item.dart';
+import 'ai_cover_owners.dart';
 import 'ai_sources.dart';
 
 /// AI 下载队列：持久化的待下载漫画清单。
@@ -174,7 +175,11 @@ class AiDownloadQueue extends ChangeNotifier {
   Future<void> load() async {
     try {
       final file = File(_file());
-      if (!await file.exists()) return;
+      if (await FileSystemEntity.type(file.path, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        await syncAiDownloadQueueCoverOwnersAfterStorageChange();
+        return;
+      }
 
       final content = await file.readAsString();
       final jsonList = jsonDecode(content) as List<dynamic>;
@@ -183,8 +188,10 @@ class AiDownloadQueue extends ChangeNotifier {
           .map(AiResultItem.fromJson)
           .toList();
       notifyListeners();
+      await syncAiDownloadQueueCoverOwnersAfterStorageChange();
     } catch (e) {
       debugPrint('AiDownloadQueue.load failed: $e');
+      await markAiDownloadQueueCoverOwnersFailed();
     }
   }
 
@@ -247,8 +254,10 @@ class AiDownloadQueue extends ChangeNotifier {
       final jsonList = _items.map((item) => item.toJson()).toList();
       final file = File(_file());
       await file.writeAsString(jsonEncode(jsonList));
+      await syncAiDownloadQueueCoverOwnersAfterStorageChange();
     } catch (e) {
       debugPrint('AiDownloadQueue._save failed: $e');
+      await markAiDownloadQueueCoverOwnersFailed();
     }
   }
 

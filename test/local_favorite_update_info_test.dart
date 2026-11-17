@@ -2,6 +2,7 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/comic_source/built_in/nhentai.dart'
     show nhentaiLanguageTag;
@@ -9,9 +10,12 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/favorite_source_id.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorites_update.dart';
 import 'package:sqlite3/open.dart';
+
+import 'support/cover_lifecycle_fixture.dart';
 
 /// 09 计划：本地收藏「更新卡片信息」。
 ///
@@ -54,8 +58,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   open.overrideFor(
     OperatingSystem.windows,
-    () =>
-        DynamicLibrary.open('${Directory.current.path}/windows/sqlite3.dll'),
+    () => DynamicLibrary.open('${Directory.current.path}/windows/sqlite3.dll'),
   );
 
   final manager = LocalFavoritesManager();
@@ -68,6 +71,8 @@ void main() {
   setUpAll(() async {
     workspace = await Directory.systemTemp.createTemp('pk09_update_');
     PathProviderPlatform.instance = _Paths(workspace.path);
+    // `App.dataPath` 是 `static late final`，整个文件只在这里定一次；各用例只换
+    // 受管根，不去重新赋值它。
     await App.init(dataPathOverride: '${workspace.path}/data');
     setManagedDataSourceMode(managedDataSourceModeCurrentOnly);
   });
@@ -75,12 +80,29 @@ void main() {
   setUp(() async {
     root = await Directory('${workspace.path}/${serial++}').create();
     setManagedDataRootOverride(root.path);
-    await manager.init();
+    // 收藏写入口现在全部经 `LocalFavoriteGroupService` 的串行队列，结构操作还要
+    // 写 journal；因此每个用例都要把组库与 pending 索引显式钉到本用例的临时目录，
+    // 不能落到 ambient 根或 `App.dataPath` 上。上一用例已在 tearDown 里关闭服务，
+    // 这里用 debugReset 复位单例后重新打开。
+    await LocalFavoriteGroupService.instance.debugReset();
+    await LocalFavoriteGroupService.instance.init(
+      dataRoots: [root.path],
+      groupRootPath: p.join(root.path, 'groups'),
+      contextIndexDirectory: p.join(root.path, 'pending-context'),
+    );
+    await manager.init(dataRoots: [root.path]);
   });
 
-  tearDown(manager.dispose);
+  tearDown(() async {
+    // 先等组服务把在飞操作 settle 并关掉 sidecar，再关 legacy 句柄；最后才复位
+    // 服务单例，让下一个用例能重新 init（dispose 后 init 会明确报错）。
+    await LocalFavoriteGroupService.instance.dispose();
+    await manager.dispose();
+    await LocalFavoriteGroupService.instance.debugReset();
+  });
 
   tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     setManagedDataRootOverride(null);
     setManagedDataSourceMode(savedMode);
     PathProviderPlatform.instance = savedPaths;
@@ -98,15 +120,14 @@ void main() {
 
   group('U01 按 (target,type) 回写本地记录', () {
     test('name/author/tags/cover 被更新，time 与顺序不变', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      manager.addComic('A', _item('1472970'));
+      await manager.createFolder('A');
+      await manager.addComic('A', _item('1472970'));
       final before = findComic('A', '1472970', FavoriteType.jm)!;
       final timeBefore = before.time;
       final orderBefore =
           manager.getAllComics('A').indexWhere((c) => c.target == '1472970');
 
-      final ok = manager.updateComicInfo(
+      final ok = await manager.updateComicInfo(
         'A',
         '1472970',
         FavoriteType.jm.key,
@@ -131,11 +152,11 @@ void main() {
     });
 
     test('tags 传 null 时保留原值', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      manager.addComic('A', _item('1', tags: const ['原标签']));
+      await manager.createFolder('A');
+      await manager.addComic('A', _item('1', tags: const ['原标签']));
 
-      manager.updateComicInfo('A', '1', FavoriteType.jm.key, author: '只有作者');
+      await manager.updateComicInfo('A', '1', FavoriteType.jm.key,
+          author: '只有作者');
 
       final after = findComic('A', '1', FavoriteType.jm)!;
       expect(after.tags, ['原标签'], reason: 'null = 本次没拿到标签，必须保留原值');
@@ -143,10 +164,9 @@ void main() {
     });
 
     test('记录不存在时返回 false，且不新建条目', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      final ok = manager.updateComicInfo('A', 'not-exist', FavoriteType.jm.key,
-          name: 'X');
+      await manager.createFolder('A');
+      final ok = await manager
+          .updateComicInfo('A', 'not-exist', FavoriteType.jm.key, name: 'X');
       expect(ok, isFalse);
       expect(manager.getAllComics('A'), isEmpty, reason: '更新不得变成新增');
     });
@@ -154,13 +174,12 @@ void main() {
 
   group('U02 同 target 不同来源互不影响', () {
     test('只改目标源那一条', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
+      await manager.createFolder('A');
       // 同一个 target 在 jm 与 nhentai 各一条：updateComicInfo 的 where 必须带 type
-      manager.addComic('A', _item('605366', type: FavoriteType.jm));
-      manager.addComic('A', _item('605366', type: FavoriteType.nhentai));
+      await manager.addComic('A', _item('605366', type: FavoriteType.jm));
+      await manager.addComic('A', _item('605366', type: FavoriteType.nhentai));
 
-      final ok = manager.updateComicInfo(
+      final ok = await manager.updateComicInfo(
         'A',
         '605366',
         FavoriteType.jm.key,
@@ -240,7 +259,11 @@ void main() {
     });
 
     test('NH 语言标签：没有 Languages 桶时返回 null（调用方保留原值）', () {
-      expect(nhentaiLanguageTag({'Artists': ['aono']}), isNull);
+      expect(
+          nhentaiLanguageTag({
+            'Artists': ['aono']
+          }),
+          isNull);
       expect(nhentaiLanguageTag(const {}), isNull);
       expect(nhentaiLanguageTag({'Languages': const []}), isNull);
     });
@@ -295,11 +318,10 @@ void main() {
 
   group('U05/U06 批量流程：失败隔离、进度与取消', () {
     test('未登录/无网络能力时全部计入"来源不支持"，不发起请求也不崩', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
+      await manager.createFolder('A');
       // hitomi 没有网络层 → 必须归入 unsupported
-      manager.addComic('A', _item('1', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('2', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('1', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('2', type: FavoriteType.hitomi));
 
       final report = await updateLocalFavoritesCardInfo('A');
 
@@ -311,10 +333,9 @@ void main() {
     });
 
     test('进度回调递增到 total，空夹子也能给出 0/0', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      manager.addComic('A', _item('1', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('2', type: FavoriteType.hitomi));
+      await manager.createFolder('A');
+      await manager.addComic('A', _item('1', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('2', type: FavoriteType.hitomi));
       final progress = <int>[];
       final totals = <int>[];
 
@@ -332,11 +353,10 @@ void main() {
     });
 
     test('取消后未处理条目不被修改', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      manager.addComic('A', _item('1', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('2', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('3', type: FavoriteType.hitomi));
+      await manager.createFolder('A');
+      await manager.addComic('A', _item('1', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('2', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('3', type: FavoriteType.hitomi));
 
       var calls = 0;
       final report = await updateLocalFavoritesCardInfo(
@@ -352,11 +372,10 @@ void main() {
     });
 
     test('explicitComics 只处理指定条目（长按多选入口）', () async {
-      manager.createFolder('A');
-      await Future<void>.delayed(Duration.zero);
-      manager.addComic('A', _item('1', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('2', type: FavoriteType.hitomi));
-      manager.addComic('A', _item('3', type: FavoriteType.hitomi));
+      await manager.createFolder('A');
+      await manager.addComic('A', _item('1', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('2', type: FavoriteType.hitomi));
+      await manager.addComic('A', _item('3', type: FavoriteType.hitomi));
       final all = manager.getAllComics('A');
       final selected = [all.firstWhere((c) => c.target == '2')];
 

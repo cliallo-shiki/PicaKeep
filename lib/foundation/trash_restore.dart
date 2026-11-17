@@ -95,6 +95,7 @@ extension TrashManagerRestore on TrashManager {
 
     _items.removeWhere((item) => item.id == recordId);
     await _save();
+    await _rebindRestoredCoverOwner(record);
     if (_isServerMode) {
       LocalServerRuntime.instance.markResourceStateDirty();
     }
@@ -148,11 +149,27 @@ extension TrashManagerRestore on TrashManager {
     }
 
     await LocalTrashStore.instance.delete(record.id);
+    await _rebindRestoredCoverOwner(record);
     if (_isServerMode) {
       LocalServerRuntime.instance.markResourceStateDirty();
     }
     await _evictRestoredLocalImageCachesForRecord(record);
     App.notifyLocalDataChanged();
+  }
+
+  Future<void> _rebindRestoredCoverOwner(TrashItemRecord record) async {
+    if (record.trashedPath.isNotEmpty) {
+      relocateLocalCoverIdentities(record.trashedPath, record.originalPath);
+    }
+    await LocalLibraryManager().synchronizeCoverOwners();
+    final item = parseDownloadedItemRecordJson(record.sourceDbId.isEmpty
+        ? record.itemId : record.sourceDbId, record.snapshotJson,
+        directory: record.sourceDirectory);
+    final identity = (item == null ? null : downloadedCoverIdentity(item)) ??
+        localCoverIdentityForAlias(record.itemId);
+    if (identity != null && record.trashedPath.isNotEmpty) {
+      await removeLocalCoverSource(identity, record.trashedPath);
+    }
   }
 
   Future<void> _restoreSourceDbRecord(TrashItemRecord record) async {

@@ -8,12 +8,12 @@ import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
-import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
+import 'package:picakeep/pages/image_favorites_open.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart'
-    show ComicReadingPage, LocalReadingData;
+    show ComicReadingPage;
 import 'package:picakeep/tools/translations.dart';
 
 enum _ImageFavoritesView { local, remote }
@@ -263,7 +263,7 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
                                 },
                               );
                             }
-                            return _FavoriteImageTile(localImages[index], () {
+                            return ImageFavoriteTile(localImages[index], () {
                               ImageFavoriteManager.delete(localImages[index]);
                               controller.update();
                             });
@@ -513,36 +513,17 @@ class _RemoteFavoriteImageTile extends StatelessWidget {
   }
 }
 
-class _FavoriteImageTile extends StatelessWidget {
-  const _FavoriteImageTile(this.image, this.onDelete);
+/// 图片收藏网格中的单张图（本地档位）。
+///
+/// 打开动作统一交给 [openImageFavorite]；本 Widget 只负责封面/标签/删除入口。
+class ImageFavoriteTile extends StatelessWidget {
+  const ImageFavoriteTile(this.image, this.onDelete, {super.key});
 
   final ImageFavorite image;
   final VoidCallback onDelete;
 
-  Future<void> _onTap(BuildContext context) async {
-    // Use stored info from otherInfo (set by tool_bar.dart when favoriting)
-    final sourceKey = (image.otherInfo['sourceKey'] as String?) ?? '';
-    final epsList = (image.otherInfo['eps'] as List?)?.cast<String>() ?? [];
-    final eps = <String, String>{};
-    for (var i = 0; i < epsList.length; i++) {
-      eps[(i + 1).toString()] = epsList[i];
-    }
-
-    final data = LocalReadingData(
-      title: image.title,
-      id: image.id,
-      downloadId: image.otherInfo['downloadId'] as String? ?? image.id,
-      sourceKey: sourceKey,
-      hasEp: eps.isNotEmpty,
-      comicType: ComicType.other,
-      eps: eps.isNotEmpty ? eps : null,
-    );
-
-    try {
-      await DownloadManager().init();
-    } catch (_) {}
-    App.pushInner(() => ComicReadingPage(data, image.page, image.ep));
-  }
+  Future<void> _onTap(BuildContext context) =>
+      openImageFavorite(context, image);
 
   Widget _buildPlaceholder(BuildContext context) {
     return Stack(

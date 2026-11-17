@@ -7,6 +7,8 @@ import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/app.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 /// 34号计划：会话侧栏重命名功能——标记为自定义标题后，继续发消息触发
 /// `_save()`，标题不会被 `_deriveTitle()` 自动派生逻辑覆盖回"取首条消息
 /// 前15字符"的回归测试（本计划最关键的回归验证点）。
@@ -14,11 +16,13 @@ void main() {
   late Directory tempDir;
 
   setUpAll(() {
+    configureCoverLifecycleSqlite();
     tempDir = Directory.systemTemp.createTempSync('ai_conversation_test');
     App.dataPath = tempDir.path;
   });
 
-  tearDownAll(() {
+  tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     tempDir.deleteSync(recursive: true);
   });
 

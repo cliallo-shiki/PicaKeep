@@ -16,50 +16,36 @@ import 'package:picakeep/network/jm_network/jm_network.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'package:picakeep/network/res.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-/// One persistence path for source preferences and legacy consumers. A failed
-/// write restores the authoritative memory and files before the UI reports it.
+/// One persistence path for source preferences and legacy consumers.
+///
+/// 06 S1：物理写入改由共享的 [SettingsCommitCoordinator] 负责——与
+/// `Appdata.updateSettings`、`setSearchMode`、设置导入同一条按 settings 文件路径
+/// 串行的队列，只提交本次变化的槽并与最新 disk 权威合并。
+///
+/// 这里**不再**自建串行队列、**不再**在失败时整份回滚旧快照：那会在并发时把
+/// 别人刚提交成功的字段一起写回旧值（典型症状：改一个来源开关，标签列表自己
+/// 退回上一个版本）。失败时协调器只撤本补丁涉及的槽，并抛
+/// [SettingsCommitException]。
+///
+/// 来源/Explore 通知仍留在本类：协调器只负责持久化，不 import 任何网络或 UI
+/// 模块；因此**标签提交不会误触**这里的 `notifyAvailabilityChanged`。
 class ComicSourcePreferences {
-  static Future<void> _settingsTail = Future.value();
-  static Future<void> save(Map<int, String> changes, {String? sourceKey}) {
-    final task =
-        _settingsTail.then((_) => _save(changes, sourceKey: sourceKey));
-    _settingsTail =
-        task.then<void>((_) {}, onError: (Object _, StackTrace __) {});
-    return task;
-  }
+  static Future<void> save(Map<int, String> changes, {String? sourceKey}) =>
+      _save(changes, sourceKey: sourceKey);
 
   static Future<void> _save(Map<int, String> changes,
       {String? sourceKey}) async {
-    final previous = List<String>.from(appdata.settings);
-    final next = List<String>.from(previous);
-    for (final entry in changes.entries) {
-      while (next.length <= entry.key) {
-        next.add('');
-      }
-      next[entry.key] = entry.value;
-    }
-    ComicSourceSettings.fromSettings(next).writeTo(next);
-    final file = File('${App.dataPath}/settings');
-    final prefs = await SharedPreferences.getInstance();
-    try {
-      await file.writeAsString(jsonEncode(next), flush: true);
-      if (!await prefs.setStringList('settings', next)) {
-        throw StateError('设置保存失败');
-      }
-      appdata.settings = next;
-    } catch (_) {
-      try {
-        await file.writeAsString(jsonEncode(previous), flush: true);
-      } catch (_) {}
-      try {
-        await prefs.setStringList('settings', previous);
-      } catch (_) {}
-      rethrow;
-    }
-    final oldConfig = ComicSourceSettings.fromSettings(previous);
-    final newConfig = ComicSourceSettings.fromSettings(next);
+    // 171 是来源配置的派生槽：必须基于**合并后的权威数组**重新编码，否则补丁
+    // 里旧的来源开关会与本机新加的源条目脱节（协调器允许在合并后做纯值归一化）。
+    final report = await appdata.settingsCommit.commitPatchWithReport(
+      changes,
+      reason: 'comicSourcePreferences',
+      normalizeMerged: (merged) =>
+          ComicSourceSettings.fromSettings(merged).writeTo(merged),
+    );
+    final oldConfig = ComicSourceSettings.fromSettings(report.base);
+    final newConfig = ComicSourceSettings.fromSettings(report.merged);
     final enabledChanged = sourceKey != null &&
         oldConfig.isEnabled(sourceKey) != newConfig.isEnabled(sourceKey);
     final contentChanged =
@@ -87,7 +73,8 @@ class ComicSourcePreferences {
   }
 
   static Future<void> saveSourceData(
-      ComicSource source, String key, String value) async {
+      ComicSource source, String key, String value,
+      {bool notify = true}) async {
     final existed = source.data.containsKey(key);
     final previous = source.data[key];
     source.data[key] = value;
@@ -101,7 +88,7 @@ class ComicSourcePreferences {
       }
       rethrow;
     }
-    ComicSource.notifyAvailabilityChanged(source.key);
+    if (notify) ComicSource.notifyAvailabilityChanged(source.key);
     ExploreBindings.instance?.refreshContext();
   }
 
@@ -138,7 +125,13 @@ class ComicSourceCheckIn {
   Future<Res<bool>> Function(ComicSource)? requestOverride;
   @visibleForTesting
   Future<void> Function(ComicSource)? freshStateReaderOverride;
+  @visibleForTesting
+  static Future<void> Function()? afterFreshStateSourceReadOverride;
   DateTime Function() clock = DateTime.now;
+
+  @visibleForTesting
+  static Future<void> readFreshStateForTesting(ComicSource source) =>
+      _readFreshState(source);
 
   String get platformDescription => Platform.isAndroid
       ? 'Android：每天尝试，需网络；系统省电可能延期（原生接入待设备验收）'
@@ -260,17 +253,30 @@ class ComicSourceCheckIn {
 
   /// The worker must not use the snapshot read before waiting for its file lock.
   static Future<void> _readFreshState(ComicSource source) async {
-    final settings =
-        jsonDecode(await File('${App.dataPath}/settings').readAsString());
     final data = jsonDecode(await File(source.filePath).readAsString());
-    if (settings is! List ||
-        settings.length <= comicSourceSettingsIndex ||
-        settings.any((value) => value is! String) ||
+    await ComicSourceCheckIn.afterFreshStateSourceReadOverride?.call();
+    final settings = await appdata.settingsCommit.readAuthoritativeSettings();
+    if (settings.length <= comicSourceSettingsIndex ||
         data is! Map ||
         data.keys.any((key) => key is! String)) {
       throw const FormatException('签到快照无效');
     }
-    appdata.settings = List<String>.from(settings);
+
+    // Capture after the last await. Preserve actual local edits, while the fresh
+    // authority replaces stale values that were unchanged in the live list.
+    final localDelta = appdata.settingsCommit.captureSnapshotDelta();
+    final rebased = List<String>.of(settings);
+    localDelta.forEach((slot, value) {
+      while (rebased.length <= slot) {
+        rebased.add('');
+      }
+      rebased[slot] = value;
+    });
+    appdata.settings = rebased;
+    appdata.settingsCommit.rebaseAuthoritativeSnapshot(
+      settings,
+      preserveLocalDelta: localDelta,
+    );
     source.data
       ..clear()
       ..addAll(Map<String, dynamic>.from(data));

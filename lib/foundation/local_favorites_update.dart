@@ -104,6 +104,7 @@ List<String> sanitizeFavoriteTags(Iterable<String> tags) {
 /// - 标签只在源能给出**列表口径**时写入，否则保留原值（`FavoriteInfoPatch.tags`
 ///   为 null 即表示"本次没拿到"）；
 /// - 取消后已更新的条目保留，剩余条目不再处理；
+/// - 每条写入**必须 await 持久完成**后才计入 `updated`，失败如实计入 `failed`；
 /// - 全部结束后经 `LocalFavoritesManager` 的文件夹流通知列表重载。
 Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
   String folder, {
@@ -123,6 +124,7 @@ Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
   var cancelled = false;
   String? firstError;
   var completed = 0;
+  var anyPersisted = false;
 
   onProgress?.call(0, total);
 
@@ -150,10 +152,11 @@ Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
             unsupported++;
           } else {
             // 标签清洗为空时传 null（= 保留原值），其余字段照常写入。
-            final cleanedTags = patch.tags == null
-                ? null
-                : sanitizeFavoriteTags(patch.tags!);
-            final ok = manager.updateComicInfo(
+            final cleanedTags =
+                patch.tags == null ? null : sanitizeFavoriteTags(patch.tags!);
+            // await：write 的 Future 才是"已持久化"的证据；不 await 会把排队
+            // 当成已更新，用户在重启后看不到新信息却已收到"已更新 N 条"。
+            final ok = await manager.updateComicInfo(
               folder,
               comic.target,
               comic.type.key,
@@ -164,6 +167,7 @@ Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
             );
             if (ok) {
               updated++;
+              anyPersisted = true;
             } else {
               failed++;
               firstError ??= '本地记录未找到';
@@ -186,7 +190,7 @@ Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
     await Future<void>.delayed(Duration.zero);
   }
 
-  if (updated > 0) {
+  if (anyPersisted) {
     manager.notifyFoldersChanged();
   }
 

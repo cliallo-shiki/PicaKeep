@@ -25,6 +25,20 @@ extension LocalLibraryQuery on LocalLibraryManager {
     await refresh();
   }
 
+  /// 资料变更后需要新快照时，先等旧扫描退出，再读取当前来源。
+  /// 普通 refresh 仍合并进行中的扫描；这里不能把旧扫描标成新代资料就绪。
+  Future<void> refreshAfterCurrent() async {
+    final active = _refreshTask;
+    if (active != null) {
+      try {
+        await active;
+      } catch (_) {
+        // 旧扫描失败仍允许重新读取；新扫描的异常交给调用方处理。
+      }
+    }
+    await refresh();
+  }
+
   Future<List<LocalLibrarySource>> getSources() async {
     return List<LocalLibrarySource>.from(await _buildSources());
   }
@@ -104,6 +118,17 @@ extension LocalLibraryQuery on LocalLibraryManager {
   }
 
   LocalLibraryComicItem? findCachedById(String id) {
+    final identity = localCoverIdentityForAlias(id);
+    if (identity != null) {
+      final currentPath = localCoverCurrentPath(identity);
+      if (currentPath == null) return null;
+      final item = _idIndex[localCoverReference(identity)];
+      return item != null &&
+              _sameLocalReaderPath(item.fileSystemPath!, currentPath)
+          ? item
+          : null;
+    }
+    if (id.startsWith('local_work::')) return null;
     return _idIndex[id] ?? _aliasIndex[id];
   }
 
@@ -113,12 +138,27 @@ extension LocalLibraryQuery on LocalLibraryManager {
       if (normalized.isEmpty) {
         continue;
       }
-      final item = _idIndex[normalized] ?? _aliasIndex[normalized];
+      final item = findCachedById(normalized);
       if (item != null) {
         return item;
       }
     }
     return null;
+  }
+
+  /// 同作品可能存在于多个根，封面按已有候选索引尝试，不逐卡扫描全库。
+  Iterable<LocalLibraryComicItem> findCachedCoverCandidates(Iterable<String> ids) sync* {
+    final seen = <LocalLibraryComicItem>{};
+    for (final id in ids) {
+      if (localCoverIdentityForAlias(id) != null || id.startsWith('local_work::')) {
+        final local = findCachedById(id);
+        if (local != null && seen.add(local)) yield local;
+        continue;
+      }
+      for (final item in _coverCandidateIndex[id]?.reversed ?? const <LocalLibraryComicItem>[]) {
+        if (seen.add(item)) yield item;
+      }
+    }
   }
 
   /// 立即从内存缓存中驱逐与 [candidates] 匹配的条目。
@@ -131,14 +171,15 @@ extension LocalLibraryQuery on LocalLibraryManager {
     for (final candidate in candidates) {
       final normalized = candidate.trim();
       if (normalized.isEmpty) continue;
-      found = _idIndex[normalized] ?? _aliasIndex[normalized];
+      found = findCachedById(normalized);
       if (found != null) break;
     }
     if (found == null) return;
     _items.remove(found);
-    _idIndex.remove(found.id);
-    for (final alias in found.aliases) {
-      _aliasIndex.remove(alias);
+    _idIndex.removeWhere((_, item) => identical(item, found));
+    _aliasIndex.removeWhere((_, item) => identical(item, found));
+    for (final entries in _coverCandidateIndex.values) {
+      entries.removeWhere((item) => identical(item, found));
     }
   }
 

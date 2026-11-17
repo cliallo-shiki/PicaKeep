@@ -54,6 +54,7 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
           aiCapabilityQueryRemoteLibrarySettingIndex,
           aiCapabilityGetComicDetailSettingIndex,
           aiCapabilitySearchByImageSettingIndex,
+          aiCapabilityReadAppLogsSettingIndex,
         ].any((idx) => appdata.settings[idx] == '1') ||
         AiToolPluginStore.loadedRecords.any(
             (record) => record.enabled && record.plugin.kind == 'http_json') ||
@@ -806,7 +807,7 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
           builder: (dialogContext) => AlertDialog(
             title: Text('恢复默认普通标签'.tl),
             content: Text(
-              '这会用五个默认普通标签替换当前普通标签列表，现有自定义标签将被移除。是否继续？'.tl,
+              '这会用内置的默认普通标签集合替换当前普通标签列表，现有自定义标签将被移除。是否继续？'.tl,
             ),
             actions: [
               TextButton(
@@ -833,13 +834,17 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
       animation: _promptTagSettings,
       builder: (context, _) {
         final tags = _promptTagSettings.tags;
+        final initialized = _promptTagSettings.isInitialized;
+        final migrationIssue =
+            _promptTagSettings.defaultsMigrationBlockedReason ??
+                _promptTagSettings.defaultsMigrationError;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _buildSectionTitle('提示词标签'.tl),
-            if (!_promptTagSettings.isInitialized)
+            if (!initialized && migrationIssue == null)
               const LinearProgressIndicator()
-            else if (_promptTagSettings.loadError != null)
+            else if (initialized && _promptTagSettings.loadError != null)
               ListTile(
                 leading: Icon(
                   Icons.warning_amber_rounded,
@@ -847,7 +852,30 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
                 ),
                 title: Text('已保存的标签数据无法解析'.tl),
                 subtitle: Text(
-                  '当前暂时显示空列表，原始数据不会被静默覆盖；可点击“恢复默认”重新建立五个默认标签。'.tl,
+                  '当前暂时显示空列表，原始数据不会被静默覆盖；可点击“恢复默认”重新建立默认普通标签。'.tl,
+                ),
+              ),
+            // 06 S1：默认项补装失败/被阻断必须可观察，并给出显式重试入口。
+            // 失败时不会标成功，所以重启或点重试都会再走一次提交。
+            if (migrationIssue != null)
+              ListTile(
+                key: const ValueKey('ai-prompt-tags-migration-issue'),
+                leading: Icon(
+                  Icons.sync_problem_outlined,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                title: Text(initialized ? '默认普通标签补装未完成'.tl : '提示词标签尚未就绪'.tl),
+                subtitle: Text(
+                  migrationIssue.tl,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: TextButton(
+                  onPressed: () => _runPromptTagMutation(
+                    _promptTagSettings.retryPendingDefaultsMigration,
+                    '重试补装默认普通标签失败'.tl,
+                  ),
+                  child: Text('重试'.tl),
                 ),
               ),
             SwitchListTile(
@@ -860,10 +888,12 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
                     .tl,
               ),
               value: _promptTagSettings.longTermEnabled,
-              onChanged: (value) => _runPromptTagMutation(
-                () => _promptTagSettings.setLongTermEnabled(value),
-                '更新长期生效设置失败'.tl,
-              ),
+              onChanged: initialized
+                  ? (value) => _runPromptTagMutation(
+                        () => _promptTagSettings.setLongTermEnabled(value),
+                        '更新长期生效设置失败'.tl,
+                      )
+                  : null,
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -911,25 +941,26 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                   TextButton.icon(
-                    onPressed: _confirmRestoreDefaultPromptTags,
+                    onPressed:
+                        initialized ? _confirmRestoreDefaultPromptTags : null,
                     icon: const Icon(Icons.restore),
                     label: Text('恢复默认'.tl),
                   ),
                   FilledButton.tonalIcon(
-                    onPressed: _showPromptTagEditor,
+                    onPressed: initialized ? _showPromptTagEditor : null,
                     icon: const Icon(Icons.add),
                     label: Text('新增'.tl),
                   ),
                 ],
               ),
             ),
-            if (tags.isEmpty)
+            if (initialized && tags.isEmpty)
               ListTile(
                 leading: const Icon(Icons.label_off_outlined),
                 title: Text('暂无普通标签'.tl),
-                subtitle: Text('可新增自定义标签，或恢复五个默认标签。'.tl),
+                subtitle: Text('可新增自定义标签，或恢复默认普通标签。'.tl),
               )
-            else
+            else if (initialized)
               for (final tag in tags)
                 ListTile(
                   leading: const Icon(Icons.tag),
@@ -1008,6 +1039,12 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
         title: '查询下载状态'.tl,
         settingIndex: aiCapabilityGetDownloadStatusSettingIndex,
         leading: const Icon(Icons.info_outline),
+      ),
+      _buildSwitch(
+        title: '读取应用日志'.tl,
+        subtitle: 'read_app_logs：允许 AI 读取脱敏后的运行日志（可能含漫画标题、URL、错误栈）；默认关闭'.tl,
+        settingIndex: aiCapabilityReadAppLogsSettingIndex,
+        leading: const Icon(Icons.receipt_long_outlined),
       ),
       _buildSwitch(
         title: '查看详情（不下载）'.tl,

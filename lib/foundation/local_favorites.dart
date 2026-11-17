@@ -3,10 +3,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'cover_owner_bindings.dart';
+import 'cover_local_owners.dart';
 import 'declarative_identity.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_favorite_group_models.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 part 'local_favorites_folders.dart';
@@ -39,7 +43,7 @@ String? _extractEhGalleryId(String target) {
 }
 
 String? _extractHitomiId(String target) {
-  final htmlMatch = RegExp(r'(\d+)(?=\.html(?:$|\?))').firstMatch(target);
+  final htmlMatch = RegExp(r'(\d+)(?=\.html(?:$|\\?))').firstMatch(target);
   if (htmlMatch != null) {
     return htmlMatch.group(1);
   }
@@ -141,8 +145,11 @@ void _addCustomFavoriteCandidates(Set<String> candidates, String target,
 
 List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
   final candidates = <String>{};
-  final declared=parseDeclarativeReference(target);
-  if(declared!=null)candidates.add(declarativeLocalId(declared.installationId,declared.comicId));
+  final declared = parseDeclarativeReference(target);
+  if (declared != null) {
+    candidates
+        .add(declarativeLocalId(declared.installationId, declared.comicId));
+  }
   _addCandidate(candidates, target);
 
   switch (type) {
@@ -180,7 +187,8 @@ List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
     case 9:
       // Pixiv：下载记录 id 形如 `pixiv{illustId}`（见 PixivReadingData.downloadId），
       // 因此候选里同时放裸 ID 与带前缀形式，兼容历史/收藏 target 只存数字 id 的情况。
-      _addCandidate(candidates, target.startsWith('pixiv') ? target : 'pixiv$target');
+      _addCandidate(
+          candidates, target.startsWith('pixiv') ? target : 'pixiv$target');
       break;
     default:
       _addCustomFavoriteCandidates(
@@ -336,6 +344,8 @@ class FavoriteItem {
         type = _customFavoriteType(comic);
         break;
     }
+    final localReference = localCoverReferenceForItem(comic);
+    if (localReference.startsWith('local_work::')) target = localReference;
     return FavoriteItem(
       target: target,
       name: comic.name,
@@ -360,8 +370,8 @@ class FavoriteItem {
   }
 
   static String _customFavoriteTarget(DownloadedItem comic) {
-    if(comic is CustomDownloadedItem && comic.installationId!=null) {
-      return declarativeReference(comic.installationId!,comic.comicId);
+    if (comic is CustomDownloadedItem && comic.installationId != null) {
+      return declarativeReference(comic.installationId!, comic.comicId);
     }
     if (comic is CustomDownloadedItem && comic.comicId.trim().isNotEmpty) {
       return comic.comicId.trim();
@@ -530,6 +540,60 @@ class LocalFavoriteBatchResult {
       folderCreationFailures.isEmpty;
 }
 
+/// 一个已打开的物理收藏库及其在“主库优先”合并里的位置。
+///
+/// 供 `LocalFavoriteGroupService` 做结构操作使用；不属于界面契约。之所以不直接把
+/// `Database` 暴露成公共字段：句柄的生命周期必须由本类独占管理（切换根、dispose
+/// 时不能在飞句柄），结构操作只能通过下面的方法间接使用它。
+class LocalFavoriteLegacyRoot {
+  const LocalFavoriteLegacyRoot({
+    required this.path,
+    required this.storageRootKey,
+    required this.isPrimary,
+    required this.index,
+  });
+
+  final String path;
+  final String storageRootKey;
+  final bool isPrimary;
+
+  /// 在 [LocalFavoritesManager.legacyRoots] 里的下标；结构操作按它定位句柄。
+  final int index;
+}
+
+/// 一个收藏夹在某个物理库里的物理行快照（供复制使用）。
+class LocalFavoriteLegacyRow {
+  const LocalFavoriteLegacyRow(this.values);
+
+  /// 顺序与 `localFavoriteRowColumns` 一致。
+  final List<Object?> values;
+
+  String get target => values[0]?.toString() ?? '';
+  String get name => values[1]?.toString() ?? '';
+  String get author => values[2]?.toString() ?? '';
+  int get type => values[3] is int ? values[3] as int : 0;
+  String get tags => values[4]?.toString() ?? '';
+  String get coverPath => values[5]?.toString() ?? '';
+  String get time => values[6]?.toString() ?? '';
+  int get displayOrder => values[7] is int ? values[7] as int : 0;
+
+  /// 与 `local_favorites.dart` 的 `_canonicalFavoriteTypeIdentity` 同口径去重键。
+  String get identity => '$target|${_canonicalFavoriteTypeIdentity(type)}';
+}
+
+/// 本地收藏库的唯一写者。
+///
+/// ## 串行协调（06 §5.3.5）
+///
+/// 所有**会写库**的入口都排在同一条串行队列上，并返回“持久完成”Future：结构提交
+/// 落盘、统一 emit、封面属主同步完成之后才 complete。不存在同步写旁路；读仍然
+/// 直接读已提交状态（同步、只读），因此界面不需要等待全局 IO。
+///
+/// ## 初始化顺序（06 §5.3.4）
+///
+/// `init` 分两段：先打开**不改表**的句柄并交给组服务恢复 pending journal，再跑会
+/// 迁移表的 `_checkAndCreate` 与默认归属收敛。这样恢复看到的是 prepare 时的证据，
+/// 而不是被 schema 修补改写过的现场。
 class LocalFavoritesManager {
   factory LocalFavoritesManager() =>
       cache ?? (cache = LocalFavoritesManager._create());
@@ -538,9 +602,29 @@ class LocalFavoritesManager {
 
   static LocalFavoritesManager? cache;
 
-  late Database _db;
+  /// 当前**存活**的主库句柄；未打开或已 dispose 时为 null。
+  ///
+  /// 刻意用可空字段而不是 `late Database`：`dispose()` 之后留下的已关闭句柄如果
+  /// 还是非空，`_initInternal` 会把它当成“上一次的活上下文”，从而把
+  /// “保留未修表句柄等 retryRecovery”的首次打开误判成需要回滚并抛错（06 §5.3.4）。
+  Database? _db;
   Database? _secondaryDb;
-  late String _dbPath;
+
+  /// 主库文件路径；与 [_db] 同生命周期，dispose 时一起清空。
+  String? _dbPath;
+
+  /// 取存活主库句柄；未打开时明确失败，绝不返回已 dispose 的对象。
+  Database get _activeDb {
+    final database = _db;
+    if (database == null) {
+      throw const LocalFavoriteGroupUnavailableException('收藏数据源尚未打开');
+    }
+    return database;
+  }
+
+  /// 本次上下文冻结的物理根（主库在前）。切换根必须走组服务的新请求入口。
+  final List<String> _rootPaths = <String>[];
+  int _contextGeneration = 0;
 
   final _foldersController = StreamController<List<FavGroup>>.broadcast();
   final _cachedFavoritedTargets = <String, bool>{};
@@ -548,45 +632,328 @@ class LocalFavoritesManager {
   bool _favoritedTargetsDirty = true;
   int _storageGeneration = 0;
   bool _storageReady = false;
+  Future<void>? _ensuringStorage;
+  bool _coverOwnersDirty = false;
+  Future<void> _coverOwnerSynchronization = Future<void>.value();
 
-  /// [dataRoots] allows isolated stores in tests; normal callers use configured roots.
+  /// 串行队列：结构写入、批量写入、init/dispose 都在同一条链上。
+  Future<void> _queueTail = Zone.root.run(() => Future<void>.value());
+  int _queueDepth = 0;
+
+  /// 队列是否有在飞/排队操作。根切换入口据此判断“先 settle 还是直接拒绝”。
+  bool get hasQueuedWork => _queueDepth > 0;
+
+  /// 本类打开的物理根（主库在前，已规范化成绝对路径）。
+  List<String> get rootPaths => List.unmodifiable(_rootPaths);
+
+  int get contextGeneration => _contextGeneration;
+
+  bool get isStorageReady => _storageReady;
+
+  /// 等待当前数据源 lease 后再按需初始化；并发懒读取共享同一个 Future。
+  Future<void> ensureReady() {
+    final active = _ensuringStorage;
+    if (active != null) return active;
+    late final Future<void> task;
+    task = _ensureReadyAfterLease().whenComplete(() {
+      if (identical(_ensuringStorage, task)) _ensuringStorage = null;
+    });
+    return _ensuringStorage = task;
+  }
+
+  Future<void> _ensureReadyAfterLease() async {
+    await LocalFavoriteGroupService.instance.waitForContextLease();
+    if (_storageReady) return;
+    await init();
+  }
+
+  /// 句柄是否已打开（schema 修补前后的**恢复**都用它判断可用性）。
+  ///
+  /// 与 [isStorageReady] 的区别：`isStorageReady` 只在 schema 修补、旧 JSON 迁移与
+  /// 默认归属收敛全部完成后才为 true；恢复必须在它之前就能读表，所以单独暴露。
+  ///
+  /// 判据是**句柄本身是否存活**，不是“根清单非空”：dispose 会同时清空两者，但仍
+  /// 要求这里能独立区分“字段残留”与“真的打开”，否则已关闭句柄会被当成活上下文。
+  bool get hasOpenHandles => _db != null;
+
+  int get storageGeneration => _storageGeneration;
+
+  /// 按根下标执行 legacy 结构写；供组服务在同一队列内调用。
+  List<LocalFavoriteLegacyRoot> get legacyRoots => [
+        for (var index = 0; index < _rootPaths.length; index++)
+          LocalFavoriteLegacyRoot(
+            path: _rootPaths[index],
+            storageRootKey: favoriteGroupStorageRootKey(_rootPaths[index]),
+            isPrimary: index == 0,
+            index: index,
+          ),
+      ];
+
+  /// 本次会话真正打开的legacy句柄。副库文件不存在时保留其配置根身份，
+  /// 但不把它暴露为可执行物理操作的句柄。
+  List<LocalFavoriteLegacyRoot> get openedLegacyRoots => [
+        for (final root in legacyRoots)
+          if (root.index == 0 || _secondaryDb != null) root,
+      ];
+
+  Database _legacyDbAt(int index) {
+    if (index == 0) return _activeDb;
+    final secondary = _secondaryDb;
+    if (secondary == null) {
+      throw StateError('收藏数据源的副库当前不可用');
+    }
+    return secondary;
+  }
+
+  /// 在**单个事务**里执行一段 legacy 写；失败回滚并原样抛出。
+  ///
+  /// 事务内不允许 `await`：SQLite 的单连接事务不能被事件循环打断，否则别的排队
+  /// 操作会看到半提交的表。需要等待的分段由调用方拆到事务之外。
+  T inLegacyTransaction<T>(int rootIndex, T Function(Database db) action) {
+    final db = _legacyDbAt(rootIndex);
+    db.execute('BEGIN IMMEDIATE');
+    try {
+      final result = action(db);
+      db.execute('COMMIT');
+      return result;
+    } catch (_) {
+      try {
+        db.execute('ROLLBACK');
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// 把 [action] 排进串行队列。
+  ///
+  /// 队列本身运行在 `Zone.root`，页面销毁不会取消已排队的持久操作；错误仍抛回
+  /// 调用方 Zone。**这是唯一的结构写入入口**，不要在队列外直接写库。
+  Future<T> runExclusive<T>(Future<T> Function() action) {
+    _queueDepth++;
+    final result = Completer<T>();
+    Zone.root.run(() {
+      _queueTail = _queueTail.then((_) async {
+        try {
+          result.complete(await action());
+        } catch (error, stack) {
+          result.completeError(error, stack);
+        } finally {
+          _queueDepth--;
+        }
+      });
+    });
+    return result.future;
+  }
+
+  /// 等队列里已排队的操作全部结束（不含之后新排队的操作）。
+  Future<void> settleQueue() {
+    final snapshot = _queueTail;
+    return snapshot;
+  }
+
+  void _synchronizeCoverOwners() {
+    if (_storageReady && _coverOwnersDirty) {
+      _coverOwnerSynchronization = synchronizeFavoriteCoverOwners(_dbs);
+      _coverOwnersDirty = false;
+      unawaited(_coverOwnerSynchronization);
+    }
+  }
+
+  /// 结构操作版的属主同步：**等**账本发布完成再返回（06 §5.3.11）。
+  Future<void> synchronizeCoverOwnersNow() async {
+    _coverOwnersDirty = false;
+    final generation = _storageGeneration;
+    final snapshot = synchronizeFavoriteCoverOwners(_dbs);
+    _coverOwnerSynchronization = snapshot;
+    await snapshot;
+    // 同步期间若又发生写，保留 dirty 让下一次 emit 再补一遍。
+    if (generation != _storageGeneration) {
+      _coverOwnersDirty = true;
+    }
+  }
+
+  /// 打开两库并完成初始化。见类文档的两段顺序说明。
+  ///
+  /// [dataRoots] 允许测试注入隔离目录；正常调用使用配置的受管根。
+  ///
+  /// 根切换冻结期间，**外部** init/dispose 必须先排队等租约结束：否则会在旧根
+  /// settle 到一半时把句柄换成新根，恢复去看的现场就不是 prepare 时的那一个
+  /// （06 §5.3.9）。租约自己的重开走 `isLifecycleAuthorized` 不受此限。
   Future<void> init({List<String>? dataRoots}) async {
-    _storageGeneration++;
+    await _awaitRootSwitchLeaseOrAuthorized();
+    // init 自己就是队首动作；[_initInternal] 不再排队，避免自我死锁。
+    return runExclusive(() async {
+      // 批量收藏可能在让出事件循环后切库；先保存旧句柄已经提交的关系。
+      _synchronizeCoverOwners();
+      _storageGeneration++;
+      await _initInternal(dataRoots);
+    });
+  }
+
+  /// 冻结窗口内的外部生命周期调用必须先等到解冻。
+  Future<void> _awaitRootSwitchLeaseOrAuthorized() async {
+    final service = LocalFavoriteGroupService.instance;
+    if (!service.isRootSwitchFrozen || service.isLifecycleAuthorized) return;
+    await service.waitForContextLease();
+  }
+
+  Future<void> _initInternal(List<String>? dataRoots) async {
+    final requestedRoots = dataRoots ?? await getManagedDataRoots();
+    if (requestedRoots.isEmpty) {
+      throw StateError('没有可用的收藏数据源根目录');
+    }
+    final requested = [
+      for (final root in requestedRoots) Directory(root).absolute.path,
+    ];
+    var roots = requested;
+    try {
+      final recoveryRoots = await LocalFavoriteGroupService.instance
+          .indexedRecoveryRootsForManagerInitialization();
+      if (recoveryRoots != null) {
+        roots = [
+          for (final root in recoveryRoots) Directory(root).absolute.path
+        ];
+      }
+    } catch (_) {
+      // service 会保留索引错误；稍后 pre-schema 门禁将阻止任何 schema repair。
+    }
+    if (roots.isEmpty) {
+      throw StateError('没有可用的收藏恢复根目录');
+    }
+
+    // 上一次的**存活**上下文（dispose 后为 null）。判据就是句柄本身：已关闭的
+    // 句柄绝不能被当成“上次还开着”，否则首次打开会走回滚分支并抛错。
+    final previousDb = _db;
+    final previousSecondaryDb = _secondaryDb;
+    final previousRoots = List<String>.of(_rootPaths);
+    final previousDbPath = _dbPath;
+    final previousContextGeneration = _contextGeneration;
+    final previousStorageReady = _storageReady;
+    final previousFavoritedTargetsDirty = _favoritedTargetsDirty;
+    final previousCoverOwnersDirty = _coverOwnersDirty;
+    final previousTargets = Map<String, bool>.of(_cachedFavoritedTargets);
+    final previousComics = Set<(String, String)>.of(_cachedFavoritedComics);
+
+    final primaryPath = managedDataFilePath(roots.first, 'local_favorite.db');
+    Database? nextDb;
+    Database? nextSecondaryDb;
+    try {
+      File(primaryPath).parent.createSync(recursive: true);
+      nextDb = sqlite3.open(primaryPath);
+      if (roots.length > 1) {
+        final secondaryPath =
+            managedDataFilePath(roots[1], 'local_favorite.db');
+        if (File(secondaryPath).existsSync()) {
+          nextSecondaryDb = sqlite3.open(secondaryPath);
+        }
+      }
+    } catch (_) {
+      try {
+        nextSecondaryDb?.dispose();
+      } catch (_) {}
+      try {
+        nextDb?.dispose();
+      } catch (_) {}
+      rethrow;
+    }
+
+    void restorePreviousState() {
+      if (previousDb != null) {
+        _db = previousDb;
+        _secondaryDb = previousSecondaryDb;
+        _dbPath = previousDbPath;
+        _rootPaths
+          ..clear()
+          ..addAll(previousRoots);
+        _contextGeneration = previousContextGeneration;
+        _storageReady = previousStorageReady;
+        _favoritedTargetsDirty = previousFavoritedTargetsDirty;
+        _coverOwnersDirty = previousCoverOwnersDirty;
+        _cachedFavoritedTargets
+          ..clear()
+          ..addAll(previousTargets);
+        _cachedFavoritedComics
+          ..clear()
+          ..addAll(previousComics);
+      } else {
+        // 之前没有存活句柄：必须把本次尝试的句柄字段一起清空。否则调用方随后
+        // dispose 掉 nextDb 时，`_db` 会留下一个**已关闭**的非空句柄，下一次 init
+        // 又会把它当活上下文（正是 B 要根治的错位）。
+        _db = null;
+        _dbPath = null;
+        _rootPaths.clear();
+        _secondaryDb = null;
+        _storageReady = false;
+        _contextGeneration = previousContextGeneration;
+      }
+    }
+
     _storageReady = false;
     _favoritedTargetsDirty = true;
     _cachedFavoritedTargets.clear();
     _cachedFavoritedComics.clear();
-    final roots = dataRoots ?? await getManagedDataRoots();
-    final primaryPath = managedDataFilePath(roots.first, 'local_favorite.db');
-    File(primaryPath).parent.createSync(recursive: true);
-
-    Database? previousDb;
-    try {
-      previousDb = _db;
-    } catch (_) {}
-    final previousSecondaryDb = _secondaryDb;
-
-    final nextDb = sqlite3.open(primaryPath);
-    _checkAndCreate(nextDb);
-
+    _rootPaths
+      ..clear()
+      ..addAll(roots);
+    _contextGeneration++;
     _dbPath = primaryPath;
     _db = nextDb;
-    _secondaryDb = null;
-    await readData();
-
-    Database? nextSecondaryDb;
-    if (roots.length > 1) {
-      final secondaryPath = managedDataFilePath(roots[1], 'local_favorite.db');
-      final secondaryFile = File(secondaryPath);
-      if (secondaryFile.existsSync()) {
-        final openedSecondaryDb = sqlite3.open(secondaryPath);
-        _checkAndCreate(openedSecondaryDb);
-        nextSecondaryDb = openedSecondaryDb;
-      }
-    }
     _secondaryDb = nextSecondaryDb;
-    _storageReady = true;
-    _emitFolders();
+
+    try {
+      // 恢复 journal 必须先于任何 legacy schema repair。
+      try {
+        await LocalFavoriteGroupService.instance
+            .prepareForManagerInitialization(this);
+      } catch (_) {
+        // 下面的明确门禁决定是否可继续；不能吞掉后照常修表。
+      }
+      if (!LocalFavoriteGroupService.instance.canRepairLegacySchema) {
+        if (previousDb != null) {
+          // 已有存活上下文且恢复未完成：回滚到上一份上下文并明确失败（下面的
+          // catch 负责实际回滚与关闭本次新句柄，这里只决定“要不要报错”）。
+          throw LocalFavoriteGroupUnavailableException(
+            LocalFavoriteGroupService.instance.restrictionReason ??
+                '收藏恢复未完成，已阻止 schema repair',
+            opId: LocalFavoriteGroupService.instance.restrictionOperationId,
+          );
+        }
+        // 首次打开时保留不改表的句柄，供显式 retryRecovery 继续使用。
+        return;
+      }
+
+      _checkAndCreate(_activeDb);
+      final secondary = _secondaryDb;
+      if (secondary != null) _checkAndCreate(secondary);
+      await readData();
+      _storageReady = true;
+      _coverOwnersDirty = true;
+      try {
+        await LocalFavoriteGroupService.instance
+            .completeManagerInitialization(this);
+      } catch (_) {
+        // 收藏可读与分组可用分开；服务保留受限状态。
+      }
+      if (!LocalFavoriteGroupService.instance.shouldDeferManagerPublication) {
+        _emitFolders();
+        await _coverOwnerSynchronization;
+      }
+    } catch (_) {
+      restorePreviousState();
+      // 本次新开的句柄一律关闭：失败路径上既不留在字段里（可能是已 dispose 的
+      // 句柄），也不泄漏；`previousDb` 若为同一个对象则保持不动。
+      if (!identical(previousDb, nextDb)) {
+        try {
+          nextSecondaryDb?.dispose();
+        } catch (_) {}
+        try {
+          // 此处 nextDb 必然非空：打开阶段的 catch 已经 rethrow，流程能走到这里
+          // 说明上面对 nextDb 的赋值成功。
+          nextDb.dispose();
+        } catch (_) {}
+      }
+      rethrow;
+    }
 
     if (!identical(previousDb, nextDb)) {
       try {
@@ -598,20 +965,290 @@ class LocalFavoritesManager {
         previousSecondaryDb?.dispose();
       } catch (_) {}
     }
+    if (!_sameRoots(previousRoots, _rootPaths) &&
+        !LocalFavoriteGroupService.instance.shouldDeferManagerPublication) {
+      LocalFavoriteGroupService.instance.onManagerRootsChanged(this);
+    }
+    if (!_sameRoots(roots, requested) && _storageReady) {
+      // 按旧 context 恢复完成后，再打开本次调用真正请求的 ambient roots。
+      await _initInternal(requested);
+    }
   }
 
-  void dispose() {
-    _storageGeneration++;
-    _storageReady = false;
-    _favoritedTargetsDirty = true;
-    _cachedFavoritedTargets.clear();
-    _cachedFavoritedComics.clear();
-    try {
-      _db.dispose();
-    } catch (_) {}
-    try {
-      _secondaryDb?.dispose();
-    } catch (_) {}
-    _secondaryDb = null;
+  static bool _sameRoots(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (favoriteGroupStorageRootKey(a[i]) !=
+          favoriteGroupStorageRootKey(b[i])) {
+        return false;
+      }
+    }
+    return true;
   }
+
+  /// 关闭句柄。先等队列排空，绝不在飞事务上 dispose（06 §5.3.9）。
+  ///
+  /// 根切换冻结期间同样要等租约结束：在 settle 到一半时关掉句柄，恢复读到的
+  /// 就不是 prepare 的现场。
+  Future<void> dispose() async {
+    await _awaitRootSwitchLeaseOrAuthorized();
+    return runExclusive(() async {
+      _synchronizeCoverOwners();
+      _storageGeneration++;
+      _storageReady = false;
+      _favoritedTargetsDirty = true;
+      _cachedFavoritedTargets.clear();
+      _cachedFavoritedComics.clear();
+      // 先摘字段再关句柄：任何并发读最坏看到“尚未打开”，绝不会拿到已 dispose 的
+      // 对象。句柄字段留空是 [hasOpenHandles] 与 init 判据的唯一真相来源。
+      final closingDb = _db;
+      final closingSecondary = _secondaryDb;
+      _db = null;
+      _dbPath = null;
+      _secondaryDb = null;
+      _rootPaths.clear();
+      try {
+        closingDb?.dispose();
+      } catch (_) {}
+      try {
+        closingSecondary?.dispose();
+      } catch (_) {}
+      await LocalFavoriteGroupService.instance.onManagerDisposed(this);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 供 LocalFavoriteGroupService 使用的 legacy 结构原语
+  //
+  // 这些方法**不做** journal 协调、不发 UI 事件、不碰组库：调用方（组服务）已经在
+  // 串行队列里，并负责 prepare/逐库提交/统一 emit。它们只保证“一个物理库一次
+  // 事务”，且失败原样抛出。
+  // ---------------------------------------------------------------------------
+
+  /// 该根当前实际存在的夹名（不含保留表）。
+  List<String> legacyFolderNamesAt(int rootIndex) => [
+        for (final record in _getFolderRecords(_legacyDbAt(rootIndex)))
+          record.folderName
+      ];
+
+  /// 该根是否存在某夹（大小写按 SQLite 语义精确比较）。
+  bool legacyHasFolderAt(int rootIndex, String folderName) =>
+      _folderExistsInDb(folderName, _legacyDbAt(rootIndex));
+
+  /// 某夹在该根上的物理行数与摘要（供 prepared 证据）。
+  List<LocalFavoriteLegacyRow> legacyRowsAt(int rootIndex, String folderName) {
+    final db = _legacyDbAt(rootIndex);
+    final tableName = _folderTableNameInDb(folderName, db);
+    if (tableName == null) return const [];
+    final rows = db.select(
+      'select * from "$tableName" order by display_order, rowid',
+    );
+    return [
+      for (final row in rows) LocalFavoriteLegacyRow(_legacyRowValues(row))
+    ];
+  }
+
+  /// 新建夹表（单库事务）。已存在同名表时抛错，绝不覆盖。
+  void legacyCreateFolderAt(int rootIndex, String folderName) {
+    final db = _legacyDbAt(rootIndex);
+    if (_folderExistsInDb(folderName, db)) {
+      throw const LocalFavoriteGroupNameConflictException('收藏夹已存在');
+    }
+    inLegacyTransaction(rootIndex, (db) {
+      _createFolderTable(db, folderName);
+    });
+  }
+
+  /// 重命名夹表（单库事务）：表、`folder_sync`、`folder_order` 一起改。
+  void legacyRenameFolderAt(int rootIndex, String oldName, String newName) {
+    final db = _legacyDbAt(rootIndex);
+    final tableName = _folderTableNameInDb(oldName, db);
+    if (tableName == null) return;
+    if (_folderExistsInDb(newName, db)) {
+      throw const LocalFavoriteGroupNameConflictException('目标收藏夹名已存在');
+    }
+    inLegacyTransaction(rootIndex, (db) {
+      db.execute('ALTER TABLE "$tableName" RENAME TO "$newName";');
+      final syncRows = db.select(
+          'select 1 from folder_sync where folder_name == ? limit 1',
+          [oldName]);
+      if (syncRows.isNotEmpty) {
+        db.execute(
+            'update folder_sync set folder_name = ? where folder_name == ?',
+            [newName, oldName]);
+      }
+      final orderRows = db.select(
+          'select order_value from folder_order where folder_name == ?',
+          [oldName]);
+      if (orderRows.isNotEmpty) {
+        final order = orderRows.first['order_value'];
+        db.execute(
+            'delete from folder_order where folder_name == ?', [oldName]);
+        db.execute(
+            'insert or replace into folder_order (folder_name, order_value) '
+            'values (?, ?)',
+            [newName, order]);
+      }
+    });
+    _coverOwnersDirty = true;
+  }
+
+  /// 语义删除：整表 drop + 清 `folder_order`（单库事务）。
+  ///
+  /// 这是**语义删除**专用入口；漫画排序重建用 [_rebuildFolderTableAt]，两者不能
+  /// 混用（06 §5.3.8）。
+  void legacyDropFolderAt(int rootIndex, String folderName) {
+    final db = _legacyDbAt(rootIndex);
+    final tableName = _folderTableNameInDb(folderName, db);
+    if (tableName == null) return;
+    inLegacyTransaction(rootIndex, (db) {
+      db.execute('drop table if exists "$tableName";');
+      db.execute(
+          'delete from folder_order where folder_name == ?', [folderName]);
+    });
+    _coverOwnersDirty = true;
+  }
+
+  /// 用给定行整体重建夹表（单库事务）。
+  ///
+  /// 用于漫画 **reorder** 与复制写入：先 drop 再按新顺序插入，全部在一个事务里。
+  /// 它**不删组归属**——`reorder` 不是语义删除（06 §5.3.8）。
+  void legacyReplaceFolderRowsAt(
+    int rootIndex,
+    String folderName,
+    List<List<Object?>> rows,
+  ) {
+    inLegacyTransaction(rootIndex, (db) {
+      final existing = _folderTableNameInDb(folderName, db);
+      if (existing != null) {
+        db.execute('drop table "$existing";');
+      }
+      _createFolderTable(db, folderName);
+      final tableName = _folderTableNameInDb(folderName, db) ?? folderName;
+      final statement = db.prepare(
+        'insert into "$tableName" '
+        '(target, name, author, type, tags, cover_path, time, display_order) '
+        'values (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      try {
+        for (final row in rows) {
+          statement.execute(row);
+        }
+      } finally {
+        statement.dispose();
+      }
+    });
+    _coverOwnersDirty = true;
+  }
+
+  /// 在保持夹表存在的前提下，把一批行插入（复制用；单库事务）。
+  void legacyInsertFolderRowsAt(
+    int rootIndex,
+    String folderName,
+    List<List<Object?>> rows,
+  ) {
+    inLegacyTransaction(rootIndex, (db) {
+      final tableName = _folderTableNameInDb(folderName, db);
+      if (tableName == null) {
+        throw const LocalFavoriteGroupNotFoundException('目标收藏夹不存在');
+      }
+      final statement = db.prepare(
+        'insert or replace into "$tableName" '
+        '(target, name, author, type, tags, cover_path, time, display_order) '
+        'values (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      try {
+        for (final row in rows) {
+          statement.execute(row);
+        }
+      } finally {
+        statement.dispose();
+      }
+    });
+    _coverOwnersDirty = true;
+  }
+
+  /// 清空某根上的全部收藏夹（用户语义的“清空收藏”）。
+  void legacyClearAllFoldersAt(int rootIndex) {
+    final db = _legacyDbAt(rootIndex);
+    final tables = _getUserTables(db);
+    inLegacyTransaction(rootIndex, (db) {
+      for (final table in tables) {
+        db.execute('drop table if exists "$table";');
+      }
+      db.execute('drop table if exists folder_order;');
+    });
+    _coverOwnersDirty = true;
+    _favoritedTargetsDirty = true;
+  }
+
+  List<Object?> _legacyRowValues(Row row) {
+    Object? read(String column) {
+      try {
+        return row[column];
+      } catch (_) {
+        return null;
+      }
+    }
+
+    int readInt(String column) {
+      final value = read(column);
+      if (value is int) return value;
+      if (value is num) return value.toInt();
+      return int.tryParse(value?.toString() ?? '') ?? 0;
+    }
+
+    return <Object?>[
+      read('target')?.toString() ?? '',
+      read('name')?.toString() ?? '',
+      read('author')?.toString() ?? '',
+      readInt('type'),
+      read('tags')?.toString() ?? '',
+      read('cover_path')?.toString() ?? '',
+      read('time')?.toString() ?? '',
+      readInt('display_order'),
+    ];
+  }
+
+  /// 语义清空后的重新打开：仅在队列内、且已确认无 pending 时调用。
+  Future<void> reopenAfterClearAll() async {
+    _storageReady = false;
+    final closingDb = _db;
+    final closingPath = _dbPath;
+    _db = null;
+    _dbPath = null;
+    _secondaryDb?.dispose();
+    _secondaryDb = null;
+    try {
+      closingDb?.dispose();
+    } catch (_) {}
+    if (closingPath != null) {
+      final file = File(closingPath);
+      if (file.existsSync()) file.deleteSync();
+    }
+    await _initInternal(List<String>.of(_rootPaths));
+  }
+
+  /// 供组服务判断某个夹当前写在哪一个物理库（主库优先）。
+  int writeRootIndexFor(String folderName) {
+    if (_db != null && _folderExistsInDb(folderName, _activeDb)) return 0;
+    final secondary = _secondaryDb;
+    if (secondary != null && _folderExistsInDb(folderName, secondary)) return 1;
+    return 0;
+  }
+
+  /// 主库优先的夹列表（跨两库同名合并）。
+  List<String> get visibleFolderNames => _getFolderNameStrings();
 }
+
+/// 组服务里用到的、与 legacy 行值同序的列名（复制/镜像时共用）。
+const List<String> localFavoriteLegacyRowColumns = <String>[
+  'target',
+  'name',
+  'author',
+  'type',
+  'tags',
+  'cover_path',
+  'time',
+  'display_order',
+];

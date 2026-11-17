@@ -1,5 +1,53 @@
 part of 'trash.dart';
 
+/// 删除链路耗时分解打点。
+///
+/// 07 诊断 §7 第 5 条要求的耗时分解，用于定位热点。只记录阶段名、毫秒数与
+/// 条目 id，**不打印标题与完整路径**（隐私）。格式固定为
+/// `stage=<名字> ms=<整数> id=<itemId>`，便于按 `stage=` 直接 grep。
+///
+/// 为什么这里用 `print` 而不是 `LogManager.addLog`：本文件是 `trash.dart` 的
+/// part，而 `trash.dart` 没有 import `foundation/log.dart`；part 文件里既不能
+/// 新增 import（会报 `non_part_of_directive_in_part`），也看不到 `LogManager`。
+/// 本文件既有的删除日志（`[PicaKeep][Trash] …`）同样走 `print`，这里沿用同一
+/// 前缀风格，不为了打点去改动 `trash.dart` 的 import 面。
+void _logDeletePerf(String stage, int ms, String itemId) {
+  print('[PicaKeep][DeletePerf] stage=$stage ms=$ms id=$itemId');
+}
+
+/// 通用计时包装：`action` 正常返回与抛错都会打一行阶段耗时，
+/// 且不吞异常、不改返回值。
+Future<T> _timeDeleteStage<T>(
+  String stage,
+  String itemId,
+  Future<T> Function() action,
+) async {
+  final watch = Stopwatch()..start();
+  try {
+    return await action();
+  } finally {
+    _logDeletePerf(stage, watch.elapsedMilliseconds, itemId);
+  }
+}
+
+/// `synchronizeCoverOwners`（全下载根扫描）的计时包装。
+///
+/// 注意该方法是 in-flight 合并的：若已有同步在跑，删除这里等的是那一次，
+/// 计时结果正好反映"删除被全根扫描挡了多久"。
+Future<void> _synchronizeCoverOwnersTimed(String itemId) => _timeDeleteStage(
+      'coverOwnersScan',
+      itemId,
+      () => LocalLibraryManager().synchronizeCoverOwners(),
+    );
+
+/// `synchronizeTrashCoverOwners`（回收站封面属主同步）的计时包装。
+Future<void> _synchronizeTrashCoverOwnersTimed(String itemId) =>
+    _timeDeleteStage(
+      'trashCoverOwnersScan',
+      itemId,
+      () => LocalLibraryManager().synchronizeTrashCoverOwners(),
+    );
+
 extension TrashManagerDelete on TrashManager {
   Future<DeleteItemResult> deleteItem(DownloadedItem item) async {
     if (item is RemoteLibraryComicItem) {
@@ -11,23 +59,36 @@ extension TrashManagerDelete on TrashManager {
       App.notifyServiceRuntimeChanged();
       return DeleteItemResult.success();
     }
-    if (!useTrashByDefault) {
+    // 07 诊断 §7 第 5 条要求的耗时分解：单本删除总计。
+    // 这里必须 await 才能让 finally 落在链路真正结束之后（返回值与异常语义不变）。
+    final totalWatch = Stopwatch()..start();
+    try {
+      if (!useTrashByDefault) {
+        final error = await _deleteLocalItemPermanently(item);
+        if (error != null) {
+          return DeleteItemResult.failure(error);
+        }
+        return DeleteItemResult.success();
+      }
+      return await _moveLocalItemToTrash(item);
+    } finally {
+      _logDeletePerf('total', totalWatch.elapsedMilliseconds, item.id);
+    }
+  }
+
+  /// 强制永久删除，不走回收站（无论设置如何）。
+  Future<DeleteItemResult> forceDeletePermanently(DownloadedItem item) async {
+    // 07 诊断 §7 第 5 条要求的耗时分解：单本删除总计。
+    final totalWatch = Stopwatch()..start();
+    try {
       final error = await _deleteLocalItemPermanently(item);
       if (error != null) {
         return DeleteItemResult.failure(error);
       }
       return DeleteItemResult.success();
+    } finally {
+      _logDeletePerf('total', totalWatch.elapsedMilliseconds, item.id);
     }
-    return _moveLocalItemToTrash(item);
-  }
-
-  /// 强制永久删除，不走回收站（无论设置如何）。
-  Future<DeleteItemResult> forceDeletePermanently(DownloadedItem item) async {
-    final error = await _deleteLocalItemPermanently(item);
-    if (error != null) {
-      return DeleteItemResult.failure(error);
-    }
-    return DeleteItemResult.success();
   }
 
   Future<DeleteItemResult> _moveLocalItemToTrash(DownloadedItem item) async {
@@ -53,6 +114,8 @@ extension TrashManagerDelete on TrashManager {
     }
 
     final snapshot = await _buildLocalTrashSnapshot(item, target);
+    final coverIdentity = downloadedCoverIdentity(item) ??
+        localCoverIdentityForPath(target.originalPath, aliases: [item.id]);
     final recordId = _generateRecordId();
     final sourceDbId = target.sourceDbId?.trim().isNotEmpty == true
         ? target.sourceDbId!.trim()
@@ -87,31 +150,43 @@ extension TrashManagerDelete on TrashManager {
     await LocalTrashStore.instance.upsert(
       pendingRecord.toLocalStoreData(state: localTrashStatePending),
     );
+    // 07 诊断 §7 第 5 条要求的耗时分解：回收站封面属主同步。
+    await _synchronizeTrashCoverOwnersTimed(item.id);
 
     var sourceDbRecordRemoved = false;
     var directoryMoved = false;
     try {
       if (target.hasSourceDbRecord) {
-        sourceDbRecordRemoved = await _removeSourceDbRecord(target);
+        sourceDbRecordRemoved = await _removeSourceDbRecord(
+          target,
+          perfItemId: item.id,
+        );
       }
 
       if (pathState == _LocalPathState.exists) {
         final mustUsePrivileged = _shouldForcePrivilegedIo(target.originalPath);
         final canDirectIo = !mustUsePrivileged && sourceDir.existsSync();
-        if (canDirectIo) {
-          Directory(sourceDir.parent.path).createSync(recursive: true);
-          await _moveDirectory(sourceDir, Directory(trashedPath));
-        } else {
-          final mode = await _resolvePrivilegedWriteModeForOperation();
-          if (mode == null) {
-            throw StateError(deleteFailurePermissionDenied);
-          }
-          await _privilegedMovePath(
-            target.originalPath,
-            trashedPath,
-            mode: mode,
-          );
-        }
+        // 07 诊断 §7 第 5 条要求的耗时分解：目录移入回收站。
+        await _timeDeleteStage<void>(
+          'fileMove',
+          item.id,
+          () async {
+            if (canDirectIo) {
+              Directory(sourceDir.parent.path).createSync(recursive: true);
+              await _moveDirectory(sourceDir, Directory(trashedPath));
+            } else {
+              final mode = await _resolvePrivilegedWriteModeForOperation();
+              if (mode == null) {
+                throw StateError(deleteFailurePermissionDenied);
+              }
+              await _privilegedMovePath(
+                target.originalPath,
+                trashedPath,
+                mode: mode,
+              );
+            }
+          },
+        );
         directoryMoved = true;
       }
 
@@ -132,6 +207,14 @@ extension TrashManagerDelete on TrashManager {
       );
 
       await LocalTrashStore.instance.upsert(record.toLocalStoreData());
+      if (directoryMoved) {
+        relocateLocalCoverIdentities(target.originalPath, trashedPath);
+      }
+      // 07 诊断 §7 第 5 条要求的耗时分解：回收站封面属主同步。
+      await _synchronizeTrashCoverOwnersTimed(item.id);
+      if (directoryMoved) {
+        await removeLocalCoverSource(coverIdentity, target.originalPath);
+      }
       if (_isServerMode) {
         LocalServerRuntime.instance.markResourceStateDirty();
       }
@@ -145,6 +228,7 @@ extension TrashManagerDelete on TrashManager {
               _shouldForcePrivilegedIo(target.originalPath);
           if (!mustUsePrivileged && trashedDir.existsSync()) {
             await _moveDirectory(trashedDir, Directory(target.originalPath));
+            relocateLocalCoverIdentities(trashedPath, target.originalPath);
           } else if (trashedPath.isNotEmpty) {
             final mode = await _resolvePrivilegedWriteModeForOperation();
             if (mode != null) {
@@ -153,6 +237,7 @@ extension TrashManagerDelete on TrashManager {
                 target.originalPath,
                 mode: mode,
               );
+              relocateLocalCoverIdentities(trashedPath, target.originalPath);
             }
           }
         } catch (rollbackError) {
@@ -212,49 +297,100 @@ extension TrashManagerDelete on TrashManager {
       return deleteFailureLocalPathNotFound;
     }
 
-    final mustUsePrivileged = _shouldForcePrivilegedIo(target.originalPath);
-    if (target.hasSourceDbRecord || sourceDbId.isNotEmpty) {
-      if (pathState == _LocalPathState.exists) {
-        if (!mustUsePrivileged && dir.existsSync()) {
-          await dir.delete(recursive: true);
-        } else {
-          final mode = await _resolvePrivilegedWriteModeForOperation();
-          if (mode == null) {
+    final Future<void> Function() release;
+    try {
+      release =
+          await _preserveLocalCoverBeforeDelete(item, target.originalPath);
+    } catch (_) {
+      return deleteFailureCoverPreservation;
+    }
+
+    try {
+      final mustUsePrivileged = _shouldForcePrivilegedIo(target.originalPath);
+      // 07 诊断 §7 第 5 条要求的耗时分解：文件移动/删除阶段。
+      // 原逻辑在两处分支里各写了一遍「目录存在就删」，这里收敛成一个带计时的
+      // 局部函数，执行时机与判定条件逐条保持不变（含 mode==null 直接返回
+      // permission_denied 的早退，不回退成抛异常）。
+      Future<String?> deleteDirectory() => _timeDeleteStage<String?>(
+            'fileDelete',
+            item.id,
+            () async {
+              if (pathState != _LocalPathState.exists) {
+                return null;
+              }
+              if (!mustUsePrivileged && dir.existsSync()) {
+                await dir.delete(recursive: true);
+              } else {
+                final mode = await _resolvePrivilegedWriteModeForOperation();
+                if (mode == null) {
+                  return deleteFailurePermissionDenied;
+                }
+                await _privilegedDeletePath(target.originalPath, mode: mode);
+              }
+              return null;
+            },
+          );
+      if (target.hasSourceDbRecord || sourceDbId.isNotEmpty) {
+        final deleteError = await deleteDirectory();
+        if (deleteError != null) {
+          return deleteError;
+        }
+        try {
+          await _removeSourceDbRecord(target, perfItemId: item.id);
+        } on StateError catch (e) {
+          if (e.message == deleteFailurePermissionDenied) {
             return deleteFailurePermissionDenied;
           }
-          await _privilegedDeletePath(target.originalPath, mode: mode);
+          rethrow;
         }
+        if (_isServerMode) {
+          LocalServerRuntime.instance.markResourceStateDirty();
+        }
+        App.notifyLocalDataChanged();
+        await _finishLocalCoverDelete(item, target.originalPath);
+        return null;
       }
-      try {
-        await _removeSourceDbRecord(target);
-      } on StateError catch (e) {
-        if (e.message == deleteFailurePermissionDenied) {
-          return deleteFailurePermissionDenied;
-        }
-        rethrow;
+      final deleteError = await deleteDirectory();
+      if (deleteError != null) {
+        return deleteError;
       }
       if (_isServerMode) {
         LocalServerRuntime.instance.markResourceStateDirty();
       }
       App.notifyLocalDataChanged();
+      await _finishLocalCoverDelete(item, target.originalPath);
       return null;
+    } finally {
+      await release();
     }
-    if (pathState == _LocalPathState.exists) {
-      if (!mustUsePrivileged && dir.existsSync()) {
-        await dir.delete(recursive: true);
-      } else {
-        final mode = await _resolvePrivilegedWriteModeForOperation();
-        if (mode == null) {
-          return deleteFailurePermissionDenied;
-        }
-        await _privilegedDeletePath(target.originalPath, mode: mode);
-      }
-    }
-    if (_isServerMode) {
-      LocalServerRuntime.instance.markResourceStateDirty();
-    }
-    App.notifyLocalDataChanged();
-    return null;
+  }
+
+  Future<Future<void> Function()> _preserveLocalCoverBeforeDelete(
+      DownloadedItem item, String workPath) async {
+    // 07 诊断 §7 第 5 条要求的耗时分解：封面保留阶段。
+    return _timeDeleteStage(
+      'preserveBeforeDelete',
+      item.id,
+      () async {
+        final identity =
+            downloadedCoverIdentity(item) ?? localCoverIdentityForPath(workPath);
+        final coverPath = item is LocalLibraryComicItem
+            ? await LocalLibraryManager().resolveCoverPathForItem(item)
+            : item.localCoverPath;
+        return CoverCache.instance
+            .preserveBeforeDelete(identity, coverPath: coverPath ?? '');
+      },
+    );
+  }
+
+  Future<void> _finishLocalCoverDelete(
+      DownloadedItem item, String workPath) async {
+    final identity =
+        downloadedCoverIdentity(item) ?? localCoverIdentityForAlias(workPath);
+    if (identity != null) await removeLocalCoverSource(identity, workPath);
+    forgetLocalCoverLocation(workPath);
+    // 07 诊断 §7 第 5 条要求的耗时分解：全下载根扫描（每删一本一次的金额项）。
+    await _synchronizeCoverOwnersTimed(item.id);
   }
 
   Future<void> permanentlyDeleteTrashItem(String recordId) async {
@@ -265,6 +401,54 @@ extension TrashManagerDelete on TrashManager {
     final storedRecord = await LocalTrashStore.instance.find(recordId);
     if (storedRecord != null && storedRecord.state == localTrashStateTrashed) {
       final record = TrashItemRecord.fromLocalStore(storedRecord);
+      final release = await _preserveTrashCoverBeforeDelete(record);
+      try {
+        if (record.trashedPath.isNotEmpty) {
+          final dir = Directory(record.trashedPath);
+          final dirState = await _resolveLocalPathState(dir);
+          if (dirState == _LocalPathState.permissionDenied) {
+            throw StateError(deleteFailurePermissionDenied);
+          }
+          if (dirState == _LocalPathState.exists) {
+            final mustUsePrivileged =
+                _shouldForcePrivilegedIo(record.trashedPath);
+            if (!mustUsePrivileged && dir.existsSync()) {
+              await dir.delete(recursive: true);
+            } else {
+              final mode = await _resolvePrivilegedWriteModeForOperation();
+              if (mode == null) {
+                throw StateError(deleteFailurePermissionDenied);
+              }
+              await _privilegedDeletePath(record.trashedPath, mode: mode);
+            }
+          }
+        }
+        if (record.sourceDbPath.trim().isNotEmpty ||
+            record.sourceDbId.trim().isNotEmpty) {
+          await LocalTrashStore.instance.markPurged(recordId);
+        } else {
+          await LocalTrashStore.instance.delete(recordId);
+        }
+        await _finishTrashCoverDelete(record);
+        if (_isServerMode) {
+          LocalServerRuntime.instance.markResourceStateDirty();
+        }
+        App.notifyLocalDataChanged();
+        return;
+      } finally {
+        await release();
+      }
+    }
+    await ensureLoaded();
+    final record = _items.cast<TrashItemRecord?>().firstWhere(
+          (item) => item?.id == recordId,
+          orElse: () => null,
+        );
+    if (record == null) {
+      return;
+    }
+    final release = await _preserveTrashCoverBeforeDelete(record);
+    try {
       if (record.trashedPath.isNotEmpty) {
         final dir = Directory(record.trashedPath);
         final dirState = await _resolveLocalPathState(dir);
@@ -285,51 +469,62 @@ extension TrashManagerDelete on TrashManager {
           }
         }
       }
-      if (record.sourceDbPath.trim().isNotEmpty ||
-          record.sourceDbId.trim().isNotEmpty) {
-        await LocalTrashStore.instance.markPurged(recordId);
-      } else {
-        await LocalTrashStore.instance.delete(recordId);
-      }
+      _items.removeWhere((item) => item.id == recordId);
+      await _save();
+      await _finishTrashCoverDelete(record);
       if (_isServerMode) {
         LocalServerRuntime.instance.markResourceStateDirty();
       }
       App.notifyLocalDataChanged();
-      return;
+    } finally {
+      await release();
     }
-    await ensureLoaded();
-    final record = _items.cast<TrashItemRecord?>().firstWhere(
-          (item) => item?.id == recordId,
-          orElse: () => null,
-        );
-    if (record == null) {
-      return;
+  }
+
+  Future<Future<void> Function()> _preserveTrashCoverBeforeDelete(
+      TrashItemRecord record) async {
+    final item = parseDownloadedItemRecordJson(
+        record.sourceDbId.isEmpty ? record.itemId : record.sourceDbId,
+        record.snapshotJson,
+        directory: record.sourceDirectory);
+    final identity = (item == null ? null : downloadedCoverIdentity(item)) ??
+        localCoverIdentityForAlias(record.itemId) ??
+        localCoverIdentityForPath(record.trashedPath.isEmpty
+            ? record.originalPath
+            : record.trashedPath);
+    // 07 诊断 §7 第 5 条要求的耗时分解：回收站永久删除的封面保留阶段。
+    return _timeDeleteStage<Future<void> Function()>(
+      'preserveBeforeDelete',
+      record.itemId,
+      () async {
+        try {
+          return await CoverCache.instance.preserveBeforeDelete(identity,
+              coverPath: resolveLocalTrashCoverPath(
+                  trashedPath: record.trashedPath,
+                  coverRelativePath: record.coverRelativePath,
+                  cover: record.cover));
+        } catch (_) {
+          throw StateError(deleteFailureMessage(deleteFailureCoverPreservation));
+        }
+      },
+    );
+  }
+
+  Future<void> _finishTrashCoverDelete(TrashItemRecord record) async {
+    final item = parseDownloadedItemRecordJson(
+        record.sourceDbId.isEmpty ? record.itemId : record.sourceDbId,
+        record.snapshotJson,
+        directory: record.sourceDirectory);
+    final identity = (item == null ? null : downloadedCoverIdentity(item)) ??
+        localCoverIdentityForAlias(record.itemId);
+    if (identity != null && record.trashedPath.isNotEmpty) {
+      await removeLocalCoverSource(identity, record.trashedPath);
     }
     if (record.trashedPath.isNotEmpty) {
-      final dir = Directory(record.trashedPath);
-      final dirState = await _resolveLocalPathState(dir);
-      if (dirState == _LocalPathState.permissionDenied) {
-        throw StateError(deleteFailurePermissionDenied);
-      }
-      if (dirState == _LocalPathState.exists) {
-        final mustUsePrivileged = _shouldForcePrivilegedIo(record.trashedPath);
-        if (!mustUsePrivileged && dir.existsSync()) {
-          await dir.delete(recursive: true);
-        } else {
-          final mode = await _resolvePrivilegedWriteModeForOperation();
-          if (mode == null) {
-            throw StateError(deleteFailurePermissionDenied);
-          }
-          await _privilegedDeletePath(record.trashedPath, mode: mode);
-        }
-      }
+      forgetLocalCoverLocation(record.trashedPath);
     }
-    _items.removeWhere((item) => item.id == recordId);
-    await _save();
-    if (_isServerMode) {
-      LocalServerRuntime.instance.markResourceStateDirty();
-    }
-    App.notifyLocalDataChanged();
+    // 07 诊断 §7 第 5 条要求的耗时分解：回收站封面属主同步。
+    await _synchronizeTrashCoverOwnersTimed(record.itemId);
   }
 
   /// 07号计划"更新信息"写回入口：更新 [sourceDbPath] 对应 download.db 里
@@ -382,7 +577,12 @@ extension TrashManagerDelete on TrashManager {
     return ok && rowFound;
   }
 
-  Future<bool> _removeSourceDbRecord(_LocalDeleteTarget target) async {
+  /// [perfItemId] 只用于把本阶段耗时与同一次删除的其它阶段关联起来，
+  /// 不影响任何行为。
+  Future<bool> _removeSourceDbRecord(
+    _LocalDeleteTarget target, {
+    String perfItemId = '',
+  }) async {
     final sourceDbPath = target.sourceDbPath?.trim() ?? '';
     final sourceDbId = target.sourceDbId?.trim().isNotEmpty == true
         ? target.sourceDbId!.trim()
@@ -392,25 +592,118 @@ extension TrashManagerDelete on TrashManager {
         (sourceDbId.isEmpty && sourceDirectory.isEmpty)) {
       return false;
     }
-    return _mutateSourceDbFile(
-      sourceDbPath,
-      skipIfMissing: true,
-      mutate: (db) async {
-        if (sourceDbId.isNotEmpty &&
-            db.select(
-              'select 1 from download where id = ? limit 1',
-              [sourceDbId],
-            ).isNotEmpty) {
-          db.execute('delete from download where id = ?', [sourceDbId]);
-          return;
-        }
-        if (sourceDirectory.isNotEmpty) {
-          db.execute('delete from download where directory = ?', [
-            sourceDirectory,
-          ]);
-        }
-      },
+    // 07 诊断 §7 第 5 条要求的耗时分解：整库读写（_mutateSourceDbFile 整体）。
+    return _timeDeleteStage<bool>(
+      'sourceDbMutate',
+      perfItemId,
+      () => _mutateSourceDbFile(
+        sourceDbPath,
+        skipIfMissing: true,
+        perfItemId: perfItemId,
+        mutate: (db) async {
+          if (sourceDbId.isNotEmpty &&
+              db.select(
+                'select 1 from download where id = ? limit 1',
+                [sourceDbId],
+              ).isNotEmpty) {
+            db.execute('delete from download where id = ?', [sourceDbId]);
+            return;
+          }
+          if (sourceDirectory.isNotEmpty) {
+            db.execute('delete from download where directory = ?', [
+              sourceDirectory,
+            ]);
+          }
+        },
+      ),
     );
+  }
+
+  /// 快路径的存在性判断：异常一律当作"不存在"，交给 fallback 决定语义
+  /// （`skipIfMissing` / `createIfMissing` / 特权读都由下面那段原有分支处理）。
+  bool _sourceDbExistsForFastPath(File file) {
+    try {
+      return file.existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 能否对 [file] 直接原地读写。
+  ///
+  /// 用 `FileMode.append` 打开后立刻关闭：append 模式**不截断**已有内容，且
+  /// 关闭前不写任何字节，所以这是一次纯粹的「可写性探测」。任何异常
+  /// （权限拒绝、只读挂载、文件被独占）都返回 false，由调用方回落到临时文件
+  /// 方案——fallback 本身对权限拒绝 / 特权 IO 有自己的处理。
+  bool _canOpenSourceDbInPlace(File file) {
+    RandomAccessFile? handle;
+    try {
+      handle = file.openSync(mode: FileMode.append);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        handle?.closeSync();
+      } catch (_) {}
+    }
+  }
+
+  /// 原地事务快路径（N4）。
+  ///
+  /// 返回 `true` 表示事务已 COMMIT；返回 `null` 表示**没有提交**，调用方必须
+  /// 回落到原有的「整库读 → 临时文件改 → 整库写回」方案（不在这里抛错，避免
+  /// 把「快路径没走成」升级成删除失败）。
+  ///
+  /// 为什么原地事务是安全的：
+  /// 1. SQLite 自身保证「一次事务要么整体生效、要么整体不生效」。写入过程中
+  ///    进程被杀 / 应用崩溃时，下次打开会依据 rollback journal（或 WAL）自动
+  ///    回滚到事务前状态，不会留下半删除的 download.db。这比原来「把 552KB
+  ///    在内存里改完再整文件覆盖」更强——整文件覆盖一旦中断就是截断/半新半旧。
+  /// 2. 原来那条路径绕开了 SQLite 的锁与缓存：应用里 `DownloadManager` 一直
+  ///    开着同一个 download.db 的连接，整文件覆盖会让它看到与自身缓存不一致的
+  ///    内容；原地事务走的是同一套锁协议，另一连接最多读到旧快照，不会读到
+  ///    撕裂的文件。
+  /// 3. `BEGIN IMMEDIATE` 先取写锁再执行 mutate，避免「先读后写」时才发现
+  ///    拿不到锁、白跑一遍 mutate。
+  Future<bool?> _tryMutateSourceDbInPlace(
+    String sourceDbPath, {
+    required Future<void> Function(Database db) mutate,
+  }) async {
+    Database? db;
+    var inTransaction = false;
+    try {
+      db = sqlite3.open(sourceDbPath);
+      db.execute('PRAGMA busy_timeout = 3000');
+      db.execute('BEGIN IMMEDIATE');
+      inTransaction = true;
+      // 与 fallback 里完全相同的建表语句：源库可能是刚被创建的空库，
+      // 或缺 download 表的历史库，两条路径必须能处理同一种输入。
+      db.execute('''
+          create table if not exists download (
+            id text primary key,
+            title text,
+            subtitle text,
+            time int,
+            directory text,
+            size int,
+            json text
+          )
+        ''');
+      await mutate(db);
+      db.execute('COMMIT');
+      inTransaction = false;
+      return true;
+    } catch (_) {
+      if (inTransaction) {
+        try {
+          db?.execute('ROLLBACK');
+        } catch (_) {}
+      }
+      return null;
+    } finally {
+      db?.dispose();
+    }
   }
 
   Future<bool> _mutateSourceDbFile(
@@ -418,8 +711,49 @@ extension TrashManagerDelete on TrashManager {
     required Future<void> Function(Database db) mutate,
     bool createIfMissing = false,
     bool skipIfMissing = false,
+    String perfItemId = '',
   }) async {
     final file = File(sourceDbPath);
+
+    // ---- N4 快路径：源库可原地读写时走单事务，避免每删一本读写整库 3 次 ----
+    //
+    // 不走快路径的情况（逐条都回落到下面的原有实现，行为与改造前一致）：
+    // 1. `_shouldForcePrivilegedIo` 为真——路径落在别的应用沙箱
+    //    (/Android/data/<其它包>)，Dart IO 必然失败，只能由 root/Shizuku 代写；
+    // 2. 快照探测 `_canOpenSourceDbInPlace` 失败——文件不存在、权限拒绝、
+    //    只读挂载、被其它进程独占；
+    // 3. 原地事务本身失败（打开失败、SQLITE_BUSY、mutate 抛错）——
+    //    `_tryMutateSourceDbInPlace` 已 ROLLBACK，这里继续走临时文件方案。
+    //
+    // 文件不存在时不进快路径：`FileMode.append` 探测会顺手创建空文件，而
+    // `skipIfMissing` / `createIfMissing` 的语义要求"不存在"这件事在这里被
+    // 原样交给下面那段判断（skip → true，不 create → false，create → 建库）。
+    if (!_shouldForcePrivilegedIo(sourceDbPath) &&
+        _sourceDbExistsForFastPath(file)) {
+      if (_canOpenSourceDbInPlace(file)) {
+        final fastWatch = Stopwatch()..start();
+        final fastResult =
+            await _tryMutateSourceDbInPlace(sourceDbPath, mutate: mutate);
+        if (fastResult != null) {
+          if (perfItemId.isNotEmpty) {
+            _logDeletePerf(
+              'sourceDbMutateInPlace',
+              fastWatch.elapsedMilliseconds,
+              perfItemId,
+            );
+          }
+          return fastResult;
+        }
+        if (perfItemId.isNotEmpty) {
+          _logDeletePerf(
+            'sourceDbMutateInPlaceFallback',
+            fastWatch.elapsedMilliseconds,
+            perfItemId,
+          );
+        }
+      }
+    }
+
     Uint8List? sourceBytes;
     var exists = false;
     var needsPrivilegedRead = false;

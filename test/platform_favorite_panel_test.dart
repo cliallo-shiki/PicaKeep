@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/online_comic/platform_favorite_panel.dart';
 import 'package:sqlite3/open.dart';
@@ -49,13 +50,25 @@ void main() {
             '${workspace.path}/${DateTime.now().microsecondsSinceEpoch}')
         .create();
     setManagedDataRootOverride(root.path);
+    // 只为跨用例复位：把上一例（可能在 tearDown 中途失败）留下的 `_disposed` /
+    // `_store` 残留清掉，免得本例的本地页写入口看到"服务已关闭"。
+    await LocalFavoriteGroupService.instance.debugReset();
     await manager.init();
     for (final folder in manager.folderNames) {
-      manager.deleteFolder(folder);
+      await manager.deleteFolder(folder);
     }
   });
 
-  tearDown(() => manager.dispose());
+  tearDown(() async {
+    // 顺序是硬约束：本地页的提交经组服务写库，必须先让它 settle 在飞操作并关
+    // sidecar，再关 legacy 句柄，最后复位单例（`dispose()` 之后 `init()` 会直接
+    // 以"收藏分组服务已关闭"失败，而下一例的 setUp 还要再 init）。
+    // 三句都必须 await：`dispose()` 是 `Future<void>`，不等待会让下一个用例继承
+    // 未关闭的句柄与未复位状态，Windows 上尤其明显。
+    await LocalFavoriteGroupService.instance.dispose();
+    await manager.dispose();
+    await LocalFavoriteGroupService.instance.debugReset();
+  });
 
   tearDownAll(() {
     PathProviderPlatform.instance = originalPaths;
@@ -76,6 +89,23 @@ void main() {
     FavoriteFolderOption(id: '', name: '默认收藏夹'),
     FavoriteFolderOption(id: '7', name: '同人'),
   ];
+
+  /// 有界等待真实写库/收尾。
+  ///
+  /// 本地页提交是真实 IO + 串行队列（队列还跑在 `Zone.root`）：`testWidgets` 的假
+  /// 时钟不会推进真实 IO，裸 await 或只 `pumpAndSettle` 都等不到写库完成。这里每
+  /// 轮借 `runAsync` 让真实事件循环跑一次，再有界 pump；上限只防挂死，条件每轮都
+  /// 检查，不达成即判失败。
+  Future<void> until(WidgetTester tester, bool Function() ready,
+      {int maxRounds = 300, String? reason}) async {
+    for (var i = 0; i < maxRounds && !ready(); i++) {
+      await tester
+          .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(ready(), isTrue, reason: reason ?? '等待条件未达成');
+    await tester.pump();
+  }
 
   /// 挂一个按钮打开面板，避免在测试里铺完整详情页。
   Future<void> openPanel(
@@ -132,15 +162,12 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('folder-7')));
       await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.check), findsOneWidget,
-          reason: '选中项应有打勾');
-      expect(find.byIcon(Icons.folder), findsOneWidget,
-          reason: '选中项文件夹图标应为实心');
+      expect(find.byIcon(Icons.check), findsOneWidget, reason: '选中项应有打勾');
+      expect(find.byIcon(Icons.folder), findsOneWidget, reason: '选中项文件夹图标应为实心');
 
       await tester.tap(find.byKey(const ValueKey('folder-')));
       await tester.pumpAndSettle();
-      expect(find.byIcon(Icons.check), findsOneWidget,
-          reason: '网络页是单选，仍只有一颗勾');
+      expect(find.byIcon(Icons.check), findsOneWidget, reason: '网络页是单选，仍只有一颗勾');
       final selectedIcon = tester.widget<Icon>(find.byIcon(Icons.folder));
       expect(selectedIcon.key, isNull);
     });
@@ -167,8 +194,7 @@ void main() {
       expect(find.text('网络'), findsNothing);
     });
 
-    testWidgets('已收藏时点「取消收藏」→ favorite=false（无需先取消勾选）',
-        (tester) async {
+    testWidgets('已收藏时点「取消收藏」→ favorite=false（无需先取消勾选）', (tester) async {
       bool? gotFavorite;
       await openPanel(
         tester,
@@ -186,8 +212,7 @@ void main() {
       expect(gotFavorite, isFalse);
     });
 
-    testWidgets('已收藏时选中一个新夹 → 按钮变「收藏」并提交 favorite=true（换夹）',
-        (tester) async {
+    testWidgets('已收藏时选中一个新夹 → 按钮变「收藏」并提交 favorite=true（换夹）', (tester) async {
       bool? gotFavorite;
       String? gotFolderId;
       await openPanel(
@@ -202,8 +227,7 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('folder-7')));
       await tester.pumpAndSettle();
-      expect(find.text('取消收藏'), findsNothing,
-          reason: '选中新夹后是「收藏」而不是「取消收藏」');
+      expect(find.text('取消收藏'), findsNothing, reason: '选中新夹后是「收藏」而不是「取消收藏」');
       await tester.tap(find.text('收藏'));
       await tester.pumpAndSettle();
       expect(gotFavorite, isTrue);
@@ -226,8 +250,7 @@ void main() {
   });
 
   group('P05 单夹源（Picacg / NH 形态）', () {
-    testWidgets('已收藏 → 底部直接是「取消收藏」且可点；点它调接口并传 favorite=false',
-        (tester) async {
+    testWidgets('已收藏 → 底部直接是「取消收藏」且可点；点它调接口并传 favorite=false', (tester) async {
       bool? gotFavorite;
       var calls = 0;
       await tester.pumpWidget(MaterialApp(
@@ -298,8 +321,7 @@ void main() {
 
       final button = tester.widget<FilledButton>(find.byType(FilledButton));
       expect(button.onPressed, isNull);
-      expect(calls, 0,
-          reason: 'toggle 源在"保持收藏"时绝不能调用接口，否则会翻转成取消');
+      expect(calls, 0, reason: 'toggle 源在"保持收藏"时绝不能调用接口，否则会翻转成取消');
     });
   });
 
@@ -309,8 +331,12 @@ void main() {
       WidgetTester tester, {
       required String folder,
     }) async {
-      manager.createFolder(folder);
-      await manager.addComicsToFolders([folder], [localItem]);
+      // 建夹与加条目都是持久完成 Future：`testWidgets` 的假时钟不会推进真实 IO，
+      // 裸 await 会永远等不到（旧写法直接 10 分钟超时）。必须借 `runAsync`。
+      await tester.runAsync(() async {
+        await manager.createFolder(folder);
+        await manager.addComicsToFolders([folder], [localItem]);
+      });
       await openPanel(
         tester,
         onSubmit: ({folderId, required favorite}) async {
@@ -321,27 +347,26 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('已收藏在该夹 → 复选框自动勾选（能看出本地收藏状态）',
-        (tester) async {
+    testWidgets('已收藏在该夹 → 复选框自动勾选（能看出本地收藏状态）', (tester) async {
       await openLocalTabWithFavorite(tester, folder: 'AI图但涩');
 
       final tiles = tester
           .widgetList<CheckboxListTile>(find.byType(CheckboxListTile))
           .toList();
       expect(tiles, isNotEmpty);
-      expect(tiles.first.value, isTrue,
-          reason: '这本已在「AI图但涩」里，复选框必须是勾选态');
+      expect(tiles.first.value, isTrue, reason: '这本已在「AI图但涩」里，复选框必须是勾选态');
     });
 
-    testWidgets('取消勾选后点「完成」→ 从该夹移除（暂存差异语义）',
-        (tester) async {
+    testWidgets('取消勾选后点「完成」→ 从该夹移除（暂存差异语义）', (tester) async {
       await openLocalTabWithFavorite(tester, folder: 'AI图但涩');
       expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isTrue);
 
       await tester.tap(find.byType(CheckboxListTile).first);
       await tester.pumpAndSettle();
       await tester.tap(find.text('完成'));
-      await tester.pumpAndSettle();
+      // 提交是真实写库：等面板随提交结果关闭后再断言库内状态。
+      await until(tester, () => find.text('网络').evaluate().isEmpty,
+          reason: '点「完成」后必须真正提交并关闭面板');
 
       expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isFalse,
           reason: '取消勾选 + 完成 = 取消该收藏夹的该漫画');
@@ -374,9 +399,8 @@ void main() {
       }) onSubmit,
       bool isFavorite = false,
     }) async {
-      manager.createFolder('AI图但涩');
-      await openPanel(tester,
-          isFavorite: isFavorite, onSubmit: onSubmit);
+      await tester.runAsync(() => manager.createFolder('AI图但涩'));
+      await openPanel(tester, isFavorite: isFavorite, onSubmit: onSubmit);
       await tester.tap(find.byKey(const ValueKey('folder-7')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('本地'));
@@ -385,11 +409,11 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('两侧各勾一个夹 → 点一次提交 → 两侧各收到一次写调用，返回值同时含两侧结果',
-        (tester) async {
+    testWidgets('两侧各勾一个夹 → 点一次提交 → 两侧各收到一次写调用，返回值同时含两侧结果', (tester) async {
       var platformCalls = 0;
       String? gotFolderId;
-      await prepareBothSides(tester, onSubmit: ({folderId, required favorite}) async {
+      await prepareBothSides(tester,
+          onSubmit: ({folderId, required favorite}) async {
         platformCalls++;
         gotFolderId = folderId;
         return const PlatformFavoriteSubmitResult.ok();
@@ -402,7 +426,9 @@ void main() {
           reason: '两侧都有变更时用中性文案，不能只写「收藏」（可能同时含取消）');
 
       await tester.tap(find.text('完成'));
-      await tester.pumpAndSettle();
+      // 两侧都要真正落地后才会关闭：同一处有界等待，不猜时长。
+      await until(tester, () => find.text('网络').evaluate().isEmpty,
+          reason: '两侧都成功后必须真正落盘并关闭面板');
 
       expect(platformCalls, 1, reason: '网络侧应恰好写一次');
       expect(gotFolderId, '7');
@@ -413,7 +439,7 @@ void main() {
 
     testWidgets('只动网络侧、本地不动 → 只写网络，本地零调用', (tester) async {
       var platformCalls = 0;
-      manager.createFolder('AI图但涩');
+      await tester.runAsync(() => manager.createFolder('AI图但涩'));
       await openPanel(tester, onSubmit: ({folderId, required favorite}) async {
         platformCalls++;
         return const PlatformFavoriteSubmitResult.ok();
@@ -430,18 +456,21 @@ void main() {
       expect(find.text('网络'), findsNothing);
     });
 
-    testWidgets('网络成功 + 本地失败 → 面板不关；再次提交只重跑本地（网络调用次数仍为 1）',
-        (tester) async {
+    testWidgets('网络成功 + 本地失败 → 面板不关；再次提交只重跑本地（网络调用次数仍为 1）', (tester) async {
       var platformCalls = 0;
-      await prepareBothSides(tester, onSubmit: ({folderId, required favorite}) async {
+      await prepareBothSides(tester,
+          onSubmit: ({folderId, required favorite}) async {
         platformCalls++;
         return const PlatformFavoriteSubmitResult.ok();
       });
 
       // 制造本地失败：把待写入的夹从库里删掉，写库时找不到表必然失败。
-      manager.deleteFolder('AI图但涩');
+      await tester.runAsync(() => manager.deleteFolder('AI图但涩'));
       await tester.tap(find.text('完成'));
-      await tester.pumpAndSettle();
+      // 本地失败是持久完成后才暴露：等错误文案真正上屏再断言。
+      await until(tester,
+          () => find.textContaining('本地收藏失败').evaluate().isNotEmpty,
+          reason: '本地写库失败必须在上屏后暴露，且面板要留下');
 
       expect(platformCalls, 1);
       expect(find.text('网络'), findsOneWidget, reason: '本地失败时面板必须留下');
@@ -449,19 +478,25 @@ void main() {
           reason: '失败文案要能归属到本地侧');
 
       // 恢复环境后重试：只应重跑本地，不得重复写网络。
-      manager.createFolder('AI图但涩');
-      await tester.tap(find.byType(FilledButton));
-      await tester.pumpAndSettle();
+      await tester.runAsync(() => manager.createFolder('AI图但涩'));
+      // 按文案定位，不用 `find.byType(FilledButton)`：删夹之后当前组为空，
+      // 面板会渲染空态 `FavoriteGroupEmptyState`，它自带「新建收藏夹」按钮
+      // （同样是 `FilledButton`）⇒ 类型定位会同时命中两个而报
+      // "ambiguously found multiple matching widgets"。
+      await tester.tap(find.widgetWithText(FilledButton, '完成'));
+      await until(tester, () => find.text('网络').evaluate().isEmpty,
+          reason: '本地补齐后必须真正提交并关闭面板');
 
       expect(platformCalls, 1, reason: '重试不得重复写已成功的网络侧');
       expect(manager.comicExists('AI图但涩', '123', FavoriteType.jm.key), isTrue);
       expect(find.text('网络'), findsNothing, reason: '本地补齐后面板关闭');
     });
 
-    testWidgets('已收藏时网络取消 + 本地取消 → 一次提交两侧都落地，图标依据返回值重算',
-        (tester) async {
-      manager.createFolder('AI图但涩');
-      await manager.addComicsToFolders(['AI图但涩'], [localItem]);
+    testWidgets('已收藏时网络取消 + 本地取消 → 一次提交两侧都落地，图标依据返回值重算', (tester) async {
+      await tester.runAsync(() async {
+        await manager.createFolder('AI图但涩');
+        await manager.addComicsToFolders(['AI图但涩'], [localItem]);
+      });
       var platformCalls = 0;
       bool? gotFavorite;
       await openPanel(
@@ -485,7 +520,8 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.byType(FilledButton));
-      await tester.pumpAndSettle();
+      await until(tester, () => find.text('网络').evaluate().isEmpty,
+          reason: '两侧取消都必须真正落盘后关闭面板');
 
       expect(platformCalls, 1);
       expect(gotFavorite, isFalse, reason: '网络侧应传取消');

@@ -1,10 +1,11 @@
 import 'package:picakeep/pages/pixiv_folders_page.dart';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/work_cover.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
+import 'package:picakeep/foundation/image_pipeline/cover_decode_target.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
@@ -634,13 +635,18 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
                 ),
               ]
             : [
-                if (_view == _TrashPageView.local) IconButton(
-                  tooltip: '下载文件夹回收站', icon: const Icon(Icons.folder_delete_outlined),
-                  onPressed: () async {
-                    await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => const PixivFoldersPage()));
-                    if (mounted) await _reload();
-                  },
-                ),
+                if (_view == _TrashPageView.local)
+                  IconButton(
+                    tooltip: '下载文件夹回收站',
+                    icon: const Icon(Icons.folder_delete_outlined),
+                    onPressed: () async {
+                      await Navigator.push<String>(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const PixivFoldersPage()));
+                      if (mounted) await _reload();
+                    },
+                  ),
                 // 36 号：档位与内容类型筛选从内容区那两行 `SegmentedButton`
                 // 挪到这里，改用与图集页同一套的圆角面板选择器。
                 //
@@ -894,30 +900,48 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
   }
 
   Widget _buildLocalCover(String path) {
-    final file = path.trim().isEmpty ? null : File(path.trim());
-    if (file != null && file.existsSync()) {
-      return ClipRRect(
+    final normalized = path.trim();
+    return WorkCoverBuilder(
+      identity: ('trash-local-cover', normalized),
+      resolve: () => normalized.isEmpty
+          ? Future.value(null)
+          : resolveWorkCover(
+              candidates: [normalized],
+              fallbackCover: normalized,
+              headersBuilder: (_) => null,
+            ),
+      builder: (context, provider) => ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: Image.file(
-          file,
-          width: 72,
-          height: 104,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => _coverPlaceholder(),
-        ),
-      );
-    }
-    return _coverPlaceholder();
+        child: provider == null
+            ? _coverPlaceholder()
+            : Image(
+                image: provider,
+                width: 72,
+                height: 104,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => _coverPlaceholder(),
+              ),
+      ),
+    );
   }
 
   Widget _buildRemoteCover(String url) {
     if (url.trim().isEmpty) {
       return _coverPlaceholder(icon: Icons.cloud_off_outlined);
     }
+    final provider = RemoteLibraryClient.tryFromCurrentSettings()
+        ?.coverImageProviderForUrl(url);
+    if (provider == null) {
+      return _coverPlaceholder(icon: Icons.cloud_off_outlined);
+    }
+    final ratio = MediaQuery.devicePixelRatioOf(context);
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: Image.network(
-        url,
+      child: Image(
+        image: CoverDecodeTarget(provider,
+            frameWidth: (72 * ratio).ceil(),
+            frameHeight: (104 * ratio).ceil(),
+            fit: BoxFit.cover),
         width: 72,
         height: 104,
         fit: BoxFit.cover,

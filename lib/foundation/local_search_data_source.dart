@@ -13,6 +13,20 @@ String localSearchAuthor(DownloadedItem item) {
   return item.subTitle.trim();
 }
 
+/// 收藏侧就绪：**只读**入口，不能用"每次搜索都 init 一遍"来保证。
+///
+/// `LocalFavoritesManager.init()` 不是幂等快开：它会重开两库、重跑 schema 修补、
+/// 旧 JSON 迁移与默认归属收敛，`storageGeneration` 每次自增。搜索/联想在输入时
+/// 高频触发，无条件 init 会把正在进行的收藏写入挡在队列后面（并且每次让封面属主
+/// 重扫）。
+///
+/// 所以这里只调 `ensureReady()`：已 ready 时它只等一次上下文租约（不重开句柄），
+/// 未 ready 时才真正初始化，并且并发懒读取共享同一个 in-flight Future。切根冻结
+/// 期间它会等租约结束再二次检查，不会读到"半切换"的根。
+Future<void> _ensureFavoritesReadyForRead() {
+  return LocalFavoritesManager().ensureReady();
+}
+
 /// 异步收集所有本地漫画的唯一标签和作者，返回 chip 标签列表。
 ///
 /// 作者条目格式为 `'作者: <name>'`；标签条目使用原始字符串。
@@ -43,8 +57,8 @@ Future<List<String>> _collectLocalChips(LocalSearchType scope) async {
 
   if (scope != LocalSearchType.downloadsOnly) {
     // --- 收藏漫画 ---
+    await _ensureFavoritesReadyForRead();
     final favManager = LocalFavoritesManager();
-    await favManager.init();
     for (final fav in favManager.allComics()) {
       final comic = fav.comic;
       for (final tag in comic.tags) {
@@ -110,10 +124,12 @@ class LocalSearchDataSource {
     final normalizedKeyword = keyword.trim();
     final results = <LocalSearchResult>[];
     final seenIds = <String>{};
-    final favManager = LocalFavoritesManager();
     final localManager = LocalLibraryManager();
 
-    if (scope != LocalSearchType.downloadsOnly) await favManager.init();
+    if (scope != LocalSearchType.downloadsOnly) {
+      await _ensureFavoritesReadyForRead();
+    }
+    final favManager = LocalFavoritesManager();
     await localManager.ensureLoaded();
     final showAllDatabaseRecords = localManager.showAllDatabaseRecords;
 

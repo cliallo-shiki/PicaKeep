@@ -35,9 +35,17 @@ extension LocalLibrarySettings on LocalLibraryManager {
       appdata.settings[localLibraryShowAllDatabaseRecordsSettingIndex] == '1';
 
   Future<void> setConfiguredLocalComicPaths(List<String> paths) async {
+    final previous = configuredLocalComicPaths;
     appdata.settings[localComicPathsSettingIndex] =
         encodeLocalComicPathList(paths);
     await appdata.updateSettings();
+    final remaining =
+        configuredLocalComicPaths.map(coverOwnerDatabaseScope).toSet();
+    final removed = previous
+        .where((path) => !remaining.contains(coverOwnerDatabaseScope(path)))
+        .toList();
+    _loaded = false;
+    if (removed.isNotEmpty) await _retireConfiguredCoverRoots(removed);
   }
 
   Future<void> addConfiguredLocalComicPath(String path) async {

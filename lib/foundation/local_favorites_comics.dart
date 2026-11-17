@@ -1,5 +1,9 @@
 part of 'local_favorites.dart';
 
+/// 条目写入（新增 / 删除 / 改信息 / 排序）。
+///
+/// 公开入口全部返回**持久完成 Future**并排进同一串行队列；`WithoutNotification`
+/// 版本只给 `LocalFavoriteGroupService` 在队列内调用（它负责统一 emit 与属主同步）。
 extension LocalFavoritesManagerComics on LocalFavoritesManager {
   void _insertComic(Database db, String folder, FavoriteItem comic, int order) {
     _favoritedTargetsDirty = true;
@@ -21,6 +25,7 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
       comic.time,
       order,
     ]);
+    _coverOwnersDirty = true;
   }
 
   bool _hasComicInDb(
@@ -43,26 +48,36 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     return res.isNotEmpty;
   }
 
-  void _deleteComicInDb(
+  bool _deleteComicInDb(
     Database db,
     String folder,
     String target,
     Iterable<int> typeKeys,
   ) {
-    _favoritedTargetsDirty = true;
     final keys = typeKeys.toList(growable: false);
     final tableName = _folderTableNameInDb(folder, db);
-    if (target.isEmpty || keys.isEmpty || tableName == null) {
-      return;
-    }
+    if (target.isEmpty || keys.isEmpty || tableName == null) return false;
     final placeholders = List.filled(keys.length, '?').join(', ');
-    db.execute("""
-        delete from "$tableName"
-        where target == ? and type in ($placeholders);
-      """, [target, ...keys]);
+    final matching = db.select(
+      'select 1 from "$tableName" where target == ? '
+      'and type in ($placeholders) limit 1;',
+      [target, ...keys],
+    );
+    if (matching.isEmpty) return false;
+    db.execute(
+      'delete from "$tableName" where target == ? '
+      'and type in ($placeholders);',
+      [target, ...keys],
+    );
+    _favoritedTargetsDirty = true;
+    _coverOwnersDirty = true;
+    return true;
   }
 
   bool comicExists(String folder, String target, int type) {
+    if (_isPendingFolder(folder)) {
+      return false;
+    }
     final typeKeys = _equivalentTypeList(type);
     for (final db in _dbsForFolder(folder)) {
       if (_hasComicInDb(db, folder, target, typeKeys)) {
@@ -72,20 +87,27 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     return false;
   }
 
-  void addComic(String folder, FavoriteItem comic, [int? order]) {
-    addComicWithResult(folder, comic, order);
-  }
+  /// 添加条目；返回真实状态（added / alreadyPresent / failed 不会出现在这里）。
+  Future<LocalFavoriteAddStatus> addComic(
+    String folder,
+    FavoriteItem comic, [
+    int? order,
+  ]) =>
+      LocalFavoriteGroupService.instance.addComicAsync(folder, comic, order);
 
-  LocalFavoriteAddStatus addComicWithResult(String folder, FavoriteItem comic,
-      [int? order]) {
-    final result = _addComicWithoutNotification(folder, comic, order);
-    if (result == LocalFavoriteAddStatus.added) _emitFolders();
-    return result;
-  }
+  Future<LocalFavoriteAddStatus> addComicWithResult(
+    String folder,
+    FavoriteItem comic, [
+    int? order,
+  ]) =>
+      LocalFavoriteGroupService.instance.addComicAsync(folder, comic, order);
 
-  LocalFavoriteAddStatus _addComicWithoutNotification(
-      String folder, FavoriteItem comic,
-      [int? order]) {
+  /// 队列内版本：不做 emit、不同步属主；由服务统一补齐。
+  LocalFavoriteAddStatus addComicWithoutNotification(
+    String folder,
+    FavoriteItem comic, [
+    int? order,
+  ]) {
     if (!_getFolderNameStrings().contains(folder)) {
       throw Exception("Folder does not exists");
     }
@@ -98,8 +120,24 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     return LocalFavoriteAddStatus.added;
   }
 
-  /// Each relation commits independently. Yielding never changes its target store.
+  /// Each relation commits independently; yielding never changes its target store.
   Future<LocalFavoriteBatchResult> addComicsToFolders(
+    Iterable<String> folders,
+    Iterable<FavoriteItem> comics, {
+    Iterable<String> createdFolders = const [],
+    Map<String, String> folderCreationFailures = const {},
+    void Function(int completed, int total)? onProgress,
+  }) =>
+      LocalFavoriteGroupService.instance.addComicsToFoldersAsync(
+        folders,
+        comics,
+        createdFolders: createdFolders,
+        folderCreationFailures: folderCreationFailures,
+        onProgress: onProgress,
+      );
+
+  /// 队列内版本；emit 与属主同步由服务统一负责。
+  Future<LocalFavoriteBatchResult> addComicsToFoldersWithoutNotification(
     Iterable<String> folders,
     Iterable<FavoriteItem> comics, {
     Iterable<String> createdFolders = const [],
@@ -128,7 +166,7 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
             storageChanged ? '收藏数据源已变化，请重试' : folderCreationFailures[folder];
         if (error == null) {
           try {
-            status = _addComicWithoutNotification(folder, item);
+            status = addComicWithoutNotification(folder, item);
           } catch (e) {
             error = e.toString();
           }
@@ -142,46 +180,79 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
         }
       }
     }
-    final result = LocalFavoriteBatchResult(results,
+    onProgress?.call(total, total);
+    return LocalFavoriteBatchResult(results,
         createdFolders: createdFolders,
         folderCreationFailures: folderCreationFailures);
-    if (result.addedRelations > 0 && _storageReady) _emitFolders();
-    onProgress?.call(total, total);
-    return result;
   }
 
-  void deleteComic(String folder, FavoriteItem comic) {
+  Future<void> deleteComic(String folder, FavoriteItem comic) =>
+      LocalFavoriteGroupService.instance.deleteComicAsync(folder, comic);
+
+  /// 删除条目。[type] 是 `FavoriteType`（保持旧签名）。
+  Future<void> deleteComicWithTarget(
+    String folder,
+    String target,
+    FavoriteType type,
+  ) =>
+      LocalFavoriteGroupService.instance
+          .deleteComicWithTargetAsync(folder, target, type.key);
+
+  bool deleteComicWithoutNotification(String folder, FavoriteItem comic) {
     final typeKeys = _equivalentTypeList(comic.type.key);
+    var changed = false;
     for (final db in _dbsForFolder(folder)) {
-      _deleteComicInDb(db, folder, comic.target, typeKeys);
+      if (_deleteComicInDb(db, folder, comic.target, typeKeys)) changed = true;
     }
-    _emitFolders();
+    return changed;
   }
 
-  void deleteComicWithTarget(String folder, String target, FavoriteType type) {
-    final typeKeys = _equivalentTypeList(type.key);
-    try {
-      for (final db in _dbsForFolder(folder)) {
-        _deleteComicInDb(db, folder, target, typeKeys);
-      }
-    } finally {
-      // A later store may fail after an earlier deletion already committed.
-      _emitFolders();
+  bool deleteComicWithTargetWithoutNotification(
+    String folder,
+    String target,
+    int type,
+  ) {
+    final typeKeys = _equivalentTypeList(type);
+    var changed = false;
+    for (final db in _dbsForFolder(folder)) {
+      if (_deleteComicInDb(db, folder, target, typeKeys)) changed = true;
     }
+    return changed;
   }
 
-  void editTags(String target, String folder, List<String> tags) {
+  /// 按 target 批量改标签（跨主/次库）。**只按 target 过滤**，多源同 ID 会串改；
+  /// 按来源更新请用 [updateComicInfo]。
+  Future<void> editTags(
+    String target,
+    String folder,
+    List<String> tags,
+  ) =>
+      LocalFavoriteGroupService.instance.editTagsAsync(folder, target, tags);
+
+  /// 队列内版本；返回是否至少一条记录实际变化。
+  bool editTagsWithoutNotification(
+    String target,
+    String folder,
+    List<String> tags,
+  ) {
+    var changed = false;
+    final nextTags = tags.join(',');
     for (final db in _dbsForFolder(folder)) {
       final tableName = _folderTableNameInDb(folder, db);
-      if (tableName == null) {
-        continue;
-      }
-      db.execute("""
-          update "$tableName"
-          set tags = ?
-          where target == ?;
-        """, [tags.join(','), target]);
+      if (tableName == null) continue;
+      final quoted = tableName.replaceAll('"', '""');
+      final differs = db.select(
+        'select 1 from "$quoted" where target == ? and tags is not ? limit 1;',
+        [target, nextTags],
+      );
+      if (differs.isEmpty) continue;
+      db.execute(
+        'update "$quoted" set tags = ? where target == ?;',
+        [nextTags, target],
+      );
+      changed = true;
     }
+    return changed;
   }
 
   /// 按 `(target, type)` 把网络详情回写进本地收藏记录。
@@ -197,7 +268,27 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
   ///
   /// [tags] 为 null 表示本次没拿到该源的列表口径标签 → **保留原值**
   /// （详情接口的全量标签口径不同，写进去会把卡片填满并稀释搜索命中）。
-  bool updateComicInfo(
+  Future<bool> updateComicInfo(
+    String folder,
+    String target,
+    int type, {
+    String? name,
+    String? author,
+    List<String>? tags,
+    String? coverPath,
+  }) =>
+      LocalFavoriteGroupService.instance.updateComicInfoAsync(
+        folder,
+        target,
+        type,
+        name: name,
+        author: author,
+        tags: tags,
+        coverPath: coverPath,
+      );
+
+  /// 队列内版本；emit 与属主同步由服务统一负责。
+  bool updateComicInfoWithoutNotification(
     String folder,
     String target,
     int type, {
@@ -214,34 +305,42 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     if (typeKeys.isEmpty) return false;
     final placeholders = List.filled(typeKeys.length, '?').join(', ');
 
-    final sets = <String>[];
-    final args = <Object?>[];
-    if (name != null && name.trim().isNotEmpty) {
-      sets.add('name = ?');
-      args.add(name.trim());
-    }
-    if (author != null && author.trim().isNotEmpty) {
-      sets.add('author = ?');
-      args.add(author.trim());
-    }
-    if (tags != null && tags.isNotEmpty) {
-      sets.add('tags = ?');
-      args.add(tags.join(','));
-    }
-    if (coverPath != null && coverPath.trim().isNotEmpty) {
-      sets.add('cover_path = ?');
-      args.add(coverPath.trim());
-    }
-    if (sets.isEmpty) return false;
-
-    // 先确认记录存在（同时拿到"到底改的是哪一条"的证据），再执行更新。
-    // `Database` 上没有 updatedRows，用存在性判定等价表达"没找到就不算更新"。
-    final existing = db.select(
-      'select 1 from "$tableName" '
+    final row = db.select(
+      'select name, author, tags, cover_path from "$tableName" '
       'where target == ? and type in ($placeholders) limit 1;',
       [target, ...typeKeys],
     );
-    if (existing.isEmpty) return false;
+    if (row.isEmpty) return false;
+    final current = row.first;
+    final sets = <String>[];
+    final args = <Object?>[];
+    final nextName = name?.trim();
+    if (nextName != null &&
+        nextName.isNotEmpty &&
+        current['name']?.toString() != nextName) {
+      sets.add('name = ?');
+      args.add(nextName);
+    }
+    final nextAuthor = author?.trim();
+    if (nextAuthor != null &&
+        nextAuthor.isNotEmpty &&
+        current['author']?.toString() != nextAuthor) {
+      sets.add('author = ?');
+      args.add(nextAuthor);
+    }
+    final nextTags = tags == null || tags.isEmpty ? null : tags.join(',');
+    if (nextTags != null && current['tags']?.toString() != nextTags) {
+      sets.add('tags = ?');
+      args.add(nextTags);
+    }
+    final nextCoverPath = coverPath?.trim();
+    if (nextCoverPath != null &&
+        nextCoverPath.isNotEmpty &&
+        current['cover_path']?.toString() != nextCoverPath) {
+      sets.add('cover_path = ?');
+      args.add(nextCoverPath);
+    }
+    if (sets.isEmpty) return false;
 
     db.execute(
       'update "$tableName" set ${sets.join(', ')} '
@@ -251,19 +350,13 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     return true;
   }
 
-  Future<void> clearAll() async {
-    _favoritedTargetsDirty = true;
-    for (final folder in _getUserTables(_db)) {
-      _db.execute('drop table "$folder";');
-    }
-    _db.execute('drop table if exists folder_order;');
-    _db.dispose();
-    File(_dbPath).deleteSync();
-    await init();
-    _emitFolders();
-  }
+  Future<void> clearAll() => LocalFavoriteGroupService.instance.clearAll();
 
-  void reorder(List<FavoriteItem> newFolder, String folder) {
+  /// 夹内漫画排序：`_dropFolder` 只是重建物理表，**不是语义删除**（06 §5.3.8）。
+  Future<void> reorder(List<FavoriteItem> newFolder, String folder) =>
+      LocalFavoriteGroupService.instance.reorder(newFolder, folder);
+
+  void reorderWithoutNotification(List<FavoriteItem> newFolder, String folder) {
     if (!_getFolderNameStrings().contains(folder)) {
       throw Exception("Failed to reorder: folder not found");
     }
@@ -279,14 +372,16 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     for (int i = 0; i < newFolder.length; i++) {
       _insertComic(targetDb, folder, newFolder[i], i);
     }
-    _emitFolders();
   }
 
-  void updateOrder(Map<String, int> order) {
+  Future<void> updateOrder(Map<String, int> order) =>
+      LocalFavoriteGroupService.instance.updateOrder(order);
+
+  void updateOrderWithoutNotification(Map<String, int> order) {
     for (final folder in order.keys) {
       final targetDbs = _dbsForFolder(folder);
       if (targetDbs.isEmpty) {
-        _db.execute("""
+        _activeDb.execute("""
             insert or replace into folder_order (folder_name, order_value)
             values (?, ?);
           """, [folder, order[folder]]);
@@ -299,7 +394,6 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
           """, [folder, order[folder]]);
       }
     }
-    _emitFolders();
   }
 
   void onReadEnd(String favoriteId, FavoriteType favoriteType) {}

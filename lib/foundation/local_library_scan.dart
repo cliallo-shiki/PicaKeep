@@ -1,5 +1,31 @@
 part of 'local_library.dart';
 
+/// 迁移残留名判定（078 §P0-3）。
+///
+/// 迁移会留下三类**非作品**名字，扫描器不能把它们列成作品：
+/// 1. `*.__picakeep_partial__` —— M1/M4 的复制暂存（半成品，不是完整副本）；
+/// 2. `*.conflict_<13 位毫秒>[_N]` —— M1/M4 的冲突隔离副本（用户旧内容，
+///    但要由用户自己判断，不自动删也不当成作品）；
+/// 3. `*.pixiv_pending_<uuid>` —— M2 的临时目录（`'$to.pixiv_pending_<uuid>'`）。
+///
+/// ## 为什么必须精确
+///
+/// 放宽成"含 conflict_"会误伤用户自己起的名字（`我的漫画.conflict_2` 这种）。
+/// 冲突名只认 **13 位毫秒**（`millisecondsSinceEpoch`）+ 可选 `_N`；
+/// `pixiv_pending` 只认标准 8-4-4-4-12 十六进制 UUID。代价是"作品名恰好是
+/// 13 位毫秒 conflict"会被隐藏 —— 极低概率取舍，回写已注明（078 R-P0-3a）。
+///
+/// ⚠️ 若 M2 将来改临时名格式，必须同步这里的正则（078 R-P0-3d）。
+final RegExp _conflictArtifactPattern = RegExp(r'\.conflict_\d{13}(?:_\d+)?$');
+final RegExp _pixivPendingArtifactPattern =
+    RegExp(r'\.pixiv_pending_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
+        r'[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+
+bool _isMigrationArtifactName(String name) =>
+    name.endsWith(kDownloadMigrationPartialSuffix) ||
+    _conflictArtifactPattern.hasMatch(name) ||
+    _pixivPendingArtifactPattern.hasMatch(name);
+
 extension LocalLibraryScan on LocalLibraryManager {
   Future<void> _refreshInternal() async {
     _loaded = false;
@@ -7,6 +33,7 @@ extension LocalLibraryScan on LocalLibraryManager {
     _storageEntries.clear();
     _idIndex.clear();
     _aliasIndex.clear();
+    _coverCandidateIndex.clear();
 
     // ⚠️ **不要在这里清"无封面"标记**。`clearAllNoCoverSentinels` 要读每个源的
     // 缓存文件（真实 IO），而 `_refreshInternal` 处在 widget 测试的路径上 ——
@@ -86,17 +113,32 @@ extension LocalLibraryScan on LocalLibraryManager {
         }
       }
       if (Directory(source.path).existsSync()) {
-        count += _rescanManagedDownloadSource(source.path);
+        count += await _rescanManagedDownloadSourceInBackground(source.path);
       }
     }
     await refresh();
     return count;
   }
 
-  Future<List<LocalLibrarySource>> _buildSources() async {
+  Future<List<LocalLibrarySource>> _buildSources(
+      {bool includeAllConfigured = false}) async {
     final sources = <LocalLibrarySource>[];
     final currentPath = await resolveCurrentDownloadPath();
     final originalPath = configuredOriginalDownloadPath;
+
+    // 078 §P0-4：`cleaning` 阶段旧根正在被删除，扫描不能再去读它。
+    //
+    // 为什么只守这一处：`roots`/`redirects` 已经后移到 `cleaned` 才切换，
+    // 所以 `cleaning` 期间 `effectivePixivDownloadRoot()` 仍解析到旧根；
+    // 若此时 refresh，就会把正在被逐个删除的目录当成作品源（列一半、报一半，
+    // 还会因为读到不存在的文件反复重试）。这里只跳过**扫描**，不改
+    // `effectivePixivDownloadRoot()`（那会提前切写路径，076 §15 R1 的风险）。
+    final pendingRootMove =
+        hasPendingPixivRootMove ? pendingPixivRootMove : null;
+    final cleaningFrom =
+        pendingRootMove != null && pendingRootMove.stage == 'cleaning'
+            ? pendingRootMove.from
+            : null;
 
     // Pixiv 专属下载目录（`settings[152]`）作为**第二个"本应用下载"源**接入。
     //
@@ -122,7 +164,9 @@ extension LocalLibraryScan on LocalLibraryManager {
       }
     }
 
-    switch (normalizeManagedDataSourceMode(managedDataSourceMode)) {
+    switch (includeAllConfigured
+        ? managedDataSourceModeCurrentAndOriginal
+        : normalizeManagedDataSourceMode(managedDataSourceMode)) {
       case managedDataSourceModeCurrentAndOriginal:
         sources.add(
           LocalLibrarySource(
@@ -170,6 +214,19 @@ extension LocalLibraryScan on LocalLibraryManager {
         break;
     }
 
+    if (includeAllConfigured) {
+      final defaultPath =
+          _joinPath((await getApplicationSupportDirectory()).path, 'download');
+      if (!sources.any((source) => p.equals(source.path, defaultPath)) &&
+          await _directoryExists(defaultPath)) {
+        sources.add(LocalLibrarySource(
+            id: 'default_download',
+            title: '默认下载目录',
+            path: defaultPath,
+            kind: LocalLibrarySourceKind.currentDownload));
+      }
+    }
+
     final customPaths = configuredLocalComicPaths;
     final collectionShellModes = decodeLocalCollectionShellPathMap(
       appdata.settings[localLibraryCollectionShellSettingIndex],
@@ -190,6 +247,15 @@ extension LocalLibraryScan on LocalLibraryManager {
               key.isNotEmpty && collectionShellModes[key] == true,
         ),
       );
+    }
+
+    // 078 §P0-4：`cleaning` 阶段把旧根从源列表里摘掉。
+    //
+    // 这里用**最后统一 removeWhere** 而不是只挡 `addPixivSourceIfConfigured`：
+    // 旧根可能同时是 `settings[22]` 的当前下载根（`currentPath`），也可能是
+    // 用户自选的 `originalPath`，逐个入口挡必然漏。
+    if (cleaningFrom != null) {
+      sources.removeWhere((source) => p.equals(source.path, cleaningFrom));
     }
 
     return sources;
@@ -248,6 +314,10 @@ extension LocalLibraryScan on LocalLibraryManager {
             final jsonText = row['json'] as String? ?? '{}';
             final timeValue = row['time'] as int? ?? 0;
             final rawDirectory = row['directory'] as String? ?? '';
+            // 078 §P0-3：历史 bug 可能把迁移残留写进 db，db 驱动路径同样要滤。
+            if (_isMigrationArtifactName(p.basename(rawDirectory))) {
+              continue;
+            }
             final baseItem = _parseDownloadedItem(
                   rawId,
                   jsonText,
@@ -383,6 +453,7 @@ extension LocalLibraryScan on LocalLibraryManager {
       if (entry.name.startsWith('.pixiv_') ||
           _isRegisteredPixivFolder(entry.path) ||
           entry.name == _localTrashDirectoryName ||
+          _isMigrationArtifactName(entry.name) ||
           hiddenIndex.matchesPath(entry.path)) {
         continue;
       }
@@ -446,27 +517,36 @@ extension LocalLibraryScan on LocalLibraryManager {
         .toSet();
     final openDbPath = (await _writeDatabaseSnapshot(source, dbBytes)).path;
 
-    final db = sqlite3.open(openDbPath);
     final sourceItems = <LocalLibraryComicItem>[];
     try {
-      final rows = db
-          .select(
-            'select rowid as __rowid__, * from download order by time desc',
-          )
-          .toList()
-        ..sort((a, b) {
-          final score = _downloadRowPriority(
-            (b['id'] as String? ?? '').trim(),
-            (b['directory'] as String? ?? '').trim(),
-          ).compareTo(_downloadRowPriority(
-            (a['id'] as String? ?? '').trim(),
-            (a['directory'] as String? ?? '').trim(),
-          ));
-          if (score != 0) {
-            return score;
-          }
-          return ((b['time'] as int?) ?? 0).compareTo((a['time'] as int?) ?? 0);
-        });
+      final List<Map<String, Object?>> rows;
+      if (IOOverrides.current != null) {
+        final db = sqlite3.open(openDbPath, mode: OpenMode.readOnly);
+        try {
+          rows = db
+              .select(
+                  'select rowid as __rowid__, * from download order by time desc')
+              .map((row) => Map<String, Object?>.from(row))
+              .toList();
+        } finally {
+          db.dispose();
+        }
+      } else {
+        rows = await readDownloadSnapshot(openDbPath);
+      }
+      rows.sort((a, b) {
+        final score = _downloadRowPriority(
+          (b['id'] as String? ?? '').trim(),
+          (b['directory'] as String? ?? '').trim(),
+        ).compareTo(_downloadRowPriority(
+          (a['id'] as String? ?? '').trim(),
+          (a['directory'] as String? ?? '').trim(),
+        ));
+        if (score != 0) {
+          return score;
+        }
+        return ((b['time'] as int?) ?? 0).compareTo((a['time'] as int?) ?? 0);
+      });
       final children = <LocalLibraryStorageChildEntry>[];
       final seenDirectories = <String>{};
       double totalSize = 0;
@@ -476,6 +556,11 @@ extension LocalLibraryScan on LocalLibraryManager {
         final jsonText = row['json'] as String? ?? '{}';
         final timeValue = row['time'] as int? ?? 0;
         final rawDirectory = row['directory'] as String? ?? '';
+        // 078 §P0-3：与 `_scanDownloadSource` 同一条过滤 —— 这是「已下载」页的
+        // db 驱动元数据入口，只改扫描路径会让残留在这里露出来。
+        if (_isMigrationArtifactName(p.basename(rawDirectory))) {
+          continue;
+        }
         final baseItem = _parseDownloadedItem(
               rawId,
               jsonText,
@@ -593,7 +678,6 @@ extension LocalLibraryScan on LocalLibraryManager {
         ),
       );
     } finally {
-      db.dispose();
       try {
         await File(openDbPath).delete();
       } catch (_) {}
@@ -640,6 +724,7 @@ extension LocalLibraryScan on LocalLibraryManager {
       if (entry.name.startsWith('.pixiv_') ||
           _isRegisteredPixivFolder(entry.path) ||
           entry.name == _localTrashDirectoryName ||
+          _isMigrationArtifactName(entry.name) ||
           hiddenIndex.matchesPath(entry.path)) {
         continue;
       }
@@ -1238,6 +1323,12 @@ extension LocalLibraryScan on LocalLibraryManager {
 
   void _indexItem(LocalLibraryComicItem item) {
     _idIndex[item.id] = item;
+    _idIndex[localCoverReferenceForItem(item)] = item;
+    for (final key in {item.id, localCoverReferenceForItem(item), ...item.aliases}) {
+      if (key.trim().isEmpty) continue;
+      final entries = _coverCandidateIndex.putIfAbsent(key.trim(), () => []);
+      if (!entries.contains(item)) entries.add(item);
+    }
     for (final alias in item.aliases) {
       final normalized = alias.trim();
       if (normalized.isNotEmpty) {

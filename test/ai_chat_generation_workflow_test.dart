@@ -15,13 +15,17 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/components/scrollable_list/scrollable_positioned_list.dart';
 import 'package:picakeep/foundation/ai/ai_conversation.dart';
 import 'package:picakeep/foundation/ai/ai_conversation_store.dart';
+import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/ai_attachments.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/pages/ai/ai_chat_page.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/cover_lifecycle_fixture.dart';
 
 Future<void> _frames(WidgetTester tester, [int count = 20]) async {
   for (var i = 0; i < count; i++) {
@@ -50,6 +54,75 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   });
   await _frames(tester, 5);
 }
+
+/// 有界地等待一次**真实文件 IO 冷读**结束。
+///
+/// 为什么不能直接 `_runRealBounded(tester, () => loaded.readSettings(...))`：
+/// `readSettings` 里既会 `await` 文件 IO，也会 `await SharedPreferences`。mock 的
+/// prefs future 是在 fake zone 里创建的，它的续接只能由 `pump` 推进；把它整个塞进
+/// `runAsync`（真实 zone）后，外层等不到那次 pump，于是死等——表现就是
+/// `_runRealBounded` 的 20s 上限报 "settings 队列可能挂住"。
+///
+/// 正确做法是**交替推进**两条事件循环：真实 IO 用 `runAsync` 走一步，fake zone
+/// 用 `pump` 走一步，直到这次冷读自己结束。超时只把等待结束，不伪造成功；
+/// 冷读真实抛错时原样重抛，绝不吞。
+Future<void> _awaitColdRead(
+  WidgetTester tester,
+  Future<void> Function() read, {
+  String what = 'cold readSettings',
+}) async {
+  var done = false;
+  Object? failure;
+  StackTrace? failureStack;
+  unawaited(read().then<void>(
+    (_) => done = true,
+    onError: (Object error, StackTrace stack) {
+      failure = error;
+      failureStack = stack;
+      done = true;
+    },
+  ));
+  for (var i = 0; i < 120 && !done; i++) {
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  if (failure != null) {
+    Error.throwWithStackTrace(failure!, failureStack ?? StackTrace.current);
+  }
+  expect(done, isTrue, reason: '$what must finish within the bounded window');
+}
+
+/// 有界等 SnackBar 按自身时长退场。
+///
+/// SnackBar 是 Scaffold 底部的浮层，**会盖住输入区右下角的发送按钮**：它还在显示时
+/// `_tap(send)` 命中的是 SnackBar 的 Material 表面，而不是按钮——finder 报
+/// “Found 0 widgets (considering only hit-testable widgets with a RenderBox)”。
+/// 注意这不是“按钮被禁用”：同一帧 `FilledButton.onPressed` 仍非空（用例已单独断言），
+/// 所以正确做法是等提示自己退场，而不是把断言改成“被禁用”，也不是去点被盖住的控件。
+Future<void> _waitForSnackBarsGone(
+  WidgetTester tester, {
+  String what = 'SnackBar',
+}) async {
+  // SnackBar 默认显示 4s，另有进出场动画；60 × 200ms 的假时钟足够覆盖且仍有界。
+  for (var i = 0; i < 60 && find.byType(SnackBar).evaluate().isNotEmpty; i++) {
+    await tester.pump(const Duration(milliseconds: 200));
+  }
+  expect(find.byType(SnackBar), findsNothing,
+      reason: '$what 必须按自身时长退场，否则它会一直盖住底部输入区');
+}
+
+/// composer 里**待发**附件缩略图（未发送的草稿图）。
+///
+/// 与消息气泡里的已发送缩略图必须分开：两者都是 `Image.file` + `FileImage`，但
+/// - composer 待发图：`_buildPendingAttachmentRow`，**56×56**，无 Hero；
+/// - 消息气泡已发送图：`_AttachmentThumb`，**120×120**，包在 `Hero` 里。
+/// 只按 `w is Image && w.image is FileImage` 找，会在“发送成功、气泡已渲染”的帧
+/// 同时命中两者——那不是 composer 没清，而是断言把已发送的图也算进来了。
+Finder _pendingComposerImages() => find.byWidgetPredicate(
+      (w) => w is Image && w.image is FileImage && w.width == 56,
+      description: 'composer 待发附件缩略图（56×56）',
+    );
 
 void _cleanUpControllerAfterTest(
     WidgetTester tester,
@@ -80,6 +153,139 @@ void _cleanUpControllerAfterTest(
     expect(settled, isTrue, reason: 'bounded controller/IO cleanup');
   });
 }
+
+void _cleanUpSettingsAfterTest(WidgetTester tester) {
+  addTearDown(() async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+}
+
+/// 让进程级标签控制器指向**当前** [appdata]。
+///
+/// `appdata` 在 setUp 里被整体替换，但 `AiPromptTagSettingsController` 是单例，
+/// 构造时由 `base.dart` 绑定到当时的 Appdata。不重绑就会一直读写上一个测试留下
+/// 的数组与协调器：`initialize()` 用旧数组算补丁（旧 137/180 已是 '1'，于是
+/// 一个补丁都不提），而页面读的是本测试的新数组 —— 首个用例过、后续用例
+/// `_send()` 在 `isInitialized`/标签槽上分叉。这里照生产 `_createAppdata` 的接线。
+void _bindPromptTagSettingsToCurrentAppdata() {
+  AiPromptTagSettingsController.instance.configureStorage(
+    settingsProvider: () => appdata.settings,
+    ensureStorageReady: () => appdata.ensureSettingsReady(),
+    persistSettings: () => appdata.updateSettings(),
+    commitPromptTagSettings: (changes) =>
+        appdata.settingsCommit.commitPromptTagPatch(changes),
+  );
+}
+
+/// 在真实 zone 里发起并等待一次会经过设置协调器/磁盘的操作，给**这次等待**一个上限。
+///
+/// 为什么必须在真实 zone 里**发起**：协调器把同一 settings 路径的提交串成
+/// `state.tail`，而入队链上每个 `await` 的续接都排在**注册时所在 zone**。若在
+/// fake zone 里 `_enqueue`，链上的续接要等下一次 `pump` 才推进；测试若不再
+/// pump（或队尾本身就挂在别的 fake future 上），外面真实 zone 的 await 会永远
+/// 等下去——占满 10 分钟用例超时，并把未完成的 `runAsync` 留给下一个用例
+/// （表现为 “Reentrant call to runAsync() denied”）。
+///
+/// 超时只是**诊断失败**：Dart 的 Future 不可取消，这里既不中止底层 IO，也不
+/// 假称原 future 已经结束，更不把超时当通过。唯一额外保证是让 `runAsync` 的
+/// 包装按时返回，不再把 `runAsync` 自己的 pending task 带进下个用例；被等的
+/// action 仍可能在后台悬挂，它是否真正收敛不由本函数证明，绿路径必须靠返回值
+/// 与后续业务断言证明操作真的完成了。
+///
+/// 返回 `T?` 与 [WidgetTester.runAsync] 对齐。`action` 必须返回一个值（`void`
+/// 操作返回 `true`），这样 `T` 不会退化成 `void`。真实失败在这里原样重抛：
+/// `runAsync` 会把回调异常转成 FlutterError 并返回 null，若只在回调里抛就会被
+/// 降级成一条无人认领的报告，用例反而变绿。
+Future<T?> _runRealBounded<T>(
+  WidgetTester tester,
+  Future<T> Function() action, {
+  Duration limit = const Duration(seconds: 20),
+  String what = 'real settings operation',
+}) async {
+  var timedOut = false;
+  var completed = false;
+  T? result;
+  Object? failure;
+  StackTrace? failureStack;
+  await tester.runAsync<void>(() async {
+    // signal 在真实 zone 里创建，await 它的续接同样落在真实事件循环上；不能拿
+    // 外面 fake zone 建的 Completer 在这里等，否则要等一次 pump 才能推进。
+    final signal = Completer<void>();
+    unawaited(() async {
+      try {
+        result = await action().timeout(limit);
+        completed = true;
+      } on TimeoutException {
+        timedOut = true;
+      } catch (error, stack) {
+        failure = error;
+        failureStack = stack;
+      } finally {
+        if (!signal.isCompleted) signal.complete();
+      }
+    }());
+    await signal.future;
+  });
+  if (timedOut) {
+    throw TestFailure(
+      '$what 超过 ${limit.inSeconds}s 未完成：settings 队列可能挂住；'
+      '底层操作未被取消，这次等待按失败处理',
+    );
+  }
+  if (failure != null) {
+    Error.throwWithStackTrace(failure!, failureStack ?? StackTrace.current);
+  }
+  if (!completed) {
+    throw TestFailure('$what 没有返回结果，也没有报错：不能当作成功');
+  }
+  return result;
+}
+
+/// 有界地排空 settings 提交队列，之后才允许切到真实 zone 等待。
+///
+/// 入队发生时的 zone 决定续接落在哪条事件循环上：fake zone 里的续接必须靠
+/// `pump` 推进。若直接在 `runAsync` 里 await 一个 fake zone 的 `tail`，而那次
+/// 提交再也没有机会被 pump，就是无穷等待（本文件此前两个末用例的病根）。
+/// 这里交替驱动真实事件循环与帧，只等**调用那一刻**的队尾，最多 120 轮。
+Future<void> _drainSettingsQueue(
+  WidgetTester tester,
+  Appdata data, {
+  String what = 'settings queue',
+}) async {
+  var settled = false;
+  Object? failure;
+  unawaited(data.settingsCommit.settle().then<void>(
+    (_) {
+      settled = true;
+    },
+    onError: (Object error) {
+      failure = error;
+      settled = true;
+    },
+  ));
+  for (var i = 0; i < 120 && !settled; i++) {
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  expect(failure, isNull, reason: '$what settle must not fail');
+  expect(settled, isTrue, reason: '$what must settle before a real-zone await');
+}
+
+Widget _aiSettingsFixture() => MaterialApp(
+      home: Scaffold(
+        body: SettingsPage(
+          initialPage: 6,
+          packageInfoLoader: () async => PackageInfo(
+            appName: 'fixture',
+            packageName: 'fixture',
+            version: '1',
+            buildNumber: '1',
+          ),
+        ),
+      ),
+    );
 
 String _lastQuery(List<LlmMessage> messages) {
   final content = messages.lastWhere((m) => m.role == 'user').content!;
@@ -116,6 +322,7 @@ void main() {
   final oldAppdata = appdata;
   final controllers = <AiConversationController>[];
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     directory = await Directory.systemTemp.createTemp('ai_generation_ui_');
     App.dataPath = directory.path;
   });
@@ -127,18 +334,91 @@ void main() {
     appdata.settings[aiChineseReasoningSettingIndex] = '0';
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(appdata.settings));
+    // 单例控制器必须重新绑定到本轮 Appdata（见 _bindPromptTagSettingsToCurrentAppdata）。
+    _bindPromptTagSettingsToCurrentAppdata();
+    // 上一个用例留下的路径状态（含挂死的 tail / blocked）不能带进本轮。
+    SettingsCommitCoordinator.debugResetAllPathState();
   });
+
+  /// 有界重试删除临时数据根。
+  ///
+  /// 这里只兜**收尾竞态**：真正的句柄必须先在上一步关掉（见 [closeDataRootHandles]）。
+  /// 重试仍失败必须让用例红，绝不吞掉——错误码会写进 reason，便于区分：
+  /// - `errno 32`（文件被占用）= 还有库/文件句柄没关，属于真泄漏；
+  /// - `errno 145`（目录不是空的）= 删除期间又有新文件落进该根，属于续写竞态。
+  Future<void> deleteDataRootBounded() async {
+    const attempts = 5;
+    for (var attempt = 0; attempt < attempts; attempt++) {
+      if (!await directory.exists()) return;
+      try {
+        await directory.delete(recursive: true);
+        return;
+      } on FileSystemException catch (error) {
+        if (attempt == attempts - 1) {
+          fail('临时数据根在 $attempts 次重试后仍未删净：'
+              '${error.message} (errno=${error.osError?.errorCode})；'
+              '32=句柄未关，145=删除期间仍有写入，都不能当作清理成功');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+  }
+
+  /// 在删除数据根之前，按依赖顺序真正**关闭**所有可能存活的句柄。
+  ///
+  /// 顺序是有依据的，不能随便换：
+  /// 0. conversation controller 已由 [tearDown] 逐个 `removeAndSettle`（含队列与
+  ///    待写落盘），它们的尾部动作会触发封面属主发布。
+  /// 1. 先排空设置提交队列：`readSettings`/`commitPatch` 的续接可能在真实 zone 里
+  ///    还挂着（上一用例 `_runRealBounded` 超时并不会取消底层 IO）。不排空就删根，
+  ///    它会在删除过程中新建 `settings.tmp` / `settings_commit/pending.json.tmp`。
+  ///    用 `timeout` 给**这次等待**一个上限；超时只说明它没收敛，不改变断言。
+  /// 2. 关封面账本（`cover_lifecycle/ledger.db`，真实 sqlite 句柄）。这一步会
+  ///    `dispose()` 数据库；漏掉它，目录删除在 Windows 上就是 `errno 32`
+  ///    「另一个程序正在使用此文件」。
+  /// 3. 释放图片解码缓存。`_AttachmentThumb` / 待发缩略图都用 `Image.file`，
+  ///    `ImageCache` 会持有 decoded image 与 live listener；用例失败时页面被直接
+  ///    丢弃，缓存里的监听可能还没走完，删除 `attachments/` 时就撞 `errno 32`。
+  ///    这一步只清缓存，不做任何“跳过删除”的妥协。
+  /// 4. 再排空一次队列并再关一次账本：第 1、2 步的续接（封面属主发布走
+  ///    `CoverLifecycleStore.forCurrentRoot()`，没命中缓存会**重新打开**账本）
+  ///    可能在这期间又开了一个库句柄。第二次关闭把这次重开的句柄收掉。
+  Future<void> closeDataRootHandles() async {
+    Future<void> drainSettings() async {
+      try {
+        await appdata.settingsCommit
+            .settle()
+            .timeout(const Duration(seconds: 5), onTimeout: () {});
+      } catch (_) {
+        // 队列自身的错误只影响被排空的那次提交，这里不吞删除失败的证据。
+      }
+    }
+
+    await drainSettings();
+    await closeCoverLifecycleFixture();
+    await drainSettings();
+    await closeCoverLifecycleFixture();
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
+  }
+
   tearDown(() async {
     for (final ctrl in controllers) {
       await AiConversationRegistry.instance
           .removeAndSettle(ctrl.conversationId!);
     }
     controllers.clear();
-    if (await directory.exists()) await directory.delete(recursive: true);
+    // 测试修复 journal 后，进程态里的阻断必须一起清掉。
+    SettingsCommitCoordinator.debugResetAllPathState();
+    await closeDataRootHandles();
+    await deleteDataRootBounded();
   });
   tearDownAll(() async {
     appdata = oldAppdata;
-    if (await directory.exists()) await directory.delete(recursive: true);
+    // 这一层同样要先关句柄：上面任何一个 tearDown 失败后，残余的账本仍被打开着。
+    await closeDataRootHandles();
+    await deleteDataRootBounded();
   });
 
   for (final viewport in [
@@ -185,7 +465,10 @@ void main() {
           controllers.add(ctrl);
           _cleanUpControllerAfterTest(tester, ctrl, gate, controllers);
           AiConversationRegistry.instance.cacheForTesting(ctrl);
-          await tester.runAsync(() => AiConversationStore.saveLastActiveId(id));
+          await _runRealBounded(tester, () async {
+            await AiConversationStore.saveLastActiveId(id);
+            return true;
+          }, what: 'save last active conversation id');
           await tester.pumpWidget(MaterialApp(
               theme: ThemeData(brightness: brightness),
               builder: (context, child) => MediaQuery(
@@ -302,6 +585,9 @@ void main() {
               of: find.widgetWithText(InputChip, '#甲标签'),
               matching: find.byIcon(Icons.close));
           await _tap(tester, deleteTag);
+          // 删除会先完成真实存档与封面关联写入，再通知页面更新。
+          await _wait(tester,
+              () => find.widgetWithText(InputChip, '#甲标签').evaluate().isEmpty);
           expect(find.widgetWithText(InputChip, '#甲标签'), findsNothing);
           expect(ctrl.queuedMessages.single.text, queued);
           await _tap(tester, queuedText);
@@ -311,7 +597,9 @@ void main() {
           expect(find.byKey(const ValueKey('ai-busy-send-mode')), findsNothing);
           const imeQueued = 'IME ordinary queued';
           await tester.enterText(input, imeQueued);
-          await tester.testTextInput.receiveAction(TextInputAction.send);
+          // 030 计划：输入框改为多行折行，回车动作不再发送；
+          // 发送路径统一走发送按钮（长按仍为立即引导）。
+          await _tap(tester, send);
           await _wait(tester, () => ctrl.queuedCount == 2);
           expect(ctrl.queuedMessages.last.isSteer, isFalse);
           const steer = 'third immediate guidance';
@@ -403,6 +691,13 @@ void main() {
     final input = find.byKey(const ValueKey('ai-message-input'));
     final send = find.byKey(const ValueKey('ai-message-send'));
     await _wait(tester, () => input.evaluate().isNotEmpty);
+    // 030 计划：输入框必须是可折行的多行框，回车只换行不发送。
+    final inputField = tester.widget<TextField>(input);
+    expect(inputField.textInputAction, TextInputAction.newline);
+    expect(inputField.maxLines, 6);
+    expect(inputField.minLines, 1);
+    expect(inputField.keyboardType, TextInputType.multiline);
+    expect(inputField.onSubmitted, isNull);
     expect(tester.widget<FilledButton>(send).onPressed, isNull);
     expect(
         find.descendant(of: send, matching: find.text('发送')), findsOneWidget);
@@ -425,7 +720,8 @@ void main() {
     await tester.enterText(input, '   \n');
     await tester.pump();
     expect(tester.widget<FilledButton>(send).onPressed, isNull);
-    await tester.testTextInput.receiveAction(TextInputAction.send);
+    // 030 计划：纯空白文本下发送按钮保持禁用，点按不触发任何请求。
+    await _tap(tester, send);
     await _frames(tester, 6);
     expect(captured, isEmpty);
     expect(find.widgetWithText(InputChip, '#搜jm'), findsOneWidget);
@@ -435,6 +731,11 @@ void main() {
     expect(
         find.descendant(of: send, matching: find.byIcon(Icons.pause_rounded)),
         findsNothing);
+    // 030 计划：含换行的多行文本只落草稿，不会自行发送；按钮仍可用。
+    await tester.enterText(input, '第一行\n第二行');
+    await _frames(tester, 6);
+    expect(captured, isEmpty);
+    expect(tester.widget<FilledButton>(send).onPressed, isNotNull);
     await tester.enterText(input, '请查看这张中性图片');
     await _tap(tester, send);
     await _wait(tester, () => captured.length == 1 && ctrl.isLoading);
@@ -686,15 +987,561 @@ void main() {
     await tester.ensureVisible(setting);
     await _frames(tester);
     expect(tester.widget<SwitchListTile>(setting).value, isFalse);
+    // 06 S1：开关帮助文案说明「语言由模型决定」，不承诺 100% 服从。
+    expect(
+      find.descendant(
+        of: setting,
+        matching: find.text('向模型请求使用中文思考，具体语言由模型决定'),
+      ),
+      findsOneWidget,
+    );
     await _tap(tester, setting);
     await _wait(tester, () => isAiChineseReasoningEnabled);
     expect(
         (await SharedPreferences.getInstance()).getStringList('settings')![174],
         '1');
     final loaded = Appdata();
-    await tester.runAsync(
-        () async => loaded.readSettings(await SharedPreferences.getInstance()));
+    await _drainSettingsQueue(tester, appdata,
+        what: 'settings queue before a cold read');
+    // 冷读必须交替推进真实 IO 与 fake zone：`readSettings` 里会 await
+    // SharedPreferences（mock 的 future 只在 pump 时推进）。整段塞进 runAsync
+    // 会让外层等不到那次 pump，触发 20s 假超时（117 日志的真实失败点）。
+    await _awaitColdRead(
+      tester,
+      () async => loaded.readSettings(await SharedPreferences.getInstance()),
+      what: 'cold readSettings after the Chinese switch commit',
+    );
     expect(readAiChineseReasoningEnabled(loaded.settings), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+
+  // 06 S1：设置页「提示词标签」区必须按集合表达，不再写死「五个默认标签」；
+  // 且补装失败要给出可观察反馈与重试入口（不静默成功）。
+  testWidgets('prompt tag section uses set wording and exposes migration retry',
+      (tester) async {
+    appdata.settings[aiCapabilitySearchOnlineSettingIndex] = '1';
+    // 本用例只验证“空列表”文案：三槽显式落在“已初始化、已补装、列表为空”，
+    // 否则真实 initialize() 会按一次性初始化装上整套默认标签，空列表分支根本
+    // 不会出现（那是另一条业务路径，不能靠它来测文案）。
+    appdata.settings[132] = '[]';
+    appdata.settings[137] = '1';
+    appdata.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsPage(
+                initialPage: 6,
+                packageInfoLoader: () async => PackageInfo(
+                    appName: 'fixture',
+                    packageName: 'fixture',
+                    version: '1',
+                    buildNumber: '1')))));
+    await _frames(tester);
+    await _wait(
+        tester, () => AiPromptTagSettingsController.instance.isInitialized);
+    final tagsSection = find.text('提示词标签');
+    await tester.ensureVisible(tagsSection);
+    await _frames(tester);
+    // 空列表提示语按集合表达。
+    expect(find.text('可新增自定义标签，或恢复默认普通标签。'), findsOneWidget);
+    expect(find.text('可新增自定义标签，或恢复五个默认标签。'), findsNothing);
+    // 恢复默认确认框同样不写死数量。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+
+  testWidgets('prompt tag marker-only retry removes settings error row',
+      (tester) async {
+    _cleanUpSettingsAfterTest(tester);
+    const templatesSlot = 132;
+    const initializedSlot = 137;
+    const raw = '[{"name":"#解id","prompt":"用户原文"},'
+        '{"name":"甲","prompt":"一"}]';
+    final settings = appdata.settings;
+    expect(
+      settings.length,
+      greaterThan(aiPromptTagDefaultsMigrationSettingIndex),
+    );
+    settings[templatesSlot] = raw;
+    settings[initializedSlot] = '1';
+    settings[aiPromptTagDefaultsMigrationSettingIndex] = '0';
+    settings[aiCapabilitySearchOnlineSettingIndex] = '1';
+
+    var attempts = 0;
+    final patches = <Map<int, String>>[];
+    final controller = AiPromptTagSettingsController.instance.configureStorage(
+      settingsProvider: () => appdata.settings,
+      commitPromptTagSettings: (changes) async {
+        attempts++;
+        patches.add(Map<int, String>.of(changes));
+        if (attempts == 1) throw StateError('模拟提交失败');
+        for (final entry in changes.entries) {
+          appdata.settings[entry.key] = entry.value;
+        }
+      },
+    );
+    final originalTags = decodeAiPromptTags(raw);
+    var notifications = 0;
+    void onChange() => notifications++;
+    controller.addListener(onChange);
+    addTearDown(() => controller.removeListener(onChange));
+
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SettingsPage(
+                initialPage: 6,
+                packageInfoLoader: () async => PackageInfo(
+                    appName: 'fixture',
+                    packageName: 'fixture',
+                    version: '1',
+                    buildNumber: '1')))));
+    // 等待条件必须与 issue 行**自己的渲染条件**一致：该行只在
+    // `defaultsMigrationBlockedReason ?? defaultsMigrationError` 非空时构建
+    // （生产：`ai_settings_page.dart:838-880` 的 `migrationIssue != null`）。
+    // 而 `_wait` 的循环是「判条件 → runAsync → pump」，条件一旦为真就退出、
+    // **不再 pump**；`_initialize` 又用 `Future.microtask` 包了一层，末尾置位
+    // `_isInitialized` 与 `notifyListeners` 的续接可能刚好落在一次 pump 的构建
+    // 之后，于是“状态已真、重建还排在下一帧”——find 到的仍是上一帧的树，
+    // `ensureVisible` 直接 Bad state: No element。
+    // 这里在原有条件下再加一条“行真的进树”，让循环多 pump 一轮再退出；
+    // 两项都由真实实现驱动，不放宽也不删除任何断言。
+    const issueKey = ValueKey('ai-prompt-tags-migration-issue');
+    final issueRow = find.byKey(issueKey);
+    await _wait(
+      tester,
+      () =>
+          controller.isInitialized &&
+          controller.persistenceError != null &&
+          find.byKey(issueKey, skipOffstage: false).evaluate().isNotEmpty,
+    );
+
+    // 该行在设置页的提示词标签区（AI 页靠下），先滚到它再断言；用
+    // skipOffstage:false 定位到已构建的元素，滚动本身仍是真实滚动。
+    await tester.ensureVisible(find.byKey(issueKey, skipOffstage: false));
+    await _frames(tester);
+    expect(issueRow, findsOneWidget);
+    expect(settings[aiPromptTagDefaultsMigrationSettingIndex], '0');
+    expect(settings[templatesSlot], raw);
+    expect(controller.tags, originalTags);
+    expect(controller.defaultsMigrationError, isNotNull);
+    expect(controller.saveError, isNull);
+    expect(notifications, 1);
+    expect(find.textContaining('模拟提交失败'), findsOneWidget);
+
+    final retryButton = find.descendant(
+      of: issueRow,
+      matching: find.text('重试'),
+    );
+    await _tap(tester, retryButton);
+    await _wait(
+      tester,
+      () =>
+          controller.persistenceError == null &&
+          settings[aiPromptTagDefaultsMigrationSettingIndex] == '1',
+    );
+
+    expect(find.byKey(issueKey), findsNothing);
+    expect(settings[templatesSlot], raw);
+    expect(controller.tags, originalTags);
+    expect(controller.defaultsMigrationError, isNull);
+    expect(controller.saveError, isNull);
+    expect(notifications, 2);
+    expect(attempts, 2);
+    expect(
+      patches.map((patch) => patch.keys.toList()),
+      <List<int>>[
+        <int>[aiPromptTagDefaultsMigrationSettingIndex],
+        <int>[aiPromptTagDefaultsMigrationSettingIndex],
+      ],
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+
+  testWidgets(
+      'ordinary prompt tag save failure shows SnackBar without migration row',
+      (tester) async {
+    _cleanUpSettingsAfterTest(tester);
+    final data = appdata;
+    const raw = '[{"name":"解id","prompt":"自定义提示"}]';
+    data.settings[132] = raw;
+    data.settings[136] = '0';
+    data.settings[137] = '1';
+    data.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+    var attempts = 0;
+    var commits = 0;
+    final patches = <Map<int, String>>[];
+    final controller = AiPromptTagSettingsController.instance.configureStorage(
+      settingsProvider: () => data.settings,
+      commitPromptTagSettings: (changes) async {
+        attempts++;
+        patches.add(Map<int, String>.of(changes));
+        if (attempts == 1) throw StateError('普通保存模拟失败');
+        for (final entry in changes.entries) {
+          data.settings[entry.key] = entry.value;
+        }
+        commits++;
+      },
+    );
+    var notifications = 0;
+    void onChange() => notifications++;
+    controller.addListener(onChange);
+    addTearDown(() => controller.removeListener(onChange));
+    await tester.pumpWidget(_aiSettingsFixture());
+    await _wait(tester, () => controller.isInitialized);
+    final setting = find.widgetWithText(SwitchListTile, '长期生效');
+    await tester.ensureVisible(setting);
+    await _frames(tester);
+    expect(tester.widget<SwitchListTile>(setting).value, isFalse);
+    expect(notifications, 1);
+
+    await _tap(tester, setting);
+    expect(controller.saveError, contains('普通保存模拟失败'));
+    expect(controller.defaultsMigrationError, isNull);
+    expect(controller.defaultsMigrationBlockedReason, isNull);
+    expect(find.byKey(const ValueKey('ai-prompt-tags-migration-issue')),
+        findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(SnackBar),
+        matching: find.textContaining('更新长期生效设置失败：'),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.widget<SwitchListTile>(setting).value, isFalse);
+    expect(data.settings[136], '0');
+    expect(data.settings[132], raw);
+    expect(attempts, 1);
+    expect(commits, 0);
+    expect(notifications, 2);
+
+    await _tap(tester, setting);
+    expect(tester.widget<SwitchListTile>(setting).value, isTrue);
+    expect(controller.saveError, isNull);
+    expect(controller.defaultsMigrationError, isNull);
+    expect(find.byKey(const ValueKey('ai-prompt-tags-migration-issue')),
+        findsNothing);
+    expect(attempts, 2);
+    expect(commits, 1);
+    expect(notifications, 3);
+    expect(patches, <Map<int, String>>[
+      <int, String>{136: '1'},
+      <int, String>{136: '1'},
+    ]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+
+  testWidgets(
+      'bad pending keeps real settings blocked and retry preserves journal',
+      (tester) async {
+    _cleanUpSettingsAfterTest(tester);
+    final data = appdata;
+    const raw = '[{"name":"不可确认","prompt":"半提交值不得发布"}]';
+    const brokenJournal = '{broken pending journal';
+    data.settings[132] = raw;
+    data.settings[136] = '1';
+    data.settings[137] = '1';
+    data.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+    final diskBefore = jsonEncode(data.settings);
+    final settingsFile = File('${App.dataPath}/settings');
+    final journal = File('${App.dataPath}/settings_commit/pending.json');
+    await _runRealBounded(tester, () async {
+      await settingsFile.writeAsString(diskBefore, flush: true);
+      await journal.parent.create(recursive: true);
+      await journal.writeAsString(brokenJournal, flush: true);
+      return true;
+    }, what: 'seed the corrupt pending journal');
+    await _awaitColdRead(
+      tester,
+      () async =>
+          data.readSettings(await SharedPreferences.getInstance()),
+      what: 'cold read with a corrupt pending journal',
+    );
+    expect(data.settingsReadinessError, isNotNull);
+
+    var readinessAttempts = 0;
+    var commits = 0;
+    final controller = AiPromptTagSettingsController.instance.configureStorage(
+      settingsProvider: () => data.settings,
+      ensureStorageReady: () async {
+        readinessAttempts++;
+        await data.ensureSettingsReady();
+      },
+      commitPromptTagSettings: (changes) async {
+        commits++;
+        await data.settingsCommit.commitPromptTagPatch(changes);
+      },
+    );
+    var notifications = 0;
+    void onChange() => notifications++;
+    controller.addListener(onChange);
+    addTearDown(() => controller.removeListener(onChange));
+    await tester.pumpWidget(_aiSettingsFixture());
+    await _wait(
+        tester, () => controller.defaultsMigrationBlockedReason != null);
+    final issue = find.byKey(const ValueKey('ai-prompt-tags-migration-issue'));
+    await tester.ensureVisible(issue);
+    await _frames(tester);
+    expect(find.text('提示词标签尚未就绪'), findsOneWidget);
+    expect(controller.isInitialized, isFalse);
+    expect(controller.tags, isEmpty);
+    expect(find.text('#不可确认'), findsNothing);
+    expect(find.text('暂无普通标签'), findsNothing);
+    expect(
+        tester
+            .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, '长期生效'))
+            .onChanged,
+        isNull);
+    expect(
+      tester
+          .widget<FilledButton>(find.ancestor(
+            of: find.text('新增'),
+            matching:
+                find.byWidgetPredicate((widget) => widget is FilledButton),
+          ))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<TextButton>(find.ancestor(
+            of: find.text('恢复默认'),
+            matching: find.byWidgetPredicate((widget) => widget is TextButton),
+          ))
+          .onPressed,
+      isNull,
+    );
+    expect(readinessAttempts, 1);
+    expect(notifications, 1);
+    expect(commits, 0);
+
+    await _tap(tester, find.descendant(of: issue, matching: find.text('重试')));
+    await _wait(tester, () => readinessAttempts == 2 && notifications == 2);
+    expect(controller.isInitialized, isFalse);
+    expect(controller.defaultsMigrationBlockedReason, isNotNull);
+    expect(issue, findsOneWidget);
+    expect(notifications, 2);
+    expect(commits, 0);
+    expect(data.settingsReadinessError, isNotNull);
+    expect(await tester.runAsync(settingsFile.readAsString), diskBefore);
+    expect(await tester.runAsync(journal.readAsString), brokenJournal);
+    expect(
+      find.descendant(
+        of: find.byType(SnackBar),
+        matching: find.textContaining('重试补装默认普通标签失败：'),
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+  });
+
+  testWidgets(
+      'chat send preserves composer until test repairs broken pending journal',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    _cleanUpSettingsAfterTest(tester);
+    SettingsCommitCoordinator.debugResetAllPathState();
+    addTearDown(SettingsCommitCoordinator.debugResetAllPathState);
+
+    final data = appdata;
+    const conversationId = 'ai-readiness-blocked-send';
+    const promptJson = '[{"name":"解id",'
+        '"prompt":"提取数字，可能会是jm/pixiv/nh的id"}]';
+    final diskSettings = List<String>.of(data.settings)
+      ..[132] = promptJson
+      ..[136] = '0'
+      ..[137] = '1'
+      ..[aiPromptTagDefaultsMigrationSettingIndex] = '1'
+      ..[aiModelSupportsVisionSettingIndex] = '1';
+    final settingsFile = File('${App.dataPath}/settings');
+    final journal = File('${App.dataPath}/settings_commit/pending.json');
+    const brokenJournal = '{unreadable pending';
+    await _runRealBounded(tester, () async {
+      await settingsFile.writeAsString(jsonEncode(diskSettings), flush: true);
+      await journal.parent.create(recursive: true);
+      await journal.writeAsString(brokenJournal, flush: true);
+      return true;
+    }, what: 'seed the unreadable pending journal');
+    await _awaitColdRead(
+      tester,
+      () async =>
+          data.readSettings(await SharedPreferences.getInstance()),
+      what: 'cold read with the unreadable pending journal',
+    );
+    expect(data.settingsReadinessError, isNotNull);
+
+    final promptSettings =
+        AiPromptTagSettingsController.instance.configureStorage(
+      settingsProvider: () => data.settings,
+      ensureStorageReady: () => data.ensureSettingsReady(),
+      commitPromptTagSettings: (changes) =>
+          data.settingsCommit.commitPromptTagPatch(changes),
+    );
+    final gate = Completer<LlmResponse>();
+    final captured = <List<LlmMessage>>[];
+    final ctrl = AiConversationController.restoreForTesting({
+      'id': conversationId,
+      'title': conversationId,
+      'version': 2,
+      'displayMessages': <dynamic>[],
+      'history': <dynamic>[],
+    }, chatRequestForTesting: (messages,
+        {tools, conversationHash, turn, round}) async {
+      captured.add(List<LlmMessage>.of(messages));
+      return gate.future;
+    });
+    controllers.add(ctrl);
+    _cleanUpControllerAfterTest(tester, ctrl, gate, controllers);
+    AiConversationRegistry.instance.cacheForTesting(ctrl);
+    await tester
+        .runAsync(() => AiConversationStore.saveLastActiveId(conversationId));
+    data.settings[aiModelSupportsVisionSettingIndex] = '1';
+
+    final attachment = File('${directory.path}/readiness.png');
+    await tester.runAsync(() => attachment.writeAsBytes(img.encodePng(
+        img.Image(width: 8, height: 8)..setPixelRgba(0, 0, 20, 40, 80, 255))));
+    FilePicker? previousPicker;
+    try {
+      previousPicker = FilePicker.platform;
+    } catch (_) {}
+    FilePicker.platform = _NeutralPicker(attachment);
+    addTearDown(() {
+      if (previousPicker != null) FilePicker.platform = previousPicker;
+    });
+
+    await tester.pumpWidget(const MaterialApp(home: AiChatPage()));
+    final input = find.byKey(const ValueKey('ai-message-input'));
+    final send = find.byKey(const ValueKey('ai-message-send'));
+    await _wait(tester, () => input.evaluate().isNotEmpty);
+    await _frames(tester);
+
+    await _tap(tester, find.byTooltip('提示词标签'));
+    final source = find.widgetWithText(FilterChip, '#搜jm');
+    await tester.ensureVisible(source);
+    await _frames(tester, 5);
+    await _tap(tester, source);
+    expect(find.widgetWithText(InputChip, '#搜jm'), findsOneWidget);
+
+    // 提示词面板是挂在 Overlay 上的浮层，且用 `Positioned.fill` 的**不透明**
+    // GestureDetector 接管面板外点击（`ai_chat_page.dart` `_showPromptPanel`）。
+    // 面板开着时整个输入区都被这层遮罩盖住：紧接着点「发送图片」会命中遮罩
+    // （先关面板）而不是按钮，`_tap` 的 hitTestable 断言就报 “Found 0 widgets”。
+    // 这不是产品缺陷，是测试漏了“先关面板”这一步；同文件另一处用例在点完标签
+    // 后同样用点输入区来关面板。这里显式点一次面板外，确认浮层真的收起。
+    await tester.tapAt(tester.getCenter(input));
+    await _frames(tester, 6);
+    expect(find.widgetWithText(FilterChip, '#搜jm'), findsNothing,
+        reason: '面板外点击必须收起提示词浮层，否则下面的输入区仍被遮罩挡住');
+
+    await _tap(tester, find.byTooltip('发送图片'));
+    await _frames(tester, 6);
+    expect(_pendingComposerImages(), findsOneWidget);
+    const draft = '#解id 422311 请查看这张图片';
+    await tester.enterText(input, draft);
+    await _frames(tester, 5);
+    expect(tester.widget<FilledButton>(send).onPressed, isNotNull);
+
+    await _tap(tester, send);
+    expect(captured, isEmpty);
+    expect(ctrl.displayMessages, isEmpty);
+    expect(tester.widget<TextField>(input).controller!.text, draft);
+    expect(find.widgetWithText(InputChip, '#搜jm'), findsOneWidget);
+    expect(_pendingComposerImages(), findsOneWidget);
+    expect(attachment.existsSync(), isTrue);
+    expect(
+      Directory(
+        '${App.dataPath}/ai_conversations/attachments/$conversationId',
+      ).existsSync(),
+      isFalse,
+      reason: 'ready gate must precede attachment persistence',
+    );
+    // 发送时 `_send()` 会 await 一次 `initialize()` → `ensureSettingsReady()` →
+    // `recoverPending()`。这条链要先在 fake zone 里入队，之后才做**真实文件 IO**
+    // 读 journal；`_tap` 只在点按前后给了一个 30ms 的 runAsync 窗口，等不到那次
+    // IO 完成。只 pump 不 runAsync 就会在“阻断原因还没写出来、SnackBar 还没压入”
+    // 的瞬间断言，于是必然 0 命中。这里交替推进两条事件循环等它真的出现，
+    // 属于补齐等待，不放宽任何断言。
+    await _wait(
+      tester,
+      () =>
+          promptSettings.defaultsMigrationBlockedReason != null &&
+          find.textContaining('设置恢复未完成').evaluate().isNotEmpty,
+    );
+    expect(find.textContaining('设置恢复未完成'), findsOneWidget);
+    expect(find.textContaining('草稿已保留'), findsOneWidget);
+    expect(find.textContaining('设置 → AI → 提示词标签'), findsOneWidget);
+    expect(promptSettings.isInitialized, isFalse);
+    expect(promptSettings.defaultsMigrationBlockedReason, isNotNull);
+    expect(tester.widget<FilledButton>(send).onPressed, isNotNull,
+        reason: 'finally 必须释放准备锁，允许检查问题后的再次发送');
+
+    // 测试通过外部清除损坏记录并重置进程态来模拟修复，不代表产品会丢弃未知 journal。
+    await tester.runAsync(() async {
+      await journal.delete();
+      SettingsCommitCoordinator.debugResetAllPathState();
+    });
+    // 与上面同一条理由：这次冷读也会 await 文件 IO + mock prefs，必须交替推进
+    // 两条事件循环；整段塞进 runAsync 会假超时。
+    await _awaitColdRead(
+      tester,
+      () async {
+        await data.readSettings(await SharedPreferences.getInstance());
+        await data.ensureSettingsReady();
+      },
+      what: 'cold read after the journal was repaired',
+    );
+    expect(data.settingsReadinessError, isNull);
+    expect(await tester.runAsync(journal.exists), isFalse);
+
+    // 第一次发送被阻断时压入的 SnackBar 还在 Scaffold 底部，正好盖住发送按钮。
+    // 先确认它在树里（skipOffstage:false，说明不是“按钮没建出来”），再等提示退场，
+    // 然后才点第二次——这样第二次点击打到的是按钮本身。
+    expect(find.byKey(const ValueKey('ai-message-send'), skipOffstage: false),
+        findsOneWidget,
+        reason: '发送按钮始终在树里；不可点只是被 SnackBar 盖住');
+    expect(tester.widget<FilledButton>(send).onPressed, isNotNull,
+        reason: '按钮没有被禁用，只是被提示浮层遮住');
+    await _waitForSnackBarsGone(tester, what: '被阻断发送的提示');
+
+    await _tap(tester, send);
+    await _wait(tester, () => captured.length == 1 && ctrl.isLoading);
+    expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+    expect(find.widgetWithText(InputChip, '#搜jm'), findsNothing);
+    // 发送成功后 composer 必须**三样全清**：正文、标签 chip、待发图片。
+    // 这里必须用 [_pendingComposerImages]（56×56）而不是笼统的
+    // “任意 FileImage”：此刻气泡已经渲染了同一张图的已发送缩略图
+    // （`_AttachmentThumb`，120×120，带 Hero）。笼统断言会把“发送成功”误判成
+    // “composer 没清图片”。产品侧清空在 `ai_chat_page.dart:1863-1865`
+    // （`_pendingAttachments.clear()`），与正文/chip 同一次 setState。
+    expect(_pendingComposerImages(), findsNothing,
+        reason: '发送成功后 composer 的待发图片必须清空');
+    // 而已发送的图**必须**留在消息气泡里（这是发送成功的证据，不能一起断言掉）。
+    expect(
+      find.byWidgetPredicate(
+          (w) => w is Image && w.image is FileImage && w.width == 120),
+      findsOneWidget,
+      reason: '已发送的附件应出现在消息气泡的 120×120 缩略图里',
+    );
+    final user = captured.single.lastWhere((message) => message.role == 'user');
+    expect(user.imagePaths, hasLength(1));
+    final payload = jsonDecode(user.content!) as Map<String, dynamic>;
+    expect(payload['user_query'], '422311 请查看这张图片');
+    final turnContext = payload['turn_context'] as Map<String, dynamic>;
+    expect(turnContext['online_sources'], <String>['jm']);
+    expect(turnContext['turn_prompt_tags'], <Map<String, String>>[
+      <String, String>{
+        'name': '解id',
+        'prompt': '提取数字，可能会是jm/pixiv/nh的id',
+      },
+    ]);
+    expect(File(resolveAiAttachmentPath(user.imagePaths.single)).existsSync(),
+        isTrue);
+    gate.complete(const LlmResponse(content: '已按恢复后的标签发出'));
+    await _wait(tester, () => !ctrl.isLoading);
     await tester.pumpWidget(const SizedBox.shrink());
     await _frames(tester, 5);
   });

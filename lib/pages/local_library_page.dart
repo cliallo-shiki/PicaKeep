@@ -30,6 +30,7 @@ import 'package:picakeep/foundation/illust_cover_size.dart';
 import 'package:picakeep/foundation/cover_thumbnail_cache.dart';
 import 'package:picakeep/foundation/image_pipeline/cover_thumbnail_size.dart';
 import 'package:picakeep/foundation/local_library.dart';
+import 'package:picakeep/foundation/cover_startup.dart';
 import 'package:picakeep/foundation/local_cover_cache.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
@@ -145,6 +146,7 @@ Future<void> _refreshLocalLibrary({bool rescan = false}) async {
     await localLibraryManager.refresh();
   }
   App.notifyLocalDataChanged();
+  await retryCoverLifecycleAfterSourceRecovery();
 }
 
 class _LocalLibraryComicTile extends DownloadedComicTile {
@@ -737,6 +739,20 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   bool _selecting = false;
   String? _errorText;
   bool _isDeleteOperationRunning = false;
+
+  /// 删除结束后的"全源重扫"是否还在跑。
+  ///
+  /// 为什么要和 [_isDeleteOperationRunning] 分开：这两件事的**结束时间不同**，
+  /// 而用户只关心前者。删除本身一返回，"正在删除"就已经没有意义了 —— 之后
+  /// 那段 `_load(forceLocalRefresh: true)` 是真实列目录的全源重扫（几百个目录，
+  /// 慢盘上要好几秒），把它算进"正在删除"会让进度条停在一个不再变化的数字上，
+  /// 这正是用户反馈"卡在 5/7"的观感来源。
+  ///
+  /// 但重扫期间列表快照还没稳定，此时若允许再次删除，两轮删除/重扫会交叉：
+  /// 后一轮的 `_load` 可能先返回、把前一轮刚删掉的条目又刷回列表。
+  /// 所以**浮层可见性**只看 [_isDeleteOperationRunning]，
+  /// **入口禁用**看"删除中或重扫中"（见 [_isOperationRunning]）。
+  bool _rescanningAfterDelete = false;
   int _deleteProgressCurrent = 0;
   int _deleteProgressTotal = 0;
   String _deleteProgressActionLabel = '';
@@ -1118,8 +1134,15 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
     return item.canDelete;
   }
 
+  /// 是否禁止发起新操作。
+  ///
+  /// 注意这里**包含** [_rescanningAfterDelete]，而删除进度浮层只读
+  /// [_isDeleteOperationRunning] —— 两者刻意不同口径：删除一结束浮层就收起
+  /// （用户感知"删完了"），但重扫期间入口仍禁用（避免两轮删除/重扫交叉）。
   bool get _isOperationRunning =>
-      _isDeleteOperationRunning || _illustTransferRunning;
+      _isDeleteOperationRunning ||
+      _rescanningAfterDelete ||
+      _illustTransferRunning;
 
   String get _deleteProgressHint => '请不要退出，强制退出可能导致操作异常';
 
@@ -1171,7 +1194,9 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   Future<String?> _runDeleteOperation(
     List<DownloadedItem> items,
   ) async {
-    if (_isDeleteOperationRunning || items.isEmpty) {
+    // 删除中或重扫中都拒绝新的一轮（`_deleteSelectedItems` 已经挡过一次，
+    // 这里是最后一道：别处若直接调用也不会交叉）。
+    if (_isOperationRunning || items.isEmpty) {
       return null;
     }
     final optimisticRemovedIds = items.map((item) => item.id).toSet();
@@ -1224,31 +1249,50 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
     } catch (e) {
       errorText = _operationErrorText(e);
     } finally {
+      // 顺序在这里是**语义的一部分**，不能随手调换：
+      // 1. 先把 `_isDeleteOperationRunning` 清掉 ⇒ "正在删除"浮层立刻收起；
+      // 2. 再把 `_rescanningAfterDelete` 置上 ⇒ 入口仍然禁用（重入保护）；
+      // 3. 最后才做全源重扫。
+      //
+      // 反过来（旧写法）会让浮层一直盖着直到 `_load` 跑完 —— 用户看到的是
+      // 进度停在最后一格不动，误以为卡死。删除结果此时已经确定，继续展示
+      // "正在删除"不再传达任何新信息。
+      _clearDeleteProgressState();
+      _rescanningAfterDelete = true;
       try {
         await _load(forceLocalRefresh: true);
       } catch (e) {
         errorText ??= _operationErrorText(e);
+      } finally {
+        _rescanningAfterDelete = false;
       }
       App.temporaryDisablePopGesture = false;
       App.endNavigationLock();
       if (mounted) {
-        setState(() {
-          _isDeleteOperationRunning = false;
-          _deleteProgressCurrent = 0;
-          _deleteProgressTotal = 0;
-          _deleteProgressActionLabel = '';
-        });
+        setState(() {});
         if (_localDataRefreshRequested) {
           unawaited(_reloadAfterLocalDataChanged());
         }
-      } else {
+      }
+    }
+    return errorText;
+  }
+
+  /// 清掉删除进度状态。`mounted` 与否都要清（字段是页面状态，不依赖建树）。
+  void _clearDeleteProgressState() {
+    if (mounted) {
+      setState(() {
         _isDeleteOperationRunning = false;
         _deleteProgressCurrent = 0;
         _deleteProgressTotal = 0;
         _deleteProgressActionLabel = '';
-      }
+      });
+      return;
     }
-    return errorText;
+    _isDeleteOperationRunning = false;
+    _deleteProgressCurrent = 0;
+    _deleteProgressTotal = 0;
+    _deleteProgressActionLabel = '';
   }
 
   Future<void> _setView(_LocalLibraryView nextView) async {
@@ -1519,7 +1563,10 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   }
 
   Future<void> _reloadAfterLocalDataChanged() async {
-    if (_isDeleteOperationRunning) {
+    // 删除中与删除后重扫中都不另起一次 `_load`：两者已经在跑一份全源刷新，
+    // 再叠一份只会让两轮扫描互相覆盖结果。这里只记下"还欠一次刷新"，
+    // 由当前那轮结束时（`_runDeleteOperation` 的 finally）补跑。
+    if (_isDeleteOperationRunning || _rescanningAfterDelete) {
       _localDataRefreshRequested = true;
       return;
     }
@@ -2320,6 +2367,12 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   }
 
   Future<void> _deleteSelectedItems() async {
+    // 入口守卫用"或"关系（含重扫中）：重扫期间列表快照还没稳定，此时再删
+    // 会让后一轮的 `_load` 把前一轮刚删掉的条目刷回列表。
+    // `_runDeleteOperation` 自己也会挡一次，这里是为了连确认框都不弹。
+    if (_isOperationRunning) {
+      return;
+    }
     if (_selectedCount == 0) {
       return;
     }
@@ -3425,6 +3478,7 @@ class _LocalLibraryFilesPageState extends State<LocalLibraryFilesPage> {
       return openInternalDirectoryBrowser(
         context,
         title: '选择本地漫画路径'.tl,
+        purpose: DirectoryBrowserPurpose.readOnlySource,
         initialPath: initialPath,
       );
     }
@@ -3432,7 +3486,9 @@ class _LocalLibraryFilesPageState extends State<LocalLibraryFilesPage> {
   }
 
   Future<void> _addPathAndReload(String path) async {
-    final normalized = path.trim();
+    // 本地漫画路径是只读来源：只做 Android 别名归一，不能按下载目的地
+    // 规范化（那会把 /data 下的路径钳到共享存储根）。
+    final normalized = normalizeReadOnlySourcePath(path);
     if (normalized.isEmpty) {
       return;
     }

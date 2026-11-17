@@ -77,7 +77,23 @@ String _displayNameForDownloaded(
   return downloadTypeDisplayName(resolvedType);
 }
 
-int _rescanManagedDownloadSource(String rootPath) {
+Future<int> _rescanManagedDownloadSourceInBackground(String rootPath) {
+  if (IOOverrides.current != null || isMigrationIoWorker) {
+    return _rescanManagedDownloadSource(rootPath);
+  }
+  final dataPath = App.dataPath;
+  return runMigrationIo(() async {
+    // Isolate statics are independent; the trash index opens its own SQLite DB.
+    App.dataPath = dataPath;
+    try {
+      return await _rescanManagedDownloadSource(rootPath);
+    } finally {
+      LocalTrashStore.instance.dispose();
+    }
+  });
+}
+
+Future<int> _rescanManagedDownloadSource(String rootPath) async {
   final root = Directory(rootPath);
   if (!root.existsSync()) {
     return 0;
@@ -112,7 +128,9 @@ int _rescanManagedDownloadSource(String rootPath) {
     final hiddenIndex = LocalTrashStore.instance.hiddenIndexSync();
     for (final entry in _safeList(root).whereType<Directory>()) {
       final dirName = _basename(entry.path);
-      if (dirName.isEmpty || dirName.startsWith('.pixiv_') || _isRegisteredPixivFolder(entry.path) ||
+      if (dirName.isEmpty ||
+          dirName.startsWith('.pixiv_') ||
+          _isRegisteredPixivFolder(entry.path) ||
           dirName == _localTrashDirectoryName ||
           hiddenIndex.matchesPath(entry.path) ||
           knownIds.contains(dirName) ||
@@ -149,7 +167,7 @@ int _rescanManagedDownloadSource(String rootPath) {
         author: '',
         chapters: chapters,
         downloadedChapters: downloadedChapters,
-        size: _computeDirectorySizeMb(entry),
+        size: await readDirectorySizeMb(entry.path),
         tagList: const <String>[],
       )
         ..time = DateTime.now()
@@ -257,7 +275,8 @@ Future<List<String>> _buildDownloadedEpisodeFilesForEp(
       sortMode: localAlbumImageSortNameAsc,
     );
     if (files.isEmpty) {
-      _logEmptyEpisodeFiles(itemDirectory, ep, entries.length, childDirs.length);
+      _logEmptyEpisodeFiles(
+          itemDirectory, ep, entries.length, childDirs.length);
     }
     return files;
   }
@@ -574,22 +593,10 @@ Future<DateTime> _computeAlbumTimeForPath(
   }
 }
 
-double _computeDirectorySizeMb(Directory dir) {
-  double bytes = 0;
-  for (final entity in dir.listSync(recursive: true)) {
-    if (entity is File) {
-      try {
-        bytes += entity.lengthSync();
-      } catch (_) {}
-    }
-  }
-  return bytes / 1024 / 1024;
-}
-
 Future<double> _computeDirectorySizeMbForPath(String path) async {
   try {
-    if (Directory(path).existsSync()) {
-      return _computeDirectorySizeMb(Directory(path));
+    if (await Directory(path).exists()) {
+      return await readDirectorySizeMb(path);
     }
   } catch (_) {}
 
@@ -1262,31 +1269,14 @@ String? _favoriteTargetForDownloaded(DownloadedItem comic, String rawId) {
   }
 }
 
+/// 来源标识（`sourceKey`）映射，实现已下沉到 `download_model.dart` 的公开
+/// 单值入口 [sourceKeyForDownloadType]（068）。
+///
+/// ⚠️ 不要再在这里写一份 switch：本地库阅读数据（`sourceKey` / `tagSource`）与
+/// 068 的推荐 scope 归类必须同源，两份表迟早分叉（参见本文件 `:949-955` 记的
+/// 上一次分叉事故）。保留本函数只为「既有 2 个调用点不变」。
 String _sourceKeyForDownloadType(DownloadType type) {
-  switch (type) {
-    case DownloadType.picacg:
-      return 'picacg';
-    case DownloadType.ehentai:
-      return 'ehentai';
-    case DownloadType.jm:
-      return 'jm';
-    case DownloadType.hitomi:
-      return 'hitomi';
-    case DownloadType.htmanga:
-      return 'htmanga';
-    case DownloadType.nhentai:
-      return 'nhentai';
-    case DownloadType.copyManga:
-      return 'copy_manga';
-    case DownloadType.komiic:
-      return 'Komiic';
-    case DownloadType.pixiv:
-      return 'pixiv';
-    case DownloadType.favorite:
-      return 'local_album';
-    case DownloadType.other:
-      return 'other';
-  }
+  return sourceKeyForDownloadType(type);
 }
 
 FavoriteType _favoriteTypeForDownloadType(DownloadType type) {
@@ -1345,5 +1335,7 @@ void _sortItems(List<LocalLibraryComicItem> items, String sortMode) {
 bool _isRegisteredPixivFolder(String path) {
   final library = PixivLibrary(p.dirname(path));
   if (!library.registered) return false;
-  return library.folders(includeInactive: true).any((f) => !f.isRoot && p.equals(f.path, path));
+  return library
+      .folders(includeInactive: true)
+      .any((f) => !f.isRoot && p.equals(f.path, path));
 }

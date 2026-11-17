@@ -18,6 +18,8 @@ import 'package:picakeep/foundation/ai/tools/download_comic_tool.dart';
 import 'package:picakeep/foundation/ai/tools/manage_favorites_tool.dart';
 import 'package:picakeep/foundation/app.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 class _Offline extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) =>
@@ -114,6 +116,7 @@ void main() {
   late Directory root;
   final controllers = <AiConversationController>[];
   setUpAll(() {
+    configureCoverLifecycleSqlite();
     root = Directory.systemTemp.createTempSync('ai_steering_workflow_');
     App.dataPath = root.path;
   });
@@ -139,6 +142,7 @@ void main() {
     AiCapabilities.registry.register(const DownloadComicTool());
     appdata.settings = List<String>.of(settings);
     HttpOverrides.global = priorHttp;
+    await closeCoverLifecycleFixture();
     if (root.existsSync()) root.deleteSync(recursive: true);
   });
 
@@ -595,18 +599,24 @@ void main() {
     });
     await ctrl.send('first',
         availablePromptTags: const [], persistSelections: false);
-    expect(requests.first.first.content, isNot(contains('请尽量用中文进行思考')));
+    expect(requests.first.first.content, isNot(contains('思考中的自然语言及最终回复均使用中文')));
     appdata.settings[aiChineseReasoningSettingIndex] = '1';
     await ctrl.send('second',
         availablePromptTags: const [], persistSelections: false);
     final prompt = requests.last.first.content;
-    expect(prompt, contains('请尽量用中文进行思考'));
+    // 06 S1：开关开启时追加的是明确中文请求串（不再用「尽量」的软措辞）。
+    expect(prompt, contains(aiChineseReasoningPromptSuffix));
+    expect(prompt, contains('思考中的自然语言及最终回复均使用中文'));
+    expect(prompt, contains('保持事实、工具规则与参数不变'));
+    expect(prompt, isNot(contains('请尽量用中文进行思考')));
     expect(ctrl.buildRequestMessagesForTesting().first.content, prompt);
     expect(ctrl.displayMessages.last.reasoningText,
         'English model reasoning remains unchanged');
     appdata.settings[aiChineseReasoningSettingIndex] = '0';
     expect(ctrl.buildRequestMessagesForTesting().first.content,
         requests.first.first.content);
+    expect(ctrl.buildRequestMessagesForTesting().first.content,
+        isNot(contains(aiChineseReasoningPromptSuffix)));
   });
 
   test(
@@ -818,5 +828,55 @@ void main() {
     expect(registry.hasLoadingListenerForTesting(id), isTrue);
     await registry.removeAndSettle(id);
     expect(owner.isDisposed, isTrue);
+  });
+
+  // 06 S1：中文请求串必须覆盖「工具子轮」，且不得改变工具 schema/参数。
+  test(
+      'Chinese reasoning suffix applies to every tool subround without changing tool schema or args',
+      () async {
+    final requests = <List<LlmMessage>>[];
+    final toolSchemas = <List<Map<String, Object?>>?>[];
+    final ctrl = make((messages, {tools, conversationHash, turn, round}) async {
+      requests.add(List.of(messages));
+      toolSchemas.add(tools);
+      if (requests.length == 1) {
+        return const LlmResponse(toolCalls: [
+          LlmToolCall(id: 'display-1', name: 'display_result_list', arguments: {
+            'items': [
+              {'id': '422311', 'title': '中性条目', 'source': 'jm'}
+            ]
+          }),
+        ]);
+      }
+      return const LlmResponse(content: '核实完成');
+    });
+    appdata.settings[aiChineseReasoningSettingIndex] = '1';
+    appdata.settings[aiCapabilityDisplayResultListSettingIndex] = '1';
+    addTearDown(() =>
+        appdata.settings[aiCapabilityDisplayResultListSettingIndex] = '0');
+
+    await ctrl.send('#解id 422311',
+        availablePromptTags: aiDefaultPromptTags, persistSelections: false);
+
+    expect(requests.length, 2, reason: '应经历一次工具调用与一次收尾请求');
+    for (var i = 0; i < requests.length; i++) {
+      expect(requests[i].first.role, 'system');
+      expect(
+          requests[i].first.content, contains(aiChineseReasoningPromptSuffix),
+          reason: '第 ${i + 1} 次请求（含工具子轮）都必须带明确中文请求');
+    }
+    // 工具 schema 与参数逐字不变：中文请求串只加在 system 末尾。
+    expect(toolSchemas.first, isNotNull);
+    expect(toolSchemas[1], toolSchemas.first);
+    final assistantCall = requests[1]
+        .firstWhere((message) => message.toolCalls?.isNotEmpty ?? false)
+        .toolCalls!
+        .single;
+    expect(assistantCall.name, 'display_result_list');
+    expect((assistantCall.arguments['items'] as List).single['id'], '422311');
+    // 标签只作为 turn_context 数据下发，不进 system 规则文本。
+    final user = requests.first.lastWhere((message) => message.role == 'user');
+    expect(user.content, contains('提取数字，可能会是jm/pixiv/nh的id'));
+    expect(requests.first.first.content, isNot(contains('提取数字')));
   });
 }

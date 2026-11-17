@@ -10,6 +10,8 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/pages/ai/ai_chat_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 /// 12/13/15号计划：AI 聊天页滚动定位语义的 widget 测试。
 ///
 /// 13号计划将"切 tab 回来到底部"改为"切 tab 也保存并恢复阅读位置"，
@@ -36,6 +38,7 @@ void main() {
   late Directory tempDir;
 
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     tempDir = Directory.systemTemp.createTempSync('ai_chat_scroll_test');
     App.dataPath = tempDir.path;
     SharedPreferences.setMockInitialValues({});
@@ -59,7 +62,8 @@ void main() {
     );
   });
 
-  tearDownAll(() {
+  tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     try {
       tempDir.deleteSync(recursive: true);
     } catch (_) {}

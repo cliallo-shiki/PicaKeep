@@ -4,11 +4,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
+import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -62,13 +64,25 @@ void main() {
     appdata.settings[72] = '1';
     appdata.settings[73] = '0';
     await Directory(appdata.settings[22]).create();
-    await manager.init();
-    manager.createFolder('A');
-    manager.createFolder('B');
+    // 收藏写入口经组服务串行队列；组库与 pending 索引显式钉到本用例临时目录，
+    // 不能落到 ambient 根或 `App.dataPath`。
+    await LocalFavoriteGroupService.instance.debugReset();
+    await LocalFavoriteGroupService.instance.init(
+      dataRoots: [root.path],
+      groupRootPath: p.join(root.path, 'groups'),
+      contextIndexDirectory: p.join(root.path, 'pending-context'),
+    );
+    await manager.init(dataRoots: [root.path]);
+    await manager.createFolder('A');
+    await manager.createFolder('B');
   });
-  tearDown(() {
+  tearDown(() async {
     downloadManager.dispose();
-    manager.dispose();
+    // 顺序是硬约束：先让组服务 settle 在飞操作并关 sidecar，再关 legacy 句柄，
+    // 最后复位单例，下一个用例才能重新 init。
+    await LocalFavoriteGroupService.instance.dispose();
+    await manager.dispose();
+    await LocalFavoriteGroupService.instance.debugReset();
   });
   tearDownAll(() {
     PathProviderPlatform.instance = paths;
@@ -135,6 +149,15 @@ void main() {
   DownloadedComicTile tile(WidgetTester tester, String id) => tester
       .widgetList<DownloadedComicTile>(tiles())
       .singleWhere((w) => w.comicID == id);
+
+  /// 写库是真实 IO + 组服务串行队列：`testWidgets` 的假时钟不会推进它，必须借
+  /// `runAsync` 让真实事件循环跑完这次持久提交。提交完成后**不**在这里 pump，
+  /// 让调用方按原有节奏 `notify`，从而保留"通知合并/16ms 窗口"的既有断言口径。
+  Future<void> mutate(
+      WidgetTester tester, Future<void> Function() action) async {
+    await tester.runAsync(action);
+  }
+
   Future<void> notify(WidgetTester tester) async {
     await tester.pump();
     await tester
@@ -157,15 +180,18 @@ void main() {
     final base = logic.baseComics;
     final comics = logic.comics;
     LogManager.clear();
-    manager.addComic('A', favorite('123'));
+    await mutate(tester, () => manager.addComic('A', favorite('123')));
     await notify(tester);
     expect(tile(tester, 'jm123').isFavoriteOverride, isTrue);
     expect(find.byIcon(Icons.bookmark_rounded), findsOneWidget);
-    manager.addComic('B', favorite('123'));
-    manager.deleteComicWithTarget('A', '123', FavoriteType.jm);
+    await mutate(tester, () async {
+      await manager.addComic('B', favorite('123'));
+      await manager.deleteComicWithTarget('A', '123', FavoriteType.jm);
+    });
     await notify(tester);
     expect(tile(tester, 'jm123').isFavoriteOverride, isTrue);
-    manager.deleteComicWithTarget('B', '123', FavoriteType.jm);
+    await mutate(tester,
+        () => manager.deleteComicWithTarget('B', '123', FavoriteType.jm));
     await notify(tester);
     expect(tile(tester, 'jm123').isFavoriteOverride, isFalse);
     expect(find.byIcon(Icons.bookmark_rounded), findsNothing);
@@ -186,7 +212,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
     LogManager.clear();
-    manager.addComic('A', favorite('123'));
+    await mutate(tester, () => manager.addComic('A', favorite('123')));
     await notify(tester);
     expect(
         LogManager.logs.where((l) => l.content.startsWith('favorites.refresh')),
@@ -204,9 +230,13 @@ void main() {
     expect(scroll.pixels, greaterThan(0));
     final offset = scroll.pixels;
     LogManager.clear();
-    for (var i = 0; i < 100; i++) {
-      manager.addComic('A', favorite('${123 + i}'));
-    }
+    // 100 次单条写入 = 100 次文件夹通知；期间不 pump，16ms 窗口不会开，因此它们
+    // 必须合并成**一次**刷新。每条都是持久完成 Future，逐个 await 保证真落盘。
+    await mutate(tester, () async {
+      for (var i = 0; i < 100; i++) {
+        await manager.addComic('A', favorite('${123 + i}'));
+      }
+    });
     await notify(tester);
     final refreshes = LogManager.logs
         .where((l) => l.content.startsWith('favorites.refresh'))
@@ -232,20 +262,24 @@ void main() {
     logic.bindLocalDataRefresh();
     await tester.runAsync(() async {
       final loading = logic.reload();
-      manager.addComic('A', favorite('123'));
+      // 变更必须在 reload 在飞时发起（原语义：提交后的排空）；写入本身是持久完成
+      // Future，所以先拿到它、等 reload 结束再确认它完成，顺序不变。
+      final adding = manager.addComic('A', favorite('123'));
       await loading;
+      await adding;
     });
     await notify(tester);
     expect(tile(tester, 'jm123').isFavoriteOverride, isTrue);
     LogManager.clear();
-    manager.deleteComicWithTarget('A', '123', FavoriteType.jm);
+    await mutate(tester,
+        () => manager.deleteComicWithTarget('A', '123', FavoriteType.jm));
     await notify(tester);
     expect(
         LogManager.logs.where((l) => l.content.startsWith('favorites.refresh')),
         hasLength(1));
     expect(tile(tester, 'jm123').isFavoriteOverride, isFalse);
     // Queue a refresh then destroy the page before the 16ms window expires.
-    manager.addComic('A', favorite('123'));
+    await mutate(tester, () => manager.addComic('A', favorite('123')));
     await tester.pump();
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
@@ -266,7 +300,8 @@ void main() {
     final next = StateController.find<DownloadPageLogic>();
     expect(next, isNot(same(logic)));
     LogManager.clear();
-    manager.deleteComicWithTarget('A', '123', FavoriteType.jm);
+    await mutate(tester,
+        () => manager.deleteComicWithTarget('A', '123', FavoriteType.jm));
     await notify(tester);
     expect(
         LogManager.logs.where((l) => l.content.startsWith('favorites.refresh')),
@@ -282,7 +317,7 @@ void main() {
     appdata.settings[72] = '0';
     final logic = await launch(tester);
     LogManager.clear();
-    manager.addComic('A', favorite('123'));
+    await mutate(tester, () => manager.addComic('A', favorite('123')));
     await notify(tester);
     expect(find.byIcon(Icons.bookmark_rounded), findsNothing);
     expect(
@@ -305,7 +340,7 @@ void main() {
     navigator.push(MaterialPageRoute<void>(
         builder: (_) => const Scaffold(body: Text('Detail route'))));
     await tester.pumpAndSettle();
-    manager.addComic('A', favorite('123'));
+    await mutate(tester, () => manager.addComic('A', favorite('123')));
     await notify(tester);
     navigator.pop();
     await tester.pumpAndSettle();
@@ -324,7 +359,8 @@ void main() {
     });
     await tester.pumpAndSettle();
     LogManager.clear();
-    manager.deleteComicWithTarget('A', '123', FavoriteType.jm);
+    await mutate(tester,
+        () => manager.deleteComicWithTarget('A', '123', FavoriteType.jm));
     await notify(tester);
     expect(
         LogManager.logs.where((l) => l.content.startsWith('favorites.refresh')),
@@ -332,6 +368,20 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
+
+  /// 对话框/批量提交要等真实持久完成：借 `runAsync` 推进真实事件循环，再有界
+  /// pump。上限只用于防挂死，不是等待时长；条件不达成即判失败。
+  Future<void> until(WidgetTester tester, bool Function() ready,
+      {int maxRounds = 300, String? reason}) async {
+    for (var i = 0; i < maxRounds && !ready(); i++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(ready(), isTrue, reason: reason ?? '等待条件未达成');
+    // 条件可能在上一帧 build 之后才成立；补一帧让收尾的提示/overlay 真正上屏。
+    await tester.pump();
+  }
 
   Future<void> openBatch(WidgetTester tester, DownloadPageLogic logic) async {
     logic.selecting = true;
@@ -362,7 +412,9 @@ void main() {
     await tester.tap(find.text('A'));
     await tester.tap(find.text('B'));
     await tester.tap(find.text('添加到所选收藏夹'));
-    await tester.pumpAndSettle();
+    // 对话框提交现在要等真实持久完成：借 runAsync 推进，再有界 pump 到对话框关闭。
+    await until(tester, () => find.byType(AlertDialog).evaluate().isEmpty,
+        reason: '提交必须真实落盘后才关闭对话框');
     expect(logic.selecting, isFalse);
     expect(logic.selectedNum, 0);
     expect(logic.selected, everyElement(false));
@@ -370,7 +422,7 @@ void main() {
     expect(manager.getAllComics('A'), hasLength(2));
     expect(manager.getAllComics('B'), hasLength(2));
     expect(find.text('已添加 2 本到本地收藏（2 个收藏夹）'), findsOneWidget);
-    expect(find.byType(SnackBar),findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
@@ -385,12 +437,14 @@ void main() {
     await tester.tap(find.text('A'));
     await tester.tap(find.text('B'));
     await tester.tap(find.text('添加到所选收藏夹'));
-    await tester.pumpAndSettle();
+    await until(
+        tester, () => find.textContaining('1 项失败').evaluate().isNotEmpty,
+        reason: '失败必须在真实落盘之后才回报');
     expect(logic.selecting, isTrue);
     expect(logic.selectedNum, 2);
     expect(logic.selected, everyElement(true));
     expect(find.textContaining('1 项失败'), findsOneWidget);
-    expect(find.byType(SnackBar),findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
     expect(manager.getAllComics('A'), hasLength(2));
     expect(manager.getAllComics('B'), hasLength(1));
     db.execute('DROP TRIGGER reject');
@@ -399,14 +453,16 @@ void main() {
     await tester.tap(find.text('A'));
     await tester.tap(find.text('B'));
     await tester.tap(find.text('添加到所选收藏夹'));
-    await tester.pumpAndSettle();
+    await until(tester, () => find.byType(AlertDialog).evaluate().isEmpty,
+        reason: '重试必须真实落盘后才关闭对话框');
     expect(logic.selecting, isFalse);
     expect(manager.getAllComics('B'), hasLength(2));
     await openBatch(tester, logic);
     await tester.tap(find.text('A'));
     await tester.tap(find.text('B'));
     await tester.tap(find.text('添加到所选收藏夹'));
-    await tester.pumpAndSettle();
+    await until(tester, () => find.byType(AlertDialog).evaluate().isEmpty,
+        reason: '全部已存在也必须真正走完提交');
     expect(logic.selecting, isFalse);
     expect(logic.selectedNum, 0);
     await tester.pumpWidget(const SizedBox());
@@ -422,7 +478,8 @@ void main() {
     logic.selectedNum = 1;
     await tester.tap(find.text('A'));
     await tester.tap(find.text('添加到所选收藏夹'));
-    await tester.pumpAndSettle();
+    await until(tester, () => find.byType(AlertDialog).evaluate().isEmpty,
+        reason: '提交必须真实落盘后才关闭对话框');
     expect(manager.getAllComics('A'), hasLength(2));
     expect(logic.selecting, isTrue);
     expect(logic.selectedNum, 1);

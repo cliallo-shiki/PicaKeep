@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import '../../components/ai_result_cover.dart';
+import '../../components/progress_bar.dart';
 import '../../foundation/ai/ai_download_queue.dart';
 import '../../foundation/ai/ai_result_item.dart';
+import '../../foundation/cover_lifecycle_store.dart';
 import '../../foundation/online_download_manager.dart';
 
 class AiDownloadListPage extends StatefulWidget {
@@ -296,7 +299,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                                       ? Theme.of(context).colorScheme.primary
                                       : null,
                                 )
-                              : _coverImage(item.coverUrl),
+                              : _coverImage(item),
                           title: Text(
                             item.title,
                             maxLines: 2,
@@ -377,27 +380,14 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
   //  辅助 Widgets
   // ────────────────────────────────────────────────────────
 
-  Widget _coverImage(String url) {
-    if (url.isEmpty) {
-      return const SizedBox(
-        width: 40,
-        height: 56,
-        child: Icon(Icons.image_not_supported_outlined),
-      );
-    }
+  Widget _coverImage(AiResultItem item) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(4),
-      child: Image.network(
-        url,
-        width: 40,
-        height: 56,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => const SizedBox(
+      child: AiResultCover(
+          item: item,
           width: 40,
           height: 56,
-          child: Icon(Icons.image_not_supported_outlined),
-        ),
-      ),
+          requestCategory: CoverOwnerKind.aiDownloadQueue),
     );
   }
 
@@ -475,14 +465,21 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   clipBehavior: Clip.antiAlias,
-                  child: task.taskCover.isEmpty
-                      ? const Center(child: Icon(Icons.image_not_supported_outlined))
-                      : Image.network(
-                          task.taskCover,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) =>
-                              const Center(child: Icon(Icons.broken_image_outlined)),
-                        ),
+                  child: AiResultCover(
+                    item: AiResultItem(
+                      id: task.taskId,
+                      source: task.sourceKey,
+                      title: task.taskTitle,
+                      author: '',
+                      coverUrl: task.taskCover,
+                      tags: const [],
+                      availability: const {},
+                    ),
+                    width: 84,
+                    height: 114,
+                    requestCategory: CoverOwnerKind.aiDownloadQueue,
+                    headersBuilder: () => task.taskCoverHeaders,
+                  ),
                 ),
                 if (_selectingTasks)
                   Positioned(
@@ -538,7 +535,10 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                       ),
                     ),
                   const SizedBox(height: 4),
-                  LinearProgressIndicator(
+                  // 066 A2：与下载管理器 A1 **同源同批**（同一份
+                  // `OnlineDownloadTask.progress`、同一个表达式），避免同一份
+                  // 数据出现两种视觉。只换控件，布局不动。
+                  PkProgressBar(
                     value: task.completed ? 1 : task.progress.clamp(0.0, 1.0),
                   ),
                 ],

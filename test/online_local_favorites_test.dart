@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
@@ -52,12 +53,25 @@ void main() {
             '${workspace.path}/${DateTime.now().microsecondsSinceEpoch}')
         .create();
     setManagedDataRootOverride(root.path);
+    // 只为跨用例复位：把上一例（可能在 tearDown 中途失败）留下的 `_disposed` /
+    // `_store` 残留清掉，免得本例的写入口看到"服务已关闭"。
+    await LocalFavoriteGroupService.instance.debugReset();
     await manager.init();
+    // 清场同样是持久完成 Future：不 await 会让后续断言看到上一个用例的夹。
     for (final folder in manager.folderNames) {
-      manager.deleteFolder(folder);
+      await manager.deleteFolder(folder);
     }
   });
-  tearDown(() => manager.dispose());
+  tearDown(() async {
+    // 顺序是硬约束：本文件的提交链路经组服务写库，必须先让服务 settle 在飞操作
+    // 并关 sidecar，再关 legacy 句柄，最后复位单例（`dispose()` 之后 `init()` 会
+    // 直接以"收藏分组服务已关闭"失败，而下一例的 setUp 还要再 init）。
+    // 三句都必须 await：`dispose()` 是 `Future<void>`，不等待会让下一个用例继承
+    // 未关闭的句柄与未复位状态，Windows 上尤其明显。
+    await LocalFavoriteGroupService.instance.dispose();
+    await manager.dispose();
+    await LocalFavoriteGroupService.instance.debugReset();
+  });
   tearDownAll(() {
     PathProviderPlatform.instance = originalPaths;
     setManagedDataRootOverride(null);
@@ -87,11 +101,32 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  /// 有界等待真实落盘。
+  ///
+  /// 提交链路是真实 IO + 串行队列（队列还跑在 `Zone.root`）：`pumpAndSettle` 只
+  /// 推进帧，不会让真实事件循环跑起来，写库 Future 永远不返回，此时读入口看到
+  /// 的还是提交前的状态。必须借 `runAsync` 让真实事件循环跑一轮，再有界 pump。
+  /// 上限只防挂死，不是等时长；条件每轮都检查，不达成即判失败。
+  Future<void> until(WidgetTester tester, bool Function() ready,
+      {int maxRounds = 300, String? reason}) async {
+    for (var i = 0; i < maxRounds && !ready(); i++) {
+      await tester
+          .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(ready(), isTrue, reason: reason ?? '等待条件未达成');
+    await tester.pump();
+  }
+
   void sourceTest<T>(String name, BaseOnlineComicPage<T> page, T data,
       FavoriteType type, String target, String author) {
     testWidgets('$name 新建收藏夹为暂存，点完成后才写库且重开数据库仍可读', (tester) async {
       await launch(tester, page, data);
-      expect(find.text('暂无收藏夹，请先新建'), findsOneWidget);
+      // 空库时提示"新建后会如何生效"。这条断言原本只是拿空态文案当
+      // "面板已打开"的信号，真正守的是下面 L127-135 的暂存语义；
+      // 文案随预览原型（`_ProtoPanelEmptyBody`）更新。
+      expect(find.text('新建收藏夹后会自动勾选'), findsOneWidget,
+          reason: '空库时提示新建后会如何生效（文案随原型更新）');
 
       // 新建仅进入暂存：此时未建夹、未收藏，也不应有成功提示。
       await tester.enterText(find.byType(TextField), '我的收藏');
@@ -104,19 +139,32 @@ void main() {
 
       // 点「完成」才真正提交。
       await tester.tap(find.text('完成'));
-      await tester.pumpAndSettle();
+      // 提交是持久完成 Future：必须等真实写库落地后再断言，不能只看帧。
+      // 谓词必须**同时**要求夹与漫画可读：`_submit()` 里建夹（`createFolder`）与
+      // 插条目（`addComicsToFolders`）是两次独立写入，前者先落库并发布，后者可能
+      // 仍在飞；只等夹名出现会在插条目之前就通过，下面的 `.single` 便会因空列表
+      // 抛 `Bad state: No element`。
+      await until(
+          tester,
+          () =>
+              manager.folderNames.contains('我的收藏') &&
+              manager.getAllComics('我的收藏').isNotEmpty,
+          reason: '点「完成」后必须夹与漫画都真正落盘');
       expect(manager.folderNames, ['我的收藏']);
       final saved = manager.getAllComics('我的收藏').single;
       expect(saved.target, target);
       expect(saved.type, type);
       expect(saved.author, author);
       expect(saved.name, 'Fixture');
+      // 成功反馈在对话框关闭后才上屏：同样有界等待，不猜时长。
+      await until(tester, () => find.text('已添加到本地收藏').evaluate().isNotEmpty,
+          reason: '提交成功后必须给出成功反馈');
       expect(find.text('已添加到本地收藏'), findsOneWidget);
-      expect(find.byType(SnackBar),findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
 
       // 重开数据库仍可读。
       await tester.runAsync(() async {
-        manager.dispose();
+        await manager.dispose();
         await manager.init();
       });
       expect(manager.comicExists('我的收藏', target, type.key), isTrue);
@@ -222,11 +270,15 @@ void main() {
         author: '',
         type: FavoriteType.nhentai,
         tags: []);
-    manager.createFolder('A');
-    manager.createFolder('B');
-    manager.addComic('A', item);
-    manager.addComic('A', other);
-    manager.addComic('B', item);
+    // 建夹与加条目都是持久完成 Future：`testWidgets` 的假时钟不会推进真实 IO，
+    // 裸 await 会永远等不到（旧写法在 Windows 上直接 10 分钟超时）。
+    await tester.runAsync(() async {
+      await manager.createFolder('A');
+      await manager.createFolder('B');
+      await manager.addComic('A', item);
+      await manager.addComic('A', other);
+      await manager.addComic('B', item);
+    });
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(
             body: Builder(
@@ -249,7 +301,9 @@ void main() {
 
     // 提交后：A 中的本项被移除，同 ID 不同源保留，B 仍保留。
     await tester.tap(find.text('完成'));
-    await tester.pumpAndSettle();
+    // 只在真正落盘之后才断言（对话框会随提交结果关闭；失败会留在原地）。
+    await until(tester, () => find.text('完成').evaluate().isEmpty,
+        reason: '点「完成」后必须真正提交并关闭对话框');
     expect(manager.comicExists('A', '123', FavoriteType.jm.key), isFalse);
     expect(manager.comicExists('A', '123', FavoriteType.nhentai.key), isTrue);
     expect(manager.comicExists('B', '123', FavoriteType.jm.key), isTrue);

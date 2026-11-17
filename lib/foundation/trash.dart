@@ -9,6 +9,8 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'cover_local_owners.dart';
+import 'cover_cache.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/local_library.dart';
@@ -30,6 +32,7 @@ const deleteBehaviorPermanent = 'permanent';
 const localTrashDirectoryName = '.picakeep_trash';
 const deleteFailureLocalPathNotFound = 'local_path_not_found';
 const deleteFailurePermissionDenied = 'permission_denied';
+const deleteFailureCoverPreservation = 'cover_preservation_failed';
 const _storageAccessChannelName = 'lingxue.picakeep/storage_access';
 const _androidApplicationId = 'lingxue.picakeep';
 
@@ -721,6 +724,8 @@ String deleteFailureMessage(String? error) {
       return '当前路径权限不足，无法删除。请检查 Shizuku 授权 / Root 模式，或改用可访问目录。';
     case deleteFailureLocalPathNotFound:
       return '未找到可删除的本地目录或下载记录。';
+    case deleteFailureCoverPreservation:
+      return '封面保留未完成，已保留本地文件。请恢复封面读取后重试删除。';
     case 'delete_failed':
     case null:
       return '删除失败';

@@ -1,8 +1,10 @@
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter_reorderable_grid_view/widgets/reorderable_builder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
@@ -13,23 +15,73 @@ import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/download.dart';
+import 'package:picakeep/foundation/local_favorite_group_models.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart'
+    show LocalFavoriteOperationToken;
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorites_update.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import '../../components/scrollable.dart';
 import '../local_search_page.dart';
+import 'favorite_group_actions.dart';
+import 'favorite_group_bridge.dart';
+import 'favorite_group_folder_tile.dart';
+import 'favorite_group_pager.dart';
+import 'favorite_group_tab_strip.dart';
 import 'local_favorites.dart';
 import 'network_favorites_page.dart';
 
 const _kSecondaryTopBarHeight = 48.0;
 const _kDrawerAnimationDuration = Duration(milliseconds: 220);
 
+/// 抽屉流里"组数据还没到"那一块的占位高度：够放一个转圈，又不至于把
+/// 上方的网络源区与操作区顶出屏幕。
+const _kGroupFlowLoadingHeight = 120.0;
+
+/// 抽屉流里空分组空态的**最小**高度。
+///
+/// `FavoriteGroupEmptyState` 内部是 `Center` + `SingleChildScrollView`，本身没有
+/// 固有高度；放进 `SliverToBoxAdapter` 必须给一个定值，否则高度无界。
+///
+/// 实测高度（`_groupEmptyStateHeight`）的真实价值**不是**"消除 RenderFlex"——
+/// 空态内层的 `SingleChildScrollView` 本来就能自己滚，不会抛 overflow；
+/// 价值在于**别让那层内层 SCSV 抢走外层的拖拽**（嵌套滚动陷阱：手指落在空态
+/// 区域时先被内层消费，外层整页滚不动）。给足高度后内层没有可滚范围，手势
+/// 直接透到外层。212 vs 200 那 12 dp 的差别不必强调，这里作为下限保留。
+const _kGroupFlowEmptyMinHeight = 200.0;
+
+/// 空态内容的固定垂直间隙（图标↔标题 12 + 标题↔副标题 4 + 副标题↔按钮 16）。
+const _kGroupEmptyStateGaps = 12.0 + 4.0 + 16.0;
+
+/// 空态里按钮行的最小高度（`FilledButton` 的 40 dp 视觉高度 + Wrap 余量）。
+const _kGroupEmptyStateButtonRow = 44.0;
+
+/// pager 多选栏的**最小**高度（1 倍字号下"标题 + 动作"同行的实际栏高）。
+///
+/// 不能当定值用：2 倍字号下 `_buildSelectionBar` 的两层 `Wrap` 会换行，栏变高，
+/// 而外层只能从网格高度里让出差额——网格不可滚，被裁的夹就救不回来了。
+/// 真实高度由 `_groupSelectionBarHeight` 按当帧宽度/字号实测后取 max。
+const _kGroupSelectionBarHeight = 56.0;
+
 enum FavoritesView { local, remote }
+
+/// 长按分组页签弹出的**组菜单**里的动作。
+///
+/// 菜单是"针对某一组"的（用户原话「还能具体到某个菜单」），所以每一项都作用于
+/// 被长按的那一组，而不是"当前选中的组"。
+enum _GroupManageAction {
+  rename,
+  reorderFolders,
+  reorderGroups,
+  createGroup,
+  delete,
+}
 
 String _favoritesViewLabel(FavoritesView view) {
   switch (view) {
@@ -62,11 +114,31 @@ String _favoritesViewToSetting(FavoritesView view) {
 
 class _FavoritesPageSession {
   static String? currentFolder;
+
+  /// 当前选中的**组 ID**（权威身份，不是下标，也不是组名）。
+  static String? currentGroupId;
   static bool foldersExpanded = true;
 }
 
 class MainFavoritesPage extends StatefulWidget {
   const MainFavoritesPage({super.key});
+
+  /// 仅供测试：清空跨页面实例保留的会话状态（夹 / 组 / 开合）。
+  ///
+  /// 生产代码不调用。页面在 `initState` 里从 `_FavoritesPageSession` 还原是
+  /// **刻意**的"切到别的 tab 再回来仍在原夹"行为，别为此改还原逻辑；
+  /// 测试需要每条用例都从确定的根状态开始，所以给一个显式重置入口。
+  ///
+  /// 不重置的后果（167 实测）：上一条用例停在夹内 ⇒ `currentFolder` 残留 ⇒
+  /// 新页面挂载即还原成"在夹里" ⇒ `_drawerVisible == false` ⇒ 抽屉被
+  /// `AnimatedSlide` 平移出视口（整条 -100% 高）。此时内容区 `maxScrollExtent`
+  /// 为 0，`ensureVisible` **没有位移可做**，分组 chip 永远救不回视口。
+  @visibleForTesting
+  static void debugResetSession() {
+    _FavoritesPageSession.currentFolder = null;
+    _FavoritesPageSession.currentGroupId = null;
+    _FavoritesPageSession.foldersExpanded = true;
+  }
 
   @override
   State<MainFavoritesPage> createState() => _MainFavoritesPageState();
@@ -81,8 +153,15 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       RemoteLibraryClient.tryFromCurrentSettings();
 
   StreamSubscription<List<FavGroup>>? _foldersSubscription;
+  StreamSubscription<FavoriteGroupUiSnapshot>? _groupsSubscription;
 
   bool _loading = true;
+
+  /// 抽屉开合，**只承载远程视图语义**。
+  ///
+  /// 本地视图的可见性由 `_drawerVisible` 决定（本地恒展开），本字段在本地
+  /// 近似"只写不读"——它仍被写入/还原，只是不参与本地可见性判断。
+  /// **别用它判断本地是否可见**，也别说"`false` 就是收起了"。
   bool _foldersExpanded = true;
   String? _currentFolder;
   ComicSource? _selectedNetworkSource;
@@ -96,6 +175,61 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   String? _loadIssue;
   DateTime? _lastManualRemoteRefreshAt;
 
+  // ── 分组（本地视图）──────────────────────────────────────────────────────
+  //
+  // `_groupsSnapshot` 只由数据层已提交快照赋值：切组**不重读**，也不 init 两库。
+  // 结构操作（增改排删/移动/复制）失败时不改写快照，界面停在旧状态并提示原因。
+  FavoriteGroupUiSnapshot? _groupsSnapshot;
+  String? _selectedGroupId;
+  String? _groupIssue;
+  bool _groupLoading = false;
+  bool _groupRecoveryRetrying = false;
+  String? _groupRecoveryIssue;
+  bool _groupStructureBusy = false;
+
+  /// 打开中的夹是否属于当前组以外（从搜索结果直接进夹时会出现）。
+  String? _currentFolderGroupId;
+
+  /// 抽屉流里的分组段此刻是否处于多选态（只用于外层高度：多选栏 +56）。
+  ///
+  /// 权威状态在 `FavoriteGroupPager` 内部；这里只是它的一个镜像，
+  /// 由 `onEnterSelectionChanged` 回填，**不**参与任何选中判定。
+  bool _groupFlowSelecting = false;
+
+  /// 指挥 pager 退出多选的通道（系统返回键在收藏页拦下"退多选"这一层时用）。
+  ///
+  /// 用控制器而不是"页面自己把 `_groupFlowSelecting` 置 false"：多选的真实
+  /// 状态在 pager 的私有字段里，页面单方面改标志会让多选栏/夹高亮还留着，
+  /// 与高度算式不一致。见 `PagerSelectionController` 的注释。
+  final PagerSelectionController _groupSelection = PagerSelectionController();
+
+  /// 指挥**夹内漫画多选**退出的通道（与上面那条并列，各管一层）。
+  ///
+  /// 夹内多选状态在 `ComicsPageView._selecting` 里，收藏页拿不到；返回键先被
+  /// 本页 `PopScope` 接走，所以必须由这里下发"退回不选"。见
+  /// `ComicsSelectionController` 的注释。
+  final ComicsSelectionController _comicSelection = ComicsSelectionController();
+
+  /// 量"分组段顶部在屏幕上的 y"用的锚点（见 [_availableFlowHeight]）。
+  final GlobalKey _groupFlowAnchorKey = GlobalKey();
+
+  /// 多选栏的**真实高度**（由 `FavoriteGroupPager` 内部 `AnimatedSize` 量得，
+  /// 经 `onSelectionBarHeightChanged` 上报）。
+  ///
+  /// 为什么不再手算：手算的 `_groupSelectionBarHeight` 按字宽/行高 + 内边距 + 余量
+  /// 拼出 ~110 dp，而 `Wrap` 真实布局只有 ~52 dp ⇒ 蓝条被撑高、底部留白
+  /// （227 用户反馈「怎么变的更高了」）。现在以**真实测量**为准。
+  ///
+  /// null = 还没上报过（首次进入多选），[contentH] 用
+  /// [_kGroupSelectionBarHeight] 兜底一帧。
+  double? _selectionBarHeight;
+
+  /// pager 上报多选栏真实高度（pager 侧已去重，只在数值变化时报）。
+  void _handleSelectionBarHeightChanged(double height) {
+    if (!mounted || _selectionBarHeight == height) return;
+    setState(() => _selectionBarHeight = height);
+  }
+
   // 后台静默刷新进行中的计数。localDataVersion 等触发 _loadFolders(quiet: true)
   // 期间，LocalFavoritesManager.init() 会无条件经 allFoldersStream 发出旁路通知
   // （_handleFoldersChanged），该路径同样必须以 quiet 语义处理，否则本地视图浏览
@@ -104,14 +238,31 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   bool get _isRemoteView => _view == FavoritesView.remote;
 
+  /// 抽屉此刻是否**真的可见** —— 构建处读抽屉状态的唯一判据。
+  ///
+  /// 本地视图恒展开（只要没进夹、没选中网络源）：夹列表页就是整页滚动流
+  /// （网络源区 → 5 个操作按钮 → 分组 chip 行 → 夹网格），没有"再点一下
+  /// 才展开"的第二态。进夹与选中网络源仍收起，因为那两态的内容区是另一片
+  /// 独立内容，展开的抽屉（不透明 `Material`，几何与内容区完全重合）会把
+  /// 它整块盖住。
+  ///
+  /// 远程视图完全沿用旧语义，由 `_foldersExpanded` 原样承载。
+  bool get _drawerVisible => _isRemoteView
+      ? _foldersExpanded
+      : (_currentFolder == null && _selectedNetworkSource == null);
+
   @override
   void initState() {
     super.initState();
     // 同步还原上次会话状态，使第一帧就是正确展开状态，避免从默认值动画过去
     _currentFolder = _FavoritesPageSession.currentFolder;
-    _foldersExpanded = _FavoritesPageSession.currentFolder != null
+    _selectedGroupId = _FavoritesPageSession.currentGroupId;
+    // 夹列表页的初始开合直接问 `_drawerVisible`：本地恒展开、远程按
+    // `_foldersExpanded`（首帧仍是它的初始值 true），与后续构建同一判据。
+    _foldersExpanded = _currentFolder != null
         ? _FavoritesPageSession.foldersExpanded
-        : true;
+        : _drawerVisible;
+    _FavoritesPageSession.foldersExpanded = _foldersExpanded;
     ComicSource.availabilityChanges.addListener(_handleSourceAvailability);
     App.localDataVersion.addListener(_handleLocalDataRefresh);
     App.serviceConfigVersion.addListener(_handleLocalDataRefresh);
@@ -129,6 +280,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     App.serviceConfigVersion.removeListener(_handleLocalDataRefresh);
     App.serviceRuntimeVersion.removeListener(_handleLocalDataRefresh);
     _foldersSubscription?.cancel();
+    _groupsSubscription?.cancel();
     _foldersScrollController.dispose();
     super.dispose();
   }
@@ -136,7 +288,9 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   void _handleSourceAvailability() {
     if (!mounted) return;
     setState(() {
-      if (_selectedNetworkSource?.isEnabled == false) _selectedNetworkSource = null;
+      if (_selectedNetworkSource?.isEnabled == false) {
+        _selectedNetworkSource = null;
+      }
     });
   }
 
@@ -190,6 +344,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       return;
     }
     await _favoritesManager.init();
+    await _loadGroups(quiet: quiet);
     if (await LocalLibraryManager().shouldUseDirectCurrentDownloadManager()) {
       await DownloadManager().init();
     }
@@ -311,6 +466,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     }
     setState(() {
       _view = nextView;
+      _foldersExpanded = nextView == FavoritesView.remote;
+      _FavoritesPageSession.foldersExpanded = _foldersExpanded;
       _loading = true;
       _loadIssue = null;
     });
@@ -334,6 +491,763 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     unawaited(_loadFolders(forceRemoteRefresh: true));
   }
 
+  // ══════════════════════════════════════════════════════════════════════════
+  // 分组（本地视图）
+  // ══════════════════════════════════════════════════════════════════════════
+
+  /// 读取分组快照。
+  ///
+  /// 只在**首次进入**与**结构提交事件**时调用；切组不走这里（切组只改
+  /// `_selectedGroupId`，不重读、不 init 两库、不全局 refresh）。
+  Future<void> _loadGroups({bool quiet = false}) async {
+    if (!mounted || _groupRecoveryRetrying) return;
+    _groupsSubscription ??= FavoriteGroupUiBridge.snapshots.listen((snapshot) {
+      if (!mounted) return;
+      _applyGroupsSnapshot(snapshot);
+    });
+    if (_groupsSnapshot == null) {
+      setState(() {
+        _groupLoading = true;
+        _groupIssue = null;
+      });
+    }
+    try {
+      await FavoriteGroupUiBridge.ensureReady();
+      final snapshot = FavoriteGroupUiBridge.snapshot;
+      if (!mounted) return;
+      if (snapshot == null) {
+        setState(() {
+          _groupLoading = false;
+          _groupIssue = '收藏分组还没有准备好';
+        });
+        return;
+      }
+      _applyGroupsSnapshot(snapshot);
+    } on LocalFavoriteGroupException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _groupLoading = false;
+        _groupIssue = e.message.trim().isEmpty ? '收藏分组读取失败' : e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _groupLoading = false;
+        _groupIssue = '收藏分组读取失败：$e';
+      });
+    }
+  }
+
+  Future<void> _retryGroups() async {
+    if (!mounted || _groupRecoveryRetrying) return;
+    setState(() {
+      _groupRecoveryRetrying = true;
+      _groupLoading = true;
+      _groupIssue = null;
+      _groupRecoveryIssue = null;
+    });
+    try {
+      await FavoriteGroupUiBridge.retryRecovery();
+      if (!mounted) return;
+      final snapshot = FavoriteGroupUiBridge.snapshot;
+      if (snapshot == null || snapshot.restricted) {
+        final reason = FavoriteGroupUiBridge.restrictionReason?.trim();
+        final issue = reason == null || reason.isEmpty
+            ? '收藏分组恢复未完成，请重试'
+            : '收藏分组恢复未完成：$reason';
+        _groupRecoveryRetrying = false;
+        _groupRecoveryIssue = issue;
+        setState(() {
+          _groupLoading = false;
+          _groupIssue = issue;
+        });
+        return;
+      }
+      _groupRecoveryRetrying = false;
+      _applyGroupsSnapshot(snapshot);
+    } on LocalFavoriteGroupException catch (error) {
+      if (!mounted) return;
+      final reason =
+          error.message.trim().isEmpty ? error.code : error.message.trim();
+      final opId = error.opId;
+      final issue = '收藏分组恢复失败'
+          '${opId == null ? '' : '（op=$opId）'}：$reason';
+      _groupRecoveryRetrying = false;
+      _groupRecoveryIssue = issue;
+      setState(() {
+        _groupLoading = false;
+        _groupIssue = issue;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      final restriction = FavoriteGroupUiBridge.restrictionReason?.trim();
+      final issue = restriction == null || restriction.isEmpty
+          ? '收藏分组恢复失败：$error'
+          : '收藏分组恢复失败：$restriction';
+      _groupRecoveryRetrying = false;
+      _groupRecoveryIssue = issue;
+      setState(() {
+        _groupLoading = false;
+        _groupIssue = issue;
+      });
+    } finally {
+      _groupRecoveryRetrying = false;
+    }
+  }
+
+  void _applyGroupsSnapshot(FavoriteGroupUiSnapshot snapshot) {
+    var nextSelected = _selectedGroupId;
+    // 选中组不在了（被删/被合并）→ 回到默认组。这是**唯一**的自动改选，
+    // 不在别处"顺手"把用户拉回默认组。
+    if (nextSelected == null || snapshot.groupById(nextSelected) == null) {
+      nextSelected = snapshot.defaultGroupId;
+    }
+    setState(() {
+      _groupsSnapshot = snapshot;
+      _selectedGroupId = nextSelected;
+      _groupLoading = _groupRecoveryRetrying;
+      if (!snapshot.restricted) _groupRecoveryIssue = null;
+      // 受限（pending 未恢复／sidecar 打不开／根切换中）不是"空库"：必须显示
+      // 原因与重试，否则用户会以为收藏分组数据丢了。
+      _groupIssue = snapshot.restricted
+          ? (_groupRecoveryIssue ??
+              FavoriteGroupUiBridge.restrictionReason ??
+              '收藏分组暂不可用，请重试')
+          : null;
+      _FavoritesPageSession.currentGroupId = nextSelected;
+    });
+  }
+
+  FavoriteGroupUiSnapshot? get _snapshot => _groupsSnapshot;
+
+  /// 当前组的夹（快照给出的顺序与数量，页面不再查库）。
+  List<FavoriteGroupFolder> _foldersForGroup(String groupId) {
+    final snapshot = _snapshot;
+    if (snapshot == null) return const [];
+    return [
+      for (final folder in snapshot.foldersOf(groupId))
+        FavoriteGroupFolder(
+          folderName: folder.folderName,
+          count: snapshot.countOf(folder.folderName),
+        ),
+    ];
+  }
+
+  /// pager 需要的组段落。
+  List<FavoriteGroupSection> _groupSections() {
+    final snapshot = _snapshot;
+    if (snapshot == null) return const [];
+    return [
+      for (final group in snapshot.groups)
+        FavoriteGroupSection(
+          groupId: group.groupId,
+          label: group.displayName,
+          isDefault: group.isDefault,
+          folders: _foldersForGroup(group.groupId),
+        ),
+    ];
+  }
+
+  void _selectGroup(String groupId) {
+    if (_selectedGroupId == groupId) return;
+    setState(() {
+      _selectedGroupId = groupId;
+      _FavoritesPageSession.currentGroupId = groupId;
+      // 夹内容页是否退出由用户决定：不因为切组就把正在看的夹关掉。
+    });
+  }
+
+  /// 包一次结构操作：置忙、await、失败提示、成功后按快照刷新。
+  ///
+  /// **成功判定严格依赖 `await` 的完成**：没有持久完成就报成功，重启后用户会
+  /// 看到数据没变（或半截结果）。
+  Future<bool> _runGroupOperation(
+    Future<void> Function() operation, {
+    required String failureLabel,
+    String? successMessage,
+  }) async {
+    if (_groupStructureBusy) return false;
+    if (_groupsSnapshot?.restricted ?? false) {
+      // 受限时数据层会拒绝写入；这里先给出可读原因，避免走到一半才失败。
+      showFavoriteGroupMessage(
+        context,
+        FavoriteGroupUiBridge.restrictionReason ?? '收藏分组暂不可用，请重试',
+      );
+      return false;
+    }
+    setState(() => _groupStructureBusy = true);
+    var ok = false;
+    try {
+      await operation();
+      ok = true;
+    } on LocalFavoriteGroupException catch (e) {
+      if (mounted) {
+        showFavoriteGroupMessage(
+          context,
+          '$failureLabel：${favoriteGroupErrorText(e)}',
+        );
+      }
+      return false;
+    } catch (e) {
+      if (mounted) {
+        showFavoriteGroupMessage(context, '$failureLabel：$e');
+      }
+      return false;
+    } finally {
+      if (mounted) setState(() => _groupStructureBusy = false);
+    }
+    if (!mounted) return ok;
+    final snapshot = FavoriteGroupUiBridge.snapshot;
+    if (snapshot != null) _applyGroupsSnapshot(snapshot);
+    if (successMessage != null) {
+      showFavoriteGroupMessage(context, successMessage);
+    }
+    return ok;
+  }
+
+  Future<void> _createGroup() async {
+    final name = await showFavoriteGroupNameDialog(
+      context,
+      title: '新建分组',
+      nameLabel: '分组名称',
+      confirmLabel: '新建',
+    );
+    if (name == null || !mounted) return;
+    await _commitCreateGroup(name);
+  }
+
+  /// 真正建组（名字已经拿到）。与 [_createGroup] 拆开是为了让「新建」两档弹层
+  /// 与旧的单档对话框**共用同一段执行逻辑**，不出现两套成功判定。
+  Future<void> _commitCreateGroup(String name) async {
+    String? createdId;
+    final ok = await _runGroupOperation(
+      () async {
+        createdId = await FavoriteGroupUiBridge.createGroup(name);
+      },
+      failureLabel: '新建分组失败',
+    );
+    if (!ok || !mounted) return;
+    // 新建成功后切到新组：用户刚建它，显然想往里放东西。
+    final id = createdId;
+    if (id != null) _selectGroup(id);
+    showFavoriteGroupMessage(context, '已新建分组「$name」');
+  }
+
+  Future<void> _renameGroup(String groupId) async {
+    final snapshot = _snapshot;
+    final group = snapshot?.groupById(groupId);
+    if (group == null) return;
+    final name = await showFavoriteGroupNameDialog(
+      context,
+      title: group.isDefault ? '重命名默认组' : '重命名分组',
+      // 默认组也是"分组"，标签不跟着 title 变成"组名称"，避免同一实体两种叫法。
+      nameLabel: '分组名称',
+      initialValue: group.displayName,
+      confirmLabel: '保存',
+    );
+    if (name == null || !mounted || name == group.displayName) return;
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.renameGroup(groupId, name),
+      failureLabel: '重命名失败',
+    );
+    if (ok && mounted) {
+      showFavoriteGroupMessage(context, '已重命名为「$name」');
+    }
+  }
+
+  Future<void> _deleteGroup(String groupId) async {
+    final snapshot = _snapshot;
+    final group = snapshot?.groupById(groupId);
+    if (group == null) return;
+    if (group.isDefault) {
+      // 默认组的删除入口本身就不给，这里再兜一层，避免任何调用路径绕过。
+      showFavoriteGroupMessage(context, '默认分组不能删除');
+      return;
+    }
+    final defaultName = snapshot?.defaultGroup?.displayName ?? '默认';
+    final confirmed = await confirmDeleteFavoriteGroup(
+      context,
+      displayName: group.displayName,
+      folderCount: group.folderCount,
+      defaultGroupName: defaultName,
+    );
+    if (!confirmed || !mounted) return;
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.deleteGroup(groupId),
+      failureLabel: '删除分组失败',
+    );
+    if (!ok || !mounted) return;
+    final next = _snapshot;
+    // 删的是当前组 → 明确切到默认组（不靠快照回调的兜底顺序猜）。
+    if (_selectedGroupId == groupId) {
+      _selectGroup(next?.defaultGroupId ?? '');
+    }
+    showFavoriteGroupMessage(
+      context,
+      group.folderCount == 0
+          ? '已删除分组「${group.displayName}」'
+          : '已删除分组「${group.displayName}」，'
+              '${group.folderCount} 个收藏夹已迁回「$defaultName」',
+    );
+  }
+
+  Future<void> _reorderGroups() async {
+    final snapshot = _snapshot;
+    if (snapshot == null || snapshot.groups.isEmpty) return;
+    final ordered = await Navigator.of(context).push<List<String>>(
+      MaterialPageRoute(
+        builder: (_) => _FavoriteGroupsReorderPage(
+          groups: [
+            for (final group in snapshot.groups)
+              (groupId: group.groupId, label: group.displayName),
+          ],
+        ),
+      ),
+    );
+    if (ordered == null || !mounted) return;
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.reorderGroups(ordered),
+      failureLabel: '分组排序保存失败',
+    );
+    if (ok && mounted) showFavoriteGroupMessage(context, '分组顺序已保存');
+  }
+
+  /// 移动收藏夹到另一个组。
+  ///
+  /// [fromGroupId] 是**这些夹当前所属的组**（用于在选择器里把它标成"当前组"
+  /// 并排除掉）。空组「移入」时传 null：那些夹来自别的组，当前组恰恰是合法
+  /// 目标，不能排除。
+  Future<void> _moveFolders(List<String> folderNames,
+      {String? fromGroupId}) async {
+    final snapshot = _snapshot;
+    if (snapshot == null) return;
+    final sourceGroupId = fromGroupId;
+    final targetGroupId = await showFavoriteGroupTargetPicker(
+      context,
+      groups: [
+        for (final group in snapshot.groups)
+          (
+            groupId: group.groupId,
+            displayName: group.displayName,
+            isDefault: group.isDefault,
+          ),
+      ],
+      title: folderNames.length == 1
+          ? '移动「${folderNames.single}」到'
+          : '移动 ${folderNames.length} 个收藏夹到',
+      // 只有"夹本来就在当前组"时才把当前组排除（移到自己没有意义）；
+      // 空组移入时当前组正是目标，必须可选。
+      excludeGroupId: sourceGroupId,
+      currentGroupId: sourceGroupId,
+    );
+    if (targetGroupId == null || !mounted) return;
+    await _moveFoldersTo(folderNames, targetGroupId);
+  }
+
+  /// 就地选目标态的执行入口：目标组已由用户在分组栏选好，直接执行。
+  ///
+  /// 与 [_moveFolders] 共用同一段执行/提示逻辑（[_moveFoldersTo]），只是跳过
+  /// 选择器 —— 这就是「不弹任何面板、就地选目标」的落点。
+  Future<void> _moveFoldersTo(
+      List<String> folderNames, String targetGroupId) async {
+    final snapshot = _snapshot;
+    if (snapshot == null) return;
+    final targetName = snapshot.groupById(targetGroupId)?.displayName ?? '目标分组';
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.moveFolders(
+        folders: folderNames,
+        targetGroupId: targetGroupId,
+      ),
+      failureLabel: '移动收藏夹失败',
+    );
+    if (ok && mounted) {
+      showFavoriteGroupMessage(
+        context,
+        folderNames.length == 1
+            ? '「${folderNames.single}」已移动到「$targetName」'
+            : '${folderNames.length} 个收藏夹已移动到「$targetName」',
+      );
+    }
+  }
+
+  /// 复制收藏夹到目标组。
+  ///
+  /// 逐个夹顺序提交：单个夹的重试复用**同一个 opId**，所以中途失败重试不会
+  /// 造出第二份副本；已成功的夹不再重复复制。数据层负责唯一命名，UI 不自造名字。
+  Future<void> _copyFolders(List<String> folderNames) async {
+    if (_groupStructureBusy || _snapshot == null || folderNames.isEmpty) return;
+    setState(() => _groupStructureBusy = true);
+    try {
+      await _copyFoldersWhileBusy(folderNames);
+    } finally {
+      if (mounted) setState(() => _groupStructureBusy = false);
+    }
+  }
+
+  Future<void> _copyFoldersWhileBusy(List<String> folderNames) async {
+    final snapshot = _snapshot;
+    if (snapshot == null || folderNames.isEmpty) return;
+    final targetGroupId = await showFavoriteGroupTargetPicker(
+      context,
+      groups: [
+        for (final group in snapshot.groups)
+          (
+            groupId: group.groupId,
+            displayName: group.displayName,
+            isDefault: group.isDefault,
+          ),
+      ],
+      title: folderNames.length == 1
+          ? '复制「${folderNames.single}」到'
+          : '复制 ${folderNames.length} 个收藏夹到',
+      currentGroupId: _selectedGroupId,
+    );
+    if (targetGroupId == null || !mounted) return;
+    await _copyFoldersToWhileBusy(folderNames, targetGroupId);
+  }
+
+  /// 就地选目标态的执行入口：目标组已由用户在分组栏选好，直接执行。
+  Future<void> _copyFoldersTo(
+      List<String> folderNames, String targetGroupId) async {
+    if (_groupStructureBusy || _snapshot == null || folderNames.isEmpty) return;
+    setState(() => _groupStructureBusy = true);
+    try {
+      await _copyFoldersToWhileBusy(folderNames, targetGroupId);
+    } finally {
+      if (mounted) setState(() => _groupStructureBusy = false);
+    }
+  }
+
+  /// 已确定目标组的复制执行体（选择器之前的那半段不再重复）。
+  Future<void> _copyFoldersToWhileBusy(
+      List<String> folderNames, String targetGroupId) async {
+    final snapshot = _snapshot;
+    if (snapshot == null || folderNames.isEmpty) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    void showCopyMessage(String message) {
+      if (messenger == null || !messenger.mounted) return;
+      messenger
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }
+
+    final targetName = snapshot.groupById(targetGroupId)?.displayName ?? '目标分组';
+
+    final failures = <String>[];
+    final created = <String>[];
+    for (final folder in folderNames) {
+      if (!mounted) return;
+      // opId 在这里生成并**固定**：重试同一夹时复用，不会多造副本。
+      final opId = 'copy-folder-ui-'
+          '${DateTime.now().microsecondsSinceEpoch}-'
+          '${folder.hashCode.toUnsigned(32)}';
+      final token = LocalFavoriteOperationToken();
+      var done = false;
+      while (!done) {
+        if (!mounted) return;
+        // prepare 之前允许取消；之后唯一操作是关闭进度层，copy Future 继续等待并负责反馈。
+        final progress =
+            ValueNotifier<(int, int, bool)>((0, 0, token.canCancel));
+        var dialogClosed = false;
+        var progressDisposed = false;
+        final phaseRefresh = Timer.periodic(
+          const Duration(milliseconds: 40),
+          (_) {
+            if (progressDisposed || dialogClosed) return;
+            final current = progress.value;
+            final canCancel = token.canCancel;
+            if (current.$3 != canCancel) {
+              progress.value = (current.$1, current.$2, canCancel);
+            }
+          },
+        );
+        final progressNavigator = Navigator.of(context, rootNavigator: true);
+        late final DialogRoute<void> progressDialogRoute;
+        void closeProgressDialog() {
+          dialogClosed = true;
+          phaseRefresh.cancel();
+          if (progressDialogRoute.isActive && progressNavigator.mounted) {
+            progressNavigator.removeRoute(progressDialogRoute);
+          }
+          if (!progressDisposed) {
+            progressDisposed = true;
+            progress.dispose();
+          }
+        }
+
+        progressDialogRoute = DialogRoute<void>(
+          context: context,
+          barrierDismissible: false,
+          barrierColor:
+              Theme.of(context).dialogTheme.barrierColor ?? Colors.black54,
+          barrierLabel:
+              MaterialLocalizations.of(context).modalBarrierDismissLabel,
+          themes: InheritedTheme.capture(
+            from: context,
+            to: progressNavigator.context,
+          ),
+          builder: (dialogContext) => ValueListenableBuilder<(int, int, bool)>(
+            valueListenable: progress,
+            builder: (context, value, _) => FavoriteGroupProgressDialog(
+              title: '正在复制「$folder」',
+              progress: value.$2 == 0 ? null : value.$1 / value.$2,
+              canCancel: value.$3,
+              onCancel: () => token.cancel(),
+              onContinueInBackground: closeProgressDialog,
+              statusText: value.$3
+                  ? '正在准备（${value.$1}/${value.$2}）'
+                  : '已开始写入，可离开本页，操作会继续完成',
+            ),
+          ),
+        );
+        unawaited(
+          progressNavigator.push<void>(progressDialogRoute).then<void>(
+                (_) {},
+                onError: (Object error, StackTrace stackTrace) {},
+              ),
+        );
+
+        var ok = false;
+        try {
+          await FavoriteGroupUiBridge.copyFolder(
+            folder,
+            targetGroupId: targetGroupId,
+            opId: opId,
+            token: token,
+            onProgress: (completed, total) {
+              if (progressDisposed || dialogClosed) return;
+              progress.value = (completed, total, token.canCancel);
+            },
+          );
+          ok = true;
+        } on LocalFavoriteGroupException catch (e) {
+          showCopyMessage(
+            '复制「$folder」失败：${favoriteGroupErrorText(e)}',
+          );
+        } catch (e) {
+          showCopyMessage('复制「$folder」失败：$e');
+        } finally {
+          closeProgressDialog();
+        }
+        if (!mounted) {
+          if (ok) showCopyMessage('已复制到「$targetName」');
+          return;
+        }
+
+        if (ok) {
+          created.add(folder);
+          final snapshotNow = _snapshot;
+          if (snapshotNow != null) _applyGroupsSnapshot(snapshotNow);
+          done = true;
+          break;
+        }
+        // 用户已在 prepare 前取消：不提示成功，也不继续重试这个夹。
+        if (token.isCancelled) {
+          failures.add(folder);
+          done = true;
+          continue;
+        }
+        // 失败后询问重试；用户放弃则记录并继续下一个夹。
+        final retry = await _askRetryCopy(folder);
+        if (retry != true) {
+          failures.add(folder);
+          done = true;
+        }
+      }
+    }
+    if (!mounted) return;
+    if (failures.isEmpty) {
+      showCopyMessage(
+        folderNames.length == 1
+            ? '已复制到「$targetName」'
+            : '${folderNames.length} 个收藏夹已复制到「$targetName」',
+      );
+    } else {
+      showCopyMessage(
+        '有 ${failures.length} 个收藏夹未复制成功：${failures.join('、')}',
+      );
+    }
+    if (created.isNotEmpty) {
+      // 复制会新增夹：切到目标组，让用户立刻看到结果。
+      _selectGroup(targetGroupId);
+    }
+  }
+
+  Future<bool?> _askRetryCopy(String folder) {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('复制「$folder」未完成'),
+        content: const Text('可以重试：重试会继续同一个操作，不会产生第二份副本。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('放弃'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('重试'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _deleteFolders(List<String> folderNames) async {
+    if (folderNames.isEmpty || _groupStructureBusy) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(folderNames.length == 1
+            ? '删除收藏夹「${folderNames.single}」'
+            : '删除 ${folderNames.length} 个收藏夹'),
+        content: const Text('收藏夹本身会被删除，其中的漫画仍保留在「已下载」与搜索里。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    if (_groupStructureBusy) {
+      showFavoriteGroupMessage(context, '收藏分组操作正在进行，请稍后重试');
+      return;
+    }
+
+    setState(() => _groupStructureBusy = true);
+    final failures = <String>[];
+    try {
+      for (final folder in folderNames) {
+        try {
+          await _favoritesManager.deleteFolder(folder);
+        } catch (_) {
+          failures.add(folder);
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _groupStructureBusy = false);
+    }
+    final message = failures.isEmpty
+        ? (folderNames.length == 1
+            ? '已删除收藏夹'
+            : '已删除 ${folderNames.length} 个收藏夹')
+        : '${failures.length} 个收藏夹未删除：${failures.join('、')}';
+    if (!mounted) {
+      if (messenger?.mounted == true) {
+        messenger!
+          ..clearSnackBars()
+          ..showSnackBar(SnackBar(content: Text(message)));
+      }
+      return;
+    }
+    final snapshot = FavoriteGroupUiBridge.snapshot;
+    if (snapshot != null) _applyGroupsSnapshot(snapshot);
+    showFavoriteGroupMessage(context, message);
+  }
+
+  Future<void> _renameFolder(String folderName) async {
+    final name = await showFavoriteGroupNameDialog(
+      context,
+      title: '重命名收藏夹',
+      nameLabel: '收藏夹名称',
+      initialValue: folderName,
+      confirmLabel: '保存',
+    );
+    if (name == null || !mounted || name == folderName) return;
+    final ok = await _runGroupOperation(
+      // 同上：manager.rename 已转发到组服务，会同步维护 binding 与 folder_sync。
+      () => _favoritesManager.rename(folderName, name),
+      failureLabel: '重命名收藏夹失败',
+    );
+    if (!ok || !mounted) return;
+    if (_currentFolder == folderName) {
+      setState(() {
+        _currentFolder = name;
+        _FavoritesPageSession.currentFolder = name;
+      });
+    }
+    showFavoriteGroupMessage(context, '已重命名为「$name」');
+  }
+
+  Future<void> _createFolderInGroup(String groupId) async {
+    final snapshot = _snapshot;
+    final result = await showFavoriteFolderNameDialog(
+      context,
+      // 初始归属 = 当前组；用户点「切换」后以返回值里的 groupId 为准。
+      initialGroupId: groupId,
+      groupLabel: snapshot?.groupById(groupId)?.displayName ?? '当前',
+      groups: [
+        for (final group in snapshot?.groups ?? const <FavoriteGroupUiGroup>[])
+          (groupId: group.groupId, displayName: group.displayName),
+      ],
+    );
+    if (result == null || !mounted) return;
+    await _commitCreateFolder(result);
+  }
+
+  /// 真正建夹（名字与归属都已经拿到）。
+  ///
+  /// 与 [_createFolderInGroup] 拆开，是为了让「新建」两档弹层里的收藏夹档也能
+  /// 走同一段落库逻辑（含"新建后直接打开它"），而不必复制一遍。
+  Future<void> _commitCreateFolder(FavoriteFolderNameResult result) async {
+    final name = result.name;
+    final ok = await _runGroupOperation(
+      // 新夹落到**用户最终选定的组**（可能经「切换」改过），所以用返回值里的
+      // groupId，而不是入口参数。target 用默认的 current：收藏页新建夹一直写在
+      // 当前库，不提供"原应用"选项。
+      () => _favoritesManager.createFolder(
+        name,
+        FavoriteFolderCreateTarget.current,
+        result.groupId,
+      ),
+      failureLabel: '新建收藏夹失败',
+    );
+    if (!ok || !mounted) return;
+    // 新建后直接打开它：新建夹的目的就是往里放漫画。
+    _openFolder(name);
+    showFavoriteGroupMessage(context, '已新建收藏夹「$name」');
+  }
+
+  /// 打开夹内容页（保持既有内嵌 `ComicsPageView` 语义与 per-folder 滚动）。
+  void _openFolder(String folderName) {
+    final snapshot = _snapshot;
+    final groupId = snapshot?.groupIdOfFolder(folderName) ?? _selectedGroupId;
+    setState(() {
+      _currentFolder = folderName;
+      _currentFolderGroupId = groupId;
+      _selectedNetworkSource = null;
+      _foldersExpanded = false;
+      _FavoritesPageSession.currentFolder = folderName;
+      _FavoritesPageSession.foldersExpanded = false;
+      if (groupId != null && groupId != _selectedGroupId) {
+        // 从其它组进来的夹：把组选择一并切过去，页签与内容才不会分叉。
+        _selectedGroupId = groupId;
+        _FavoritesPageSession.currentGroupId = groupId;
+      }
+      _selectedComics.clear();
+      _contentVersion++;
+    });
+  }
+
+  /// 应用一份夹名列表。
+  ///
+  /// **本地视图不再用这里的夹列表做数据源**：组的夹来自 `FavoriteGroupUiBridge`
+  /// 快照，`_folders` 只保留给远程视图（远程库没有分组概念）。这里仍保留"当前
+  /// 夹是否还存在"的判定，因为从搜索结果直接进夹时不会经过组页。
+  ///
+  /// 注意不要在这里 `init` 两库或全局 refresh：静默刷新路径（`quiet: true`）会被
+  /// 下载完成等高频事件触发。
   void _applyFolders(
     List<String> folders, {
     String? preferredFolder,
@@ -344,7 +1258,12 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
     final candidateFolder =
         preferredFolder ?? _FavoritesPageSession.currentFolder;
-    if (candidateFolder != null && folders.contains(candidateFolder)) {
+    // 本地视图下"夹是否存在"以组快照为准，避免两套真源给出不同答案。
+    final knownFolders = _isRemoteView
+        ? folders
+        : (_snapshot?.folders.map((f) => f.folderName).toSet() ??
+            folders.toSet());
+    if (candidateFolder != null && knownFolders.contains(candidateFolder)) {
       _currentFolder = candidateFolder;
     } else {
       _currentFolder = null;
@@ -353,8 +1272,17 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     // quiet=true 时（后台静默刷新）：完全保留当前展开状态，不重置。
     if (!quiet) {
       if (_currentFolder == null) {
-        _foldersExpanded = true;
-      } else if (collapseDrawer || preferredFolder != null) {
+        if (_isRemoteView) {
+          // 远程逐字保持旧语义（原文 `if (_isRemoteView || wasOnFolder)` 在
+          // `_isRemoteView` 下恒赋 true）：夹列表页恒展开。
+          _foldersExpanded = true;
+        }
+        // 本地视图**不改** `_foldersExpanded`：本地没有"收起"这一态，抽屉
+        // 可见性由 `_drawerVisible` 决定（见该 getter）。这里再置位会造成
+        // "状态说收起、界面却展开"的分叉。
+      } else if (_isRemoteView && (collapseDrawer || preferredFolder != null)) {
+        // 本地视图下 `collapseDrawer` 是 no-op：打开夹后靠面包屑返回，抽屉
+        // 不是一层浮层，收起它只会让整页空掉。
         _foldersExpanded = false;
       } else {
         _foldersExpanded = _FavoritesPageSession.foldersExpanded;
@@ -367,30 +1295,23 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     _contentVersion++;
   }
 
+  /// 是否还有任何可展示的内容。
+  ///
+  /// 本地视图的夹现在来自组快照（`_folders` 只服务远程视图与旧路径），所以
+  /// 这里必须把快照里的夹也算进来，否则本地有夹时抽屉会被判成"没内容"而
+  /// 无法展开。
   bool get _hasAnyItems =>
       _folders.isNotEmpty ||
+      (_snapshot?.folders.isNotEmpty ?? false) ||
       ComicSource.availableSources.any((s) => s.favoriteData != null);
 
   void _toggleFolders() {
+    // 本地视图恒展开，顶栏的展开/收起不再有效（本地也没有"收起"这一态）。
+    if (!_isRemoteView) return;
     if (!_hasAnyItems) return;
     setState(() {
       _foldersExpanded = !_foldersExpanded;
       _FavoritesPageSession.foldersExpanded = _foldersExpanded;
-    });
-  }
-
-  void _selectFolder(String folder) {
-    if (_currentFolder == folder && !_foldersExpanded) {
-      return;
-    }
-    setState(() {
-      _currentFolder = folder;
-      _selectedNetworkSource = null;
-      _foldersExpanded = false;
-      _FavoritesPageSession.currentFolder = folder;
-      _FavoritesPageSession.foldersExpanded = false;
-      _selectedComics.clear();
-      _contentVersion++;
     });
   }
 
@@ -408,7 +1329,16 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     });
   }
 
-  void _createFolder() {
+  /// 操作区「新建」：远程视图建远程夹，本地视图弹**两档**弹层（收藏夹 / 分组）。
+  ///
+  /// 本地视图不再用旧 `CreateFolderDialog`（它只落 legacy 表、不认识组）；新夹
+  /// 的组归属必须走组服务，否则新建后会被当成默认组成员。
+  ///
+  /// 「新建」现在是**两档入口**（用户原话「搜索旁边的新建，它不是要我说的两档
+  /// 操作模式吗」）：一个弹层里用分段控件切「收藏夹 / 分组」，各自只显示属于
+  /// 自己的字段。建分组原来藏在分组管理菜单里，现在两个入口合成一个——菜单里
+  /// 那一项仍保留，免得用户习惯被打断。
+  Future<void> _createFolder() async {
     if (_isRemoteView) {
       final controller = TextEditingController();
       showDialog(
@@ -445,69 +1375,37 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       );
       return;
     }
-    showDialog(
-      context: context,
-      builder: (_) => CreateFolderDialog(
-        onCreated: (folderName) {
-          _loadFolders(preferredFolder: folderName, collapseDrawer: true);
-        },
-      ),
-    );
-  }
-
-  void _renameFolder(String folder) {
-    final isCurrentFolder = folder == _currentFolder;
-    if (_isRemoteView) {
-      final controller = TextEditingController(text: folder);
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('重命名'.tl),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            decoration: InputDecoration(
-              border: const OutlineInputBorder(),
-              labelText: '名称'.tl,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text('取消'.tl),
-            ),
-            TextButton(
-              onPressed: () async {
-                final newName = controller.text.trim();
-                if (newName.isEmpty) {
-                  return;
-                }
-                Navigator.pop(ctx);
-                await _remoteClient?.renameRemoteFolder(folder, newName);
-                await _loadFolders(
-                  preferredFolder: isCurrentFolder ? newName : null,
-                  collapseDrawer: isCurrentFolder,
-                );
-              },
-              child: Text('确认'.tl),
-            ),
-          ],
-        ),
-      );
+    final groupId = _selectedGroupId;
+    if (groupId == null) {
+      showFavoriteGroupMessage(context, '收藏分组还没准备好，请稍后重试');
       return;
     }
-    showDialog(
-      context: context,
-      builder: (_) => RenameFolderDialog(
-        oldName: folder,
-        onRenamed: (newName) {
-          _loadFolders(
-            preferredFolder: isCurrentFolder ? newName : null,
-            collapseDrawer: isCurrentFolder,
-          );
-        },
-      ),
+    final snapshot = _snapshot;
+    final result = await showFavoriteCreateSheet(
+      context,
+      // 初始归属 = 当前组；用户在收藏夹档点「切换」后以返回值里的 groupId 为准。
+      initialGroupId: groupId,
+      groupLabel: snapshot?.groupById(groupId)?.displayName ?? '当前',
+      groups: [
+        for (final group in snapshot?.groups ?? const <FavoriteGroupUiGroup>[])
+          (groupId: group.groupId, displayName: group.displayName),
+      ],
     );
+    if (result == null || !mounted) return;
+    switch (result.kind) {
+      case FavoriteCreateKind.folder:
+        await _commitCreateFolder(
+          FavoriteFolderNameResult(
+            name: result.name,
+            // 弹层对收藏夹档必定回填 groupId；万一缺了就退回入口参数。
+            groupId: result.groupId ?? groupId,
+          ),
+        );
+        return;
+      case FavoriteCreateKind.group:
+        await _commitCreateGroup(result.name);
+        return;
+    }
   }
 
   Future<void> _deleteFolder(String folder) async {
@@ -529,55 +1427,158 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
           ),
         ) ??
         false;
-    if (!confirmed) {
+    if (!confirmed || !mounted) {
       return;
     }
     if (_isRemoteView) {
       await _remoteClient?.deleteRemoteFolder(folder);
-    } else {
-      _favoritesManager.deleteFolder(folder);
+      await _loadFolders();
+      return;
     }
-    await _loadFolders();
+    // 本地删除必须 await 组服务：旧 `deleteFolder` 是同步的，返回时持久化
+    // 未必完成，先报成功会让用户重启后看到夹还在。
+    await _deleteFolders([folder]);
   }
 
-  Future<void> _showFolderMenu(String folder, Offset position) async {
-    final action = await showMenu<_FolderMenuAction>(
+  /// 弹出某个夹的菜单，**只返回**用户选中的动作，不执行任何结构操作。
+  ///
+  /// 拆成"弹"与"执行"两步，是因为菜单的第一项「多选」必须由
+  /// `FavoriteGroupPager` 自己处理（它持有 `_selecting` / `_selected` 私有状态，
+  /// 页面拿不到）：pager `await` 这个 Future，拿到
+  /// [FolderMenuAction.multiSelect] 就自己进多选，其余动作再通过
+  /// `onFolderMenuAction` 回到本页的 [_runFolderMenuAction] 执行。
+  ///
+  /// 菜单由页面弹（而不是 pager）是因为它的其余动作全都要页面状态：快照、结构
+  /// 操作执行器、SnackBar 的 mounted context。反过来用 `GlobalKey` 让页面反向
+  /// 控制 pager 的状态会把两层耦合成环，这里不做。
+  ///
+  /// [allowMultiSelect] 只对本地组页为 true：远程视图没有多选，菜单里不能出现
+  /// 一项点了没反应的「多选」。
+  ///
+  /// 这里只收位置、不收夹名：菜单项与具体哪个夹无关（夹名由调用方在拿到动作后
+  /// 自己带上），少一个参数就少一处"传了但没用"的噪音。
+  Future<FolderMenuAction?> _showFolderMenu(
+    Offset position, {
+    bool allowMultiSelect = true,
+    String? folderName,
+    int? folderCount,
+  }) async {
+    final snapshot = _snapshot;
+    final groups = snapshot?.groups ?? const <FavoriteGroupUiGroup>[];
+    // 「移动到分组」右侧的小字提示：可选目标组数量（不含当前组）。
+    //
+    // 这个数只从**已有的组快照**数出来，不碰数据层，所以设计稿里的
+    // `.menu__hint`（「3 个可选」）能真实给出，不必省略。
+    final moveTargets =
+        allowMultiSelect && groups.length > 1 ? groups.length - 1 : 0;
+    final currentGroupId =
+        folderName == null ? null : snapshot?.groupIdOfFolder(folderName);
+    final currentGroupName =
+        snapshot?.groupById(currentGroupId ?? _selectedGroupId)?.displayName;
+    final action = await showFavoriteMenu<FolderMenuAction>(
       context: context,
-      position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        position.dx,
-        position.dy,
-      ),
+      globalPosition: position,
+      head: folderName == null
+          ? null
+          : FavoriteMenuHead(
+              prefix: '收藏夹 ',
+              emphasis: folderName,
+              suffix: '${folderCount == null ? '' : ' · $folderCount 本'}'
+                  '${currentGroupName == null ? '' : ' · $currentGroupName'}',
+            ),
       items: [
-        PopupMenuItem(
-          value: _FolderMenuAction.rename,
-          child: Text('重命名'.tl),
+        // 首项「多选」：点一下就直接进多选且该夹已选中，省掉"长按再点一次"。
+        if (allowMultiSelect)
+          const FavoriteMenuItemSpec(
+            value: FolderMenuAction.multiSelect,
+            icon: Icons.checklist,
+            label: '多选',
+          ),
+        const FavoriteMenuItemSpec(
+          value: FolderMenuAction.rename,
+          icon: Icons.edit_outlined,
+          label: '重命名',
         ),
-        PopupMenuItem(
-          value: _FolderMenuAction.updateCards,
-          child: Text('更新卡片信息'.tl),
+        const FavoriteMenuItemSpec(
+          value: FolderMenuAction.updateCards,
+          icon: Icons.refresh,
+          label: '更新卡片信息',
         ),
-        PopupMenuItem(
-          value: _FolderMenuAction.delete,
-          child: Text('删除'.tl),
+        if (groups.length > 1)
+          FavoriteMenuItemSpec(
+            value: FolderMenuAction.move,
+            icon: Icons.drive_file_move_outline,
+            label: '移动到分组',
+            hint: '$moveTargets 个可选',
+          ),
+        const FavoriteMenuItemSpec(
+          value: FolderMenuAction.copy,
+          icon: Icons.copy_all_outlined,
+          label: '复制到分组',
+        ),
+        const FavoriteMenuItemSpec(
+          value: FolderMenuAction.delete,
+          icon: Icons.delete_outline,
+          label: '删除',
+          danger: true,
         ),
       ],
     );
+    if (!mounted) return null;
+    return action;
+  }
 
-    if (!mounted || action == null) {
-      return;
-    }
+  /// 远程视图（无分组的旧抽屉）的夹菜单：弹出后立刻执行。
+  ///
+  /// 远程视图没有多选，所以复用 [_showFolderMenu] 时关掉「多选」项
+  /// （[FolderMenuAction.multiSelect] 在那里既不该出现、也没人接）。
+  Future<void> _showRemoteFolderMenu(String folder, Offset position) async {
+    final action = await _showFolderMenu(
+      position,
+      allowMultiSelect: false,
+      folderName: folder,
+      folderCount: _folderCounts[folder] ?? 0,
+    );
+    if (!mounted || action == null) return;
+    await _runFolderMenuAction(action, folder);
+  }
 
+  /// 执行菜单里除「多选」以外的动作（「多选」由 pager 自己处理，见
+  /// [_showFolderMenu]）。
+  Future<void> _runFolderMenuAction(
+    FolderMenuAction action,
+    String folder,
+  ) async {
+    if (!mounted) return;
+    final snapshot = _snapshot;
+    final groupId = snapshot?.groupIdOfFolder(folder) ?? _selectedGroupId;
     switch (action) {
-      case _FolderMenuAction.rename:
-        _renameFolder(folder);
+      case FolderMenuAction.multiSelect:
+        // 不会到这里：pager 自己接住了这一项。
         return;
-      case _FolderMenuAction.updateCards:
+      case FolderMenuAction.rename:
+        await _renameFolder(folder);
+        return;
+      case FolderMenuAction.updateCards:
         await _updateCardInfoFor(folder);
         return;
-      case _FolderMenuAction.delete:
-        await _deleteFolder(folder);
+      // 「移动到分组 / 复制到分组」**不会到这里**了：它们已由 pager 接管，
+      // 改成在分组栏**就地选目标**（呼吸 → 点组 → 确定），不再弹
+      // `showFavoriteGroupTargetPicker` 底部选择器。这两支保留为防御性分支
+      // （远程视图的菜单不含这两项，见 `_showRemoteFolderMenu`），真到了这里
+      // 就退回旧的选择器路径，行为仍然正确。
+      case FolderMenuAction.move:
+        await _moveFolders([folder], fromGroupId: groupId);
+        return;
+      case FolderMenuAction.copy:
+        await _copyFolders([folder]);
+        return;
+      case FolderMenuAction.delete:
+        if (_isRemoteView) {
+          await _deleteFolder(folder);
+        } else {
+          await _deleteFolders([folder]);
+        }
         return;
     }
   }
@@ -615,18 +1616,28 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     await _setView(picked);
   }
 
-  void _openReorderPage() {
-    Navigator.of(context)
-        .push(
+  /// 组内夹排序：只排**当前组**的夹，保存走组服务。
+  Future<void> _openFolderReorderPage(String groupId) async {
+    final snapshot = _snapshot;
+    if (snapshot == null) return;
+    final names = [
+      for (final folder in snapshot.foldersOf(groupId)) folder.folderName,
+    ];
+    if (names.isEmpty) {
+      showFavoriteGroupMessage(context, '这个分组还没有收藏夹可以排序');
+      return;
+    }
+    final ordered = await Navigator.of(context).push<List<String>>(
       MaterialPageRoute(
-        builder: (_) => _FoldersReorderPage(
-          folders: List<String>.from(_folders),
-        ),
+        builder: (_) => _FoldersReorderPage(title: '收藏夹排序', folders: names),
       ),
-    )
-        .then((_) {
-      if (mounted) _loadFolders();
-    });
+    );
+    if (ordered == null || !mounted) return;
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.reorderFolders(groupId, ordered),
+      failureLabel: '收藏夹排序保存失败',
+    );
+    if (ok && mounted) showFavoriteGroupMessage(context, '收藏夹顺序已保存');
   }
 
   /// 「更新卡片信息」入口（操作区）。
@@ -647,12 +1658,12 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   /// 选一个收藏夹（「更新卡片信息」在操作区触发时用）。
   Future<String?> _pickFolderForUpdate() {
-    final candidates =
-        _isRemoteView ? const <String>[] : List<String>.of(_folders);
+    final candidates = _isRemoteView
+        ? const <String>[]
+        : (_snapshot?.folders.map((f) => f.folderName).toList() ??
+            List<String>.of(_folders));
     if (candidates.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('还没有收藏夹'.tl)),
-      );
+      showFavoriteGroupMessage(context, '还没有收藏夹');
       return Future.value();
     }
     return showDialog<String>(
@@ -693,16 +1704,64 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   Widget _buildTopBar(BuildContext context) {
     final iconColor = Theme.of(context).colorScheme.primary;
     final networkSource = _selectedNetworkSource;
+    // 本地视图恒展开：顶栏只显示当前组名（组页就是这一页的标题），不再显示
+    // 「未选择」这种"还没挑点什么"的措辞。
+    final currentGroup =
+        _isRemoteView ? null : _snapshot?.groupById(_selectedGroupId);
+    // 夹内容页的"在哪个分组的哪个夹"。
+    //
+    // 组名优先取 `_currentFolderGroupId`（进夹那一刻记下的归属组）而不是
+    // `_selectedGroupId`：进夹后二者通常一致，但如果用户在夹页期间组快照变动、
+    // 或从搜索结果直接进夹，前者的语义才是"这个夹属于谁"，不会指错组。
+    final folderGroupName = _currentFolder == null
+        ? null
+        : (_snapshot
+                ?.groupById(_currentFolderGroupId ?? _selectedGroupId)
+                ?.displayName ??
+            currentGroup?.displayName);
+    final folderName = _currentFolder;
     final displayName = networkSource != null
         ? networkSource.favoriteData!.title
-        : (_currentFolder ?? '未选择'.tl);
+        // 夹内容页：一次给全「分组-收藏夹」（用户原话「直接就 分组-收藏夹」），
+        // 不再需要单独一条面包屑。组名拿不到时**只显示夹名**，绝不出现
+        // 以分隔符开头的 `-BA收藏本`。
+        : (folderName != null
+            ? (folderGroupName == null || folderGroupName.isEmpty
+                ? folderName
+                : '$folderGroupName-$folderName')
+            : (currentGroup?.displayName ?? '未选择'.tl));
 
     return Material(
       elevation: 1,
       child: InkWell(
         hoverColor: Colors.transparent,
-        onTap: _hasAnyItems ? _toggleFolders : null,
+        // 顶栏的点击有两段语义（用户原话「原本是可以点上面的收藏夹收起的，你怎么
+        // 改了啊」）：
+        //
+        // 1. **在夹内容页**（`_currentFolder != null`）：点这行收起、回到夹列表。
+        //    ⚠️ 删掉面包屑之后，**这里就是唯一的"收起回列表"入口** —— 别再删掉
+        //    这个 onTap，否则进夹后无法回到夹列表（系统返回可以，但那是两层语义）。
+        //    走 [_exitFolderToRoot]。注意**不能**照抄历史版的 `_hasAnyItems` 判据：
+        //    那一版抽屉可见性直接看 `_foldersExpanded`，而本轮本地视图恒展开
+        //    （见 `_drawerVisible`），照抄会点了没反应；
+        // 2. 其余情况（组页本地）：没有可切换的第二态，**不挂动作**——挂一个空
+        //    动作会让用户以为"点了没反应"。远程视图仍沿用旧的展开/收起抽屉。
+        onTap: _currentFolder != null
+            ? _exitFolderToRoot
+            : (_isRemoteView && _hasAnyItems ? _toggleFolders : null),
         child: SizedBox(
+          // 这个 key 原来挂在**面包屑**上（测试用它做"当前在夹页 / 点它回夹列表"
+          // 的锚点：`local_favorites_scroll_retention_test.dart`、
+          // `local_favorite_groups_ui_test.dart`）。面包屑已按用户要求删除。
+          //
+          // ⚠️ **只在夹内容页挂**（不是恒挂）：这个 key 的语义是"我在夹里，点我
+          // 回列表"，测试用它做 `until(hitTestable())` 等待"真的进夹了"。若恒挂，
+          // 顶栏在组页也存在 ⇒ 等待条件**在进夹前就满足**，用例会立刻往下走去
+          // 点它（此时 `onTap` 还是 null，点了等于没点），随后永远等不到夹内容。
+          // 这是 217 那条红用例的根因，别把 `_currentFolder != null` 这个条件去掉。
+          key: _currentFolder == null
+              ? null
+              : const ValueKey<String>('favorite-group-folder-breadcrumb'),
           height: _kSecondaryTopBarHeight,
           child: Row(
             children: [
@@ -724,7 +1783,9 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                 ),
               ),
               const SizedBox(width: 8),
-              if (_hasAnyItems)
+              // 箭头只在**真的能收起**时给：夹内容页（点它会回夹列表）或能切换
+              // 抽屉的远程视图。本地组页恒展开，画一个点不动的箭头会误导。
+              if (_currentFolder != null || (_isRemoteView && _hasAnyItems))
                 Icon(
                   _foldersExpanded
                       ? Icons.keyboard_arrow_up
@@ -738,8 +1799,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   }
 
   Widget _buildFoldersDrawer(BuildContext context, double height) {
-    final networkSources = ComicSourceSettings.fromSettings(appdata.settings).orderPages(
-        'favorites', ComicSource.availableSources.where((s) => s.favoriteData != null), (source) => source.key);
+    final networkSources = ComicSourceSettings.fromSettings(appdata.settings)
+        .orderPages(
+            'favorites',
+            ComicSource.availableSources.where((s) => s.favoriteData != null),
+            (source) => source.key);
 
     return Material(
       elevation: 1,
@@ -820,7 +1884,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                           FavoritesActionItem(
                             icon: Icons.reorder,
                             label: '排序'.tl,
-                            onTap: _openReorderPage,
+                            tooltip: '分组与收藏夹排序'.tl,
+                            onTap: _reorderGroups,
                           ),
                           FavoritesActionItem(
                             icon: Icons.cloud_sync_outlined,
@@ -855,19 +1920,53 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                     ),
                   ),
                 ),
-                const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                // ── 操作区与分组栏之间**不加额外间距**（229）──────────────
+                //
+                // 这里原有一个 `SizedBox(height: 8)`。实测（420 dp 宽、1 倍字号）
+                // 操作区与分组栏之间共有三段空白：
+                //
+                // | 段 | dp |
+                // | --- | --- |
+                // | 「档位」文字底 → 操作区 item 底（`itemHeight` 内的居中留白） | 13.5 |
+                // | 操作区底 → 分组栏条顶（就是这个 `SizedBox(8)`） | 8.0 |
+                // | 分组栏条顶 → 页签文字顶（42 dp 内的垂直居中） | 10.5 |
+                //
+                // 用户要求「这个中间有空白的间距可以去除」。前两段是**多余**的
+                // （合计 21.5 dp）；第三段是页签在 42 高里垂直居中的必要留白，
+                // **不能动**（动了文字贴边，且「页签条高 42 dp」有断言）。
+                //
+                // 所以删掉这个 8 dp，并把操作区条目的高度收到内容实际需要
+                // （见 `FavoritesActionRow.itemVerticalPadding`）。删完后
+                // 「档位」文字底到页签文字顶从 32 dp 降到约 14 dp。
 
-                // ── 本地/远程文件夹格子 ─────────────────────────────────────
+                // ── 本地视图：分组 chip 行 + 当前组的夹网格 ─────────────────
+                //
+                // 本地视图的四段（网络源区 → 操作按钮 → 分组 chip 行 → 夹网格）
+                // 全部在这条 `CustomScrollView` 里，共用同一个滚动条；夹网格自己
+                // 不再滚（见 `favorite_group_pager.dart`）。
+                //
+                // 条件**只判视图与网络源**：早先这里是
+                // `if (!_isRemoteView && (_snapshot?.folders.isNotEmpty ?? false))`，
+                // 那个 `folders.isNotEmpty` 会在空库时连分组 UI 一起藏掉，
+                // 于是「空分组空态」永远看不到 —— 空库恰恰最需要它给出新建入口。
+                // 选中网络源时整段退出：网络收藏是独立一片内容，不能与组页并存。
+                //
+                // ⚠️ 已知不完善（本轮**不改**，结构改动风险 > 收益）：这里的条件与
+                // `_drawerVisible` 是**两套判据**——进夹后本段仍会被构建，只是随抽屉
+                // 被 `AnimatedOpacity(opacity: 0)` + `IgnorePointer` 藏住。
+                // 统一到 `_drawerVisible` 留待后续（见 `交接待办.md`）。
+                if (!_isRemoteView && _selectedNetworkSource == null)
+                  SliverToBoxAdapter(child: _buildGroupFlow()),
                 // 加载中只让**这一块**转圈：抽屉上方的操作区（新建/搜索/排序/
                 // 更新信息）与页面顶栏必须保持可用，否则远程库不响应时整页没法操作。
-                if (_loading)
+                if (_isRemoteView && _loading)
                   const SliverToBoxAdapter(
                     child: Padding(
                       padding: EdgeInsets.symmetric(vertical: 40),
                       child: Center(child: CircularProgressIndicator()),
                     ),
                   )
-                else if (_loadIssue != null)
+                else if (_isRemoteView && _loadIssue != null)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(
@@ -888,12 +1987,12 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                       ),
                     ),
                   )
-                else if (_folders.isEmpty)
+                else if (_isRemoteView && _folders.isEmpty)
                   SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(child: Text('这里什么都没有'.tl)),
                   )
-                else
+                else if (_isRemoteView)
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
                     sliver: SliverGrid(
@@ -911,9 +2010,9 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                             folder: folder,
                             count: _folderCounts[folder] ?? 0,
                             selected: folder == _currentFolder,
-                            onTap: () => _selectFolder(folder),
+                            onTap: () => _openFolder(folder),
                             onMenu: (position) =>
-                                _showFolderMenu(folder, position),
+                                _showRemoteFolderMenu(folder, position),
                           );
                         },
                         childCount: _folders.length,
@@ -929,13 +2028,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   }
 
   Widget _buildContent() {
-    // 收藏夹列表还没回来时，内容区没有可展示的收藏夹内容 —— 只有这一块转圈，
-    // 顶栏与操作区照常可用可点。
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
-    }
-
-    // 网络收藏视图
+    // 网络收藏视图优先：它是独立的一片内容，与分组无关。
     final networkSource = _selectedNetworkSource;
     if (networkSource != null) {
       return NetworkFavoriteWidget(
@@ -945,33 +2038,657 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       );
     }
 
-    if (_currentFolder == null) {
-      return Center(
-        child: Text(
-          _folders.isEmpty ? '这里什么都没有'.tl : '选择收藏夹'.tl,
-        ),
-      );
-    }
-
+    // 远程视图沿用旧的"抽屉列夹 + 内容区展示夹内漫画"，没有组的概念。
     if (_isRemoteView) {
+      if (_loading) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      final folder = _currentFolder;
+      if (folder == null) {
+        return Center(
+          child: Text(_folders.isEmpty ? '这里什么都没有'.tl : '选择收藏夹'.tl),
+        );
+      }
       return _RemoteFavoritesComicsPageView(
-        key: ValueKey('remote:$_currentFolder:$_contentVersion'),
-        folder: _currentFolder!,
-        items:
-            _remoteFolderItems[_currentFolder!] ?? const <RemoteFavoriteItem>[],
+        key: ValueKey('remote:$folder:$_contentVersion'),
+        folder: folder,
+        items: _remoteFolderItems[folder] ?? const <RemoteFavoriteItem>[],
         client: _remoteClient,
         onDelete: (item) async {
-          await _remoteClient?.deleteRemoteFavorite(_currentFolder!, item);
-          await _loadFolders(preferredFolder: _currentFolder);
+          await _remoteClient?.deleteRemoteFavorite(folder, item);
+          await _loadFolders(preferredFolder: folder);
         },
       );
     }
 
-    return ComicsPageView(
-      key: ValueKey('$_currentFolder:$_contentVersion'),
-      folder: _currentFolder!,
-      selectedComics: _selectedComics,
+    // ── 本地视图：组 → 夹 → 漫画 ────────────────────────────────────────────
+    final folder = _currentFolder;
+    if (folder != null) {
+      // 不再套 `Column` + 面包屑：用户要求删掉那条面包屑，"在哪个分组"的信息
+      // 已经并进顶栏（`分组-收藏夹`，见 `_buildTopBar`）。这里直接铺内容区。
+      return ComicsPageView(
+        // 内容版本只刷新数据；放进 Key 会销毁同收藏夹的 ScrollController。
+        // 夹身份稳定，所以按夹名做 Key（切夹才换控制器）。
+        key: ValueKey(('local-favorites', folder)),
+        folder: folder,
+        refreshVersion: _contentVersion,
+        selectedComics: _selectedComics,
+        // 返回键在"夹内漫画多选"时先退多选（本页 PopScope 经它下发）。
+        selectionController: _comicSelection,
+      );
+    }
+
+    // ── 本地组页：分组 UI 已经搬进抽屉那条滚动流（`_buildGroupFlow`）──
+    //
+    // 内容区**不能再渲染第二个 `FavoriteGroupPager`**：抽屉里的那条不是浮层
+    // 替代品，而是唯一实例，两层同时画会出现两条 chip 行。因为抽屉 `Material`
+    // 不透明且与内容区几何完全重合，这里的 pager 只会被盖住、又被
+    // `find.byType(...).evaluate().isNotEmpty` 当成"另一个入口"。
+    return const SizedBox.shrink();
+  }
+
+  /// 分组段可用的**视口高度**（屏高减去本区域顶部已占用的高度）。
+  ///
+  /// 为什么需要它：`_buildGroupFlow` 挂在 `SliverToBoxAdapter` 里，
+  /// `constraints.maxHeight` 实测是 `Infinity`（主轴无界），拿不到"还剩多高"。
+  /// 而内容少时又必须让这段**至少撑满一屏**，否则页签下方的 `PageView` 视口
+  /// 只有内容那么高，横滑切组的手势区域跟着缩水（用户真机反馈）。
+  ///
+  /// 取法：`屏高 − 本区域顶部的全局 y`。
+  /// - 顶部 y 用锚点 `RenderBox.localToGlobal` 实测（[_groupFlowAnchorKey]），
+  ///   顶栏 / 操作区 / 网络源区 / 状态栏等"上方占用"全部自动算进去，不需要
+  ///   手工累加（手工累加一旦上方新增一行就失准）；
+  /// - 首帧锚点还没布局好（拿不到 box / 没 size）时退化为"按内容高度"，
+  ///   即返回 0，效果与改动前完全一致（不会因为量不到而把页面撑高）。
+  ///
+  /// 这个区域是滚动流最后一段，下面没有常驻内容，所以"撑满到屏底"是对的。
+  double _availableFlowHeight(BuildContext context) {
+    final box = _groupFlowAnchorKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return 0;
+    final top = box.localToGlobal(Offset.zero).dy;
+    if (!top.isFinite) return 0;
+    final screen = MediaQuery.sizeOf(context).height;
+    // 留 0：这段就是滚动流末尾，撑到屏底即可（超出由整页滚动消化）。
+    final available = screen - top;
+    return available > 0 ? available : 0;
+  }
+
+  /// 抽屉滚动流里的分组段：分组 chip 行 + 当前组的夹网格。
+  ///
+  /// ## 为什么必须显式给高度
+  ///
+  /// `FavoriteGroupPager` 内部有两处 `Expanded`（多选栏下的 `PageView`、
+  /// 顶层 chip 行下的 body），放进 `SliverToBoxAdapter` 会因高度无界直接抛错。
+  /// 高度按**同一个列数算式**算出来，与夹网格真实排版一致：
+  ///
+  /// - `C = (maxWidth / 340).ceil().clamp(1, 4)`：夹卡片 320 dp 封顶，与
+  ///   `favorite_group_pager.dart` 的 `_buildSectionGrid` 同一算式，不要另立一套；
+  /// - `R = (folderCount / C).ceil()`：当前组的行数；
+  /// - 网格高 = 上 8 + R 行高 + (R-1) 行间 8 + 下 16（padding/间距与网格一致）。
+  ///
+  /// **不设 `shrinkWrap` 阈值**：夹多时页面就长、跟着整页滚，pager 内部不滚。
+  /// 首帧若实测明显变卡，下一步是把 `_buildSectionGrid` 换成直连外层
+  /// `CustomScrollView` 的 `SliverGrid`（属优化，不在本轮）。
+  Widget _buildGroupFlow() {
+    // 组数据未就绪时与内容区原逻辑一致：只让这一块转圈。
+    if (_groupLoading || (_groupsSnapshot == null && _groupIssue == null)) {
+      return const SizedBox(
+        height: _kGroupFlowLoadingHeight,
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    final sections = _groupSections();
+    // 当前组的夹数量：必须与 pager 内部 `_buildSectionGrid` 实际画的那一组一致，
+    // 否则高度会算成另一组（少算->网格被裁，多算->底部空白）。
+    //
+    // pager 的 `_indexOf(selectedGroupId)` 在选中组失效时回落到**第 0 个
+    // section**，所以这里也按 sections 取，不要改成"回落到默认组"：
+    // 回落到默认组时若默认组夹数更少，高度会不足、网格被 `Expanded` 裁掉。
+    final selectedIndex = sections.indexWhere(
+      (section) => section.groupId == _selectedGroupId,
     );
+    final folderCount = sections.isEmpty
+        ? 0
+        : sections[selectedIndex < 0 ? 0 : selectedIndex].folders.length;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // 与 `favorite_group_pager.dart` L304 同一算式，不要另立一套。
+        final columns = (constraints.maxWidth / 340).ceil().clamp(1, 4);
+        final rows = (folderCount / columns).ceil();
+        final tileHeight = FavoriteGroupFolderTile.heightFor(context);
+        // 上 8 / 行间 8 / 下 16：与网格的 padding 与 mainAxisSpacing 一致。
+        final gridHeight = folderCount == 0
+            // 空态没有固有高度，按**当帧实测**算（换行也要算进去），200 只是下限。
+            // 写死 200 时 2 倍字号下 `Column` 底部会抛 RenderFlex overflow。
+            // 可用宽度要扣掉空态自己的左右 24 内边距，否则会高估单行容量、少算行数。
+            ? _groupEmptyStateHeight(
+                context,
+                math.max(0, constraints.maxWidth - 48),
+                // 全库没有别的夹时「移入收藏夹」不渲染，按钮行更矮。
+                hasAnyFolderElsewhere: sections.any(
+                  (section) => section.folders.isNotEmpty,
+                ),
+              )
+            : 8 + rows * tileHeight + (rows - 1) * 8 + 16;
+        // 用 `AnimatedContainer` 而不是 `SizedBox`：多选栏出现/消失时高度变化
+        // 会瞬间跳变，网格跟着跳位。
+        //
+        // ⚠️ 曲线是 `easeOutBack` 而**不是** `easeOutCubic`：用户明确要的是
+        // 「把下面区域**弹开**」——要弹性、要那一记回弹。`easeOutCubic` 只减速、
+        // 不过冲，读起来是"平滑地推"，没有弹一下的感觉；`easeOutBack` 会先冲过
+        // 目标值约 10% 再回落，正好是"推开 + 弹回"。改成 cubic 之前先看这条。
+        //
+        // 时长 240ms（不是 180）：弹性需要余量，180ms 里回弹那一段看不清。
+        // 过冲期间容器比内容略高（底部露一点空白，随即回落）、消失时先缩过头再
+        // 回来 —— 都是弹性的正常表现；父级是 `SliverToBoxAdapter`（高度自适应），
+        // 不会因此触发 RenderFlex overflow。
+        //
+        // 只改**高度过渡**，不动网格内部布局；系统「减弱动画」开启时
+        // `duration: Duration.zero`（与 `ComicSelectionFrame` / `GroupTabBar`
+        // 同一口径，无障碍降级不能让动画强行播完）。
+        // 内容需要的自然高度。
+        //
+        // 多选栏那份优先用 **pager 上报的真实高度**（`_selectionBarHeight`，由
+        // pager 内部 `AnimatedSize` 量得），不再依赖手算。手算的
+        // `_groupSelectionBarHeight` 在真机上算出 ~110 dp 而 `Wrap` 真实布局只有
+        // ~52 dp，差额会变成底部留白或把网格挤掉（227 用户反馈「变高了」）。
+        //
+        // 首次进入多选、上报还没回来时仍用 `_groupSelectionBarHeight` 兜底：
+        // 它对 1 倍字号是够接近的近似值，且只影响一帧（首个 layout 后的下一帧
+        // 就会收到真实值）。兜底保留也兼顾了「pager 未上报」的旧路径。
+        final contentH = FavoriteGroupTabStrip.tabHeight +
+            (_groupFlowSelecting
+                ? (_selectionBarHeight ??
+                    _groupSelectionBarHeight(context, constraints.maxWidth))
+                : 0) +
+            gridHeight;
+        // **至少撑满可用视口**，否则内容少时 `Expanded(PageView)` 的视口只有
+        // 一小块，横滑切组的手势区域就跟着缩水（用户真机反馈：「只有有收藏夹的
+        // 区域才能滑动」，没有收藏夹时"只有框选的区域"能滑）。
+        //
+        // ## 可用高度怎么取（为什么不是 ∞）
+        //
+        // 这里的 `constraints.maxHeight` **实测是 `Infinity`**（本区域挂在
+        // `CustomScrollView` 的 `SliverToBoxAdapter` 里，不受主轴约束），
+        // 所以不能用它。改为"屏高 − 本区域顶部的全局 y"：
+        //
+        // - 本区域是这条滚动流的**最后一段**，它下面没有别的常驻内容；
+        // - `顶部 y` 用外层 `LayoutBuilder` 的 `RenderBox` 实测（见
+        //   `_availableFlowHeight`），因此顶栏 / 操作区 / 状态栏等"上方占用"
+        //   全部自动算进去，不需要手工累加那些高度（手工累加一旦上方新增一行
+        //   就会失准）；
+        // - 整页仍可滚：内容多时 `contentH > 可用高`，取 `contentH`，页面就变长。
+        //
+        // ⚠️ **不能用 `SliverFillRemaining(hasScrollBody: false)` 代替**：它先
+        // 调 `getMaxIntrinsicHeight` 探固有高度，而本子树含 `LayoutBuilder`
+        // （不支持固有尺寸）⇒ 直接抛
+        // `RenderBox was not laid out` / intrinsic 断言（实测 302 个异常、
+        // 组页签条整个消失）。这条路已经试过，别再走。
+        final flowHeight = math.max(contentH, _availableFlowHeight(context));
+        // ── 外层只提供**最终高度**，不做动画（226 ③ → 227）────────────────
+        //
+        // 视觉过渡由 `FavoriteGroupPager._buildAnimatedSelectionBar` 的
+        // `AnimatedSize` 负责（高度按 `Wrap` 真实布局，从 0 高长出来）。
+        // 这里必须是**固定高度的 `SizedBox`**：pager 内部有两处 `Expanded`，
+        // 高度无界会直接抛错；两边同时动还会叠加成双份动画。
+        //
+        // 223/226 曾在这里用 `AnimatedContainer` + `Clip.hardEdge`，有两个问题：
+        // ① 裁剪方向在容器**底部**，而蓝条在 pager 的 `Column` 顶部、一出现就是
+        // 完整高度 ⇒ 裁不到它；② 手算高度与 `Wrap` 真实高度不符 ⇒ 蓝条变高。
+        return SizedBox(
+          key: _groupFlowAnchorKey,
+          height: flowHeight,
+          child: FavoriteGroupPager(
+            // 多选栏真实高度变化时回传，供上面的 `contentH` 算式使用。
+            onSelectionBarHeightChanged: _handleSelectionBarHeightChanged,
+            // 参数与内容区旧调用逐项一致（15 项），只多了这一层高度约束。
+            sections: sections,
+            selectedGroupId: _selectedGroupId,
+            onGroupSelected: _selectGroup,
+            onOpenFolder: _openFolder,
+            // pager 只负责"弹完接住「多选」"，其余动作回到本页执行。
+            onFolderMenu: (folderName, position) => _showFolderMenu(
+              position,
+              folderName: folderName,
+              folderCount: _snapshot?.countOf(folderName),
+            ),
+            onFolderMenuAction: (action, folderName) =>
+                _runFolderMenuAction(action, folderName),
+            onCreateFolder: _createFolderInGroup,
+            onMoveFolders: (folders) =>
+                folders.isEmpty ? _pickAndMoveFolders() : _moveFolders(folders),
+            onCopyFolders: (folders) =>
+                folders.isEmpty ? _pickAndCopyFolders() : _copyFolders(folders),
+            // 就地选目标后的执行入口：目标组已由用户在分组栏选好，直接执行，
+            // 不再弹 `showFavoriteGroupTargetPicker`。
+            onMoveFoldersTo: (folders, targetGroupId, _) =>
+                _moveFoldersTo(folders, targetGroupId),
+            onCopyFoldersTo: (folders, targetGroupId, _) =>
+                _copyFoldersTo(folders, targetGroupId),
+            onDeleteFolders: _deleteFolders,
+            // 多选栏是 pager 内部状态：它长高时外层必须一起长，否则网格
+            // 被夹掉一截。这里只跟着改高度，不改任何 pager 语义。
+            onEnterSelectionChanged: _handleGroupFlowSelectionChanged,
+            // 返回键要退多选时，经这个控制器**命令** pager 自己清状态。
+            selectionController: _groupSelection,
+            // 长按组页签 → 针对该组的菜单（页签条右端的管理按钮已删除，
+            // **长按是收藏页唯一的组管理入口**，见 `_showGroupMenu`）。
+            onGroupLongPress: (groupId, position) =>
+                _showGroupMenu(position, groupId),
+            structureBusy: _groupStructureBusy,
+            loading: false,
+            loadIssue: _groupIssue,
+            onRetry: _retryGroups,
+          ),
+        );
+      },
+    );
+  }
+
+  /// 多选栏需要的高度（取实测与下限的较大者）。
+  ///
+  /// pager 里的 `_buildSelectionBar` 是两层 `Wrap`：宽度够时"退出多选 + 计数"
+  /// 与"移动/复制/删除"落在**同一行**（1 倍字号下栏高就是 56 dp）；放不下时
+  /// 外层 `Wrap` 会把动作整组折到第二行。折行后栏会变高，而外层 `Expanded`
+  /// 只能从**网格**高度里让出差额 —— 网格是 `NeverScrollableScrollPhysics`，
+  /// 被裁的夹既拖不出来也够不着，是可达的无障碍缺陷。
+  ///
+  /// 所以这里按当帧实测算，而不是写死 [_kGroupSelectionBarHeight]：
+  /// - 第一行：`IconButton` 44 dp 与"已选择 N 个收藏夹"单行文字取大者；
+  /// - 动作行：每个 `TextButton.icon` 最小 44（`_SelectionAction` 已钉
+  ///   `visualDensity: standard`、`minimumSize: Size(0, 44)`），2 倍字号下文字
+  ///   行高更大，取 `max(44, 文字行高 + 上下内边距 8)`；
+  /// - 动作按固有宽度判断占几行（宽度 = 图标 20 + 图标间距 8 + 文字宽 + 左右 8×2）；
+  /// - 加上栏自身 `Padding(top: 4, bottom: 4)` 与 `runSpacing: 4`，末尾再加 8 dp 余量。
+  ///
+  /// 下限仍是 [_kGroupSelectionBarHeight]（56），保证低字号下不会塌。
+  static double _groupSelectionBarHeight(
+    BuildContext context,
+    double maxWidth,
+  ) {
+    final theme = Theme.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+
+    /// 按给定宽度量一段文字的高度（`maxLines: null` 允许换行）。
+    double textHeightOf(TextStyle? style, String text, double width) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: null,
+      )..layout(maxWidth: math.max(1, width));
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    double textWidthOf(TextStyle? style, String text) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width;
+      painter.dispose();
+      return width;
+    }
+
+    // 栏自身：`Padding(only(right: 8, top: 4, bottom: 4))`。
+    const verticalPadding = 4.0 + 4.0;
+    final contentWidth = math.max(1.0, maxWidth - 8);
+
+    // 第一行：退出按钮 44 + 计数文字（`Flexible` + `maxLines: 1`，不会折行）。
+    final titleTextHeight =
+        textHeightOf(theme.textTheme.bodyMedium, '已选择', contentWidth - 48);
+    final firstRowHeight = math.max(44.0, titleTextHeight);
+    final firstRowWidth = 48 +
+        math.min(
+          contentWidth - 48,
+          textWidthOf(theme.textTheme.bodyMedium, '已选择 99 个收藏夹'),
+        );
+
+    // 动作行：每个按钮宽度 = 图标 20 + 间距 8 + 文字宽 + 左右内边距 8×2。
+    final actionStyle = theme.textTheme.labelLarge;
+    var rowWidth = 0.0;
+    var actionRows = 1;
+    var actionButtonHeight = 44.0;
+    for (final label in const ['移动', '复制', '删除']) {
+      final buttonWidth = 20 + 8 + textWidthOf(actionStyle, label) + 8 + 8;
+      actionButtonHeight = math.max(
+        actionButtonHeight,
+        textHeightOf(
+              actionStyle,
+              label,
+              math.max(1.0, contentWidth),
+            ) +
+            8,
+      );
+      if (rowWidth > 0 && rowWidth + 4 + buttonWidth > contentWidth) {
+        actionRows++;
+        rowWidth = buttonWidth;
+      } else {
+        rowWidth += (rowWidth > 0 ? 4 : 0) + buttonWidth;
+      }
+    }
+    final actionsWidth = rowWidth;
+    final actionsHeight =
+        actionRows * actionButtonHeight + (actionRows - 1) * 4; // runSpacing 4
+
+    // 外层 `Wrap`：第一行与动作组能否落在同一行。
+    final wrapRows = (firstRowWidth + 4 + actionsWidth <= contentWidth) ? 1 : 2;
+    final content = wrapRows == 1
+        ? math.max(firstRowHeight, actionsHeight)
+        : firstRowHeight + 4 + actionsHeight; // runSpacing 4
+
+    // 余量 8：`Wrap` 的 run 高与实测行高之间可能有几 px 差。
+    return math.max(
+      _kGroupSelectionBarHeight,
+      content + verticalPadding + 8,
+    );
+  }
+
+  /// 空分组空态需要的高度（取实测与下限的较大者）。
+  ///
+  /// `FavoriteGroupEmptyState` 的结构是固定的（图标 56 / 两行文字 / 一行按钮），
+  /// 但它**没有固有高度**（外层是 `Center` + `SingleChildScrollView`），所以
+  /// 放进 `SliverToBoxAdapter` 必须由调用方给。写死一个数会在字号或宽度变化时
+  /// 溢出：158c 实测 2 倍字号 + 420 dp 宽下底部溢出 52 px。
+  ///
+  /// 这里用 [TextPainter] 按**真实解析后的样式与真实可用宽度**量两行文字
+  /// （**允许换行**：2 倍字号下副标题会折成两行，按单行量会少算一整行，
+  /// 那正是 52 px 溢出的来源），再加图标、固定间隙、按钮行与
+  /// `SingleChildScrollView` 的上下内边距 —— 与空态自身的内边距一致，
+  /// 不靠裁切或缩字号。测量失手时下限 [minHeight] 兜底。
+  ///
+  /// [maxWidth] 必须是**空态内容实际可用宽度**（已扣掉左右 24 内边距）。
+  static double _groupEmptyStateHeight(
+    BuildContext context,
+    double maxWidth, {
+    required bool hasAnyFolderElsewhere,
+  }) {
+    final theme = Theme.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+
+    /// 按给定宽度量一段文字，`maxLines: null` 让它在需要时换行。
+    double textHeightOf(TextStyle? style, String text) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: null,
+      )..layout(maxWidth: maxWidth);
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    // 与 `FavoriteGroupEmptyState` 里的文案逐字一致：两行文字 + 按钮文案。
+    final titleHeight = textHeightOf(theme.textTheme.bodyLarge, '这个分组还没有收藏夹');
+    final subtitleHeight =
+        textHeightOf(theme.textTheme.bodySmall, '漫画不会丢：移动收藏夹只改它属于哪个组');
+
+    // 按钮行：空态用 `Wrap`，放不下就换行。按每个按钮的固有宽度判断占几行。
+    final buttonLabels = <String>[
+      '新建收藏夹',
+      if (hasAnyFolderElsewhere) '移入收藏夹',
+    ];
+    final buttonStyle = theme.textTheme.labelLarge;
+    var rowWidth = 0.0;
+    var buttonRows = 1;
+    // 估算每个按钮：图标 24 + 图标间距 8 + 文字 + 左右内边距 24。
+    for (final label in buttonLabels) {
+      final labelWidth = _measureTextWidth(label, buttonStyle, textScaler);
+      final buttonWidth = 24 + 8 + labelWidth + 24;
+      if (rowWidth > 0 && rowWidth + 8 + buttonWidth > maxWidth) {
+        buttonRows++;
+        rowWidth = buttonWidth;
+      } else {
+        rowWidth += (rowWidth > 0 ? 8 : 0) + buttonWidth;
+      }
+    }
+    // 每个按钮行至少 44（`FilledButton` 在 2 倍字号下会长高，用最大行高兜住）。
+    final buttonRowHeight = math.max(
+        _kGroupEmptyStateButtonRow, textHeightOf(buttonStyle, '新建收藏夹') + 24);
+    final buttonsHeight =
+        buttonRows * buttonRowHeight + (buttonRows - 1) * 8; // Wrap.runSpacing
+
+    // 图标 56 + 三个固定间隙 + 两段文字 + 按钮行 + SingleChildScrollView 上下 16。
+    const verticalPadding = 16.0 * 2;
+    const iconHeight = 56.0;
+    final content = iconHeight +
+        _kGroupEmptyStateGaps +
+        titleHeight +
+        subtitleHeight +
+        buttonsHeight +
+        verticalPadding;
+    // 余量：`TextPainter` 量的是排版高度，而 `Center` 里 `SingleChildScrollView`
+    // 的 `shrinkWrap` 尺寸与实际渲染可能差几个 px（描边/字体内边距）。
+    // 给 8 dp 兜底，宁可底部多一条窄空白，也不要再抛 RenderFlex overflow。
+    const safetyMargin = 8.0;
+    return math.max(_kGroupFlowEmptyMinHeight, content + safetyMargin);
+  }
+
+  /// 量一段文字在给定字号下的**单行**宽度（用于判断按钮是否换行）。
+  static double _measureTextWidth(
+    String text,
+    TextStyle? style,
+    TextScaler textScaler,
+  ) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: textScaler,
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+
+  /// pager 报来"进入/退出多选"。只用来给 [_buildGroupFlow] 改高度。
+  ///
+  /// pager 会在 `didUpdateWidget`（组顺序变了、当前组没了）里清多选，那是
+  /// 构建期；此时直接 `setState` 会命中「构建期间 markNeedsBuild」。高度差
+  /// 差一帧不会溢出（多出来的 56 只是让网格多一截空白，少了只是网格被裁），
+  /// 所以这种情况下顺延到下一帧。
+  void _handleGroupFlowSelectionChanged(bool selecting) {
+    if (_groupFlowSelecting == selecting) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _groupFlowSelecting == selecting) return;
+        setState(() => _groupFlowSelecting = selecting);
+      });
+      return;
+    }
+    setState(() => _groupFlowSelecting = selecting);
+  }
+
+  /// 从**夹内容页**回到该组的夹列表（面包屑与顶栏共用同一条路径）。
+  ///
+  /// 抽出来的原因：面包屑与顶栏都要做同一套状态清理。两份拷贝一旦漂移，
+  /// 就会出现"从面包屑返回正常、点顶栏返回却留着旧选中"这种半失效交互。
+  ///
+  /// 清理项（缺一不可）：
+  /// - `_currentFolder = null`：内容区回到组页；
+  /// - `_foldersExpanded`：本地恒展开（整页滚动流），远程沿用旧语义（展开抽屉）；
+  /// - `_FavoritesPageSession`：离开这一页再回来仍停在同一处；
+  /// - `_selectedComics.clear()`：夹内的多选属于那个夹，不能带到组页。
+  void _exitFolderToRoot() {
+    setState(() {
+      _currentFolder = null;
+      _foldersExpanded = _isRemoteView || _drawerVisible;
+      _FavoritesPageSession.currentFolder = null;
+      _FavoritesPageSession.foldersExpanded = _foldersExpanded;
+      _selectedComics.clear();
+    });
+  }
+
+  /// 长按某个分组页签 → **针对该组**的菜单。
+  ///
+  /// 用户原话：「哪一个分组栏右边的按钮就不用了，直接长按分组就能出菜单并且还能
+  /// 具体到某个菜单」。所以这里不再是过去的"全局分组管理"，而是"这一组能做什么"：
+  /// 头部写明是哪个组、里面有几个收藏夹（`**禁漫** · 2 个收藏夹`），菜单项也
+  /// 只作用于被长按的那一组。
+  ///
+  /// ⚠️ **长按是收藏页唯一的组管理入口**：页签条右端那个 `Icons.tune` 的
+  /// 「分组管理」按钮已按用户要求删除（连同它的 tooltip）。别再把它加回来——
+  /// 两个入口并存正是用户这次要消掉的东西。
+  ///
+  /// 外观与夹菜单**共用** `showFavoriteMenu` / `FavoriteMenuPanel`（设计稿
+  /// `group-menu.html` 的 `.menu*` 规则），不另写一套：两处一旦各自漂移，
+  /// 用户就会看到"同一个应用里两种菜单"。
+  Future<void> _showGroupMenu(Offset position, String groupId) async {
+    final snapshot = _snapshot;
+    final group = snapshot?.groupById(groupId);
+    // 组在长按与菜单弹出之间被删掉了：不弹一个属于"不存在的组"的菜单。
+    if (group == null) return;
+    final folderCount = snapshot?.foldersOf(group.groupId).length ?? 0;
+    final defaultName = snapshot?.defaultGroup?.displayName ?? '默认';
+    final canDelete = !group.isDefault;
+    final action = await showFavoriteMenu<_GroupManageAction>(
+      context: context,
+      globalPosition: position,
+      // 头部就是"是哪个组"：加粗组名 + 收藏夹数量。
+      head: FavoriteMenuHead(
+        emphasis: group.displayName,
+        suffix: ' · $folderCount 个收藏夹',
+      ),
+      // 设计稿 `.menu__note`：把"删了会怎样"提前说清，用户才不会以为漫画被删。
+      note: canDelete
+          ? (folderCount == 0
+              ? '这个分组没有收藏夹，删除后不可恢复'
+              : '删除分组时，组里的 $folderCount 个收藏夹会移到「$defaultName」')
+          : '默认分组不可删除',
+      items: [
+        FavoriteMenuItemSpec(
+          value: _GroupManageAction.rename,
+          icon: Icons.edit_outlined,
+          label: group.isDefault ? '重命名默认组' : '重命名分组',
+        ),
+        // 组内排序只对"有夹的组"有意义：空组的排序页没有可拖的东西。
+        if (folderCount > 0)
+          const FavoriteMenuItemSpec(
+            value: _GroupManageAction.reorderFolders,
+            icon: Icons.reorder,
+            label: '在组内排序收藏夹',
+          ),
+        const FavoriteMenuItemSpec(
+          value: _GroupManageAction.reorderGroups,
+          icon: Icons.swap_vert,
+          label: '分组排序',
+        ),
+        // 建组在操作区「新建」两档弹层里也有；这里保留一份，只是为了不让
+        // "在组页上顺手新建一个组"变成必须回到顶部操作区的长跳转。
+        const FavoriteMenuItemSpec(
+          value: _GroupManageAction.createGroup,
+          icon: Icons.create_new_folder_outlined,
+          label: '新建分组',
+        ),
+        // 默认组不给删除入口：菜单项本身按 isDefault 隐藏，执行处再兜一层。
+        if (canDelete)
+          const FavoriteMenuItemSpec(
+            value: _GroupManageAction.delete,
+            icon: Icons.delete_outline,
+            label: '删除分组',
+            danger: true,
+          ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _GroupManageAction.rename:
+        await _renameGroup(group.groupId);
+        return;
+      case _GroupManageAction.reorderFolders:
+        await _openFolderReorderPage(group.groupId);
+        return;
+      case _GroupManageAction.reorderGroups:
+        await _reorderGroups();
+        return;
+      case _GroupManageAction.createGroup:
+        await _createGroup();
+        return;
+      case _GroupManageAction.delete:
+        if (!group.isDefault) await _deleteGroup(group.groupId);
+        return;
+    }
+  }
+
+  /// 空组里点「移入收藏夹」：从全库挑夹，直接移进**当前组**。
+  ///
+  /// 这里不再弹目标组选择器：入口本身就是"移入当前组"，再问一次目标会把
+  /// 同一个决定问两遍。选择器列出全部组的夹，所以不会漏掉别的组。
+  Future<void> _pickAndMoveFolders() async {
+    final snapshot = _snapshot;
+    final groupId = _selectedGroupId;
+    if (snapshot == null || groupId == null) return;
+    final currentGroup = snapshot.groupById(groupId);
+    final picked = await showFavoriteFolderPicker(
+      context,
+      groups: [
+        for (final group in snapshot.groups)
+          if (group.groupId != groupId)
+            (
+              groupId: group.groupId,
+              displayName: group.displayName,
+              isDefault: group.isDefault,
+              folders: [
+                for (final folder in snapshot.foldersOf(group.groupId))
+                  (
+                    folderName: folder.folderName,
+                    count: snapshot.countOf(folder.folderName),
+                  ),
+              ],
+            ),
+      ],
+      title: '把哪些收藏夹移入「${currentGroup?.displayName ?? '当前分组'}」',
+    );
+    if (picked == null || picked.isEmpty || !mounted) return;
+    final targetName = currentGroup?.displayName ?? '当前分组';
+    final ok = await _runGroupOperation(
+      () => FavoriteGroupUiBridge.moveFolders(
+        folders: picked,
+        targetGroupId: groupId,
+      ),
+      failureLabel: '移动收藏夹失败',
+    );
+    if (ok && mounted) {
+      showFavoriteGroupMessage(
+        context,
+        picked.length == 1
+            ? '「${picked.single}」已移动到「$targetName」'
+            : '${picked.length} 个收藏夹已移动到「$targetName」',
+      );
+    }
+  }
+
+  /// 空组里点「复制到」以外的补充入口：从全库挑夹复制到当前组。
+  Future<void> _pickAndCopyFolders() async {
+    final snapshot = _snapshot;
+    if (snapshot == null) return;
+    final picked = await showFavoriteFolderPicker(
+      context,
+      groups: [
+        for (final group in snapshot.groups)
+          (
+            groupId: group.groupId,
+            displayName: group.displayName,
+            isDefault: group.isDefault,
+            folders: [
+              for (final folder in snapshot.foldersOf(group.groupId))
+                (
+                  folderName: folder.folderName,
+                  count: snapshot.countOf(folder.folderName),
+                ),
+            ],
+          ),
+      ],
+      title: '把哪些收藏夹复制到当前分组',
+    );
+    if (picked == null || picked.isEmpty || !mounted) return;
+    await _copyFolders(picked);
   }
 
   @override
@@ -984,20 +2701,51 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     // 时整页变成一个转圈：顶栏、本地/远程切换、操作区全部不可用，网络一直不返回
     // 就永远转下去，用户只能断开连接 —— 真机反馈正是这个现象。
     return PopScope(
-      canPop: _currentFolder == null,
+      // 返回键三态优先级：**多选中 > 夹内容页 > 正常退出**。
+      // - 多选中：`canPop: false`，回调里先退出多选、**不 pop**（用户原话
+      //   「选中状态下返回一次应该是退出多选状态」）；
+      // - 夹内漫画多选：`canPop: false`，回调里先退多选、**不 pop**；
+      // - 夹内容页：`canPop: false`，回调里退回夹列表（原逻辑）；
+      // - 否则可 pop。
+      //
+      // 两个多选层都要进 `canPop` 判据：`canPop: true` 时 Flutter 不会调
+      // `onPopInvokedWithResult`（直接 pop），回调里的拦截根本轮不到。
+      //
+      // 注意顺序：**分组多选 → 夹内漫画多选 → 退夹**。夹页里这两层不会同时成立
+      // （夹页没有分组多选栏），但都写上才不会被将来的改动漏掉。
+      canPop: !_groupFlowSelecting &&
+          !(_currentFolder != null && _comicSelection.isSelecting) &&
+          _currentFolder == null,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         // 该回调会被通知给同一路由上的**所有** PopEntry，所以网络收藏视图
         // （`_currentFolder == null`，由 NetworkFavoriteWidget 自己消费返回）下
         // 这里也会被调到。没有这一层时就什么都不做，否则会平白把抽屉顶开、
         // 与子组件的收起/退出逻辑打架。
+        //
+        // ① 分组多选优先：先让 pager 自己退出多选（它会回调
+        // `onEnterSelectionChanged(false)`，`_groupFlowSelecting` 随之归位），
+        // 这一拍**不 pop**；再按一次返回才走后面的层。
+        if (_groupFlowSelecting) {
+          _groupSelection.requestExit();
+          return;
+        }
+        // ② 夹内**漫画**多选：同样先退多选、不 pop。
+        // 218 之前这里缺这一层 —— 夹页里多选着漫画按返回会直接退出整个夹
+        // （用户原话「收藏夹内的多选，返回是直接退出这块，而不是退出多选模式」）。
+        if (_currentFolder != null && _comicSelection.isSelecting) {
+          _comicSelection.requestExit();
+          return;
+        }
+        // ③ 才轮到"退出夹内容页"。
         if (_currentFolder == null) return;
         // 从文件夹内容页退回文件夹列表
         setState(() {
           _currentFolder = null;
-          _foldersExpanded = true;
+          // 回到夹列表页：本地恒展开（整页滚动流），远程沿用旧语义（展开抽屉）。
+          _foldersExpanded = _isRemoteView || _drawerVisible;
           _FavoritesPageSession.currentFolder = null;
-          _FavoritesPageSession.foldersExpanded = true;
+          _FavoritesPageSession.foldersExpanded = _foldersExpanded;
         });
       },
       child: LayoutBuilder(
@@ -1007,48 +2755,48 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
               : 0.0;
 
           return Stack(
-          children: [
-            Positioned(
-              top: _kSecondaryTopBarHeight,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: _buildContent(),
-            ),
-            Positioned(
-              top: _kSecondaryTopBarHeight,
-              left: 0,
-              right: 0,
-              height: drawerHeight,
-              child: ClipRect(
-                child: IgnorePointer(
-                  ignoring: !_foldersExpanded,
-                  child: AnimatedOpacity(
-                    duration: _kDrawerAnimationDuration,
-                    curve: Curves.easeInOutCubic,
-                    opacity: _foldersExpanded ? 1 : 0,
-                    child: AnimatedSlide(
+            children: [
+              Positioned(
+                top: _kSecondaryTopBarHeight,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: _buildContent(),
+              ),
+              Positioned(
+                top: _kSecondaryTopBarHeight,
+                left: 0,
+                right: 0,
+                height: drawerHeight,
+                child: ClipRect(
+                  child: IgnorePointer(
+                    ignoring: !_drawerVisible,
+                    child: AnimatedOpacity(
                       duration: _kDrawerAnimationDuration,
                       curve: Curves.easeInOutCubic,
-                      offset:
-                          _foldersExpanded ? Offset.zero : const Offset(0, -1),
-                      child: _buildFoldersDrawer(context, drawerHeight),
+                      opacity: _drawerVisible ? 1 : 0,
+                      child: AnimatedSlide(
+                        duration: _kDrawerAnimationDuration,
+                        curve: Curves.easeInOutCubic,
+                        offset:
+                            _drawerVisible ? Offset.zero : const Offset(0, -1),
+                        child: _buildFoldersDrawer(context, drawerHeight),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: _buildTopBar(context),
-            ),
-          ],
-        );
-      },
-    ),
-  );
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: _buildTopBar(context),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 }
 
@@ -1154,7 +2902,8 @@ class _RemoteFavoriteTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final provider = item.coverUrl.trim().isEmpty || client == null
         ? null
-        : client!.coverImageProviderForUrl(item.coverUrl);
+        : client!.coverImageProviderForUrl(item.coverUrl,
+            requestCategory: CoverOwnerKind.networkFavorite);
     return DownloadedComicTile(
       name: item.name,
       author: item.author,
@@ -1191,7 +2940,8 @@ class _RemoteFavoriteTile extends StatelessWidget {
   }
 }
 
-enum _FolderMenuAction { rename, updateCards, delete }
+/// 菜单动作标识已上移到 `favorite_group_actions.dart` 的 [FolderMenuAction]
+/// （`FavoriteGroupPager` 也要读它，不能再是这个文件私有的枚举）。
 
 class _NetworkSourceTile extends StatelessWidget {
   const _NetworkSourceTile({
@@ -1251,15 +3001,83 @@ class FavoritesActionRow extends StatelessWidget {
   /// 条目之间的间隔（水平与垂直共用）。
   static const double spacing = 8;
 
-  /// 条目统一高度：等高排在一行才整齐。
-  static const double itemHeight = 82;
+  /// 条目内**文字上下各留**的呼吸量。
+  ///
+  /// 条目高度不再是写死的 82 dp（那会在图标+文字实际只占 54 dp 时于上下各留
+  /// 约 14 dp 空白 —— 用户 229 反馈「操作区与分组栏之间有空白的间距」，
+  /// 实测其中 13.5 dp 就来自这里）。改成按内容算：
+  ///
+  /// `图标 28 + 图标与文字间距 10 + 文字行高 + 上下各本值`
+  ///
+  /// 4 dp 是必要的触控余量（条目本身还有 `itemMinWidth` 保证横向触控区），
+  /// 同时保留一点点视觉呼吸，不与分组栏贴死。
+  static const double itemVerticalPadding = 4;
 
   /// 条目宽度上限（原来写死的宽度）。
   static const double itemMaxWidth = 72;
 
-  /// 条目宽度下限：宽度也是触控区域的一边（高度固定 82 dp），
+  /// 条目宽度下限：宽度也是触控区域的一边，
   /// 52 dp 保证可点区域仍远大于 40 dp 的可用下限。
   static const double itemMinWidth = 52;
+
+  /// 图标尺寸与图标到文字的间距（[FavoritesActionItem] 内部与高度计算
+  /// [itemHeightFor] 共用，两边必须一致）。
+  static const double iconSize = 28;
+  static const double iconLabelGap = 10;
+
+  /// **1 倍字号下操作区单行的基准高度**（= [itemHeightFor] 在 1x 的实测值）。
+  ///
+  /// 用途有两个，都只当**锚点**，不要拿它去布局：
+  /// 1. 测试守"没有折成多行"（`_rowHeight ≈ itemHeight`）与"大字号确实变高"
+  ///    （`_rowHeight > itemHeight`），见
+  ///    `test/favorites_action_row_layout_test.dart`；
+  /// 2. 读代码时有个"正常一行大概多高"的参照。
+  ///
+  /// ⚠️ 实际布局必须用 [itemHeightFor]（按当帧字号算）。两者在 1x 下必须相等，
+  /// 否则测试的"≈ 基准"会失效 —— 改 [itemVerticalPadding] / 图标尺寸 / 字号时
+  /// **同步改这个值**（`favorites_action_row_layout_test` 会立刻发现不一致）。
+  static const double itemHeight = 63.0;
+
+  /// 条目的**真实内容高度**：图标 + 间距 + 文字（可能多行）+ 上下
+  /// [itemVerticalPadding]。
+  ///
+  /// 两个细节都必须照实际渲染来量，否则 2 倍字号 + 窄屏会
+  /// `RenderFlex overflowed`（实测溢出 26 px）：
+  ///
+  /// 1. **允许换行**（`maxLines: null`）：320 dp 屏 + 2 倍字号时条目只有 ~52 dp
+  ///    宽，4 个字的「更新信息」会折成两行；
+  /// 2. **按条目真实可用宽度排版**：文字外层还有 `itemHorizontalPadding` 的
+  ///    左右内边距，必须扣掉，否则按整宽量只算出一行。
+  ///
+  /// 1 倍字号下约 `28 + 10 + 17 + 8 = 63` dp，与 [itemHeight] 一致
+  /// （此前写死 82 ⇒ 上下各多 9.5 dp，用户 229 看到的那段空白）。
+  static double itemHeightFor(
+    BuildContext context,
+    List<FavoritesActionItem> actions,
+    double itemWidth,
+  ) {
+    final labelStyle = Theme.of(context).textTheme.bodyMedium?.copyWith(
+          fontSize: 12,
+        );
+    final textScaler = MediaQuery.textScalerOf(context);
+    // 文字直接用条目宽：`FavoritesActionItem` 内部没有左右内边距（图标与文字
+    // 都是整条目宽居中），两边必须一致，否则会算少一行、`Column` 溢出。
+    final textWidth = math.max(1.0, itemWidth);
+    // 取所有文案里最高的那个：同一行条目等高，不能被最长的那个撑破。
+    var textHeight = 0.0;
+    for (final action in actions) {
+      final painter = TextPainter(
+        text: TextSpan(text: action.label, style: labelStyle),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: null,
+        textAlign: TextAlign.center,
+      )..layout(maxWidth: textWidth);
+      if (painter.height > textHeight) textHeight = painter.height;
+      painter.dispose();
+    }
+    return iconSize + iconLabelGap + textHeight + itemVerticalPadding * 2;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1278,6 +3096,8 @@ class FavoritesActionRow extends StatelessWidget {
         final itemWidth = (available / actions.length)
             .clamp(itemMinWidth, itemMaxWidth)
             .floorToDouble();
+        // 高度依赖条目宽度（窄屏 + 大字号会折行），所以必须在拿到 itemWidth 后算。
+        final itemHeight = itemHeightFor(context, actions, itemWidth);
         return Wrap(
           spacing: spacing,
           runSpacing: spacing,
@@ -1285,9 +3105,7 @@ class FavoritesActionRow extends StatelessWidget {
             for (final action in actions)
               SizedBox(
                 width: itemWidth,
-                height: itemHeight *
-                    (MediaQuery.textScalerOf(context).scale(12) / 12)
-                        .clamp(1, double.infinity),
+                height: itemHeight,
                 child: action,
               ),
           ],
@@ -1326,10 +3144,10 @@ class FavoritesActionItem extends StatelessWidget {
         children: [
           Icon(
             icon,
-            size: 28,
+            size: FavoritesActionRow.iconSize,
             color: Theme.of(context).colorScheme.primary,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: FavoritesActionRow.iconLabelGap),
           Text(label,
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 12)),
@@ -1416,10 +3234,20 @@ class _FolderTile extends StatelessWidget {
   }
 }
 
+/// 通用「拖动排序」页：只负责让用户排出新顺序，**返回**给调用方保存。
+///
+/// 旧实现把保存放在 `dispose()` 里（同步 `updateOrder`），有两个问题：
+/// 1. 页面已经销毁，失败无处提示，用户以为已保存；
+/// 2. 同步写入不等待持久完成，重启可能丢顺序。
+/// 现在保存由调用方 `await` 组服务，本页只返回列表。
 class _FoldersReorderPage extends StatefulWidget {
-  const _FoldersReorderPage({required this.folders});
+  const _FoldersReorderPage({
+    required this.folders,
+    this.title = '排序',
+  });
 
   final List<String> folders;
+  final String title;
 
   @override
   State<_FoldersReorderPage> createState() => _FoldersReorderPageState();
@@ -1429,54 +3257,165 @@ class _FoldersReorderPageState extends State<_FoldersReorderPage> {
   late List<String> folders = List<String>.from(widget.folders);
   final _scrollController = ScrollController();
   bool changed = false;
-
-  void _saveOrder() {
-    if (!changed) {
-      return;
-    }
-    final order = <String, int>{};
-    for (int i = 0; i < folders.length; i++) {
-      order[folders[i]] = i;
-    }
-    LocalFavoritesManager().updateOrder(order);
-    changed = false;
-  }
+  bool _finished = false;
 
   @override
   void dispose() {
-    _saveOrder();
     _scrollController.dispose();
     super.dispose();
   }
 
+  void _finish() {
+    if (_finished || ModalRoute.of(context)?.isCurrent != true) return;
+    _finished = true;
+    Navigator.of(context).pop(changed ? List<String>.of(folders) : null);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('排序'.tl),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () {
-            _saveOrder();
-            Navigator.of(context).pop();
+    return PopScope<List<String>>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _finish();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(widget.title.tl),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: _finish,
+          ),
+          actions: [
+            TextButton(
+              onPressed: _finish,
+              child: Text('保存'.tl),
+            ),
+          ],
+        ),
+        body: ReorderableBuilder(
+          scrollController: _scrollController,
+          longPressDelay: const Duration(milliseconds: 150),
+          onReorder: (reorderFunc) {
+            changed = true;
+            setState(() {
+              folders = reorderFunc(folders) as List<String>;
+            });
           },
+          dragChildBoxDecoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          ),
+          builder: (children) {
+            return GridView(
+              controller: _scrollController,
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 360,
+                mainAxisExtent: 64,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 16,
+              ),
+              children: children,
+            );
+          },
+          children: List.generate(
+            folders.length,
+            (index) => Material(
+              key: ValueKey(folders[index]),
+              color: Colors.transparent,
+              child: Row(
+                children: [
+                  const SizedBox(width: 16),
+                  Icon(
+                    Icons.folder,
+                    color: Theme.of(context).colorScheme.secondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      folders[index],
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
-      body: ReorderableBuilder(
-        scrollController: _scrollController,
-        longPressDelay: const Duration(milliseconds: 150),
-        onReorder: (reorderFunc) {
-          changed = true;
-          setState(() {
-            folders = reorderFunc(folders) as List<String>;
-          });
-        },
-        dragChildBoxDecoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    );
+  }
+}
+
+/// 分组排序页：拖动后返回新的 groupId 顺序（保存由调用方 await）。
+class _FavoriteGroupsReorderPage extends StatefulWidget {
+  const _FavoriteGroupsReorderPage({required this.groups});
+
+  /// 按当前显示顺序给出的 `(groupId, label)`。
+  final List<({String groupId, String label})> groups;
+
+  @override
+  State<_FavoriteGroupsReorderPage> createState() =>
+      _FavoriteGroupsReorderPageState();
+}
+
+class _FavoriteGroupsReorderPageState
+    extends State<_FavoriteGroupsReorderPage> {
+  late List<({String groupId, String label})> groups =
+      List<({String groupId, String label})>.of(widget.groups);
+  final _scrollController = ScrollController();
+  bool changed = false;
+  bool _finished = false;
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _finish() {
+    if (_finished || ModalRoute.of(context)?.isCurrent != true) return;
+    _finished = true;
+    Navigator.of(context).pop(
+      changed ? [for (final group in groups) group.groupId] : null,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope<List<String>>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _finish();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('分组排序'.tl),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: _finish,
+          ),
+          actions: [
+            TextButton(onPressed: _finish, child: Text('保存'.tl)),
+          ],
         ),
-        builder: (children) {
-          return GridView(
+        body: ReorderableBuilder(
+          scrollController: _scrollController,
+          longPressDelay: const Duration(milliseconds: 150),
+          onReorder: (reorderFunc) {
+            changed = true;
+            setState(() {
+              groups =
+                  reorderFunc(groups) as List<({String groupId, String label})>;
+            });
+          },
+          dragChildBoxDecoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          ),
+          builder: (children) => GridView(
             controller: _scrollController,
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
             gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -1486,30 +3425,31 @@ class _FoldersReorderPageState extends State<_FoldersReorderPage> {
               crossAxisSpacing: 16,
             ),
             children: children,
-          );
-        },
-        children: List.generate(
-          folders.length,
-          (index) => Material(
-            key: ValueKey(folders[index]),
-            color: Colors.transparent,
-            child: Row(
-              children: [
-                const SizedBox(width: 16),
-                Icon(
-                  Icons.folder,
-                  color: Theme.of(context).colorScheme.secondary,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    folders[index],
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+          ),
+          children: List.generate(
+            groups.length,
+            (index) => Material(
+              // ReorderableBuilder 要求 ValueKey；组 ID 稳定即可。
+              key: ValueKey(groups[index].groupId),
+              color: Colors.transparent,
+              child: Row(
+                children: [
+                  const SizedBox(width: 16),
+                  Icon(
+                    Icons.folder_special_outlined,
+                    color: Theme.of(context).colorScheme.secondary,
                   ),
-                ),
-                const SizedBox(width: 12),
-              ],
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      groups[index].label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+              ),
             ),
           ),
         ),

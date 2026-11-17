@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import '../../foundation/ai/ai_result_item.dart';
+import '../../foundation/cover_lifecycle_store.dart';
 import '../../foundation/ai/ai_sources.dart';
 import '../../foundation/ai/ai_download_queue.dart';
 import '../../foundation/app_page_route.dart';
@@ -9,6 +10,7 @@ import '../../foundation/pixiv_detail_session.dart';
 import '../../foundation/remote_library_data_source.dart';
 import '../../foundation/download_model.dart';
 import '../../components/comic_tile.dart';
+import '../../components/ai_result_cover.dart';
 import '../../components/layout.dart';
 import '../download_page.dart';
 import '../online_comic/picacg_comic_page_v2.dart';
@@ -186,30 +188,12 @@ class _AiItemListPageState extends State<AiItemListPage> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   // 封面图
-                  if (item.coverUrl.isNotEmpty)
-                    Center(
-                      child: Image(
-                        image: NetworkImage(item.coverUrl),
-                        height: 120,
-                        errorBuilder: (context, error, stackTrace) {
-                          return Container(
-                            height: 120,
-                            width: 80,
-                            color: Colors.grey[300],
-                            child: const Icon(Icons.image_not_supported),
-                          );
-                        },
-                      ),
-                    )
-                  else
-                    Center(
-                      child: Container(
-                        height: 120,
-                        width: 80,
-                        color: Colors.grey[300],
-                        child: const Icon(Icons.image),
-                      ),
-                    ),
+                  Center(
+                      child: AiResultCover(
+                          item: item,
+                          width: 80,
+                          height: 120,
+                          requestCategory: CoverOwnerKind.aiConversation)),
                   const SizedBox(height: 16),
 
                   // 标题
@@ -369,22 +353,25 @@ class _AiItemListPageState extends State<AiItemListPage> {
                           padding: const EdgeInsets.all(2),
                           child: Stack(
                             children: [
-                              DownloadedComicTile(
-                                name: item.title,
-                                author: item.author,
-                                imagePath: File(''),
-                                imageProvider: item.coverUrl.isNotEmpty
-                                    ? NetworkImage(item.coverUrl)
-                                    : null,
-                                type: item.source,
-                                tag: item.tags,
-                                size: item.availability['remoteDownloaded'] ==
-                                        true
-                                    ? '远程已下载'
-                                    : '',
-                                onTap: () => _onTap(index),
-                                onLongTap: () => _onLongTap(index),
-                                onSecondaryTap: (_) {},
+                              AiResultCoverBuilder(
+                                item: item,
+                                requestCategory: CoverOwnerKind.aiConversation,
+                                builder: (_, provider) => DownloadedComicTile(
+                                  name: item.title,
+                                  author: item.author,
+                                  imagePath: File(''),
+                                  imageProvider: provider,
+                                  optimizeCoverDecode: true,
+                                  type: item.source,
+                                  tag: item.tags,
+                                  size: item.availability['remoteDownloaded'] ==
+                                          true
+                                      ? '远程已下载'
+                                      : '',
+                                  onTap: () => _onTap(index),
+                                  onLongTap: () => _onLongTap(index),
+                                  onSecondaryTap: (_) {},
+                                ),
                               ),
                               if (_selecting)
                                 IgnorePointer(

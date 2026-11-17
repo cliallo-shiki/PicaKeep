@@ -1,14 +1,22 @@
 part of 'local_favorites.dart';
 
+/// 收藏读取：全部是**只读、同步**的已提交状态查询。
+///
+/// 写入口不在这里（见 `local_favorites_folders.dart` / `local_favorites_comics.dart`
+/// 与 `LocalFavoriteGroupService`）；读不需要排队，UI 不必等待全局同步 IO。
 extension LocalFavoritesManagerQuery on LocalFavoritesManager {
   Stream<List<FavGroup>> get allFoldersStream => _foldersController.stream;
 
   List<Database> get _dbs => [
-        _db,
+        if (_db != null) _db!,
         if (_secondaryDb != null) _secondaryDb!,
       ];
 
+  bool _isPendingFolder(String folder) =>
+      LocalFavoriteGroupService.instance.pendingFolderNames.contains(folder);
+
   void _emitFolders() {
+    _synchronizeCoverOwners();
     _favoritedTargetsDirty = true;
     final names = _getFolderNameStrings();
     _foldersController.add(names.map((e) => FavGroup(e, order: 0)).toList());
@@ -21,7 +29,11 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
   void notifyFoldersChanged() => _emitFolders();
 
   Future<void> readData() async {
-    final file = File("$_dbPath.localFavorite");
+    final databasePath = _dbPath;
+    // 迁移只在 init 已打开句柄后调用；两个前置条件缺一就跳过，绝不碰已关闭句柄。
+    if (databasePath == null || _db == null) return;
+    final db = _activeDb;
+    final file = File("$databasePath.localFavorite");
     if (file.existsSync()) {
       final allComics = <String, List<FavoriteItem>>{};
       try {
@@ -37,14 +49,27 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
           }
           allComics[key] = comics.toList();
         }
-        await clearAll();
+        // 内部重建：保组 ID/归属/顺序。物理表重建走 legacy 原语，**不**逐条排队，
+        // 因为这段本身运行在 init 的队列动作里。
+        for (final folder in _getUserTables(db)) {
+          db.execute('drop table "$folder";');
+        }
+        db.execute('drop table if exists folder_order;');
         for (final folder in allComics.keys) {
-          createFolder(folder);
+          if (_folderTableNameInDb(folder, db) == null) {
+            _createFolderTable(db, folder);
+          }
           final comics = allComics[folder]!;
-          for (int i = 0; i < comics.length; i++) {
-            addComic(folder, comics[i], i);
+          for (var i = 0; i < comics.length; i++) {
+            final typeKeys = _equivalentTypeList(comics[i].type.key);
+            if (_hasComicInDb(db, folder, comics[i].target, typeKeys)) {
+              continue;
+            }
+            _insertComic(db, folder, comics[i], i);
           }
         }
+        _favoritedTargetsDirty = true;
+        _coverOwnersDirty = true;
       } catch (_) {
         // ignore migration errors
       } finally {
@@ -116,8 +141,11 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
     // Publish only a complete snapshot: a failed read must remain retryable.
     final targets = <String, bool>{};
     final comics = <(String, String)>{};
+    // pending 新夹（物理已提交、metadata 未提交）不得产生“已收藏”徽标。
+    final pending = LocalFavoriteGroupService.instance.pendingFolderNames;
     for (final db in _dbs) {
       for (final folder in _getFolderRecords(db)) {
+        if (pending.contains(folder.folderName)) continue;
         final rows = db.select("""
             select target, type from "${folder.tableName}";
           """);
@@ -177,11 +205,17 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
   }
 
   int maxValue(String folder) {
+    if (_isPendingFolder(folder)) {
+      return 0;
+    }
     final db = _dbForFolderWrite(folder);
     return _maxValueInDb(db, folder);
   }
 
   int minValue(String folder) {
+    if (_isPendingFolder(folder)) {
+      return 0;
+    }
     final dbs = _dbsForFolder(folder);
     if (dbs.isEmpty) {
       return 0;
@@ -199,6 +233,9 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
   }
 
   int count(String folderName) {
+    if (_isPendingFolder(folderName)) {
+      return 0;
+    }
     final keys = <String>{};
     for (final db in _dbsForFolder(folderName)) {
       final tableName = _folderTableNameInDb(folderName, db);
@@ -217,6 +254,9 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
   }
 
   List<FavoriteItem> getAllComics(String folder) {
+    if (_isPendingFolder(folder)) {
+      return const <FavoriteItem>[];
+    }
     final merged = <String, FavoriteItem>{};
     final orders = <String, int>{};
     for (final db in _dbsForFolder(folder)) {

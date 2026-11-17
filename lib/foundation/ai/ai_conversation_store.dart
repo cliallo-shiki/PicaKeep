@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'ai_attachments.dart';
 import 'ai_conversation.dart';
+import 'ai_cover_owners.dart';
 import 'ai_prompt_tags.dart';
 import 'ai_sources.dart';
 import 'llm_client.dart';
@@ -194,8 +195,10 @@ class AiConversationStore {
       final indexFile = File(_indexPath);
       await indexFile
           .writeAsString(jsonEncode(index.map((m) => m.toJson()).toList()));
+      await syncAiConversationCoverOwnerAfterStorageChange(id);
     } catch (e) {
       print('Failed to save conversation $id: $e');
+      await markAiConversationCoverOwnerFailed(id);
     }
   }
 
@@ -255,8 +258,10 @@ class AiConversationStore {
       final indexFile = File(_indexPath);
       await indexFile
           .writeAsString(jsonEncode(index.map((m) => m.toJson()).toList()));
+      await syncAiConversationCoverOwnerAfterStorageChange(id, deleted: true);
     } catch (e) {
       print('Failed to delete conversation $id: $e');
+      await markAiConversationCoverOwnerFailed(id);
     }
   }
 
@@ -302,6 +307,8 @@ class AiConversationStore {
         // 15轮03号计划（决策D）：清理超量会话时同步删除附件子目录。
         await deleteAiConversationAttachments(meta.id);
         index.removeWhere((m) => m.id == meta.id);
+        await syncAiConversationCoverOwnerAfterStorageChange(meta.id,
+            deleted: true);
       }
     } catch (e) {
       print('Failed to prune conversations: $e');

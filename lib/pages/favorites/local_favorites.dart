@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,16 +8,21 @@ import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/foundation/declarative_identity.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/local_favorite_update_dialog.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/components/work_cover.dart';
+import 'package:picakeep/foundation/cover_owner_bindings.dart';
+import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/download_model.dart';
-import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
+
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorites_update.dart';
@@ -25,6 +31,7 @@ import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
 import 'package:picakeep/pages/online_comic/pixiv_comic_page_v2.dart';
 import 'package:picakeep/pages/download_page.dart';
+import 'package:picakeep/pages/favorites/local_folder_copy_sheet.dart';
 import 'package:picakeep/pages/local_comic_detail_page.dart';
 import 'package:picakeep/pages/local_search_page.dart';
 // 本地收藏也承载"网络来源"条目（网络收藏转存 / 在线详情页收藏），这类条目没有
@@ -33,7 +40,7 @@ import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/jm_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/nhentai_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/picacg_comic_page_v2.dart';
-import 'package:picakeep/network/online_image/online_image_manager.dart';
+
 import 'package:picakeep/tools/read_history_helper.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -140,73 +147,6 @@ Widget? buildOnlineComicPage(OnlineTargetSpec spec) {
   return null;
 }
 
-/// 本地收藏卡片的封面图片源解析结果。
-///
-/// 规则（用户实测确立）：**本地取到就用本地，取不到就用网络**。
-/// `cover_path` 字段在网络来源条目上恒为网络 URL（真机已验证），而本地下载
-/// 条目可能取不到可用封面文件——因此**"是否已下载"不得作为封面来源的判据**，
-/// 否则已下载但本地封面缺失的条目会一直显示破图。
-class FavoriteCoverSource {
-  const FavoriteCoverSource({this.file, this.networkUrl});
-
-  /// 本地封面文件；为空串表示本地未命中。
-  final File? file;
-
-  /// 兜底网络封面 URL；为空表示该条目没有可用的网络封面。
-  final String? networkUrl;
-}
-
-/// 解析封面来源。纯函数，便于单测覆盖 U01/U01b/U01c/U02。
-FavoriteCoverSource resolveFavoriteCoverSource({
-  required File? localCover,
-  required String coverPath,
-}) {
-  final local = localCover;
-  if (local != null && local.path.isNotEmpty) {
-    return FavoriteCoverSource(file: local);
-  }
-  final raw = coverPath.trim();
-  if (raw.startsWith('http://') || raw.startsWith('https://')) {
-    return FavoriteCoverSource(networkUrl: raw);
-  }
-  return const FavoriteCoverSource();
-}
-
-/// 本地收藏卡片的**网络**封面图 Provider。
-///
-/// 为什么不用 `NetworkImage`：它只依赖 Flutter 的内存 `ImageCache`，条目滚出
-/// 视口被挤出缓存后，再次滚入会**重新发起网络请求并按原图全尺寸解码**，表现
-/// 为"每次滚动到该处都卡"。本项目已有带磁盘缓存的网络图设施，这里接上去：
-///
-/// - 走 [OnlineImageManager]：**磁盘缓存**（`OnlineImageCache`）+ in-flight
-///   去重，滚回来不再重新下载；
-/// - [targetDecodeWidth] 按封面显示尺寸缩放解码，避免把整张原图解码到内存
-///   （原尺寸解码是滚动卡顿的主因之一）；
-/// - `cacheRawBytes = false`：已有磁盘缓存兜底，原始压缩字节不再驻留堆上，
-///   减少老年代 GC 压力（与 `BaseImageProvider` 的既有约定一致）；
-/// - key 为 URL，配合基类基于 key 的 `==`/`hashCode`，相同 URL 稳定命中。
-class LocalFavoriteCoverProvider extends StreamImageProvider {
-  LocalFavoriteCoverProvider(this.url, {this.headers})
-      : super(
-          () =>
-              OnlineImageManager.instance.getImageBytes(url, headers: headers),
-          url,
-        );
-
-  final String url;
-  final Map<String, String>? headers;
-
-  /// 封面在列表中的显示宽度约 110dp；按最宽设备像素比 3.0 计约 330px，
-  /// 取 400 留余量，既显著小于原图（常见 1080px 宽），又不至于糊。
-  static const int coverDecodeWidth = 400;
-
-  @override
-  int? get targetDecodeWidth => coverDecodeWidth;
-
-  @override
-  bool get cacheRawBytes => false;
-}
-
 /// 单个标签的翻译（带回退）。**顶层纯函数 + 缓存**，便于单测。
 ///
 /// 缓存必要性：原实现对全部翻译表做线性扫描、每条比较调两次 `toLowerCase()`；
@@ -291,15 +231,29 @@ class OpenFavoriteComicHelper {
     if (local != null) {
       return FavoriteOpenLocal(local);
     }
-    for(final source in ComicSource.sources) {
-      if(source.key.startsWith('custom_')&&source.key.hashCode==comic.type.key) {
-        if(!source.isEnabled)return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
-        final builder=source.comicPageBuilder;
-        final declared=parseDeclarativeReference(comic.target);
-        if(declared!=null&&DeclarativeSources.runtimes[source.key]?.installationId!=declared.installationId) {
+    for (final source in ComicSource.sources) {
+      if (source.key.startsWith('custom_') &&
+          source.key.hashCode == comic.type.key) {
+        if (!source.isEnabled) {
+          return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
+        }
+        final builder = source.comicPageBuilder;
+        final declared = parseDeclarativeReference(comic.target);
+        if (declared != null &&
+            DeclarativeSources.runtimes[source.key]?.installationId !=
+                declared.installationId) {
           return const FavoriteOpenUnavailable('原安装身份已不可用；同名新安装不能接管此收藏');
         }
-        if(builder!=null)return FavoriteOpenOnline(builder(CustomComic(comic.name,comic.author,comic.coverPath,declared?.comicId??comic.target,comic.tags,'',source.key)));
+        if (builder != null) {
+          return FavoriteOpenOnline(builder(CustomComic(
+              comic.name,
+              comic.author,
+              comic.coverPath,
+              declared?.comicId ?? comic.target,
+              comic.tags,
+              '',
+              source.key)));
+        }
       }
     }
     final spec = resolveOnlineTargetSpec(comic.target, comic.type);
@@ -334,6 +288,9 @@ class OpenFavoriteComicHelper {
       SnackBar(content: Text(message)),
     );
   }
+
+  /// 供本文件的卡片组件复用（同一套"仍 mounted 的父 context"规则）。
+  static void notify(String message) => _notify(message);
 
   /// 打开条目：本地优先；本地未命中则进在线详情页；都不可用才提示。
   static Future<void> open(
@@ -484,33 +441,10 @@ class LocalFavoriteTile extends StatelessWidget {
   final VoidCallback? onLongPressed;
   final Iterable<FavoriteItem>? detailEntries;
 
-  static final Map<String, File> _coverCache = {};
-
-  /// 网络封面 provider 缓存：**必须复用同一个 provider 实例**，否则每次
-  /// rebuild 都新建 `ImageProvider`，`ImageCache` 的命中与释放都会抖动，
-  /// 表现为滚动反复重新加载。上限 128 条（收藏夹通常远小于此）。
-  static final Map<String, LocalFavoriteCoverProvider> _networkCoverCache = {};
-
-  static void clearCoverCache() {
-    _coverCache.clear();
-    _networkCoverCache.clear();
+  static void clearDisplayCaches() {
     clearFavoriteTagTranslationCache();
     clearGeneratedFavoriteTagsCache();
   }
-
-  /// 取（并缓存）指定 URL 的网络封面 provider。
-  static LocalFavoriteCoverProvider networkCoverProvider(String url) {
-    final cached = _networkCoverCache[url];
-    if (cached != null) return cached;
-    if (_networkCoverCache.length >= 128) {
-      _networkCoverCache.remove(_networkCoverCache.keys.first);
-    }
-    final provider = LocalFavoriteCoverProvider(url);
-    _networkCoverCache[url] = provider;
-    return provider;
-  }
-
-  String get _coverCacheKey => '${comic.type.key}_${comic.target}';
 
   // ---- badge ----
   bool get _isDownloaded {
@@ -533,47 +467,6 @@ class LocalFavoriteTile extends StatelessWidget {
   String get description => '${comic.time} | ${comic.type.name}';
 
   String get comicId => comic.toDownloadId();
-
-  // ---- cover image ----
-  File get _coverFile {
-    final cached = _coverCache[_coverCacheKey];
-    if (cached != null) {
-      return cached;
-    }
-
-    final p = comic.coverPath.trim();
-    if (p.isNotEmpty) {
-      final f = File(p);
-      if (f.existsSync()) {
-        _coverCache[_coverCacheKey] = f;
-        return f;
-      }
-    }
-
-    final localItem = LocalLibraryManager()
-        .findCachedByCandidates(comic.candidateDownloadIds());
-    if (localItem != null) {
-      final localCoverPath = localItem.localCoverPath?.trim();
-      if (localCoverPath != null && localCoverPath.isNotEmpty) {
-        final localCover = File(localCoverPath);
-        if (localCover.existsSync()) {
-          _coverCache[_coverCacheKey] = localCover;
-          return localCover;
-        }
-      }
-    }
-
-    try {
-      final file = DownloadManager()
-          .getCoverFromCandidates(comic.candidateDownloadIds());
-      if (file.path.isNotEmpty) {
-        _coverCache[_coverCacheKey] = file;
-      }
-      return file;
-    } catch (_) {
-      return File('');
-    }
-  }
 
   // ---- tags (Chinese translation) ----
   /// 标签列表翻译。整体结果也缓存（键为原始标签序列），避免每帧重建列表。
@@ -622,54 +515,69 @@ class LocalFavoriteTile extends StatelessWidget {
       entries: detailEntries, folderName: folderName);
 
   // ---- copy to folder ----
-  void _copyTo() {
-    String? folder;
-    showDialog(
+  //
+  // 复制**条目**到另一个夹（不是复制整个夹）：走批量添加入口，它逐关系提交并
+  // 返回真实结果。必须 `await` 到完成再关对话框——先关再写会让失败无处提示。
+  Future<void> _copyTo() async {
+    final manager = LocalFavoritesManager();
+    final folders = List<String>.of(manager.folderNames);
+    if (folders.isEmpty) {
+      OpenFavoriteComicHelper.notify('还没有收藏夹，请先在收藏页新建');
+      return;
+    }
+    String? folder = folders.first;
+    final confirmed = await showDialog<bool>(
       context: App.globalContext!,
-      builder: (ctx) => SimpleDialog(
-        title: Text('复制到'.tl),
-        children: [
-          SizedBox(
-            width: 280,
-            height: 132,
-            child: Column(
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setLocalState) => SimpleDialog(
+          title: Text('复制到'.tl),
+          children: [
+            SizedBox(
+              width: 320,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: DropdownButtonFormField<String>(
+                  initialValue: folder,
+                  decoration: const InputDecoration(labelText: '收藏夹'),
+                  items: [
+                    for (final name in folders)
+                      DropdownMenuItem(value: name, child: Text(name)),
+                  ],
+                  onChanged: (v) => setLocalState(() => folder = v),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                ListTile(
-                  title: Text('收藏夹'.tl),
-                  trailing: DropdownButton<String?>(
-                    value: folder,
-                    hint: const Text('选择文件夹'),
-                    items: LocalFavoritesManager()
-                        .folderNames
-                        .map((f) => DropdownMenuItem(
-                              value: f,
-                              child: Text(f),
-                            ))
-                        .toList(),
-                    onChanged: (v) {
-                      folder = v;
-                      (ctx as Element).markNeedsBuild();
-                    },
-                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text('取消'.tl),
                 ),
-                const Spacer(),
-                Center(
-                  child: FilledButton(
-                    child: Text('确认'.tl),
-                    onPressed: () {
-                      if (folder != null) {
-                        LocalFavoritesManager().addComic(folder!, comic);
-                        Navigator.pop(ctx);
-                      }
-                    },
-                  ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: Text('确认'.tl),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(width: 16),
               ],
             ),
-          ),
-        ],
+            const SizedBox(height: 8),
+          ],
+        ),
       ),
+    );
+    final target = folder;
+    if (confirmed != true || target == null) return;
+    final result = await manager.addComicsToFolders([target], [comic]);
+    if (!App.globalContext!.mounted) return;
+    OpenFavoriteComicHelper.notify(
+      result.failedRelations > 0
+          ? '复制到「$target」失败，请重试'
+          : result.alreadyPresentRelations > 0
+              ? '「$target」中已有这本'
+              : '已复制到「$target」',
     );
   }
 
@@ -749,11 +657,22 @@ class LocalFavoriteTile extends StatelessWidget {
                     const SizedBox(height: 16),
                     Center(
                       child: FilledButton(
-                        onPressed: () {
-                          LocalFavoritesManager()
-                              .editTags(comic.target, folderName, tags);
+                        onPressed: () async {
+                          // 先取 messenger 再关对话框：对话框销毁后它的 context
+                          // 不再可用，提示会随之一并消失。
+                          final messenger = ScaffoldMessenger.maybeOf(ctx);
                           Navigator.pop(ctx);
-                          onDelete();
+                          try {
+                            // 标签写库是持久完成 Future：await 之后才刷新卡片，
+                            // 失败保留原标签并给出原因（不静默吞掉）。
+                            await LocalFavoritesManager()
+                                .editTags(comic.target, folderName, tags);
+                            onDelete();
+                          } catch (e) {
+                            messenger?.showSnackBar(
+                              SnackBar(content: Text('标签保存失败：$e')),
+                            );
+                          }
                         },
                         child: Text('提交'.tl),
                       ),
@@ -798,10 +717,9 @@ class LocalFavoriteTile extends StatelessWidget {
               ListTile(
                 leading: const Icon(Icons.bookmark_remove),
                 title: Text('取消收藏'.tl),
-                onTap: () {
+                onTap: () async {
                   Navigator.pop(ctx);
-                  LocalFavoritesManager().deleteComic(folderName, comic);
-                  onDelete();
+                  await _removeFromFavorites();
                 },
               ),
               ListTile(
@@ -849,10 +767,7 @@ class LocalFavoriteTile extends StatelessWidget {
           child: Text('阅读'.tl),
         ),
         PopupMenuItem(
-          onTap: () {
-            LocalFavoritesManager().deleteComic(folderName, comic);
-            onDelete();
-          },
+          onTap: _removeFromFavorites,
           child: Text('取消收藏'.tl),
         ),
         PopupMenuItem(
@@ -865,6 +780,20 @@ class LocalFavoriteTile extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  /// 从当前收藏夹移除本条目。
+  ///
+  /// 写库是**持久完成 Future**：`await` 之后才刷新列表并提示，避免"界面已
+  /// 消失、库里还在"的假成功。失败时保留条目并给出可重试的提示。
+  Future<void> _removeFromFavorites() async {
+    try {
+      await LocalFavoritesManager().deleteComic(folderName, comic);
+    } catch (e) {
+      OpenFavoriteComicHelper.notify('取消收藏失败：$e');
+      return;
+    }
+    onDelete();
   }
 
   // ---- onTap ----
@@ -885,36 +814,9 @@ class LocalFavoriteTile extends StatelessWidget {
   // ---- build (matches PicaComic's ComicTile rendering) ----
   @override
   Widget build(BuildContext context) {
-    // 封面三级降级：本地封面 → 条目的网络封面 URL → 组件内置占位图标。
-    // 不能写成"已下载就用本地、否则用网络"：用户实测已下载的条目本地封面
-    // 仍可能取不到（_coverFile 落到 File('')），那样不兜底网络就一直是破图。
-    final cached = _coverFile;
-    final localCover =
-        cached.path.isNotEmpty && cached.existsSync() ? cached : null;
-    final coverSource = resolveFavoriteCoverSource(
-      localCover: localCover,
-      coverPath: comic.coverPath,
-    );
-    final networkCover = coverSource.networkUrl;
     final declared = parseDeclarativeReference(comic.target);
-    ImageProvider? provider;
-    if (networkCover != null) {
-      if (declared == null) {
-        provider = networkCoverProvider(networkCover);
-      } else {
-        final runtime = DeclarativeSources.runtimes.values.where((value) =>
-            value.installationId == declared.installationId &&
-            value.definition.key.hashCode == comic.type.key).firstOrNull;
-        if (runtime != null && ComicSource.find(runtime.definition.key)?.isEnabled == true) {
-          try {
-            provider = runtime.imageProvider(networkCover);
-          } catch (_) {
-            // An older saved cover can belong to an origin revoked by an update.
-            // Preserve the favorite and expose no uncontrolled network fallback.
-          }
-        }
-      }
-    }
+    final coverIdentity =
+        favoriteCoverOwnerIdentity(comic.type.key, comic.target);
     // 本地收藏只读「local」这一套（不区分源），页面级配置、不随条目变化。
     final displaySettings = readComicTileDisplaySettings();
     final displayConfig = displaySettings.local;
@@ -925,35 +827,62 @@ class LocalFavoriteTile extends StatelessWidget {
       target: comic.target,
       showId: displayConfig.showId,
     );
-    return _LocalFavoriteDownloadedComicTile(
-      comicId: comicId,
-      cardDisplayConfig: displayConfig,
-      // 颜色是整体一份（不按页面/源分），卡片按当前主题解析它。
-      idColorKey: displaySettings.idColor,
-      name: comic.name,
-      author: comic.author,
-      imagePath: coverSource.file ?? File(''),
-      // 本地已命中时不传网络图源，保持原行为（本地优先）。
-      // 未命中时走带磁盘缓存的 provider（而非 NetworkImage），避免每次滚入
-      // 都重新下载 + 全尺寸解码。
-      imageProvider: provider,
-      type: badge,
-      // 「显示标签」关闭时不白跑一遍整表标签翻译（_generateTags 是本页最大的
-      // CPU 热点之一）：卡片侧本就不会渲染标签区，结果等价。
-      tag: displayConfig.showTags ? _generateTags(comic.tags) : const [],
-      onTap: _handleTap,
-      size: description,
-      descriptionLeading: sourceIdLabel == null
-          ? null
-          : Text(
-              sourceIdLabel,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-      onLongTap:
-          enableLongPressed ? (onLongPressed ?? _showLongPressMenu) : () {},
-      onSecondaryTap: _showDesktopMenu,
-    );
+    return WorkCoverBuilder(
+        identity: (comic.type.key, comic.target, comic.coverPath),
+        resolve: () => resolveWorkCover(
+            identity: coverIdentity,
+            candidates: comic.candidateDownloadIds(),
+            exactLocalId: comic.target,
+            declarativeTarget: comic.target,
+            fallbackCover: comic.coverPath,
+            requestCategory: CoverOwnerKind.localFavorite,
+            headersBuilder: (url) {
+              if (declared != null) return null;
+              final source = coverIdentity == null
+                  ? null
+                  : ComicSource.find(coverIdentity.sourceKey);
+              if (source != null && !source.isEnabled) return null;
+              return source?.imageHeadersBuilder?.call(CustomComic(
+                      comic.name,
+                      comic.author,
+                      url,
+                      comic.target,
+                      comic.tags,
+                      '',
+                      source.key)) ??
+                  const {};
+            }),
+        builder: (context, provider) => _LocalFavoriteDownloadedComicTile(
+              comicId: comicId,
+              cardDisplayConfig: displayConfig,
+              // 颜色是整体一份（不按页面/源分），卡片按当前主题解析它。
+              idColorKey: displaySettings.idColor,
+              name: comic.name,
+              author: comic.author,
+              imagePath: File(''),
+              // 本地已命中时不传网络图源，保持原行为（本地优先）。
+              // 未命中时走带磁盘缓存的 provider（而非 NetworkImage），避免每次滚入
+              // 都重新下载 + 全尺寸解码。
+              imageProvider: provider,
+              type: badge,
+              // 「显示标签」关闭时不白跑一遍整表标签翻译（_generateTags 是本页最大的
+              // CPU 热点之一）：卡片侧本就不会渲染标签区，结果等价。
+              tag:
+                  displayConfig.showTags ? _generateTags(comic.tags) : const [],
+              onTap: _handleTap,
+              size: description,
+              descriptionLeading: sourceIdLabel == null
+                  ? null
+                  : Text(
+                      sourceIdLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+              onLongTap: enableLongPressed
+                  ? (onLongPressed ?? _showLongPressMenu)
+                  : () {},
+              onSecondaryTap: _showDesktopMenu,
+            ));
   }
 }
 
@@ -963,8 +892,7 @@ class _LocalFavoriteDownloadedComicTile extends DownloadedComicTile {
     required super.name,
     required super.author,
     required super.imagePath,
-    // 网络来源条目没有本地封面文件，需要网络图源兜底（详见
-    // resolveFavoriteCoverSource 的说明）。
+    // 来源由共享 resolver 决定，卡片只按目标尺寸解码。
     super.imageProvider,
     super.cardDisplayConfig,
     super.descriptionLeading,
@@ -975,7 +903,7 @@ class _LocalFavoriteDownloadedComicTile extends DownloadedComicTile {
     required super.onTap,
     required super.onLongTap,
     required super.onSecondaryTap,
-  });
+  }) : super(optimizeCoverDecode: true);
 
   final String comicId;
 
@@ -1010,22 +938,74 @@ SliverGridDelegateWithComics _localFavoriteGridDelegate() {
 // ComicsPageView — embedded folder content for MainFavoritesPage
 // ============================================================
 
+/// 「退出夹内漫画多选」的外部请求通道（宿主页面 → [ComicsPageView] 的**命令**）。
+///
+/// 与 `PagerSelectionController`（`favorite_group_pager.dart`）**同一套写法**，
+/// 别再另造第三种：
+/// - 多选状态（`_selecting` + `widget.selectedComics`）住在 [ComicsPageView] 的
+///   `State` 里，宿主页面拿不到；
+/// - 宿主（收藏页）的 `PopScope` 要能在返回键上**命令**它"退回不选"，而不是
+///   自己把某个标志置 false（那样多选栏还在、卡片还带选中框，两份状态不一致）。
+///
+/// 注意这个组件**没有自己的 `PopScope`**：它被嵌在收藏页内容区里，返回键先被
+/// 收藏页的 `PopScope` 接走。所以"夹内漫画多选时按返回先退多选"必须由收藏页
+/// 经这里下发 —— 这正是 218 那条 bug（返回直接退出整个夹页）的修法。
+class ComicsSelectionController {
+  VoidCallback? _exitHandler;
+  bool Function()? _isSelecting;
+
+  /// 当前是否处于漫画多选态（未挂载时为 false）。
+  bool get isSelecting => _isSelecting?.call() ?? false;
+
+  /// 是否已挂上处理器（未挂时 [requestExit] 是 no-op）。
+  bool get isAttached => _exitHandler != null;
+
+  /// 请视图退出多选（清空选中并刷新）。
+  void requestExit() => _exitHandler?.call();
+
+  void _attach({
+    required VoidCallback onExit,
+    required bool Function() onProbe,
+  }) {
+    _exitHandler = onExit;
+    _isSelecting = onProbe;
+  }
+
+  void _detach(VoidCallback onExit) {
+    if (identical(_exitHandler, onExit)) {
+      _exitHandler = null;
+      _isSelecting = null;
+    }
+  }
+}
+
 class ComicsPageView extends StatefulWidget {
   const ComicsPageView({
     super.key,
     required this.folder,
     required this.selectedComics,
+    this.refreshVersion = 0,
     this.onClick,
     this.onLongPressed,
     this.onRegisterMenu,
+    this.selectionController,
   });
 
   final String folder;
   final List<FavoriteItem> selectedComics;
+
+  /// 内容变化时重新读取收藏，但不替换当前收藏夹的滚动状态。
+  final int refreshVersion;
   final bool Function(FavoriteItem comic)? onClick;
   final void Function(FavoriteItem comic)? onLongPressed;
   final void Function(FavoriteItem comic, VoidCallback showMenu)?
       onRegisterMenu;
+
+  /// 宿主页面的"退出漫画多选"通道；null = 宿主不需要（例如独立预览）。
+  ///
+  /// 见 [ComicsSelectionController]：收藏页的返回键拦截靠它下发，本组件自己
+  /// **没有** `PopScope`。
+  final ComicsSelectionController? selectionController;
 
   @override
   State<ComicsPageView> createState() => _ComicsPageViewState();
@@ -1036,10 +1016,22 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   List<FavoriteItem> _comics = [];
   bool _loading = true;
   bool _selecting = false;
+  int _loadRequest = 0;
+
+  /// 移动/复制正在落库：期间两个按钮置灰，避免重复提交。
+  bool _placing = false;
+
+  /// 交给 [ComicsSelectionController] 的处理器（存字段而不是每次 tear-off：
+  /// `identical` 判据要用它，方法 tear-off 不保证同一对象）。
+  late final VoidCallback _exitSelectionHandler = _exitSelectMode;
 
   @override
   void initState() {
     super.initState();
+    widget.selectionController?._attach(
+      onExit: _exitSelectionHandler,
+      onProbe: () => _selecting,
+    );
     _loadComics();
   }
 
@@ -1049,12 +1041,16 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     if (oldWidget.folder != widget.folder) {
       widget.selectedComics.clear();
       _selecting = false;
+      _loading = true;
+      _loadComics();
+    } else if (oldWidget.refreshVersion != widget.refreshVersion) {
       _loadComics();
     }
   }
 
   @override
   void dispose() {
+    widget.selectionController?._detach(_exitSelectionHandler);
     _scrollController.dispose();
     super.dispose();
   }
@@ -1063,10 +1059,13 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     if (!mounted) {
       return;
     }
+    final request = ++_loadRequest;
+    final folder = widget.folder;
     await LocalLibraryManager().ensureLoaded();
-    LocalFavoriteTile.clearCoverCache();
+    if (!mounted || request != _loadRequest || folder != widget.folder) return;
+    LocalFavoriteTile.clearDisplayCaches();
     setState(() {
-      _comics = LocalFavoritesManager().getAllComics(widget.folder);
+      _comics = LocalFavoritesManager().getAllComics(folder);
       _loading = false;
       widget.selectedComics.removeWhere((comic) => !_comics.contains(comic));
       _selecting = widget.selectedComics.isNotEmpty;
@@ -1109,27 +1108,39 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   }
 
   void _refreshAfterDelete(FavoriteItem comic) {
-    LocalFavoriteTile.clearCoverCache();
+    if (!mounted) return;
+    LocalFavoriteTile.clearDisplayCaches();
     setState(() {
       _comics = LocalFavoritesManager().getAllComics(widget.folder);
     });
     widget.selectedComics.remove(comic);
   }
 
-  void _removeSelected() {
+  Future<void> _removeSelected() async {
     final toRemove = List<FavoriteItem>.from(widget.selectedComics);
     if (toRemove.isEmpty) {
       return;
     }
+    final failures = <FavoriteItem>[];
     for (final comic in toRemove) {
-      LocalFavoritesManager().deleteComic(widget.folder, comic);
+      try {
+        await LocalFavoritesManager().deleteComic(widget.folder, comic);
+      } catch (_) {
+        failures.add(comic);
+      }
     }
-    LocalFavoriteTile.clearCoverCache();
+    if (!mounted) return;
+    LocalFavoriteTile.clearDisplayCaches();
     setState(() {
       _comics = LocalFavoritesManager().getAllComics(widget.folder);
       widget.selectedComics.clear();
       _selecting = false;
     });
+    if (failures.isNotEmpty) {
+      OpenFavoriteComicHelper.notify(
+        '有 ${failures.length} 部漫画未能取消收藏，请重试',
+      );
+    }
   }
 
   void _showRemoveSelectedDialog() {
@@ -1150,7 +1161,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
-              _removeSelected();
+              unawaited(_removeSelected());
             },
             child: Text('删除'.tl),
           ),
@@ -1187,39 +1198,137 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     });
   }
 
+  /// 把选中的漫画放进目标收藏夹（`move` 决定写完后是否从本夹删掉）。
+  ///
+  /// ## 为什么"先加后删"
+  ///
+  /// 数据层的 `addComicsToFolders` 逐关系提交并且会分块让出事件循环，**不是**一个
+  /// 事务。若先删后加，中途失败就会出现"两边都没有"——数据真丢了。
+  /// 先加后删的最坏情况是"两边都有"：用户看得见、能再删一次，不会丢。
+  /// 而且删除只对**真的进了目标夹**的那些关系做：`failedRelations` 对应的漫画
+  /// 留在原夹，不会有"移动了一半"的静默丢失。
+  ///
+  /// 删除逐条 await（`deleteComic` 是持久完成 Future），失败计数后汇总提示。
+  Future<void> _placeSelectedTo({required bool move}) async {
+    final selected = List<FavoriteItem>.of(widget.selectedComics);
+    if (selected.isEmpty || _placing) return;
+    final manager = LocalFavoritesManager();
+    final outcome = await showLocalFolderCopySheet(
+      context,
+      sourceFolder: widget.folder,
+      comics: selected,
+      verb: move ? '移动' : '复制',
+    );
+    if (outcome == null || !mounted) return;
+    final target = outcome.target;
+    final result = outcome.result;
+    var removed = 0;
+    var removeFailed = 0;
+    if (move) {
+      // 只删"确实进了目标夹"的那些。判据是**逐关系结果**，不是自己重算身份：
+      // `LocalFavoriteRelationResult.status` 已经把 added / alreadyPresent /
+      // failed 分好了，用它最准（`comicIdentity` 的规范化口径属数据层私有）。
+      final landed = <LocalFavoriteRelationResult>[
+        for (final relation in result.relations)
+          if (relation.status != LocalFavoriteAddStatus.failed) relation,
+      ];
+      final landedKeys = <String>{
+        for (final relation in landed)
+          '${relation.target}|${relation.type.key}',
+      };
+      setState(() => _placing = true);
+      for (final comic in outcome.comics) {
+        // 目标夹里没有它（失败）→ 留在原夹，绝不删。
+        if (!landedKeys.contains('${comic.target}|${comic.type.key}')) continue;
+        try {
+          await manager.deleteComic(widget.folder, comic);
+          removed++;
+        } catch (_) {
+          removeFailed++;
+        }
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _placing = false;
+      _comics = LocalFavoritesManager().getAllComics(widget.folder);
+      widget.selectedComics.clear();
+      _selecting = false;
+    });
+    LocalFavoriteTile.clearDisplayCaches();
+    final action = move ? '移动' : '复制';
+    if (result.failedRelations > 0) {
+      OpenFavoriteComicHelper.notify(
+        '有 ${result.failedRelations} 本$action到「$target」失败，请重试',
+      );
+    } else if (removeFailed > 0) {
+      OpenFavoriteComicHelper.notify(
+        '已$action ${result.addedRelations + result.alreadyPresentRelations} 本到'
+        '「$target」，但有 $removeFailed 本未能从本夹移除，请重试',
+      );
+    } else if (result.alreadyPresentRelations > 0 &&
+        result.addedRelations == 0) {
+      OpenFavoriteComicHelper.notify(
+        '「$target」中已有这 ${result.alreadyPresentRelations} 本'
+        '${move ? '，已从本夹移除' : ''}',
+      );
+    } else {
+      OpenFavoriteComicHelper.notify(
+        '已$action ${result.addedRelations} 本到「$target」'
+        '${removed > 0 ? '，并从本夹移除 $removed 本' : ''}',
+      );
+    }
+  }
+
   Widget _buildSelectionBar() {
     if (!_selecting) {
       return const SizedBox.shrink();
     }
     return Material(
       color: Theme.of(context).colorScheme.primaryContainer,
-      child: SizedBox(
-        height: 56,
-        child: Row(
-          children: [
-            IconButton(
-              onPressed: _exitSelectMode,
-              icon: const Icon(Icons.close),
+      // 高度**不写死**：`Row` 里 5 枚 `IconButton`（关闭 + 移动 + 复制 +
+      // 更新信息 + 删除）各 48 dp = 240 dp，320 dp 窄屏仍放得下，剩下的宽度
+      // 由 `Expanded` 里的计数文字吃（`maxLines: 1` + 省略号），因此不会溢出。
+      // 一旦将来再加按钮，请改成 `Wrap`（参考 `favorite_group_pager`
+      // 的 `_buildSelectionBar`），不要靠压缩字号硬塞。
+      child: Row(
+        children: [
+          IconButton(
+            onPressed: _exitSelectMode,
+            icon: const Icon(Icons.close),
+          ),
+          Expanded(
+            child: Text(
+              '已选择 @num 个项目'.tlParams({'num': _selectedNum.toString()}),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
-            Expanded(
-              child: Text(
-                '已选择 @num 个项目'.tlParams({'num': _selectedNum.toString()}),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            IconButton(
-              tooltip: '更新信息'.tl,
-              onPressed: _selectedNum == 0 ? null : _updateSelectedComics,
-              icon: const Icon(Icons.cloud_sync_outlined),
-            ),
-            IconButton(
-              tooltip: '删除选中'.tl,
-              onPressed: _selectedNum == 0 ? null : _showRemoveSelectedDialog,
-              icon: const Icon(Icons.delete_forever_outlined),
-            ),
-          ],
-        ),
+          ),
+          IconButton(
+            tooltip: '移动到收藏夹'.tl,
+            onPressed: _selectedNum == 0 || _placing
+                ? null
+                : () => _placeSelectedTo(move: true),
+            icon: const Icon(Icons.drive_file_move_outline),
+          ),
+          IconButton(
+            tooltip: '复制到收藏夹'.tl,
+            onPressed: _selectedNum == 0 || _placing
+                ? null
+                : () => _placeSelectedTo(move: false),
+            icon: const Icon(Icons.copy_all_outlined),
+          ),
+          IconButton(
+            tooltip: '更新信息'.tl,
+            onPressed: _selectedNum == 0 ? null : _updateSelectedComics,
+            icon: const Icon(Icons.cloud_sync_outlined),
+          ),
+          IconButton(
+            tooltip: '删除选中'.tl,
+            onPressed: _selectedNum == 0 ? null : _showRemoveSelectedDialog,
+            icon: const Icon(Icons.delete_forever_outlined),
+          ),
+        ],
       ),
     );
   }
@@ -1230,6 +1339,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
         controller: _scrollController,
         interactive: true,
         child: GridView.builder(
+          key: PageStorageKey(('local-favorites', widget.folder)),
           controller: _scrollController,
           physics: const ClampingScrollPhysics(),
           gridDelegate: _localFavoriteGridDelegate(),
@@ -1261,27 +1371,10 @@ class _ComicsPageViewState extends State<ComicsPageView> {
               widget.onRegisterMenu?.call(comic, tile.openMenu);
             }
 
-            return AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              margin: const EdgeInsets.symmetric(vertical: 2, horizontal: 4),
-              decoration: BoxDecoration(
-                color: selected
-                    ? Theme.of(context)
-                        .colorScheme
-                        .primary
-                        .withValues(alpha: 0.14)
-                    : null,
-                border: selected
-                    ? Border.all(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .primary
-                            .withValues(alpha: 0.75),
-                        width: 1.2,
-                      )
-                    : null,
-                borderRadius: BorderRadius.circular(12),
-              ),
+            // 065：抽成 `ComicSelectionFrame`（与已下载/管理器同一套配方）。
+            return ComicSelectionFrame(
+              selected: selected,
+              radius: 12,
               child: tile,
             );
           },
@@ -1329,6 +1422,8 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   List<FavoriteItem> _comics = [];
   bool _loading = true;
   bool _orderDirty = false;
+  Future<bool>? _orderSaveInFlight;
+  bool _handlingBack = false;
   bool _selecting = false;
   var _selected = <bool>[];
   _SortMode _sortMode = _SortMode.time;
@@ -1343,11 +1438,69 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   @override
   void dispose() {
     App.localDataVersion.removeListener(_handleLocalDataRefresh);
-    if (_orderDirty) {
-      _favManager.reorder(_comics, widget.folderName);
-    }
+    // 排序保存**不放在 dispose 里**：页面已销毁时既无法 await 持久完成，
+    // 也无法提示失败，用户会以为已保存。改为离开页面时显式保存（见 build 的
+    // PopScope），dispose 只做资源释放。
     _scrollController.dispose();
     super.dispose();
+  }
+
+  /// 把用户拖出的顺序写回（仅在有改动时）。
+  ///
+  /// 返回 true 表示已保存或本来就没有改动。失败时保留页面，让用户看到原因。
+  Future<bool> _saveOrderIfNeeded() {
+    if (!_orderDirty) return Future.value(true);
+    final inFlight = _orderSaveInFlight;
+    if (inFlight != null) return inFlight;
+    final save = _persistOrder();
+    _orderSaveInFlight = save;
+    return save.whenComplete(() {
+      if (identical(_orderSaveInFlight, save)) _orderSaveInFlight = null;
+    });
+  }
+
+  Future<bool> _persistOrder() async {
+    final order = List<FavoriteItem>.of(_comics);
+    try {
+      await _favManager.reorder(order, widget.folderName);
+      _orderDirty = false;
+      return true;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text('排序保存失败：$e')),
+        );
+      }
+      return false;
+    }
+  }
+
+  Future<void> _handleBack() async {
+    // 返回键优先级：**多选中 > 正常退出**。
+    //
+    // 用户原话「选中状态下返回一次应该是退出多选状态」：多选态下按一次返回只
+    // 退出多选（`_exitSelectMode` 就是顶栏 ✕ 那个动作），页面**不 pop**；
+    // 再按一次才走下面的保存并退出。
+    //
+    // 放在 `_handlingBack` 单飞闸**之前**：退多选是纯本地状态变更、不涉及
+    // 持久化，不该被"保存中"卡住，也不该占用这个闸（否则退多选会顺带把
+    // 后续真返回锁在 `_handlingBack = true` 上）。
+    if (_selecting) {
+      _exitSelectMode();
+      return;
+    }
+    if (_handlingBack) return;
+    _handlingBack = true;
+    if (!await _saveOrderIfNeeded()) {
+      _handlingBack = false;
+      return;
+    }
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      _handlingBack = false;
+      return;
+    }
+    Navigator.of(context).pop();
   }
 
   void _handleLocalDataRefresh() {
@@ -1363,7 +1516,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
     await localLibraryManager.ensureLoaded();
     final comics = _favManager.getAllComics(widget.folderName);
     _applySort(comics);
-    LocalFavoriteTile.clearCoverCache();
+    LocalFavoriteTile.clearDisplayCaches();
     setState(() {
       _comics = comics;
       _loading = false;
@@ -1424,7 +1577,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
-              _removeSelected();
+              unawaited(_removeSelected());
             },
             child: Text('删除'.tl),
           ),
@@ -1444,7 +1597,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
     }
   }
 
-  void _removeSelected() {
+  Future<void> _removeSelected() async {
     final toRemove = <FavoriteItem>[];
     for (var i = 0; i < _comics.length && i < _selected.length; i++) {
       if (_selected[i]) toRemove.add(_comics[i]);
@@ -1452,14 +1605,25 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
     if (toRemove.isEmpty) {
       return;
     }
+    var failed = 0;
     for (final comic in toRemove) {
-      _favManager.deleteComic(widget.folderName, comic);
+      try {
+        await _favManager.deleteComic(widget.folderName, comic);
+      } catch (_) {
+        failed++;
+      }
     }
-    _loadComics();
+    if (!mounted) return;
+    _orderDirty = true;
+    await _loadComics();
+    if (!mounted) return;
     setState(() {
       _selecting = false;
       _selected = [];
     });
+    if (failed > 0) {
+      OpenFavoriteComicHelper.notify('有 $failed 部漫画未能取消收藏，请重试');
+    }
   }
 
   void _toggleSelectMode() {
@@ -1474,7 +1638,8 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   }
 
   void _onDeleteOne() {
-    LocalFavoriteTile.clearCoverCache();
+    if (!mounted) return;
+    LocalFavoriteTile.clearDisplayCaches();
     setState(() {
       _comics = _favManager.getAllComics(widget.folderName);
       _orderDirty = true;
@@ -1483,6 +1648,18 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
 
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      // 显式返回与系统返回都进入同一个单飞保存流程，避免保存未完成时重复 pop。
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(_handleBack());
+      },
+      child: _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: _selecting
@@ -1493,7 +1670,11 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
                 onPressed: _exitSelectMode,
                 icon: const Icon(Icons.close),
               )
-            : null,
+            : IconButton(
+                tooltip: '返回'.tl,
+                onPressed: () => unawaited(_handleBack()),
+                icon: const Icon(Icons.arrow_back),
+              ),
         actions: [
           if (_selecting)
             IconButton(
@@ -1547,7 +1728,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
                   longPressDelay: const Duration(days: 365),
                   enableDraggable: false,
                   onReorder: (reorderFunc) {
-                    if (_selecting) return;
+                    if (_selecting || _orderSaveInFlight != null) return;
                     setState(() {
                       _orderDirty = true;
                       _comics = reorderFunc(_comics) as List<FavoriteItem>;
@@ -1578,44 +1759,28 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
                     (index) {
                       final selected =
                           index < _selected.length && _selected[index];
-                      return Padding(
+                      return ComicSelectionFrame(
+                        // 这个 Key 必须留在最外层 item 上：`ReorderableBuilder`
+                        // 把 children 的 key 强转 `ValueKey`
+                        // （`reorderable_builder.dart` 的 `_wrapChildren`），
+                        // 丢了会运行期 TypeError。
                         key: Key(
                             '${_comics[index].type.key}_${_comics[index].target}'),
-                        padding: const EdgeInsets.all(2),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 160),
-                          decoration: BoxDecoration(
-                            color: selected
-                                ? Theme.of(context)
-                                    .colorScheme
-                                    .primary
-                                    .withValues(alpha: 0.14)
-                                : null,
-                            border: selected
-                                ? Border.all(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .primary
-                                        .withValues(alpha: 0.75),
-                                    width: 1.2,
-                                  )
-                                : null,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: LocalFavoriteTile(
-                            detailEntries: _comics,
-                            comic: _comics[index],
-                            folderName: widget.folderName,
-                            onDelete: _onDeleteOne,
-                            enableLongPressed: true,
-                            onTap: _selecting
-                                ? () {
-                                    _toggleSelected(index);
-                                    return true;
-                                  }
-                                : null,
-                            onLongPressed: () => _enterSelectMode(index),
-                          ),
+                        selected: selected,
+                        radius: 12,
+                        child: LocalFavoriteTile(
+                          detailEntries: _comics,
+                          comic: _comics[index],
+                          folderName: widget.folderName,
+                          onDelete: _onDeleteOne,
+                          enableLongPressed: true,
+                          onTap: _selecting
+                              ? () {
+                                  _toggleSelected(index);
+                                  return true;
+                                }
+                              : null,
+                          onLongPressed: () => _enterSelectMode(index),
                         ),
                       );
                     },
@@ -1648,12 +1813,35 @@ class _CreateFolderDialogState extends State<CreateFolderDialog> {
           managedDataSourceModeCurrentAndOriginal &&
       LocalFavoritesManager().canCreateInOriginalDatabase;
 
-  void _submit() {
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _submit() async {
     final name = controller.text.trim();
-    if (name.isEmpty) {
+    if (name.isEmpty || _busy) {
       return;
     }
-    LocalFavoritesManager().createFolder(name, _target);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      // 建夹是持久完成 Future：先 await 再关对话框，失败留在原地显示原因。
+      //
+      // 这里直接调 manager：它的 `createFolder` 已由数据层转成
+      // `LocalFavoriteGroupService.instance.createFolder`，binding 由服务建立。
+      // 再包一层 bridge 只会多一次转发，不改变语义（也避免重复 create）。
+      // `_target` 必须原样保留：它是「新建位置（本应用/原应用）」的用户选择。
+      await LocalFavoritesManager().createFolder(name, _target);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = e.toString();
+      });
+      return;
+    }
+    if (!mounted) return;
     Navigator.pop(context);
     widget.onCreated(name);
   }
@@ -1674,9 +1862,11 @@ class _CreateFolderDialogState extends State<CreateFolderDialog> {
           child: TextField(
             controller: controller,
             autofocus: true,
+            enabled: !_busy,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               labelText: '名称'.tl,
+              errorText: _error,
             ),
             onSubmitted: (_) => _submit(),
           ),
@@ -1719,7 +1909,7 @@ class _CreateFolderDialogState extends State<CreateFolderDialog> {
         const SizedBox(height: 16),
         Center(
           child: FilledButton(
-            onPressed: _submit,
+            onPressed: _busy ? null : _submit,
             child: Text('确定'.tl),
           ),
         ),
@@ -1729,48 +1919,74 @@ class _CreateFolderDialogState extends State<CreateFolderDialog> {
   }
 }
 
-class RenameFolderDialog extends StatelessWidget {
+class RenameFolderDialog extends StatefulWidget {
   final String oldName;
   final ValueChanged<String> onRenamed;
   const RenameFolderDialog(
       {super.key, required this.oldName, required this.onRenamed});
 
   @override
+  State<RenameFolderDialog> createState() => _RenameFolderDialogState();
+}
+
+class _RenameFolderDialogState extends State<RenameFolderDialog> {
+  late final _controller = TextEditingController(text: widget.oldName);
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final name = _controller.text.trim();
+    if (name.isEmpty || _busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      // 改名同样走 manager：它已转发到组服务，由服务同时维护 legacy 表、
+      // folder_sync 与组库 binding（只改表名会丢归属并退回默认组）。
+      await LocalFavoritesManager().rename(widget.oldName, name);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = e.toString();
+      });
+      return;
+    }
+    if (!mounted) return;
+    Navigator.pop(context);
+    widget.onRenamed(name);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final controller = TextEditingController(text: oldName);
     return SimpleDialog(
       title: Text('重命名'.tl),
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 0, 20, 0),
           child: TextField(
-            controller: controller,
+            controller: _controller,
             autofocus: true,
+            enabled: !_busy,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               labelText: '名称'.tl,
+              errorText: _error,
             ),
-            onSubmitted: (value) {
-              if (value.trim().isNotEmpty) {
-                final newName = value.trim();
-                LocalFavoritesManager().rename(oldName, newName);
-                Navigator.pop(context);
-                onRenamed(newName);
-              }
-            },
+            onSubmitted: (_) => _submit(),
           ),
         ),
         const SizedBox(height: 16),
         Center(
           child: FilledButton(
-            onPressed: () {
-              final name = controller.text.trim();
-              if (name.isNotEmpty) {
-                LocalFavoritesManager().rename(oldName, name);
-                Navigator.pop(context);
-                onRenamed(name);
-              }
-            },
+            onPressed: _busy ? null : _submit,
             child: Text('确定'.tl),
           ),
         ),
@@ -1780,52 +1996,67 @@ class RenameFolderDialog extends StatelessWidget {
   }
 }
 
-void copyAllTo(String source, List<FavoriteItem> comics) {
-  String? folder;
-  showDialog(
+/// 把一批条目复制到用户选择的收藏夹（旧入口，保留签名）。
+///
+/// 逐关系提交并 `await` 整批结果；关闭对话框之后才提示，且提示来自
+/// `App.globalContext`（对话框已销毁，不能再用它的 context）。
+Future<void> copyAllTo(String source, List<FavoriteItem> comics) async {
+  final manager = LocalFavoritesManager();
+  final folders = List<String>.of(manager.folderNames);
+  if (folders.isEmpty) {
+    OpenFavoriteComicHelper.notify('还没有收藏夹，请先在收藏页新建');
+    return;
+  }
+  String? folder = folders.first;
+  final confirmed = await showDialog<bool>(
     context: App.globalContext!,
-    builder: (ctx) => SimpleDialog(
-      title: Text('复制到'.tl),
-      children: [
-        SizedBox(
-          width: 280,
-          height: 132,
-          child: Column(
+    builder: (ctx) => StatefulBuilder(
+      builder: (context, setLocalState) => SimpleDialog(
+        title: Text('复制到'.tl),
+        children: [
+          SizedBox(
+            width: 320,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: DropdownButtonFormField<String>(
+                initialValue: folder,
+                decoration: const InputDecoration(labelText: '收藏夹'),
+                items: [
+                  for (final name in folders)
+                    DropdownMenuItem(value: name, child: Text(name)),
+                ],
+                onChanged: (v) => setLocalState(() => folder = v),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
             children: [
-              ListTile(
-                title: Text('收藏夹'.tl),
-                trailing: DropdownButton<String?>(
-                  value: folder,
-                  hint: const Text('选择文件夹'),
-                  items: LocalFavoritesManager()
-                      .folderNames
-                      .map((f) => DropdownMenuItem(value: f, child: Text(f)))
-                      .toList(),
-                  onChanged: (v) {
-                    folder = v;
-                    (ctx as Element).markNeedsBuild();
-                  },
-                ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text('取消'.tl),
               ),
-              const Spacer(),
-              Center(
-                child: FilledButton(
-                  child: Text('确认'.tl),
-                  onPressed: () {
-                    if (folder != null) {
-                      for (var comic in comics) {
-                        LocalFavoritesManager().addComic(folder!, comic);
-                      }
-                      Navigator.pop(ctx);
-                    }
-                  },
-                ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text('确认'.tl),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(width: 16),
             ],
           ),
-        ),
-      ],
+          const SizedBox(height: 8),
+        ],
+      ),
     ),
+  );
+  final target = folder;
+  if (confirmed != true || target == null) return;
+  final result = await manager.addComicsToFolders([target], comics);
+  if (!(App.globalContext?.mounted ?? false)) return;
+  OpenFavoriteComicHelper.notify(
+    result.failedRelations > 0
+        ? '有 ${result.failedRelations} 项复制失败，请重试'
+        : '已复制 ${result.addedComics} 本到「$target」',
   );
 }

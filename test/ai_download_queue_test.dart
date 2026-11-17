@@ -6,6 +6,8 @@ import 'package:picakeep/foundation/ai/ai_download_queue.dart';
 import 'package:picakeep/foundation/ai/ai_result_item.dart';
 import 'package:picakeep/foundation/app.dart';
 
+import 'support/cover_lifecycle_fixture.dart';
+
 AiResultItem _item(String source, String id) => AiResultItem(
       id: id,
       title: 'title-$id',
@@ -20,16 +22,18 @@ void main() {
   late Directory tempDir;
 
   setUpAll(() {
+    configureCoverLifecycleSqlite();
     tempDir = Directory.systemTemp.createTempSync('ai_download_queue_test');
     App.dataPath = tempDir.path;
   });
 
-  tearDownAll(() {
+  tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     tempDir.deleteSync(recursive: true);
   });
 
-  setUp(() {
-    AiDownloadQueue.instance.clear();
+  setUp(() async {
+    await AiDownloadQueue.instance.clear();
   });
 
   group('AiDownloadQueue.addItems 过滤非法 source', () {

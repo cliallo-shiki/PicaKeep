@@ -18,6 +18,7 @@ import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/favorites/network_favorites_page.dart';
+import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.path);
@@ -67,6 +68,8 @@ class _Favorites {
       ),
     );
   }
+  // 067：Pixiv 收藏已换 `OnlineWaterfallCard`，其它源仍是 `DownloadedComicTile`。
+  // 夹具带真实宽高，让瀑布流按比例排版（缺宽高会落到 3:4，测不出"不同比例"）。
   final first = const PixivComicBrief(
       id: '123',
       title: '离线收藏作品甲',
@@ -75,6 +78,8 @@ class _Favorites {
       tags: [],
       illustType: pixivIllustTypeIllust,
       pageCount: 1,
+      width: 800,
+      height: 1200,
       isBookmarked: true);
   final second = const PixivComicBrief(
       id: '456',
@@ -84,6 +89,8 @@ class _Favorites {
       tags: [],
       illustType: pixivIllustTypeIllust,
       pageCount: 1,
+      width: 1200,
+      height: 800,
       isBookmarked: true);
   late final ComicSource source;
   final loads = <(int, String?)>[];
@@ -130,6 +137,26 @@ void main() {
       ..addAll(sources);
   });
 
+  /// 067：Pixiv 走瀑布流卡片，其它源仍是下载卡。**jm 的断言必须保持
+  /// `DownloadedComicTile`** —— 那是"早退分支写没写对"的唯一守门人。
+  void expectCardCount(_Favorites fixture, int count) {
+    if (fixture.source.key == 'pixiv') {
+      expect(find.byType(OnlineWaterfallCard), findsNWidgets(count));
+      expect(find.byType(DownloadedComicTile), findsNothing);
+    } else {
+      expect(find.byType(DownloadedComicTile), findsNWidgets(count));
+      expect(find.byType(OnlineWaterfallCard), findsNothing);
+    }
+  }
+
+  Finder cardFinder(_Favorites fixture, BaseComic comic) {
+    if (fixture.source.key == 'pixiv') {
+      return find.byKey(ValueKey('pixiv-favorite-item-${comic.id}'));
+    }
+    return find.byWidgetPredicate(
+        (widget) => widget is DownloadedComicTile && widget.name == comic.title);
+  }
+
   Future<GlobalKey<NavigatorState>> pumpFavorites(
       WidgetTester tester, _Favorites fixture,
       {double textScale = 1}) async {
@@ -156,15 +183,13 @@ void main() {
     ));
     await tester.pumpAndSettle();
     expect(fixture.loads, [(1, null)]);
-    expect(find.byType(DownloadedComicTile), findsNWidgets(2));
+    expectCardCount(fixture, 2);
     expect(tester.takeException(), isNull);
     return navigator;
   }
 
   Future<void> openConfirmation(WidgetTester tester, _Favorites fixture) async {
-    final card = find.byWidgetPredicate((widget) =>
-        widget is DownloadedComicTile && widget.name == fixture.first.title);
-    await tester.longPress(card);
+    await tester.longPress(cardFinder(fixture, fixture.first));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(ListTile, '取消收藏'), findsOneWidget);
     expect(fixture.writes, isEmpty);
@@ -203,7 +228,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(fixture.writes, isEmpty);
     expect(fixture.loads, [(1, null)]);
-    expect(find.byType(DownloadedComicTile), findsNWidgets(2));
+    expectCardCount(fixture, 2);
     expect(_capsule, findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -215,11 +240,11 @@ void main() {
     await openConfirmation(tester, fixture);
     await confirm(tester);
     expect(fixture.writes, [('123', false)]);
-    expect(find.byType(DownloadedComicTile), findsNWidgets(2));
+    expectCardCount(fixture, 2);
     expect(find.text('已取消收藏'), findsNothing);
     fixture.pending!.complete(const Res(true));
     await tester.pumpAndSettle();
-    expect(find.byType(DownloadedComicTile), findsOneWidget);
+    expectCardCount(fixture, 1);
     expect(find.text(fixture.first.title), findsNothing);
     expect(find.text(fixture.second.title), findsOneWidget);
     expectCapsule(tester, '已取消收藏');
@@ -238,7 +263,7 @@ void main() {
     await openConfirmation(tester, fixture);
     await confirm(tester);
     expect(fixture.writes, [('123', false)]);
-    expect(find.byType(DownloadedComicTile), findsNWidgets(2));
+    expectCardCount(fixture, 2);
     const message = '收藏失败：离线权限不足：当前账号不能取消这项收藏，请重新登录。';
     expectCapsule(tester, message);
     final text = tester.widget<Text>(find.text(message));
@@ -270,8 +295,7 @@ void main() {
       expect(_capsule, findsNothing);
       expect(find.byType(SnackBar), findsNothing);
       // UI invalidation suppresses feedback; it does not discard business success.
-      expect(find.byType(DownloadedComicTile),
-          success ? findsOneWidget : findsNWidgets(2));
+      expectCardCount(fixture, success ? 1 : 2);
       expect(fixture.writes, [('123', false)]);
       expect(fixture.loads, [(1, null)]);
       expect(tester.takeException(), isNull);

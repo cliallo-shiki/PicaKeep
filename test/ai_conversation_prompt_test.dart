@@ -1,7 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/ai/ai_conversation.dart';
 import 'package:picakeep/foundation/ai/ai_conversation_store.dart';
 import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
+import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 
 void main() {
@@ -128,6 +130,69 @@ void main() {
     final request = current.buildRequestMessagesForTesting();
     expect(request.first.content, contains('结果明显少于用户期望'));
     expect(request.length, 1);
+  });
+
+  // 06 S1：中文请求串是**追加**在 base system 末尾的一段独立文本，不是重写
+  // 规则文本。这里守卫「开关关闭 = 原文、开启 = 原文 + 追加串」这一契约，
+  // 并确认规则 9（JM ID 彩蛋）等既有规则原文未变。
+  group('中文思考请求串（06 S1）', () {
+    AiConversationController buildCtrl() =>
+        AiConversationController.restoreForTesting({
+          'id': 'chinese-suffix',
+          'title': 'title',
+          'createdAt': '2026-07-10T00:00:00.000Z',
+          'displayMessages': <dynamic>[],
+          'history': <dynamic>[],
+          'version': 2,
+        });
+
+    test('关闭时 system 不含追加串，且规则 9 原文保持', () {
+      final ctrl = buildCtrl();
+      final system = ctrl.buildRequestMessagesForTesting().first.content!;
+      expect(system, isNot(contains(aiChineseReasoningPromptSuffix)));
+      expect(system, isNot(contains('思考中的自然语言及最终回复均使用中文')));
+      expect(system, contains('"JM ID 解码"彩蛋'));
+      expect(system, contains('用中文回复'));
+    });
+
+    test('开启时是原文 + 追加串，且不新增请求字段', () {
+      final ctrl = buildCtrl();
+      final before = ctrl.buildRequestMessagesForTesting().single;
+      appdata.settings[aiChineseReasoningSettingIndex] = '1';
+      addTearDown(() => appdata.settings[aiChineseReasoningSettingIndex] = '0');
+
+      final request = ctrl.buildRequestMessagesForTesting();
+      expect(request, hasLength(1), reason: '不新增 system/请求字段');
+      final after = request.single;
+      expect(after.role, 'system');
+      expect(after.content, '${before.content}$aiChineseReasoningPromptSuffix');
+      // 工具与参数不变：中文请求只影响 system 文本。
+      expect(after.toolCalls, isNull);
+      expect(after.toJson().keys, before.toJson().keys);
+    });
+
+    test('恢复旧会话时按当前开关重建 system，历史旧 system 被丢弃', () {
+      final ctrl = AiConversationController.restoreForTesting({
+        'id': 'chinese-restore',
+        'title': 'title',
+        'createdAt': '2026-07-10T00:00:00.000Z',
+        'displayMessages': <dynamic>[],
+        'history': [
+          {'role': 'system', 'content': '旧的软措辞：请尽量用中文进行思考'},
+          {'role': 'user', 'content': '旧消息'},
+        ],
+        'version': 2,
+      });
+      appdata.settings[aiChineseReasoningSettingIndex] = '1';
+      addTearDown(() => appdata.settings[aiChineseReasoningSettingIndex] = '0');
+
+      final request = ctrl.buildRequestMessagesForTesting();
+      expect(request.first.role, 'system');
+      expect(request.first.content, contains(aiChineseReasoningPromptSuffix));
+      expect(request.first.content, isNot(contains('请尽量用中文进行思考')));
+      expect(request.where((m) => m.role == 'system'), hasLength(1));
+      expect(request.map((m) => m.content), contains('旧消息'));
+    });
   });
 
   test('schema 收窄深复制且不污染原 schema', () {

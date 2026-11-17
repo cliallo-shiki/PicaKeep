@@ -61,6 +61,17 @@ const aiShowReasoningSettingIndex = 147;
 /// is enabled or displayed. Providers may ignore this language preference.
 const aiChineseReasoningSettingIndex = 174;
 
+/// 06 S1：开关开启时追加到 system prompt 末尾的明确中文请求串。
+///
+/// 取值范围刻意写死：只约束**用户可见**的思考与回复语言，并要求 API 名、代码
+/// 标识符、专有名称、URL 与必须逐字引用的错误信息保留原文；同时说明适用范围
+/// （本次回复及工具子轮）与「事实、工具规则、工具参数不变」。不新增任何请求
+/// 字段，也不改工具 schema —— 第三方模型仍可能不服从，遵从度必须靠真实可见
+/// 流验收，不能拿模型自述当证据。
+const aiChineseReasoningPromptSuffix = '\n如当前服务提供用户可见的思考内容，思考中的自然语言及最终回复均使用中文；'
+    'API名、代码标识符、专有名称、URL及必须逐字引用的错误信息保留必要原文。'
+    '此要求适用于本次回复及工具子轮；保持事实、工具规则与参数不变。';
+
 String normalizeAiChineseReasoningEnabled(String? value) =>
     value == '1' ? '1' : '0';
 
@@ -87,6 +98,14 @@ const aiPersistentCardDismissedSettingIndex = 148;
 /// 必须与 aiCapabilityDownloadComicSettingIndex(122)='1' 同时满足才生效。
 const aiAutoDownloadEnabledSettingIndex = 149;
 
+/// 049 号计划：AI 读取应用日志（read_app_logs）能力开关，默认关闭。
+/// 默认关闭是刻意的安全默认值：日志可能含漫画标题/URL/错误栈等隐私信息。
+const aiCapabilityReadAppLogsSettingIndex = 176;
+
+/// 读取应用日志开关归一化：只有精确 `'1'` 开启，其余（空串/脏值/缺省）关闭。
+String normalizeAiCapabilityReadAppLogs(String? value) =>
+    value == '1' ? '1' : '0';
+
 /// 返回给定能力名称对应的 settings index；找不到返回 null。
 int? aiCapabilitySettingIndex(String toolName) {
   return const {
@@ -101,6 +120,7 @@ int? aiCapabilitySettingIndex(String toolName) {
     'manage_favorites': aiCapabilityManageFavoritesSettingIndex,
     'get_comic_detail': aiCapabilityGetComicDetailSettingIndex,
     'search_by_image': aiCapabilitySearchByImageSettingIndex,
+    'read_app_logs': aiCapabilityReadAppLogsSettingIndex,
   }[toolName];
 }
 
