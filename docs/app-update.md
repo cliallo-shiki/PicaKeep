@@ -21,6 +21,9 @@
 - [飞牛分享](https://share.fnnas.net/s/8be5e7ccc7db4629bb)
 - [蓝奏云备用](https://lingyusheng.lanzoul.com/b0341pxhmh)，提取码：`1145`
 
+> 以上两项均为**公开分发物**（自动更新用），**非机密**。提取码的作用是配合网盘防爬，
+> 不是访问控制；如需更换，改分享设置即可，不必依赖仓库保密。
+
 2026-10-16 在线核验记录：飞牛的实际目录列表读取成功，包含 `1.9.96`、`1.9.97` 的 APK。蓝奏云提取码已更正为 `1145`，目录接口鉴权通过，能读取同样两个版本的 APK；目录读取成功不等同于安装包下载或安装验证通过。
 
 ## 下载完成后主动安装（2026-10-17）
@@ -38,7 +41,8 @@
 - Android下载入口遇到动态校验时，最多调用一次系统WebView，以相同电脑UA正常运行网站脚本。页面可见、可缩放/取消；普通校验无需额外点击，遇到点选等真实交互可在页内完成，不能承诺所有情况零操作。
 - WebView捕获下载请求后自动关窗，本身不下载APK。Dart重新检查受信HTTPS域、UA/Referer/Cookie和4字节ZIP头，再交给原DownloadManager；沿用原页面/通知进度、后台继续与主动安装按钮，不静默安装。
 - 新通道 `lingxue.picakeep/app_update_browser` 仅有 `verify` / `cancel`，取消按request id匹配，迟到结果不得入队。纯HTTP上限25秒，带网页兜底的入口总上限75秒，原生页40秒、Dart通道45秒兜底；打开网页前即关闭旧HTTP流。
-- 初始/主框架/下载仅允许HTTPS标准端口的 `dmpdmp.com/lanosso.com` 及子域，Referer另允许原分享主机。禁文件/content访问、混合内容、弹窗/外部Intent、第三方Cookie及JS原生接口，不忽略证书错误；没有验证码求解、逆向Cookie算法或注入JS。
+- 初始/主框架/下载允许受信域的 HTTPS **任意端口**（蓝奏实际用 446）；早期只放行 443 会把正常跳转判成非法，这是首次真机失败的真实原因，已修。安全边界是 https + 域名白名单 + 无 userinfo，端口不承担信任。Referer另允许原分享主机。禁文件/content访问、混合内容、弹窗/外部Intent、第三方Cookie及JS原生接口，不忽略证书错误；没有验证码求解、逆向Cookie算法或注入JS。
+- 失败时原生只记脱敏阶段名（如 `navigation_untrusted`、`http_error_403`、`ssl_error`、`watchdog_40s`），不含 URL、Cookie 或正文；成功记 `browser_verify_ok` 与耗时。真机排障看 `adb logcat -s PicaKeepUpdate:*`。
 - Dart CookieJar仍为内存；系统WebView可能缓存自己的站点Cookie/存储，应用不复制到偏好/日志，也不清除全局Cookie或其他会话。WebView不可用、403类主文档错误、超时或校验不兼容时仍保留外部浏览器入口。
 - 这是新增原生接线，必须安装完整新构建，热重载无效。本轮自动化验证了恢复/取消/安全契约，**没有在手机上证明实际ACW页或所有验证码均自动通过**，真机检查见[待办51](<../交接待办.md#app-update-uat>)。
 
@@ -104,7 +108,8 @@ flutter test --no-pub --dart-define=PICAKEEP_VERIFY_LIVE_LANZOU=true test/lanzou
 
 本次验证结果：
 
-- 最新七组166项通过、2项可选在线用例默认跳过；相关15个Dart文件静态分析无问题。保留本机门禁、主动安装、电脑UA回归，本轮新增22项：14项网页恢复/结果安全/取消/HTTP流收口，8项通道参数、request id取消、迟到结果、错误隐私和旧原生构建兼容。SDK WebView真机执行不在替身测试覆盖范围。
-- 历史（2026-10-16、UA分阶段时）蓝奏云真实 Dart 在线验证单独通过：成功解析 `picakeep_v1.9.97-profile_v8.apk`，最终主机为 `h1051.lanosso.com`，只读验证 APK 文件头，未下载完整安装包。
-- 此前00:44电脑UA纯HTTP在线验证在CDN阶段触发浏览器验证，无Range GET未执行；独立urllib会话见ACW且无静态下一跳，不冒充同一次Dio响应。本轮新增的是Android应用内正常网页校验；上述CLI在线命令不注入WebView，不能据此声称Native已通过。实际ACW页、验证码和手机整包仍待验证，不承诺所有校验全自动。
-- `flutter build apk --debug --no-pub` 构建通过；本轮没有向设备安装、卸载、清数据，也未对通知栏或完整覆盖安装作验证。
+- 2026-10-18 最新七组165项通过、2项可选在线用例默认跳过；相关15个Dart文件静态分析无问题。比上一轮增加1项“受信CDN非443端口放行”，并把两处 `:8443` 拒绝用例移出安全断言（端口不再参与信任）。
+- **真机已跑通全链路**（设备 `192.168.5.14:5555`，保留数据覆盖安装 debug）：飞牛提示 `1.9.100` → 蓝奏云 → 提取码自动提交 → CDN 返回阿里云 WAF 的 ACW 挑战页（gzip 后2714字节、解压4321字节混淆JS，与UA/Range无关）→ 应用内WebView自动执行 **824–1682ms** 完成校验并关窗 → 复验 ZIP 头 → DownloadManager 落盘 `/sdcard/Download/PicaKeep/1792256965847-a8c74a94-picakeep_v1.9.100-profile_v8更新占位.apk`（79,448,899字节）。无需人工点击，也不是提取码或 UA 问题。
+- 首次真机失败的真实原因是端口：蓝奏校验后跳转 `https://*.lanosso.com:446/...`，早期白名单只认 443，被自己的 `navigation_untrusted` 拒掉。已放宽为受信域名任意 HTTPS 端口；日志现可区分 `navigation_untrusted`、`http_error_403`、`ssl_error`、`watchdog_40s` 等阶段。
+- CLI 在线命令不注入 WebView，只能覆盖纯 HTTP 路径；上一条真机结论来自设备实测，两者不能互相替代。
+- `flutter build apk --debug --no-pub` 构建通过；验证期间只做保留数据的覆盖安装，**未卸载、未清数据、未执行安装器确认**，通知栏与未知来源授权仍未逐项验收。

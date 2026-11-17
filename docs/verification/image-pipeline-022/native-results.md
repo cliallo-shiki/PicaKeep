@@ -164,7 +164,7 @@ Android 另固定简单合成像素 30 次编码，768 JPEG85 P50/P95 3.688/3.73
 
 源素材均由本任务生成，没有取用户私图或上传。源文件名、字节、SHA-256 见 `native-results.json`，素材位于 `E:/picakeep-image-pipeline-022-fixtures`，大 raw backing 位于 `E:/picakeep-native-022-artifacts`。生成器支持 `--output-dir` / `PICAKEEP_IMAGE_ENGINE_FIXTURES`，不再默认写 D 项目目录。
 
-独立构建位于 `C:/Users/tanad/.codex/tmp/picakeep-native-022-build`，最新 30 次 / 异常原始 log 位于 E 任务产物目录；早期产物完整可逆备份在 `C:/Users/tanad/.codex/tmp/picakeep-native-022-artifacts`。D 空间不足时，只有经核实无 reparse point 的本任务生成目录被可逆移动到 C/E；原应用文件、用户原图、未知缓存未删除。copy/delete 方案曾被自动审核拒绝，改用可逆 Move 后完成空间恢复。
+独立构建位于 `C:/Users/<user>/.codex/tmp/picakeep-native-022-build`，最新 30 次 / 异常原始 log 位于 E 任务产物目录；早期产物完整可逆备份在 `C:/Users/<user>/.codex/tmp/picakeep-native-022-artifacts`。D 空间不足时，只有经核实无 reparse point 的本任务生成目录被可逆移动到 C/E；原应用文件、用户原图、未知缓存未删除。copy/delete 方案曾被自动审核拒绝，改用可逆 Move 后完成空间恢复。
 
 JSON / Markdown 为小证据并留在项目中，大素材和可再生构建产物没有加入仓库。可复跑测试：插件 native/tests 下 `make_fixtures.py`、`verify_pixels.py`、`benchmark_encoders.py`、`dart_smoke.dart`、原生 `pki_validate`。
 
@@ -210,7 +210,7 @@ python packages/picakeep_image_engine/native/tests/verify_pixels.py
 在项目根目录复现（现有 native debug DLL 和合成素材是前提，均只读取；新输出明确为 E）：
 
 ```powershell
-$env:PICAKEEP_IMAGE_ENGINE_LIBRARY = 'C:/Users/tanad/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll'
+$env:PICAKEEP_IMAGE_ENGINE_LIBRARY = 'C:/Users/<user>/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll'
 dart --packages=.dart_tool/package_config.json packages/picakeep_image_engine/native/tests/dart_worker_pool_lifecycle_test.dart E:/picakeep-image-pipeline-022-fixtures/640x960.png E:/picakeep-native-022-artifacts/worker-pool-lifecycle/tiles.pixels E:/picakeep-native-022-artifacts/worker-pool-lifecycle
 ```
 
@@ -236,8 +236,8 @@ native源 `image_core.cpp` 冻结SHA-256 `3f41c832b687f2b42c60b4c8d6450a22a24a0a
 项目根目录复现新候选native实验：
 
 ```powershell
-python packages/picakeep_image_engine/native/tests/benchmark_shared_backing.py --library C:/Users/tanad/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll --fixture E:/picakeep-image-pipeline-022-fixtures/8000x12000.png --artifact-dir E:/picakeep-native-022-artifacts/picakeep-shared-backing-512 --samples 30 --reference-report docs/verification/image-pipeline-022/native-shared-backing-baseline-30.json --output E:/picakeep-native-022-artifacts/picakeep-shared-backing-candidate/reproduction.json
-python packages/picakeep_image_engine/native/tests/verify_shared_backing.py --library C:/Users/tanad/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll --fixture E:/picakeep-image-pipeline-022-fixtures/8000x12000.png --artifact-dir E:/picakeep-native-022-artifacts/picakeep-shared-backing-safety --output E:/picakeep-native-022-artifacts/picakeep-shared-backing-candidate/safety-reproduction.json
+python packages/picakeep_image_engine/native/tests/benchmark_shared_backing.py --library C:/Users/<user>/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll --fixture E:/picakeep-image-pipeline-022-fixtures/8000x12000.png --artifact-dir E:/picakeep-native-022-artifacts/picakeep-shared-backing-512 --samples 30 --reference-report docs/verification/image-pipeline-022/native-shared-backing-baseline-30.json --output E:/picakeep-native-022-artifacts/picakeep-shared-backing-candidate/reproduction.json
+python packages/picakeep_image_engine/native/tests/verify_shared_backing.py --library C:/Users/<user>/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll --fixture E:/picakeep-image-pipeline-022-fixtures/8000x12000.png --artifact-dir E:/picakeep-native-022-artifacts/picakeep-shared-backing-safety --output E:/picakeep-native-022-artifacts/picakeep-shared-backing-candidate/safety-reproduction.json
 ```
 
 Redmi新pool原独占锁报告 `reader-pool-redmi-full-30.json` 的double长尾进一步核查：sharp/preview两模式均只有index0、5的native stage出现output字节外约177,866B的build-like working peak，约0.98–1.13s，其余index的peak均为output字节。因此数据支持“新访问原像素层首次构建”的候选原因，尚不能声称每轮重建/LRU。该harness独立入口不调用BackgroundImagePreparer.activate，未启用500MiB全局trim，不能把这次长尾归给正常缓存清理。大PNG适屏quick path只stream-fit不写backing，surface现idle准备限定jpeg或FlutterBackend，Native PNG不准备，故“fit已暖”的描述仅说明适屏/压缩源被访问，不能证明原像素层完整可用。sharp在切到新y行的index6/12/18/24有约125–229ms暖native长尾，preview同类index大多7–16ms，仍须区分raw IO、paging/写回与锁等待。

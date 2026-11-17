@@ -10,8 +10,8 @@
 
 | 输入 | 大小 | SHA256 |
 | --- | ---: | --- |
-| [performance snapshot](C:/Users/tanad/Downloads/三张大图的打开其中两张一样但不同路径dart_devtools_2026-10-07_17_58_16.029.json) | 21,918,522 B | `7f8a821f1cde536ec57ba93d3587b62b400c32e4136f261fc83ae36b08928b54` |
-| [CPU snapshot](C:/Users/tanad/Downloads/cpu-三张大图的打开其中两张一样但不同路径dart_devtools_2026-10-07_17_58_16.029.json) | 792,697 B | `62f7932f04de8e637b751cffeedf76d47bbaf5103d3f20fe329dbf243daf1604` |
+| [performance snapshot](C:/Users/<user>/Downloads/三张大图的打开其中两张一样但不同路径dart_devtools_2026-10-07_17_58_16.029.json) | 21,918,522 B | `7f8a821f1cde536ec57ba93d3587b62b400c32e4136f261fc83ae36b08928b54` |
+| [CPU snapshot](C:/Users/<user>/Downloads/cpu-三张大图的打开其中两张一样但不同路径dart_devtools_2026-10-07_17_58_16.029.json) | 792,697 B | `62f7932f04de8e637b751cffeedf76d47bbaf5103d3f20fe329dbf243daf1604` |
 
 CPU 捕获共有 1,396 个主 isolate 样本，samplePeriod 为 363 μs，`timeExtentMicros=506,748` 恰好等于样本数乘以 samplePeriod；首末 timestamp 的实际 wall span 为 14.440134 秒。不能把 506.7 ms 写成三次打开的操作总时长。以下为 inclusive 样本，存在调用嵌套，不能相加为全部时间占比。
 

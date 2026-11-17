@@ -27,5 +27,5 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
 00:24 +20: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 00:35 +21: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: download pill delivers long-press without running ordinary download
 00:35 +22: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: (tearDownAll)
-Fixture cleanup deferred until process exit: C:\Users\tanad\AppData\Local\Temp\pk46_widgets_ba53c80f
+Fixture cleanup deferred until process exit: C:\Users\<user>\AppData\Local\Temp\pk46_widgets_ba53c80f
 00:35 +22: All tests passed!

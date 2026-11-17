@@ -645,20 +645,20 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
   Skip: Requires a filesystem supporting these names
 00:29 +594 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +594 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值与 trim 双目录均保留且读取各自图片
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_40
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_40
 [PicaKeep] getAll() loaded: 2 visible, 2 parsed, 0 failed, total 2
 00:29 +595 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +595 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值优先于 sanitize，失效时兼容历史 trim/sanitize
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_41
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_41
 00:29 +596 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +597 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +598 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +599 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:29 +599 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 本地库重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_42
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_42
 00:30 +600 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:30 +600 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 旧管理器重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_43
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_a83c3fc9\fixture_43
 00:30 +601 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:30 +602 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 跳转后重开面板，高亮跟着落到新位置
 00:30 +603 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
@@ -2345,7 +2345,7 @@ To make this warning fatal, set WidgetController.hitTestWarningShouldBeFatal to 
 01:46 +2189 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 手指越过面板边缘之外不无限加速，深入程度封顶
 01:46 +2190 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 手指越过面板边缘之外不无限加速，深入程度封顶
 01:46 +2190 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: (tearDownAll)
-Fixture cleanup deferred until process exit: C:\Users\tanad\AppData\Local\Temp\pk46_widgets_71b18bb1
+Fixture cleanup deferred until process exit: C:\Users\<user>\AppData\Local\Temp\pk46_widgets_71b18bb1
 01:46 +2190 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 手指越过面板边缘之外不无限加速，深入程度封顶
 01:49 +2191 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 内容不足一屏时不启动自动滚动，不空转
 01:52 +2192 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 自动滚动中销毁页面不抛异常，Ticker 随 dispose 回收

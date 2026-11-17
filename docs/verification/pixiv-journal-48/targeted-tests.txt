@@ -70,9 +70,9 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
 00:13 +65: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 00:13 +66: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 00:13 +67: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
-[PicaKeep][IllustCover] resolved id=pixivwidget1 path=C:\Users\tanad\AppData\Local\Temp\pk46_widgets_df876dd4\app\local_library_cache\covers\41be638f224fe37d.png inAppCache=true
-[PicaKeep][IllustCover] resolved id=pixivwidget2 path=C:\Users\tanad\AppData\Local\Temp\pk46_widgets_df876dd4\app\local_library_cache\covers\454237b1180cd781.png inAppCache=true
+[PicaKeep][IllustCover] resolved id=pixivwidget1 path=C:\Users\<user>\AppData\Local\Temp\pk46_widgets_df876dd4\app\local_library_cache\covers\41be638f224fe37d.png inAppCache=true
+[PicaKeep][IllustCover] resolved id=pixivwidget2 path=C:\Users\<user>\AppData\Local\Temp\pk46_widgets_df876dd4\app\local_library_cache\covers\454237b1180cd781.png inAppCache=true
 00:20 +68: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: download pill delivers long-press without running ordinary download
 00:20 +69: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: (tearDownAll)
-Fixture cleanup deferred until process exit: C:\Users\tanad\AppData\Local\Temp\pk46_widgets_df876dd4
+Fixture cleanup deferred until process exit: C:\Users\<user>\AppData\Local\Temp\pk46_widgets_df876dd4
 00:20 +69: All tests passed!

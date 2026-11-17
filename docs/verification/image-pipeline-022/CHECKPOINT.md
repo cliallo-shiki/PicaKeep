@@ -18,12 +18,12 @@
 - 当前工作目录 `D:\Flutter_Projucts\PicaComic\PicaKeep`，branch `main`，无提交/推送。修改仍保留在工作区。
 - 完整测试 `all-tests-checkpoint-2354.log`：2736通过、14跳过、0失败；`analyze-checkpoint-final.log`：lib/test/tools/native Dart无问题。
 - 原生持久worker池已实现，最多2个worker、排队128，probe/estimate/decode复用。独立FFI smoke和池测试通过，报告 `native-worker-pool-regression.json`。未验：强排队取消、强制启动失败/致命退出、Android新池首显速度。不能把独立测试或旧N30当作新池性能证据。
-- 最新Android正常应用入口 `lib/main.dart` profile构建成功（162.2秒），APK路径为 `C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build\build\app\outputs\flutter-apk\app-profile.apk`，83,054,305 B，SHA-256 `E44AF23204B6C68865DA848C348505E82505077D8F6D419C9BFF218A489711E0`，versionCode9/versionName1.9.92，既有debug证书SHA-256 `31b4434516ccc1f58add7cc5cd4b6786e995c957d5891d3685e4c75a7a58d7c7`。验证后`adb -s 8021129d install -r`成功，数据保留。安装后应用已force-stop，未启动正常UI，手机无需前台待命。主力机未安装/启动应用。
+- 最新Android正常应用入口 `lib/main.dart` profile构建成功（162.2秒），APK路径为 `C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build\build\app\outputs\flutter-apk\app-profile.apk`，83,054,305 B，SHA-256 `E44AF23204B6C68865DA848C348505E82505077D8F6D419C9BFF218A489711E0`，versionCode9/versionName1.9.92，既有debug证书SHA-256 `31b4434516ccc1f58add7cc5cd4b6786e995c957d5891d3685e4c75a7a58d7c7`。验证后`adb -s 8021129d install -r`成功，数据保留。安装后应用已force-stop，未启动正常UI，手机无需前台待命。主力机未安装/启动应用。
 - Redmi旧池矩阵 `reader-redmi-fixed-30.json`完整：570样本，errors0，每项真实raster匹配，退出时resident/job/lease/临时与工作预算0。六组1:1 ROI P95为444–536ms，未达到100–200ms；baseline single sharp P95 98.314ms，自适应cold174.019ms，普通首次仍退步。
 - Windows旧池矩阵 `reader-windows-fixed-30.json`连续模式第7样本几何失败已保留，profile harness已修actual viewport反投影及先滚动目标行；该修复尚未复测。先复跑Windows连续ROI，保留两原像素误差判据。
 - 32MiB封面候选双端N30 cold退步：Redmi baseline/cold/warm P95 289.234/465.102/48.263ms，Windows 122.499/149.128/22.078ms。阈值已恢复64MiB，报告 `cover-server-results.md`。热缓存速度有收益，冷首显20%提升仍未达标。
 - 主力机已下载正文JPEG及Pixiv ZIP匿名复制到新机 `/data/local/tmp/picakeep-image-pipeline-022-real-source`；源前后size/mtime/SHA、host和新机SHA相同。仅只读取样，不改源文件或下载状态。来源及明日命令见 `source-real-download-results.md`；不必重复连主力机取样。复制不是正式reader/Root MethodChannel验收。
-- 合成素材 `E:\picakeep-image-pipeline-022-fixtures`，独立源码快照 `C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build`，其build为E盘junction。大构建和日志继续E盘；收束余量C3.92/D17.24/E3.28GB（十进制）。快照脚本只复制普通文件，不跟随plugin链接。Android/Windows Flutter构建必须串行，不能让不同target覆盖同一flutter_assets。
+- 合成素材 `E:\picakeep-image-pipeline-022-fixtures`，独立源码快照 `C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build`，其build为E盘junction。大构建和日志继续E盘；收束余量C3.92/D17.24/E3.28GB（十进制）。快照脚本只复制普通文件，不跟随plugin链接。Android/Windows Flutter构建必须串行，不能让不同target覆盖同一flutter_assets。
 
 下一次优先顺序：确认用户继续→复跑worker池同条件Android/Windows ROI N30及普通首显→修Windows连续ROI→4000×6000、96MP/超长图三布局实际UI、原像素缝隙/alpha/方向核验→真实下载JPEG/ZIP阅读及保存分享收藏原字节闭环→缓存压力/受控磁盘失败和正式服务端GUI/headless入口→最后正常双端profile构建与完整P0–P10验收。必要时继续metadata复用、tile尺寸/批量候选；Texture/sync raw仅有依据时A/B，不能为压时间牺牲原像素或取消预算。
 
@@ -41,7 +41,7 @@
 - Cover afterframe双端各90样本已完成，Windows15%冷改善、Redmi7.5%回退；schema5真实JPEG/ZIP+768/512卡片quality参数已freeze，但未运行。封面阈值64保持。native opaque PNG缩图优化候选曾RGB3 extreme2px出现alpha254差异，否决；当前只测opaque-row-skip保持finishalpha，生产尚未freeze新hash。
 - source/server真实本地12组合18tests、远程12组合49tests均完成；同进程sharedexecution死锁已修network lane。反向审查发现headblocked dependency、缓存超量读、body stall取消、404原图lease/实际预算4问题，source_workflow继续修并62+5定向已过，待最终freeze与正常--server入口实测。
 - 新OS RSS工具只读已验证，Android Dart极小RSS不能当验收；最终lifecycle/pressure须独立OS旁路，性能A/B当前未启用采样，避免混入observer开销。
-- Windows/Android build由root串行，所有agent测试用独立E DLL，不能锁runner DLL。快照仍C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build（build→E junction），日志E。仅debug/profile，无uninstall/clear/commit/reset。currentphone安装reader profile SHA452B793F...D90DB，数据保留；正式正常APK将最终另行构建恢复。
+- Windows/Android build由root串行，所有agent测试用独立E DLL，不能锁runner DLL。快照仍C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build（build→E junction），日志E。仅debug/profile，无uninstall/clear/commit/reset。currentphone安装reader profile SHA452B793F...D90DB，数据保留；正式正常APK将最终另行构建恢复。
 - 尚未完成：以上新候选实际两端、全部格式三布局质量/动画、系统saveexport新bridge真实验证、最终预算/压力/完整回归、正常server与GUI入口、最终正常双端构建及全P0—P10验收。保持执行中，不以分项完成标全计划完成。
 
 ## 同次执行候选接续 · 2026-10-06 12:00

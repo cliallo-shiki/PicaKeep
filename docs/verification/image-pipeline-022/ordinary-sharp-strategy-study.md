@@ -52,7 +52,7 @@ PNG1000×1500输出另与独立4×4整数area均值比较max1、mean0.00475、28
 复現（项目根、输出E，现有fixture/DLL前提）：
 
 ```powershell
-$env:PICAKEEP_IMAGE_ENGINE_LIBRARY = 'C:/Users/tanad/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll'
+$env:PICAKEEP_IMAGE_ENGINE_LIBRARY = 'C:/Users/<user>/.codex/tmp/picakeep-native-022-build/windows/Debug/picakeep_image_engine.dll'
 $env:PICAKEEP_IMAGE_ENGINE_ARTIFACTS = 'E:/picakeep-native-022-artifacts/picakeep-ordinary-study'
 python packages/picakeep_image_engine/native/tests/benchmark_fit.py E:/picakeep-image-pipeline-022-fixtures/4000x6000.png --width 1000 --height 1500 --samples 30 --label ordinary-study
 python packages/picakeep_image_engine/native/tests/benchmark_fit.py E:/picakeep-image-pipeline-022-fixtures/4000x6000-baseline.jpg --width 1000 --height 1500 --samples 30 --label ordinary-study

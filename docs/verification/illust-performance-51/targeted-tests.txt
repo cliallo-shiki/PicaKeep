@@ -248,17 +248,17 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
   Skip: Requires a filesystem supporting these names
 00:09 +207 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:09 +207 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值与 trim 双目录均保留且读取各自图片
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_40
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_40
 [PicaKeep] getAll() loaded: 2 visible, 2 parsed, 0 failed, total 2
 00:09 +208 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:09 +208 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值优先于 sanitize，失效时兼容历史 trim/sanitize
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_41
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_41
 00:09 +209 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:09 +209 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 本地库重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_42
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_42
 00:09 +210 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:09 +210 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 旧管理器重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_43
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_8f388793\fixture_43
 00:09 +211 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:09 +212 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
 00:10 +213 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: new folder uses entered physical name; cancellation creates nothing
@@ -271,5 +271,5 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
 00:13 +220 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 00:22 +221 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: download pill delivers long-press without running ordinary download
 00:22 +222 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: (tearDownAll)
-Fixture cleanup deferred until process exit: C:\Users\tanad\AppData\Local\Temp\pk46_widgets_beb85196
+Fixture cleanup deferred until process exit: C:\Users\<user>\AppData\Local\Temp\pk46_widgets_beb85196
 00:22 +222 ~13: All tests passed!

@@ -44,13 +44,13 @@
 
 | 位置 | 已确认事实 |
 | --- | --- |
-| [ai_conversation.dart](C:/Users/tanad/.codex/worktrees/500c/PicaKeep/lib/foundation/ai/ai_conversation.dart:1407) 的 `_appendToolResult` | 成功的白名单工具有有效条目时，立即调用 `_flushPendingDisplayItems()` 生成卡片。 |
+| [ai_conversation.dart](C:/Users/<user>/.codex/worktrees/500c/PicaKeep/lib/foundation/ai/ai_conversation.dart:1407) 的 `_appendToolResult` | 成功的白名单工具有有效条目时，立即调用 `_flushPendingDisplayItems()` 生成卡片。 |
 | 同文件 `_flushPendingDisplayItems`（编写时约 1438 行） | 追加 `resultList` 后将 `_pendingDisplayItems` 清空。 |
 | 同文件 `_handleFinalTextResponse`（编写时约 1262 行） | 空正文时仍用 `_pendingDisplayItems` 是否为空决定是否追加轻量提示，未判断本轮已经展示的清单。 |
-| [display_result_list_tool.dart](C:/Users/tanad/.codex/worktrees/500c/PicaKeep/lib/foundation/ai/tools/display_result_list_tool.dart:90) | `id`、`title` 非空的条目可通过校验；零条目返回 `noItems: true` 和“没有可展示的清单结果。”。 |
-| [ai_conversation_test.dart](C:/Users/tanad/.codex/worktrees/500c/PicaKeep/test/ai_conversation_test.dart:600) | 既有清单加空正文用例的条目有效，预期不应出现泛化空回复；注释仍按“待展示清单”描述，需改为真实的即时展示语义。 |
+| [display_result_list_tool.dart](C:/Users/<user>/.codex/worktrees/500c/PicaKeep/lib/foundation/ai/tools/display_result_list_tool.dart:90) | `id`、`title` 非空的条目可通过校验；零条目返回 `noItems: true` 和“没有可展示的清单结果。”。 |
+| [ai_conversation_test.dart](C:/Users/<user>/.codex/worktrees/500c/PicaKeep/test/ai_conversation_test.dart:600) | 既有清单加空正文用例的条目有效，预期不应出现泛化空回复；注释仍按“待展示清单”描述，需改为真实的即时展示语义。 |
 | 同测试的失败后修正用例（编写时约 639 行） | 已检查成功卡片及工具结果数量，尚需补上无冗余空回复的断言。 |
-| [ai_chat_page.dart](C:/Users/tanad/.codex/worktrees/500c/PicaKeep/lib/pages/ai/ai_chat_page.dart:3204) | 工具结果卡使用消息中的具体反馈；控制器默认的“工具执行成功”只是状态，不能一概视作用户已经得到清单或答案。 |
+| [ai_chat_page.dart](C:/Users/<user>/.codex/worktrees/500c/PicaKeep/lib/pages/ai/ai_chat_page.dart:3204) | 工具结果卡使用消息中的具体反馈；控制器默认的“工具执行成功”只是状态，不能一概视作用户已经得到清单或答案。 |
 
 直接原因是“即时展示后已清空的缓冲区”被当成“本轮没有输出”的证据。单次和多次清单都可能受影响。
 

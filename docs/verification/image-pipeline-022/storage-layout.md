@@ -6,7 +6,7 @@
 
 | 原位置 / 逻辑入口 | 实际存储位置 | 说明 |
 | --- | --- | --- |
-| `C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build\build` | `E:\picakeep-image-pipeline-022-work\flutter-build` | 目录联接；保持 Gradle/CMake 的绝对路径有效 |
+| `C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build\build` | `E:\picakeep-image-pipeline-022-work\flutter-build` | 目录联接；保持 Gradle/CMake 的绝对路径有效 |
 | 项目 `android\.gradle` | `E:\picakeep-image-pipeline-022-work\project-gradle-cache` | 目录联接；本轮缓存约 209MB |
 | 项目 `build\test_cache` | `E:\picakeep-image-pipeline-022-work\project-test-cache` | 目录联接；本轮测试缓存约 44MB |
 | 基线源码快照及基线 APK | `E:\picakeep-image-pipeline-022-baseline` | 已移动并保留，约 1.26GB |
@@ -31,6 +31,6 @@ Flutter 源码快照仍位于 C 盘。`tools/capture_image_pipeline_022_snapshot
 
 本轮 E 盘低于巨图工作区准入所需余量时，Windows 8000×12000 progressive JPEG 的三项画布检查被明确拒绝。旧失败报告保留，任务构建产物从 E 移到 D 后另起 recovery run，66/66 exact、quota rejected=0；没有降低 headroom 或删除原文件来使检查通过。
 
-当前快照 build 入口仍为 `C:/Users/tanad/.codex/tmp/picakeep-022-flutter-build/build`，它指向 E 的原入口，而 `E:/picakeep-image-pipeline-022-work/flutter-build` 现在是指向 `D:/picakeep-image-pipeline-022-work/flutter-build` 的目录联接。快照 `.dart_tool/flutter_build` 指向 `D:/picakeep-image-pipeline-022-work/flutter-compiler-cache`。保持既有绝对入口以避免 Gradle/CMake 路径失效；仅移动了已核实的任务构建目录，未遍历 Pub 插件链接。
+当前快照 build 入口仍为 `C:/Users/<user>/.codex/tmp/picakeep-022-flutter-build/build`，它指向 E 的原入口，而 `E:/picakeep-image-pipeline-022-work/flutter-build` 现在是指向 `D:/picakeep-image-pipeline-022-work/flutter-build` 的目录联接。快照 `.dart_tool/flutter_build` 指向 `D:/picakeep-image-pipeline-022-work/flutter-compiler-cache`。保持既有绝对入口以避免 Gradle/CMake 路径失效；仅移动了已核实的任务构建目录，未遍历 Pub 插件链接。
 
 三个已确认退出的本轮 `flutter_tools.*` 临时目录移至 `D:/picakeep-image-pipeline-022-work/preserved-flutter-test-temp` 保留。后续测试/构建的 TEMP/TMP 显式使用 D 的 task test-temp。13:28 余量约 C1.07GiB、D28.71GiB、E3.07GiB；不需要外接盘，仍需持续核对 E 的 backing/cache 与 C 的工具临时写入。

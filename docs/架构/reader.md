@@ -1,0 +1,88 @@
+# 阅读器 · 拖条定位与原尺寸 provider 安装
+
+> 核实日期：2026-11-11（06 实施期）。**只覆盖本轮已读代码核实的两个入口**：底部拖条的直接定位路径，以及原尺寸页的 provider 安装路径。阅读器的翻页/章节/预载/缓存其余部分不在本页范围。
+> **本页不声明任何测试已通过、也不声明性能收益**：对应文件仅经 `dart analyze` 定向静态检查（reader 侧 0 error），真实 `flutter test` 与设备 profile **均未执行**。
+
+## 何时读我
+
+要改底部拖条 `onChanged` 的定位行为、改 `ComicReadingPageLogic.scrubToPage`、或改 `ReaderOriginalPageImage` 的 provider 安装/首帧路径时读本页。改普通翻页、章节跳转、原图解码与来源权威链时**不要**把本页当作依据——那些契约未在本轮核实。
+
+## 一、拖条是专路，不是通用跳页
+
+| 项 | 事实 | 锚点 |
+|---|---|---|
+| 入口 | 底部 `CustomSlider.onChanged` 每个 move 都调专用入口 | `pages/reader/tool_bar.dart:294-300` |
+| 专路 | `scrubToPage(int page)`，与 `jumpToPage` 并列，**不互相调用** | `pages/reader/reading_logic.dart:667` |
+| 通用跳页 | `PageControllerExtension.jumpByDeviceType`：`mouseScroll` 用 `jumpToPage` 同步跳，否则 `animatedJumpToPage`；后者在间隔 > 1 时**先同步预跳一页**、再 `animateToPage` 300ms | `reading_logic.dart:4-19`、`:709-726` |
+| 章节入口的微任务 | `ComicReadingPageLogic.jumpByDeviceType`（与扩展同名但是不同方法）经 `Future.microtask` 延后到下一微任务再走上面的扩展 | `reading_logic.dart:728-736` |
+
+**铁律**：拖条专用入口不改动通用 `jumpToPage` / `jumpByDeviceType` 的语义；初始定位、普通翻页、章节跳转的预跳/动画/微任务时序保持原样（`scrubToPage` 文档注释亦如此声明，`reading_logic.dart:661-666`）。
+
+## 二、页码映射与连续模式
+
+- 页码是 **1-based**，对外 `clamp(1, length)`；`length <= 0` 直接返回（`reading_logic.dart:668`、`:672`）。
+- `PageView` 槽位由 `_pageViewSlot` 统一映射（`reading_logic.dart:630-633`）：`!readingMethod.isTwoPage` 时 `slot = page`；双页时 `singlePageForFirstScreen ? page ~/ 2 + 1 : (page + 1) ~/ 2`。**反向（`isReversed`）不参与该映射**，它只作用于滑条的视觉方向（`tool_bar.dart:291`）。continuous 是**另一条分支**，不走 `_pageViewSlot`，直接 `index = page - 1`。
+- 连续模式改用 `itemScrollController.jumpTo(index: page - 1)`（`reading_logic.dart:690-694`），与 `PageView` 分支互斥。
+
+## 三、去重条件是"身份一致且实际到位"
+
+`scrubToPage` 只有在**四个身份项一致**（`reading_logic.dart:676-679`）且**当前确实到位**（`:680-683`）时才跳过移动：
+
+1. `_scrubSlot == slot`（同一**精确**槽位）；
+2. `_scrubOrder == order`（章节/数据顺序未变）；
+3. `identical(_scrubController, controller)`（控制器未被替换）；
+4. `identical(_scrubData, data)`（阅读数据对象未替换）；
+5. **且**当前确实"已在位"：`_pageViewIsAtScrubSlot` 要求 `hasClients`、`hasPixels`、`hasContentDimensions`、**未在滚动**、且 `page` 与槽位差值 ≤ 1e-6（`reading_logic.dart:635-644`）；连续模式用 `_continuousIsAtScrubPage` 要求 `itemScrollController.isAttached`、`scrollController.hasClients`、**未在滚动**、目标条目 `itemLeadingEdge` 的绝对值 ≤ 1e-6，**且该条目与视口相交**（`itemTrailingEdge > 0`，`reading_logic.dart:646-659`）。
+
+**注意**：判断"在位"用**精确比较**而非 `round()`，因为 `round()` 会把半页拖动误判为到位，并让旧的 drag/ballistic 继续滚走（源码注释 `reading_logic.dart:642`）。同槽位的**另一页码**仍必须更新 `index`，去重不能连 `index` 一起省（`reading_logic.dart:706`）。
+
+## 四、每个合法事件先失效章节手势
+
+`scrubToPage` 一进入就调用 `invalidateContinuousChapterGesture()`（`reading_logic.dart:671`），**在去重判断之前**。原因：父 `Listener` 会先为 footer 的 down 建立章节手势；即使是同目标 move，也必须先取消，否则章尾上拖会积累 release 进度并误进下一章。
+
+**不要**把这次失效挪到去重之后，也不要因为"目标没变"就跳过它。
+
+## 五、失败与未挂载可重试
+
+移动前先把 `_scrubSlot/_scrubOrder/_scrubController/_scrubData` 置空，只有真正执行了 jump（`moved == true`）才写回（`reading_logic.dart:684-704`）。因此：
+
+- 未 attach（`itemScrollController.isAttached == false`）或 `pageController.hasClients == false` 时不记成功；
+- `jumpToPage` 抛错时不记成功；
+- 下一次相同目标仍会重新尝试，不会被去重逻辑永久挡住。
+
+## 六、原尺寸 provider 安装
+
+| 项 | 事实 | 锚点 |
+|---|---|---|
+| 工厂类型 | `FutureOr<ImageProvider> Function(StreamImageAbortSignal)`，**保留 FutureOr** | `pages/reader/reader_original_page_image.dart:10`、`:25` |
+| 唯一调用 | 在 `ReaderImageObservation.run` 的 observation zone 内**只调用一次** `loadProvider` | `reader_original_page_image.dart:196-198` |
+| 同步对象 | `loaded is ImageProvider` 时**同一 turn 直接安装**并开始监听，不额外 await 一个 microtask | `reader_original_page_image.dart:199-200` |
+| 真 Future | 否则 `await loaded` 后再安装 | `reader_original_page_image.dart:202` |
+| 安装守卫 | `_installProvider` 先判 `_current(generation)`，迟到结果不写控件树 | `reader_original_page_image.dart:128-129` |
+
+**为什么同步分支重要**：工厂只构造 provider 对象时，真正的 IO 发生在之后的 resolve。若对这样的对象仍 `await`，安装会被推迟一个 microtask，暖的 SDK 条目就无法在挂载后的首帧上屏，页面会多闪一帧占位（源码注释 `reader_original_page_image.dart:191-195`）。**这是"不额外多等一个对象 turn"，不是"消除 IO 或解码"**——真实 IO/解码仍异步，本页不声明任何毫秒级收益。
+
+**守卫仍然齐全**：`generation`（`_current`）、`mounted`、abort（`StreamImageAbortSignal`）、以及后续 `_watch` 阶段的 `decode` 阶段标记都保留（`reader_original_page_image.dart:121`、`:167`、`:225-229`）。原尺寸 provider 的 lease/verify/abort/codec drain 未在本轮改动范围内。
+
+## 七、configuration 为 null 时不在 initState 里 setState
+
+`_installProvider` 若发现 `_configuration == null`（仍在 `initState`，首帧未构建），**只赋值字段并直接返回**，不调用 `setState`；由 `didChangeDependencies` 在配好 `ImageConfiguration` 后启动图像流（`reader_original_page_image.dart:130-137`、`:209-215`）。
+
+**不要**改成在 `initState` 里 `setState`，也不要为"更快"提前 `resolve`——此时还没有可用的 configuration。
+
+## 八、本轮刻意不做
+
+- **不新增预热窗口、不扩大图片缓存预算**，不把自动重试改成周期轮询。
+- **不改**原图底层、多帧处理、来源权威与各适配器既有的 `resolvePageSource` / 下载直读分支。
+- **不改**通用 `jumpToPage` / `jumpByDeviceType` / 章节入口。
+
+## 九、验证状态（务必按此引用）
+
+- 静态：`dart analyze` 四个冻结文件（`reading_logic.dart`、`tool_bar.dart`、`reader_scrub_workflow_06_test.dart`、`reader_continuous_boundary_test.dart`）在 round2 为 **0 error / 0 warning / 3 info，exit 0**；最终 2 文件为 **0 issue，exit 0**。R/R2 各自获得 **Sol + DS 两路独立静态接受**。
+- **未执行**：真实 `flutter test`（本轮 Flutter 动态整体未跑）、设备验证、3×30s profile 与 10 轮资源收敛。
+- 因此本页**只是已核契约的记录**，不代表拖条手感或首帧表现已达标；用户可见效果仍需真机验收。
+
+## 十、相关
+
+- 计划与证据：[06 计划](../计划/round-01/06-计划-统一缓存体验优化与收藏分组.md)（S6、§6 验收与 §6.1 性能门槛）。
+- 封面侧观察边界见 [covers.md](covers.md) 的「06 诊断观察」；模块总入口见 [00-总览.md](00-总览.md)。

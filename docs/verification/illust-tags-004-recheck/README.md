@@ -9,7 +9,7 @@
 | `标签滚动dart_devtools_2026-10-04_13_36_46.723.json` | CPU | 16901246字节 | `AAC665B8E69ABDEEE3E905A30E6A130BC4CDA9DD6BEDF88C85ABEC2414ECA53E` |
 | `标签滚动dart_devtools_2026-10-04_13_36_36.008.json` | Performance | 37279629字节 | `F3226A66DCC42D8711C9D1BCFBA41DDED95FDD07321215D5E16269FD37142435` |
 
-原文件均在本机 `C:/Users/tanad/Downloads`，只读保留。环境Flutter3.41.6、Android profile、DevTools2.54.2、120Hz。CPU含14119个样本，实际时间包络32.001秒；324µs名义周期乘样本数得到4.575秒采样权重，不能当录制时长或精确CPU时间。
+原文件均在本机 `C:/Users/<user>/Downloads`，只读保留。环境Flutter3.41.6、Android profile、DevTools2.54.2、120Hz。CPU含14119个样本，实际时间包络32.001秒；324µs名义周期乘样本数得到4.575秒采样权重，不能当录制时长或精确CPU时间。
 
 CPU/Performance原始时钟包络重叠28.585秒，14116/14119个CPU样本落在Performance包络中，可进行有限时间关联。[设备身份核对](device_identity.json)确认当前安装的 `libapp.so` SHA256 `7052C54FDEE8E6E76774CAE792D0967D0AF523E0C5999E6142D5ED20847073DE` 与004一致；CPU也直接出现新组件的行规划函数。手机APK与004归档的整包差异仅MaterialIcons字体内容，不能据整包hash不同认定优化代码缺失。设备当前状态及13:35:51更新时间不是严格的采样时刻证明。
 

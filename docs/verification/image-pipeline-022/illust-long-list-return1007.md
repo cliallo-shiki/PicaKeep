@@ -8,8 +8,8 @@
 
 | 原始证据 | 大小 | SHA256 |
 | --- | ---: | --- |
-| [performance snapshot](C:/Users/tanad/Downloads/插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json) | 47,756,850 B | `c676c462320d8f036ab8e418ad2111c30ab422a2a77d8715e03baa205bdca8e9` |
-| [CPU snapshot](C:/Users/tanad/Downloads/cpu-插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json) | 4,629,907 B | `14ea64a73b9e2c69f9b4b6c6f015cc86634dac81ce11bff741536992e935e546` |
+| [performance snapshot](C:/Users/<user>/Downloads/插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json) | 47,756,850 B | `c676c462320d8f036ab8e418ad2111c30ab422a2a77d8715e03baa205bdca8e9` |
+| [CPU snapshot](C:/Users/<user>/Downloads/cpu-插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json) | 4,629,907 B | `14ea64a73b9e2c69f9b4b6c6f015cc86634dac81ce11bff741536992e935e546` |
 
 两份 snapshot 为 DevTools 2.54.2、Android Flutter 3.41.6 profile 应用的捕获。performance 保存 2,985 条 Flutter frame metrics，120 Hz；其 Perfetto traceBinary 含 137,014 个 TrackEvent。CPU 保存 9,345 个 samples，全部来自同一主 isolate/UI 线程。CPU timestamp 实际跨度 46.9518 秒；导出的 `timeExtentMicros=3,027,780` 等于 sampleCount × 324 μs，是采样累计尺度，不能说用户操作只持续 3 秒。
 
@@ -139,7 +139,7 @@ complete-down 和随后回看各 14 份逐 swipe 窗口也均为 0 配对异常�
 本轮只读取用户捕获，未修改输入。离线脚本映射已与本机 Flutter SDK 内 DevTools bundled Perfetto decoder 核对，保存 END annotations；标记跨缺段的伪大帧。
 
 ```powershell
-& 'D:/Anaconda3/python.exe' 'D:/picakeep-image-pipeline-022-work/cover-return-1007/analyze-devtools-cover-return.py' 'C:/Users/tanad/Downloads/插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json' --output 'D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-summary.json'
+& 'D:/Anaconda3/python.exe' 'D:/picakeep-image-pipeline-022-work/cover-return-1007/analyze-devtools-cover-return.py' 'C:/Users/<user>/Downloads/插画滚动等待封面dart_devtools_2026-10-07_16_55_55.295.json' --output 'D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-summary.json'
 ```
 
 - [Perfetto 结构化结论](D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-summary.json)、[完整配对明细及 END args](D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-summary.slices.json)、[配对异常](D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-summary.anomalies.json)、[分析说明](D:/picakeep-image-pipeline-022-work/cover-return-1007/user-perfetto-findings.md)。

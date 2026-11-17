@@ -110,3 +110,18 @@ _ui.xml
 
 # 抢救用的未提交改动补丁备份（根目录，不入库）
 /backup-*.patch
+
+# Shizuku API 解包探针（引用 0 处，属临时产物）
+.tmp_shizuku_api/
+
+# 临时排查脚本（与 .tmp_*.py 同性质）
+/temp_*.py
+
+# MT 管理器逆向产物（082 调研，342MB，不入库）
+.tmp-rea/
+
+# 真机验收 scratch：截图 / prefs / 数据库 / 日志，属真实用户内容与日志原文，不入库
+.tmp-verify/
+
+# AI 工具工作目录（会话临时产物，与 .codegraph/、.reasonix/ 同性质）
+/.dsh/

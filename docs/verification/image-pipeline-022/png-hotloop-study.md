@@ -60,7 +60,7 @@ python packages/picakeep_image_engine/native/tests/benchmark_png_hotloop.py run 
 重建独立四库时给已冻结旧 baseline copy，而非现 production：
 
 ```powershell
-python packages/picakeep_image_engine/native/tests/benchmark_png_hotloop.py prepare --source E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study/baseline.cpp --native-include D:/Flutter_Projucts/PicaComic/PicaKeep/packages/picakeep_image_engine/native/include --dependencies C:/Users/tanad/.codex/tmp/picakeep-native-022-build/windows --output E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study
+python packages/picakeep_image_engine/native/tests/benchmark_png_hotloop.py prepare --source E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study/baseline.cpp --native-include D:/Flutter_Projucts/PicaComic/PicaKeep/packages/picakeep_image_engine/native/include --dependencies C:/Users/<user>/.codex/tmp/picakeep-native-022-build/windows --output E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study
 cmake -S E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study -B E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study/build -G "Visual Studio 18 2026" -A x64
 cmake --build E:/picakeep-native-022-artifacts/picakeep-png-hotloop-study/build --config Debug --parallel 2
 ```

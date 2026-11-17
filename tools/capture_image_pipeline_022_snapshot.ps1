@@ -1,8 +1,8 @@
-param([string]$SnapshotRoot = 'C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build')
+param([string]$SnapshotRoot = 'C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build')
 $ErrorActionPreference = 'Stop'
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $snapshotPath = [IO.Path]::GetFullPath($SnapshotRoot)
-if ($snapshotPath -ne 'C:\Users\tanad\.codex\tmp\picakeep-022-flutter-build') {
+if ($snapshotPath -ne 'C:\Users\<user>\.codex\tmp\picakeep-022-flutter-build') {
     throw 'This verification helper only writes its dedicated snapshot directory.'
 }
 $files = & git -C $sourceRoot -c core.quotepath=false ls-files --cached --others --exclude-standard

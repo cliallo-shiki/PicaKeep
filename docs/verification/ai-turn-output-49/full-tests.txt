@@ -774,20 +774,20 @@ Flutter assets will be downloaded from https://storage.flutter-io.cn. Make sure 
   Skip: Requires a filesystem supporting these names
 00:22 +722 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +722 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值与 trim 双目录均保留且读取各自图片
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_40
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_40
 [PicaKeep] getAll() loaded: 2 visible, 2 parsed, 0 failed, total 2
 00:22 +723 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +724 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +725 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +725 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 原值优先于 sanitize，失效时兼容历史 trim/sanitize
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_41
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_41
 00:22 +726 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +726 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 本地库重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_42
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_42
 00:22 +727 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +728 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:22 +728 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_directory_visibility_test.dart: DownloadManager 公共读取和补录 旧管理器重扫原值查重且真孤儿可以补录
-[PicaKeep] Download path: C:\Users\tanad\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_43
+[PicaKeep] Download path: C:\Users\<user>\AppData\Local\Temp\picakeep_pk02_9d1591d2\fixture_43
 00:23 +729 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:23 +730 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
 00:23 +731 ~13: D:/Flutter_Projucts/PicaComic/PicaKeep/test/download_favorite_refresh_test.dart: 1100 items coalesce 100 changes and retain lazy list/scroll
@@ -2317,8 +2317,8 @@ To make this warning fatal, set WidgetController.hitTestWarningShouldBeFatal to 
 01:08 +2161 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 01:08 +2162 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 01:09 +2163 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
-[PicaKeep][IllustCover] resolved id=pixivwidget1 path=C:\Users\tanad\AppData\Local\Temp\pk46_widgets_1cd0274c\app\local_library_cache\covers\5ad51325e8450004.png inAppCache=true
-[PicaKeep][IllustCover] resolved id=pixivwidget2 path=C:\Users\tanad\AppData\Local\Temp\pk46_widgets_1cd0274c\app\local_library_cache\covers\54e2d02e84ead27c.png inAppCache=true
+[PicaKeep][IllustCover] resolved id=pixivwidget1 path=C:\Users\<user>\AppData\Local\Temp\pk46_widgets_1cd0274c\app\local_library_cache\covers\5ad51325e8450004.png inAppCache=true
+[PicaKeep][IllustCover] resolved id=pixivwidget2 path=C:\Users\<user>\AppData\Local\Temp\pk46_widgets_1cd0274c\app\local_library_cache\covers\54e2d02e84ead27c.png inAppCache=true
 01:09 +2164 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 01:10 +2165 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
 01:10 +2166 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: illustration long press selects actual items and copies the batch to one folder
@@ -2327,7 +2327,7 @@ To make this warning fatal, set WidgetController.hitTestWarningShouldBeFatal to 
 01:12 +2169 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 滚动速度随深入程度递进：区边界附近慢、贴边快、中间区为 0
 01:12 +2170 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 滚动速度随深入程度递进：区边界附近慢、贴边快、中间区为 0
 01:12 +2170 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/pixiv_folders_page_test.dart: (tearDownAll)
-Fixture cleanup deferred until process exit: C:\Users\tanad\AppData\Local\Temp\pk46_widgets_1cd0274c
+Fixture cleanup deferred until process exit: C:\Users\<user>\AppData\Local\Temp\pk46_widgets_1cd0274c
 01:12 +2170 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 滚动速度随深入程度递进：区边界附近慢、贴边快、中间区为 0
 01:13 +2171 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 手指越过面板边缘之外不无限加速，深入程度封顶
 01:15 +2172 ~14: D:/Flutter_Projucts/PicaComic/PicaKeep/test/ai_chat_index_panel_test.dart: 内容不足一屏时不启动自动滚动，不空转

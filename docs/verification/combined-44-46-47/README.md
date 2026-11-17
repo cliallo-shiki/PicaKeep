@@ -1,6 +1,6 @@
 # 第44、46、47号合并验证
 
-日期：2026-10-02（Asia/Singapore）。代码目录：C:/Users/tanad/.codex/worktrees/500c/PicaKeep。
+日期：2026-10-02（Asia/Singapore）。代码目录：C:/Users/<user>/.codex/worktrees/500c/PicaKeep。
 
 ## 最终结果
 
