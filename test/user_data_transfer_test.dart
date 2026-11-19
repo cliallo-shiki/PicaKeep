@@ -58,7 +58,13 @@ class _Paths extends PathProviderPlatform {
   Future<String?> getApplicationSupportPath() => directory('support');
 }
 
-/// 造一个 .picadata 包。默认内容贴近原项目导出（不含下载）。
+/// 造一个 .picadata 包。默认 `appdata` 是**数组格式**（本应用 / 旧版 PicaKeep
+/// 的导出形态：`settings` 文件原样打包）。
+///
+/// 注意：旧注释称这里"贴近原项目导出"，但原项目 PicaComic 的 `appdata` 是
+/// **JSON 对象**（`{settings, firstUse, blockingKeywords, favoriteTags}`，
+/// 见上游 `PicaComic/lib/base.dart:243-248`）。真实对象格式用
+/// [buildOriginalProjectPackage]，本函数保持数组构造不变（旧包用例依赖它）。
 Uint8List buildPackage({
   List<String>? settings,
   List<int>? appdataBytes,
@@ -75,6 +81,44 @@ Uint8List buildPackage({
   }
   return Uint8List.fromList(ZipEncoder().encode(archive));
 }
+
+/// 造一份**真实原项目对象格式**的 appdata 字节。
+///
+/// 形状照抄上游 `PicaComic/lib/base.dart:243-248` 的 `toJson()`：
+/// `{settings, firstUse, blockingKeywords, favoriteTags}`。
+///
+/// `blockingKeywords` / `favoriteTags` 声明为 `Object?` 是为了让用例能构造
+/// "字段格式不合法"的包；正常调用方传 `List<String>`。
+Uint8List buildOriginalProjectAppdata({
+  List<String> settings = const <String>['1', 'dd'],
+  List<String> firstUse = const <String>['0', '0', '0', '0'],
+  Object? blockingKeywords = const <String>[],
+  Object? favoriteTags = const <String>[],
+}) =>
+    utf8.encode(jsonEncode(<String, Object?>{
+      'settings': settings,
+      'firstUse': firstUse,
+      'blockingKeywords': blockingKeywords,
+      'favoriteTags': favoriteTags,
+    }));
+
+/// 造一个**真实原项目对象格式**的 .picadata 包（`appdata` 是对象而非数组）。
+Uint8List buildOriginalProjectPackage({
+  List<String> settings = const <String>['1', 'dd'],
+  List<String> firstUse = const <String>['0', '0', '0', '0'],
+  Object? blockingKeywords = const <String>[],
+  Object? favoriteTags = const <String>[],
+  Map<String, List<int>> extraFiles = const <String, List<int>>{},
+}) =>
+    buildPackage(
+      appdataBytes: buildOriginalProjectAppdata(
+        settings: settings,
+        firstUse: firstUse,
+        blockingKeywords: blockingKeywords,
+        favoriteTags: favoriteTags,
+      ),
+      extraFiles: extraFiles,
+    );
 
 /// 建一个 sqlite 库，返回字节。
 Uint8List buildDb(void Function(Database db) fill, {bool wal = false}) {
@@ -2041,6 +2085,156 @@ void main() {
       expect(settings[favoriteQueryDisplayOrderSettingIndex],
           FavoriteQueryDisplayOrder.sourceTypeContent.value);
       expect(settings[aiChineseReasoningSettingIndex], '1');
+    });
+
+    test('数组格式包：下载目录(22)与强制登录(13)保留本机，其它前缀照常覆盖', () async {
+      final local = List<String>.filled(121, 'local');
+      local[0] = 'local-0';
+      local[downloadDirectorySettingIndex] = '/local/download';
+      local[requireAuthOnResumeSettingIndex] = '0';
+      await writeFile('settings', local);
+      // 真实协调器：冷读基线要与盘面一致，否则它会按"本次改动"重写整份数组。
+      await appdata.readSettings(await SharedPreferences.getInstance());
+
+      final imported = List<String>.filled(95, 'pkg');
+      imported[0] = 'pkg-0';
+      imported[downloadDirectorySettingIndex] = '/backup/download';
+      imported[requireAuthOnResumeSettingIndex] = '1';
+      final pkg = p.join(workspace.path, 'array_protected.picadata');
+      await File(pkg).writeAsBytes(buildPackage(settings: imported));
+
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+
+      final settings = readSettings();
+      // 其它前缀照常按包覆盖 —— 证明不是整体跳过。
+      expect(settings[0], 'pkg-0');
+      expect(settings[5], 'pkg');
+      // 受保护槽保留本机值（对齐原项目 readDataFromJson 的"还原本机值"动作）。
+      expect(settings[downloadDirectorySettingIndex], '/local/download');
+      expect(settings[requireAuthOnResumeSettingIndex], '0');
+      // 数组分支文案仍以原文开头，并明确提示这两个槽保本机。
+      expect(result.details.any((line) => line.contains('设置（覆盖前')), isTrue);
+      expect(
+          result.details.any((line) => line.contains('下载目录与强制登录保留本机值')),
+          isTrue);
+    });
+  });
+
+  // ── 导入：原项目对象格式 appdata ─────────────────────────────────────────
+  //
+  // 原项目 PicaComic 导出的 `appdata` 是对象
+  // `{settings, firstUse, blockingKeywords, favoriteTags}`（上游
+  // `PicaComic/lib/base.dart:243-248`）。产品决策：设置不导入（两边槽位含义
+  // 不完全对应），屏蔽词与收藏标签并入 QueryCollections。
+
+  group('导入原项目对象格式 appdata', () {
+    test('对象格式包：跳过设置，屏蔽词与收藏标签并入 QueryCollections', () async {
+      final local = List<String>.filled(121, 'local');
+      local[0] = 'local-0';
+      local[downloadDirectorySettingIndex] = '/local/download';
+      local[requireAuthOnResumeSettingIndex] = '0';
+      await writeFile('settings', local);
+
+      final packageSettings = List<String>.filled(95, 'pkg');
+      packageSettings[downloadDirectorySettingIndex] = '/backup/download';
+      packageSettings[requireAuthOnResumeSettingIndex] = '1';
+      final pkg = p.join(workspace.path, 'original.picadata');
+      await File(pkg).writeAsBytes(buildOriginalProjectPackage(
+        settings: packageSettings,
+        blockingKeywords: <String>['屏蔽词A', '屏蔽词B', '屏蔽词B'],
+        favoriteTags: <String>[
+          'Picacg:tags:百合',
+          'EHentai:tags:巨乳',
+          'HtComic:绅士',
+          'Nhentai:Artist:"foo bar"',
+        ],
+      ));
+
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+
+      // 设置：产品决策不导入，且不再出现技术性的"内容不是数组"。
+      expect(
+          result.details
+              .any((line) => line.contains('原项目设置与本项目槽位不完全对应，不导入')),
+          isTrue);
+      expect(result.details.any((line) => line.contains('跳过 设置（内容不是数组）')),
+          isFalse);
+      final settings = readSettings();
+      expect(settings[0], 'local-0');
+      expect(settings[downloadDirectorySettingIndex], '/local/download');
+      expect(settings[requireAuthOnResumeSettingIndex], '0');
+
+      // 屏蔽词：按项合并、去重；只有对象格式包才有这一项。
+      expect(appdata.blockingKeyword, containsAll(<String>['屏蔽词A', '屏蔽词B']));
+      expect(appdata.blockingKeyword.length, 2);
+      expect(result.details.any((line) => line.contains('屏蔽词 2 条')), isTrue);
+
+      // 收藏标签：来源显示名映射到本应用 canonical key，rawQuery 逐字保留。
+      final storedFavorites = <String>[
+        'picacg:tags:百合',
+        'ehentai:tags:巨乳',
+        'htmanga:绅士',
+        'nhentai:Artist:"foo bar"',
+      ];
+      expect(appdata.favoriteTags, containsAll(storedFavorites));
+      expect(appdata.favoriteTags.length, 4);
+      expect(result.details.any((line) => line.contains('收藏标签 4 个')), isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      expect(prefs.getStringList('favoriteTags'), containsAll(storedFavorites));
+      expect(prefs.getStringList('blockingKeyword'),
+          containsAll(<String>['屏蔽词A', '屏蔽词B']));
+    });
+
+    test('重复导入幂等：屏蔽词与收藏标签不产生重复项', () async {
+      final pkg = p.join(workspace.path, 'original_twice.picadata');
+      await File(pkg).writeAsBytes(buildOriginalProjectPackage(
+        blockingKeywords: <String>['屏蔽词A', '屏蔽词B'],
+        favoriteTags: <String>['Picacg:tags:百合', 'HtComic:绅士'],
+      ));
+
+      final first = await UserDataTransfer.import(pkg);
+      expect(first.ok, isTrue, reason: first.message);
+      expect(appdata.blockingKeyword.length, 2);
+      expect(appdata.favoriteTags.length, 2);
+
+      final second = await UserDataTransfer.import(pkg);
+      expect(second.ok, isTrue, reason: second.message);
+      expect(appdata.blockingKeyword.length, 2, reason: '重复导入不得追加重复屏蔽词');
+      expect(appdata.favoriteTags.length, 2, reason: '重复导入不得追加重复收藏标签');
+      expect(second.details.any((line) => line.contains('本次新增 0 条')), isTrue);
+      expect(second.details.any((line) => line.contains('本次新增 0 个')), isTrue);
+    });
+
+    test('对象格式字段不合法：只记 warning，导入仍成功', () async {
+      final pkg = p.join(workspace.path, 'original_bad_fields.picadata');
+      await File(pkg).writeAsBytes(buildOriginalProjectPackage(
+        settings: List<String>.filled(95, 'pkg'),
+        blockingKeywords: '不是数组',
+        favoriteTags: <Object>['没有冒号', 'Picacg:', 'Picacg:tags:有效', 42],
+      ));
+
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+      expect(result.warnings.any((line) => line.contains('屏蔽词')), isTrue);
+      expect(result.warnings.any((line) => line.contains('收藏标签：跳过 3 项')), isTrue);
+      expect(appdata.blockingKeyword, isEmpty);
+      expect(appdata.favoriteTags, <String>{'picacg:tags:有效'});
+      expect(result.details.any((line) => line.contains('收藏标签 1 个')), isTrue);
+      expect(result.details.any((line) => line.startsWith('屏蔽词')), isFalse,
+          reason: '屏蔽词字段整体不合法时只警告，不当成 0 条合并');
+    });
+
+    test('非数组也非对象的 appdata 维持原提示', () async {
+      final pkg = p.join(workspace.path, 'appdata_string.picadata');
+      await File(pkg)
+          .writeAsBytes(buildPackage(appdataBytes: utf8.encode('"just-text"')));
+
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+      expect(result.details, contains('跳过 设置（内容不是数组）'));
     });
   });
 

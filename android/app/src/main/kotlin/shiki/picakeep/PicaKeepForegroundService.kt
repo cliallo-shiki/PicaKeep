@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.app.NotificationChannel
 import android.app.NotificationManager

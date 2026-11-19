@@ -113,10 +113,10 @@ void main() {
     test('深层应用私有目录拼接', () {
       expect(
         resolveNewDirectoryPath(
-          '/data/user/0/lingxue.picakeep/files',
+          '/data/user/0/shiki.picakeep/files',
           'download',
         ),
-        '/data/user/0/lingxue.picakeep/files/download',
+        '/data/user/0/shiki.picakeep/files/download',
       );
     });
 

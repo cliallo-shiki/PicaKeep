@@ -223,7 +223,7 @@ class MigrationNotificationController {
   static final instance = MigrationNotificationController();
 
   static const channel =
-      MethodChannel('lingxue.picakeep/migration_notification');
+      MethodChannel('shiki.picakeep/migration_notification');
 
   static Future<Object?> _invoke(
           String method, Map<String, Object?>? arguments) =>

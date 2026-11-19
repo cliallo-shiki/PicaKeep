@@ -21,7 +21,6 @@ import 'log.dart';
 import '../network/online_image/online_image_manager.dart';
 import '../comic_source/declarative/bindings.dart';
 
-Object? _catalogVersion;
 Future<(Object, StackTrace)?>? _catalogPreparation;
 
 /// 生命周期关闭前等待共享目录准备结束，避免异步查找重新打开已关闭的业务库。
@@ -34,33 +33,12 @@ Future<void> flushWorkCoverPreparation() async {
 @visibleForTesting
 OnlineImageManager? workCoverImageManagerForTesting;
 
-Object _currentCatalogVersion() => (
-      App.dataPath,
-      App.localDataVersion.value,
-      App.serviceConfigVersion.value,
-      App.serviceRuntimeVersion.value,
-    );
-
 Future<void> _prepareCatalog(LocalLibraryManager manager) async {
-  while (true) {
-    final active = _catalogPreparation;
-    if (active != null) {
-      final failure = await active;
-      if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
-      continue;
-    }
-    final version = _currentCatalogVersion();
-    if (_catalogVersion == version) {
-      await manager.ensureLoaded();
-      return;
-    }
-    // 下载完成只发资料变更通知；卡片不能继续使用已加载的旧索引。
-    // 同一代资料的多个封面共用准备任务，避免逐卡重扫本地库。
-    // 全局合并任务的收尾也必须在根 Zone：离开的页面不能留下永不清空的指针。
-    final task = Zone.root.run(() async {
+  // 版本和扫描归本地库管理；本层只保留跨页面的根 Zone 与关闭前排空契约。
+  while (!manager.isLoaded) {
+    final task = _catalogPreparation ??= Zone.root.run(() async {
       try {
-        await manager.refreshAfterCurrent();
-        _catalogVersion = version;
+        await manager.ensureLoaded();
         return null;
       } catch (error, stack) {
         // 跨错误 Zone 只传结果资料，异常由调用方抛出；否则根错误无法被页面捕获。
@@ -69,10 +47,8 @@ Future<void> _prepareCatalog(LocalLibraryManager manager) async {
         _catalogPreparation = null;
       }
     });
-    _catalogPreparation = task;
     final failure = await task;
     if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
-    if (version == _currentCatalogVersion()) return;
   }
 }
 

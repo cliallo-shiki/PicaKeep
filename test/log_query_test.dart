@@ -15,7 +15,7 @@ import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/log_query.dart';
 
 final _now = DateTime(2026, 10, 18, 13, 0, 0);
-const _appData = r'C:\Users\Alice\AppData\Roaming\lingxue\picakeep';
+const _appData = r'C:\Users\Alice\AppData\Roaming\shiki\picakeep';
 const _current = 'picakeep-log-20261018_120000.txt';
 const _history = 'picakeep-log-20261017_120000.txt';
 
@@ -1246,9 +1246,9 @@ void main() {
           Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
       final buffer = StringBuffer()
         ..write(_line('12:00:00.000', 'ERROR', 'Paths', '$_appData\\logs\\a'))
-        ..write('C:/Users/Alice/AppData/Roaming/lingxue/picakeep/logs/b\n')
+        ..write('C:/Users/Alice/AppData/Roaming/shiki/picakeep/logs/b\n')
         ..write(
-            'file:///C:/Users/Alice/AppData/Roaming/lingxue/picakeep/logs/c\n');
+            'file:///C:/Users/Alice/AppData/Roaming/shiki/picakeep/logs/c\n');
       if (home != null && home.length >= 3) {
         buffer.write('$home/docs/d\n');
         buffer.write('${home.replaceAll('\\', '/')}/docs/e\n');

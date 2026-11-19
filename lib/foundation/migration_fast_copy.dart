@@ -608,7 +608,7 @@ _FastCopyPlan _composePlan({
 /// `invokeMethod` / `MethodChannel` / `contentResolver` 调用。
 ///
 /// 媒体扫描是另一条通道：`download_media_visibility.dart` →
-/// `lingxue.picakeep/migration_media` → `MigrationMediaScanner.kt`，只由
+/// `shiki.picakeep/migration_media` → `MigrationMediaScanner.kt`，只由
 /// `.nomedia` 的写入/撤销驱动，默认配置（`download_root_media_visible=false`）
 /// 下 `scanFile` 一次都不调，且调用点全在复制循环之外。
 ///

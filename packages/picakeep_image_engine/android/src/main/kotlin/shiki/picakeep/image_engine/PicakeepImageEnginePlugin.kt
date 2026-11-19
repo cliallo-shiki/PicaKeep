@@ -1,4 +1,4 @@
-package lingxue.picakeep.image_engine
+package shiki.picakeep.image_engine
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodChannel

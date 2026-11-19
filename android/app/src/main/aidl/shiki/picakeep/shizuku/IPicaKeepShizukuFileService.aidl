@@ -1,4 +1,4 @@
-package lingxue.picakeep.shizuku;
+package shiki.picakeep.shizuku;
 
 interface IPicaKeepShizukuFileService {
     void destroy();

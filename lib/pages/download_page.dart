@@ -619,7 +619,7 @@ class DownloadPageLogic extends StateController {
     bool hasPermission;
     try {
       hasPermission = await const MethodChannel(
-            'lingxue.picakeep/storage_access',
+            'shiki.picakeep/storage_access',
           ).invokeMethod<bool>(
             'hasShizukuPermission',
             {'forceRefresh': false},

@@ -1,7 +1,7 @@
 part of 'local_library.dart';
 
 const MethodChannel _storageAccessChannel =
-    MethodChannel('lingxue.picakeep/storage_access');
+    MethodChannel('shiki.picakeep/storage_access');
 
 String _albumDisplayTitleForLeafDirectory(String dirPath) {
   final leafTitle = _basename(dirPath).trim();

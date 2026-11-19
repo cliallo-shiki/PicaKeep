@@ -117,7 +117,7 @@ void main() {
   final savedQuota = ImageDiskQuota.overrideForTesting;
   final savedPaths = PathProviderPlatform.instance;
   final savedAndroidOverride = PrivilegedStorageAccess.androidPlatformOverride;
-  const storageChannel = MethodChannel('lingxue.picakeep/storage_access');
+  const storageChannel = MethodChannel('shiki.picakeep/storage_access');
   final imageCache = PaintingBinding.instance.imageCache;
   late Directory workspace;
   var serial = 0;

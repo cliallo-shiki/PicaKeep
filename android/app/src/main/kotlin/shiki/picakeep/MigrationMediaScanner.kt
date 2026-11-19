@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.content.Context
 import android.media.MediaScannerConnection
@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 080 P2-3：迁移/下载根的媒体扫描通道（`lingxue.picakeep/migration_media`）。
+ * 080 P2-3：迁移/下载根的媒体扫描通道（`shiki.picakeep/migration_media`）。
  *
  * 只做两件事，**都允许失败**：
  * 1. `scanFiles`：用户开启"允许系统相册索引下载内容"后，删掉 `.nomedia` 并批量
@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 让 Dart 侧的迁移流程失败。Dart 侧同样是 try/catch 兜住（080 R9/R12）。
  */
 object MigrationMediaScanner {
-    const val CHANNEL = "lingxue.picakeep/migration_media"
+    const val CHANNEL = "shiki.picakeep/migration_media"
 
     /** `scanFiles` 的兜底超时：个别路径 MediaScanner 可能不回调，避免 Dart 侧挂死。 */
     private const val SCAN_TIMEOUT_MS = 5_000L

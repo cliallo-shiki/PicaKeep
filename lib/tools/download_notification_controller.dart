@@ -128,7 +128,7 @@ class DownloadNotificationController {
 
   static final instance = DownloadNotificationController();
   static const channel =
-      MethodChannel('lingxue.picakeep/download_notification');
+      MethodChannel('shiki.picakeep/download_notification');
   static Future<Object?> _invoke(
           String method, Map<String, Object?>? arguments) =>
       channel.invokeMethod<Object?>(method, arguments);

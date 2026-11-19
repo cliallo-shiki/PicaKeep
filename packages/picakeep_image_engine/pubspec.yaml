@@ -13,7 +13,7 @@ flutter:
   plugin:
     platforms:
       android:
-        package: lingxue.picakeep.image_engine
+        package: shiki.picakeep.image_engine
         pluginClass: PicakeepImageEnginePlugin
       windows:
         pluginClass: PicakeepImageEnginePluginCApi

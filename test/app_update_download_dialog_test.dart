@@ -59,7 +59,7 @@ Future<void> _open(
 void main() {
   testWidgets('default channel sends only the updater task to Android',
       (tester) async {
-    const channel = MethodChannel('lingxue.picakeep/app_update_download');
+    const channel = MethodChannel('shiki.picakeep/app_update_download');
     final calls = <String>[];
     var state = 'idle';
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel,
@@ -178,7 +178,7 @@ void main() {
 
   testWidgets('completed download opens the system installer only on tap',
       (tester) async {
-    const channel = MethodChannel('lingxue.picakeep/app_update_download');
+    const channel = MethodChannel('shiki.picakeep/app_update_download');
     final calls = <MethodCall>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel,
         (call) async {

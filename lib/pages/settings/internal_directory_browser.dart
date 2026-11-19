@@ -18,7 +18,56 @@ enum DirectoryReadErrorMode { normal, shizuku, root }
 /// - [downloadDestination]：下载目的地，必须是**真实可写**的共享存储；Root /
 ///   Shizuku 的只读能力不能替代写权限。
 /// - [readOnlySource]：只作为扫描/复制来源，不要求可写；Root / Shizuku 即可满足。
-enum DirectoryBrowserPurpose { downloadDestination, readOnlySource }
+/// - [pickFile]：选一个**文件**（如 `.picadata` 导入包），返回**文件路径**。
+///   只读能力即可：门禁强度与 [readOnlySource] 相同，Root / Shizuku 的只读通道
+///   同样放行；点文件只“选中”，底部确认按钮才返回，目录仍可逐层进入。
+enum DirectoryBrowserPurpose { downloadDestination, readOnlySource, pickFile }
+
+/// 该用途是否只需要读权限。
+///
+/// 只有 [DirectoryBrowserPurpose.downloadDestination] 要求真实可写；其余用途
+/// （含 [DirectoryBrowserPurpose.pickFile]）都按只读处理 —— 门禁可被 Root /
+/// Shizuku 只读通道放行，也不做写探针。**新增用途必须在这里显式归类**，
+/// 否则会被默认当成写用途而强制申请“所有文件访问权限”。
+bool isReadOnlyDirectoryBrowserPurpose(DirectoryBrowserPurpose purpose) =>
+    purpose != DirectoryBrowserPurpose.downloadDestination;
+
+/// 文件名是否命中扩展名过滤。
+///
+/// - `fileExtensions` 为 `null` 或空 = 不过滤（任何文件都匹配）；
+/// - 扩展名可带前导点（`.picadata`）也可不带，大小写不敏感；
+/// - 只做**后缀**匹配，`xpicadata` / `picadata.zip` 都不算命中。
+///
+/// 放在 UI 层调用：三种权限来源（manageAllFiles / shizuku / root）的目录列表
+/// 最终都汇成 `_DirectoryBrowserEntry`，在这里统一过滤才不会漏掉某个来源。
+bool directoryBrowserFileMatchesExtensions(
+  String fileName,
+  List<String>? fileExtensions,
+) {
+  if (fileExtensions == null || fileExtensions.isEmpty) {
+    return true;
+  }
+  final name = fileName.trim().toLowerCase();
+  if (name.isEmpty) {
+    return false;
+  }
+  for (final raw in fileExtensions) {
+    var ext = raw.trim().toLowerCase();
+    while (ext.startsWith('.')) {
+      ext = ext.substring(1);
+    }
+    if (ext.isEmpty) {
+      continue;
+    }
+    // 必须比 `.<ext>` 更长：`'.picadata'` 这种“只有扩展名”的隐藏文件没有
+    // 主名，不当作可导入的包。
+    final suffix = '.$ext';
+    if (name.length > suffix.length && name.endsWith(suffix)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// 目录浏览权限门禁结果。
 enum DirectoryBrowsePermissionGate {
@@ -562,7 +611,9 @@ DirectoryBrowsePermissionGate resolveDirectoryBrowsePermissionGate({
   required bool hasShizukuAccess,
   required bool hasRootAccess,
 }) {
-  if (purpose == DirectoryBrowserPurpose.readOnlySource &&
+  // 只读用途（含 pickFile）先由特权只读通道放行：为了导入一个文件不应强制
+  // 用户去开“所有文件访问权限”，Root/Shizuku 的只读能力就够列目录、读文件。
+  if (isReadOnlyDirectoryBrowserPurpose(purpose) &&
       (hasRootAccess || hasShizukuAccess)) {
     return DirectoryBrowsePermissionGate.allowed;
   }
@@ -918,11 +969,23 @@ Future<bool> _requestLegacyStoragePermissionWithDialog(
   return false;
 }
 
+/// 打开内置文件/目录浏览器。
+///
+/// 返回值语义按 [purpose] 分：
+/// - [DirectoryBrowserPurpose.pickFile]：用户选中的**文件**完整路径；
+/// - 其它用途：用户选中的**目录**完整路径。
+///
+/// [fileExtensions] 仅对 [DirectoryBrowserPurpose.pickFile] 生效（例如
+/// `['picadata']`），`null` = 不过滤。过滤统一在 UI 层做，三种权限来源
+/// （manageAllFiles / Shizuku / Root）的列表都会被覆盖。
+///
+/// 非 Android 直接返回 `null`（调用方保留自己的系统选择器回退）。
 Future<String?> openInternalDirectoryBrowser(
   BuildContext context, {
   required String title,
   required DirectoryBrowserPurpose purpose,
   String? initialPath,
+  List<String>? fileExtensions,
   bool rootNavigator = true,
 }) async {
   if (!App.isAndroid) {
@@ -946,9 +1009,9 @@ Future<String?> openInternalDirectoryBrowser(
   }
   if (!isPrivateDestination) {
     // `_prefersManageAllFilesMode` 只在下载目的地生效：普通共享卷不需要为
-    // Root/Shizuku 做探测；只读来源不得因为路径以 /storage/ 开头就抑制它们。
+    // Root/Shizuku 做探测；只读用途不得因为路径以 /storage/ 开头就抑制它们。
     final probePrivileged =
-        purpose == DirectoryBrowserPurpose.readOnlySource ||
+        isReadOnlyDirectoryBrowserPurpose(purpose) ||
             !_prefersManageAllFilesMode(initialPath);
     hasShizukuAccess = probePrivileged && _isAndroidShizukuModeEnabled()
         ? await controller.hasShizukuPermission()
@@ -1020,12 +1083,11 @@ Future<String?> openInternalDirectoryBrowser(
   if (!context.mounted) {
     return null;
   }
-  // 下载目的地只能走共享存储写通道；Root/Shizuku 只读能力仅在只读来源中开放，
+  // 下载目的地只能走共享存储写通道；Root/Shizuku 只读能力仅在只读用途中开放，
   // 否则用户会在下载目录里浏览到 /data 却根本写不进去。
-  final allowRootForPage =
-      purpose == DirectoryBrowserPurpose.readOnlySource && hasRootAccess;
-  final allowShizukuForPage =
-      purpose == DirectoryBrowserPurpose.readOnlySource && hasShizukuAccess;
+  final readOnlyPurpose = isReadOnlyDirectoryBrowserPurpose(purpose);
+  final allowRootForPage = readOnlyPurpose && hasRootAccess;
+  final allowShizukuForPage = readOnlyPurpose && hasShizukuAccess;
   final hasSharedStorageWriteAccess = status.available &&
       status.granted &&
       (status.mode == AndroidStorageAccessMode.manageAllFiles ||
@@ -1048,6 +1110,7 @@ Future<String?> openInternalDirectoryBrowser(
         sharedStorageRoot: status.externalStorageRoot,
         androidSdkInt: status.sdkInt,
         purpose: purpose,
+        fileExtensions: fileExtensions,
       ),
     ),
   );
@@ -1176,6 +1239,9 @@ class _CreateFolderDialogState extends State<_CreateFolderDialog> {
 /// 字号与内边距共同决定放不放得下。集中在一处才好调，也才能把它单独渲染出来
 /// 量实际宽度、出预览图（见 `test/ui_preview/directory_browser_actions_preview_test.dart`），
 /// 不必每次都装到手机上用眼睛判断。
+///
+/// 选文件用途（`pickFile`）只改第三个按钮的文案/可用性，**默认参数下行为与
+/// 之前一字不差**（既有 4 处目录用途依赖这一点）。
 class DirectoryBrowserActionRow extends StatelessWidget {
   const DirectoryBrowserActionRow({
     super.key,
@@ -1184,6 +1250,10 @@ class DirectoryBrowserActionRow extends StatelessWidget {
     required this.onTogglePresetRoots,
     required this.onCreateFolder,
     required this.onSelectCurrentFolder,
+    this.selectButtonLabel,
+    this.selectButtonTooltip,
+    this.selectButtonIcon,
+    this.selectButtonEnabled,
   });
 
   /// 预设路径是否已展开（决定第一个按钮的图标与文案）。
@@ -1195,6 +1265,21 @@ class DirectoryBrowserActionRow extends StatelessWidget {
   final VoidCallback onTogglePresetRoots;
   final VoidCallback onCreateFolder;
   final VoidCallback onSelectCurrentFolder;
+
+  /// 第三个按钮的文案覆盖（`null` = 「选择文件夹」）。
+  final String? selectButtonLabel;
+
+  /// 第三个按钮的 Tooltip 覆盖（`null` = 「选择当前文件夹」）。
+  final String? selectButtonTooltip;
+
+  /// 第三个按钮的图标覆盖（`null` = 对勾）。
+  final IconData? selectButtonIcon;
+
+  /// 第三个按钮是否可点；`null` = 恒可点（目录用途）。
+  ///
+  /// pickFile 用途下由调用方传“是否已选中目标文件”——未选时按钮必须是**禁用
+  /// 态**，否则用户会点一个不返回任何东西的按钮。
+  final bool? selectButtonEnabled;
 
   /// 按钮统一高度：三个按钮等高，换行后两行间距才整齐。
   static const double buttonHeight = 48;
@@ -1267,11 +1352,13 @@ class DirectoryBrowserActionRow extends StatelessWidget {
     return SizedBox(
       height: buttonHeight,
       child: Tooltip(
-        message: '选择当前文件夹'.tl,
+        message: selectButtonTooltip ?? '选择当前文件夹'.tl,
         child: FilledButton.tonalIcon(
-          onPressed: onSelectCurrentFolder,
-          icon: const Icon(Icons.check, size: 18),
-          label: Text('选择文件夹'.tl),
+          onPressed: (selectButtonEnabled ?? true)
+              ? onSelectCurrentFolder
+              : null,
+          icon: Icon(selectButtonIcon ?? Icons.check, size: 18),
+          label: Text(selectButtonLabel ?? '选择文件夹'.tl),
           style: FilledButton.styleFrom(
             visualDensity: VisualDensity.compact,
             minimumSize: const Size(0, buttonHeight),
@@ -1427,6 +1514,8 @@ Widget buildInternalDirectoryBrowserPageForTest({
   bool allowManageAllFiles = true,
   bool allowShizuku = false,
   bool allowRoot = false,
+  DirectoryBrowserPurpose purpose = DirectoryBrowserPurpose.readOnlySource,
+  List<String>? fileExtensions,
   Future<List<DirectoryBrowserTestEntry>> Function(String path)? listEntries,
 }) {
   return _InternalDirectoryBrowserPage(
@@ -1438,7 +1527,8 @@ Widget buildInternalDirectoryBrowserPageForTest({
     allowRoot: allowRoot,
     sharedStorageRoot: sharedStorageRoot,
     androidSdkInt: androidSdkInt,
-    purpose: DirectoryBrowserPurpose.readOnlySource,
+    purpose: purpose,
+    fileExtensions: fileExtensions,
     debugListEntries: listEntries,
   );
 }
@@ -1454,6 +1544,7 @@ class _InternalDirectoryBrowserPage extends StatefulWidget {
     required this.sharedStorageRoot,
     required this.androidSdkInt,
     required this.purpose,
+    this.fileExtensions,
     this.debugListEntries,
   });
 
@@ -1471,6 +1562,10 @@ class _InternalDirectoryBrowserPage extends StatefulWidget {
   final int androidSdkInt;
 
   final DirectoryBrowserPurpose purpose;
+
+  /// 仅 [DirectoryBrowserPurpose.pickFile] 生效：只允许选中这些后缀的文件
+  /// （如 `['picadata']`）；`null` / 空 = 不过滤。目录始终可进入、不受影响。
+  final List<String>? fileExtensions;
 
   /// 仅测试注入：非空时替换真实目录枚举，避免 widget 测试依赖设备通道。
   final Future<List<DirectoryBrowserTestEntry>> Function(String path)?
@@ -1565,6 +1660,40 @@ class _InternalDirectoryBrowserPageState
   int _pathLoadToken = 0;
   String? _errorText;
   List<_DirectoryBrowserEntry> _children = const <_DirectoryBrowserEntry>[];
+
+  /// pickFile 下**当前选中**的文件路径；null = 未选。
+  ///
+  /// 语义定成“先点选、再确认”，而不是“点文件立刻返回”：一致于本页既有的
+  /// “选文件夹”交互（先浏览到目标，再按底部按钮确认），也让用户能在确认前
+  /// 看清完整路径；误触一次不会直接触发导入。
+  String? _selectedFilePath;
+
+  bool get _isPickFileMode =>
+      widget.purpose == DirectoryBrowserPurpose.pickFile;
+
+  /// 当前条目是否可点：目录永远可进入；pickFile 下“目标扩展名的文件”可选中。
+  bool _entryTappable(_DirectoryBrowserEntry entry) {
+    if (entry.isDirectory) {
+      return true;
+    }
+    return _isPickFileMode && _fileMatchesFilter(entry.name);
+  }
+
+  bool _fileMatchesFilter(String name) =>
+      _isPickFileMode &&
+      directoryBrowserFileMatchesExtensions(name, widget.fileExtensions);
+
+  /// pickFile 下是否要展示该文件。
+  ///
+  /// 非目标扩展名的文件**隐藏**而不是置灰：列表里全是无关文件时（比如一个
+  /// 装满图片的目录）置灰的噪音比可选项还多，反而看不出“这里没有可导入的包”。
+  /// 目录不参与过滤，永远可见。
+  bool _entryVisible(_DirectoryBrowserEntry entry) =>
+      entry.isDirectory || !_isPickFileMode || _fileMatchesFilter(entry.name);
+
+  List<_DirectoryBrowserEntry> get _visibleChildren => _isPickFileMode
+      ? _children.where(_entryVisible).toList(growable: false)
+      : _children;
 
   String? get _appPrivateRoot =>
       widget.purpose == DirectoryBrowserPurpose.downloadDestination
@@ -1921,6 +2050,9 @@ class _InternalDirectoryBrowserPageState
     setState(() {
       _currentPath = nextPath;
       _browseMode = nextMode;
+      // 换目录后旧选中必然失效（它在别的目录里），不清掉会让底部按钮
+      // 看上去“还能确认”却返回一个当前目录看不见的路径。
+      _selectedFilePath = null;
     });
     _searchController.clear();
     _loadCurrentPath();
@@ -1934,9 +2066,29 @@ class _InternalDirectoryBrowserPageState
 
   void _openEntry(_DirectoryBrowserEntry entry) {
     if (!entry.isDirectory) {
+      // pickFile：点文件 = 选中/取消选中，不返回。确认交给底部按钮，
+      // 这样误触不会直接触发导入，用户也能先看清完整路径。
+      if (_isPickFileMode && _fileMatchesFilter(entry.name)) {
+        setState(() {
+          _selectedFilePath =
+              _selectedFilePath == entry.path ? null : entry.path;
+        });
+      }
       return;
     }
     _setCurrentPath(entry.path);
+  }
+
+  /// pickFile 底部「选择文件」：把**已选中**的文件路径交回调用方。
+  ///
+  /// 未选中时按钮是禁用态，这里再兜一层：万一状态异常（例如选中后目录被刷新
+  /// 删掉了文件），宁可什么都不返回也不返回一个空串。
+  void _confirmSelectedFile() {
+    final selected = _selectedFilePath;
+    if (selected == null || selected.isEmpty) {
+      return;
+    }
+    Navigator.of(context).pop(selected);
   }
 
   void _openParent() {
@@ -2048,11 +2200,13 @@ class _InternalDirectoryBrowserPageState
   }
 
   List<_DirectoryBrowserEntry> get _filteredChildren {
+    // 先按 pickFile 的扩展名规则筛一遍（三种权限来源共用这一处），再叠关键字。
     final keyword = _searchKeyword;
+    final source = _visibleChildren;
     if (keyword.isEmpty) {
-      return _children;
+      return source;
     }
-    return _children
+    return source
         .where((child) => child.name.toLowerCase().contains(keyword))
         .toList(growable: false);
   }
@@ -2098,6 +2252,40 @@ class _InternalDirectoryBrowserPageState
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildPickFileHint(BuildContext context) {
+    final theme = Theme.of(context);
+    final extensions = _extensionHintText();
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.info_outline,
+            size: 16,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              extensions.isEmpty
+                  ? '点选一个文件，再按底部「选择文件」'.tl
+                  : '只显示$extensions 文件；点选一个，再按底部「选择文件」'.tl,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2362,6 +2550,7 @@ class _InternalDirectoryBrowserPageState
     required bool tappable,
     Widget? titleTrailing,
     VoidCallback? onTap,
+    IconData? trailingIcon,
   }) {
     final theme = Theme.of(context);
     return Padding(
@@ -2439,9 +2628,12 @@ class _InternalDirectoryBrowserPageState
                 ),
                 const SizedBox(width: 8),
                 Icon(
-                  tappable
-                      ? Icons.chevron_right
-                      : Icons.insert_drive_file_outlined,
+                  // 可点 ≠ 是目录：pickFile 下“可点的文件”只表示可选中，
+                  // 用对勾/圆圈表达，别给成“进入下一层”的箭头误导用户。
+                  trailingIcon ??
+                      (tappable
+                          ? Icons.chevron_right
+                          : Icons.insert_drive_file_outlined),
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ],
@@ -2467,11 +2659,32 @@ class _InternalDirectoryBrowserPageState
 
   Widget _buildEmptyState() {
     final hasFilter = _searchKeyword.isNotEmpty;
+    final text = hasFilter
+        ? '当前目录下没有匹配的文件/目录'.tl
+        // pickFile 下“看不见文件”有两个成因：目录真的空，还是被扩展名过滤光了。
+        // 必须说清楚只显示哪类文件，否则用户会以为目录里什么都没有。
+        : _isPickFileMode
+            ? _extensionHintText().isEmpty
+                ? '当前目录下没有可选的文件'.tl
+                : '当前目录下没有可选的 ${_extensionHintText()} 文件'.tl
+            : '当前目录下没有可显示的文件/目录'.tl;
     return Center(
-      child: Text(
-        hasFilter ? '当前目录下没有匹配的文件/目录'.tl : '当前目录下没有可显示的文件/目录'.tl,
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(text, textAlign: TextAlign.center),
       ),
     );
+  }
+
+  /// pickFile 的扩展名提示（`.picadata`），未过滤时为空串。
+  String _extensionHintText() {
+    final extensions = widget.fileExtensions
+            ?.map((ext) => ext.trim().toLowerCase())
+            .where((ext) => ext.isNotEmpty)
+            .map((ext) => '.${ext.startsWith('.') ? ext.substring(1) : ext}')
+            .toList(growable: false) ??
+        const <String>[];
+    return extensions.join(' / ');
   }
 
   String? _currentPathCountsText() {
@@ -2479,6 +2692,17 @@ class _InternalDirectoryBrowserPageState
       return null;
     }
     final directoryCount = _children.where((entry) => entry.isDirectory).length;
+    if (_isPickFileMode) {
+      // 计“能选的文件”，不是“全部文件”：否则用户看到“12 个文件”却只列出 1 个。
+      final fileCount =
+          _children.where((entry) => _fileMatchesFilter(entry.name)).length;
+      final filtered = widget.fileExtensions != null &&
+          widget.fileExtensions!.isNotEmpty &&
+          fileCount != _children.length - directoryCount;
+      return filtered
+          ? '$directoryCount 个文件夹 · $fileCount 个可选文件'
+          : '$directoryCount 个文件夹 · $fileCount 个文件';
+    }
     final fileCount = _children.length - directoryCount;
     return '$directoryCount 个文件夹 · $fileCount 个文件';
   }
@@ -2523,6 +2747,7 @@ class _InternalDirectoryBrowserPageState
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _buildBreadcrumbBar(context),
+                      if (_isPickFileMode) _buildPickFileHint(context),
                       if (widget.androidSdkInt > 0 &&
                           widget.androidSdkInt < 30 &&
                           _browseMode ==
@@ -2553,8 +2778,22 @@ class _InternalDirectoryBrowserPageState
                                 });
                               },
                               onCreateFolder: _showCreateFolderDialog,
-                              onSelectCurrentFolder: () =>
-                                  Navigator.of(context).pop(_currentPath),
+                              onSelectCurrentFolder: _isPickFileMode
+                                  ? _confirmSelectedFile
+                                  : () =>
+                                      Navigator.of(context).pop(_currentPath),
+                              selectButtonLabel: _isPickFileMode
+                                  ? '选择文件'.tl
+                                  : null,
+                              selectButtonTooltip: _isPickFileMode
+                                  ? '选择已选中的文件'.tl
+                                  : null,
+                              selectButtonIcon: _isPickFileMode
+                                  ? Icons.file_open_outlined
+                                  : null,
+                              selectButtonEnabled: _isPickFileMode
+                                  ? !_loading && _selectedFilePath != null
+                                  : null,
                             ),
                           ],
                         ),
@@ -2605,23 +2844,56 @@ class _InternalDirectoryBrowserPageState
                                   itemCount: _filteredChildren.length,
                                   itemBuilder: (context, index) {
                                     final entry = _filteredChildren[index];
+                                    final isSelected =
+                                        _isPickFileMode &&
+                                            _selectedFilePath == entry.path;
+                                    final tappable = _entryTappable(entry);
                                     return _buildEntryTile(
                                       context,
                                       icon: entry.isDirectory
                                           ? Icons.folder_outlined
                                           : Icons.insert_drive_file_outlined,
-                                      backgroundColor: entry.isDirectory
-                                          ? theme.colorScheme.primaryContainer
-                                          : theme
-                                              .colorScheme.secondaryContainer,
-                                      foregroundColor: entry.isDirectory
+                                      backgroundColor: isSelected
                                           ? theme.colorScheme.primary
-                                          : theme
-                                              .colorScheme.onSecondaryContainer,
+                                          : entry.isDirectory
+                                              ? theme
+                                                  .colorScheme.primaryContainer
+                                              : theme.colorScheme
+                                                  .secondaryContainer,
+                                      foregroundColor: isSelected
+                                          ? theme.colorScheme.onPrimary
+                                          : entry.isDirectory
+                                              ? theme.colorScheme.primary
+                                              : theme
+                                                  .colorScheme
+                                                  .onSecondaryContainer,
                                       title: entry.name,
-                                      subtitle: entry.path,
-                                      tappable: entry.isDirectory,
+                                      subtitle: isSelected
+                                          ? '已选中：${entry.path}'.tl
+                                          : entry.path,
+                                      tappable: tappable,
+                                      titleTrailing: isSelected
+                                          ? Icon(
+                                              Icons.check_circle,
+                                              size: 16,
+                                              // 选中行的背景已是 primary，勾必须用
+                                              // onPrimary 才看得见（继承的默认色是
+                                              // onSurfaceVariant，会糊在深色底上）。
+                                              color: theme
+                                                  .colorScheme.onPrimary,
+                                            )
+                                          : null,
                                       onTap: () => _openEntry(entry),
+                                      // pickFile 下可选文件是“选中”而非“进入”，
+                                      // 尾部图标别用箭头；未选中用空心圆提示可点。
+                                      trailingIcon: entry.isDirectory
+                                          ? null
+                                          : isSelected
+                                              ? Icons.check_circle
+                                              : _fileMatchesFilter(entry.name)
+                                                  ? Icons
+                                                      .radio_button_unchecked
+                                                  : null,
                                     );
                                   },
                                 ),

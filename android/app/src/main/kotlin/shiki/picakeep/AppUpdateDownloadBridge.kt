@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
@@ -19,7 +19,7 @@ import java.util.UUID
 
 /** One independent system download; never touches the comic download runtime. */
 object AppUpdateDownloadBridge {
-    private const val CHANNEL = "lingxue.picakeep/app_update_download"
+    private const val CHANNEL = "shiki.picakeep/app_update_download"
     private const val PREFERENCES = "app_update_download_bridge"
     private const val APK_MIME = "application/vnd.android.package-archive"
     private val lock = Any()

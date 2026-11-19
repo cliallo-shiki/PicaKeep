@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/android_application_id.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/download.dart';
@@ -33,11 +34,8 @@ const localTrashDirectoryName = '.picakeep_trash';
 const deleteFailureLocalPathNotFound = 'local_path_not_found';
 const deleteFailurePermissionDenied = 'permission_denied';
 const deleteFailureCoverPreservation = 'cover_preservation_failed';
-const _storageAccessChannelName = 'lingxue.picakeep/storage_access';
-const _androidApplicationId = 'lingxue.picakeep';
-
 const MethodChannel _storageAccessChannel =
-    MethodChannel(_storageAccessChannelName);
+    MethodChannel(kStorageAccessChannelName);
 
 enum _PrivilegedWriteMode {
   root,
@@ -181,7 +179,17 @@ String _normalizeAndroidStoragePath(String path) {
   return normalized;
 }
 
-bool _shouldForcePrivilegedIo(String path) {
+/// 路径是否落在**别的应用**的 `Android/data/<pkg>` 或 `Android/obb/<pkg>` 里；
+/// 为真时该路径必须由 root / Shizuku 代操作。
+///
+/// 自身包名运行时从 [AndroidApplicationId.resolve] 取，不再写死——换
+/// applicationId 后新包自己的容器不会被误判成「别人的应用」。
+///
+/// 自身包名取不到（非 Android / 通道不可用 / 返回空）时返回 `false`，即**按
+/// 安全侧当作自己的容器**：不启用 root / Shizuku。理由见
+/// [AndroidApplicationId] 的类注释——误判成别人的代价是主动申请特权越权，
+/// 误判成自己的最多只是这次直接 IO 失败后走既有错误分支。
+Future<bool> _shouldForcePrivilegedIo(String path) async {
   if (!App.isAndroid) {
     return false;
   }
@@ -197,7 +205,15 @@ bool _shouldForcePrivilegedIo(String path) {
     return false;
   }
   final packageName = segments[androidIndex + 2];
-  return packageName.isNotEmpty && packageName != _androidApplicationId;
+  if (packageName.isEmpty) {
+    return false;
+  }
+  final ownApplicationId = await AndroidApplicationId.resolve();
+  if (ownApplicationId == null) {
+    // 未知 ⇒ 安全侧：当作自己的容器。
+    return false;
+  }
+  return packageName != ownApplicationId;
 }
 
 bool _sameNormalizedPath(String left, String right) {
@@ -206,7 +222,10 @@ bool _sameNormalizedPath(String left, String right) {
   return normalizedLeft.isNotEmpty && normalizedLeft == normalizedRight;
 }
 
-bool _isUnsafeLocalDeleteRoot(String originalPath, String? sourceDbPath) {
+Future<bool> _isUnsafeLocalDeleteRoot(
+  String originalPath,
+  String? sourceDbPath,
+) async {
   final sourceDb = sourceDbPath?.trim() ?? '';
   if (sourceDb.isEmpty) {
     return false;
@@ -216,7 +235,7 @@ bool _isUnsafeLocalDeleteRoot(String originalPath, String? sourceDbPath) {
     return true;
   }
   final dbGrandParent = File(dbParent).parent.path;
-  return _shouldForcePrivilegedIo(originalPath) &&
+  return await _shouldForcePrivilegedIo(originalPath) &&
       _sameNormalizedPath(originalPath, dbGrandParent);
 }
 

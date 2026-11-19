@@ -7,7 +7,7 @@ Future<Map<String, Object?>> saveAndroidOriginalToGallery(File file) async {
   if (!Platform.isAndroid) {
     throw UnsupportedError('Original MediaStore export requires Android');
   }
-  final result = await const MethodChannel('lingxue.picakeep/storage_access')
+  final result = await const MethodChannel('shiki.picakeep/storage_access')
       .invokeMapMethod<String, Object?>('saveOriginalToGallery', {
     'localFile': file.path,
   });

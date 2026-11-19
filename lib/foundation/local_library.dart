@@ -41,6 +41,7 @@ import 'local_trash_store.dart';
 import 'migration_background_io.dart';
 import 'log.dart';
 import 'pixiv_download_root.dart';
+import 'pixiv_download_naming.dart' show pixivDownloadDirSettingIndex;
 import 'pixiv_library.dart';
 import 'pixiv_library_locations.dart';
 import 'image_pipeline/image_background_notifications.dart';
@@ -769,7 +770,8 @@ class LocalLibraryManager {
   LocalLibraryManager._();
 
   bool _loaded = false;
-  Future<void>? _refreshTask;
+  Object? _catalogScanVersion;
+  Future<(Object, StackTrace)?>? _refreshTask;
   int _databaseSnapshotSequence = 0;
   final Map<String, Future<String?>> _coverResolutions = {};
   final Map<String, _CoverStage> _coverStages = {};

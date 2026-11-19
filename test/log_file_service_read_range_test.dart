@@ -53,7 +53,7 @@ void main() {
       '../settings',
       r'..\settings',
       r'C:\Windows\win.ini',
-      '/data/user/0/lingxue.picakeep/files/settings',
+      '/data/user/0/shiki.picakeep/files/settings',
       'picakeep-log-20260101_000000.txt.bak',
       'other-log-20260101_000000.txt',
     ]) {

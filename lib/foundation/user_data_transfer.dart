@@ -1,4 +1,7 @@
-/// 用户数据导入 / 导出，**格式与原项目 PicaComic 的 `.picadata` 互通**。
+/// 用户数据导入 / 导出。与原项目 PicaComic 的 `.picadata` 在**收藏 / 历史 /
+/// cookie / 账号 / 屏蔽词 / 收藏标签**上互通；**设置不互通** —— 两边设置槽位
+/// 含义并未逐项对齐，对象格式包里的设置导入会写入"看起来生效、实际不准"的值，
+/// 因此产品上明确跳过并提示（见 `_importSettings` 的对象格式分支）。
 ///
 /// ## 包格式
 ///
@@ -28,10 +31,15 @@
 ///    - nhentai：原数据常常只有 `{"account":"ok"}`，需要补 `token` 与 `name`。
 ///    - Komiic：文件名大小写不同（原项目 `Komiic.data` → `komiic.data`）。
 ///
-/// 3. **settings 数组**
-///    两边都是按索引存值的数组。实测前 95 项**含义一一对应**（PicaKeep 从原项目
-///    派生，之后纯追加），所以导入只覆盖 `0..94` 的前缀外加下表的高号白名单，
-///    **保留 PicaKeep 自己新增的那些**，避免把新功能的设置抹掉。
+/// 3. **settings 数组 / 对象（只导数组格式）**
+///    本应用与旧版 PicaKeep 导出的 `appdata` 是按索引存值的**数组**，前 95 项
+///    与原项目 PicaComic 曾是同一份数组，所以数组格式导入只覆盖 `0..94` 的前缀
+///    外加下表的高号白名单，**保留 PicaKeep 自己新增的那些**。
+///    原项目包里的 `settings` 位于 appdata **对象**内
+///    （`{settings, firstUse, blockingKeywords, favoriteTags}`）；对象格式的
+///    设置**不导入**（槽位含义不完全对应），只导入同一对象里的屏蔽词/收藏标签。
+///    前缀里的 22（下载目录）与 13（强制登录）始终保留本机值，见
+///    `kUserDataImportProtectedSettings`。
 ///
 /// 4. **不含下载**
 ///    按需求不打包 `download.db` 与漫画文件。导入时若包里意外带了下载数据，
@@ -106,6 +114,22 @@ const Map<int, String> kUserDataImportableHighSettings = <int, String>{
   aiChineseReasoningSettingIndex: '请求中文 AI 思考',
 };
 
+/// 「本应用下载目录」设置槽（settings[22]）。
+///
+/// 注意与 `originalDownloadDirSettingIndex`（90，**原应用**下载目录）区分：
+/// 22 是本应用自己的下载根，见 `download.dart` 等处的 `appdata.settings[22]`。
+///
+/// 导入时保留本机值，对齐原项目 `PicaComic/lib/base.dart:250-259` 的
+/// `readDataFromJson`：它先全量覆盖、再把这两个槽恢复成本机值（等价于不导入）。
+/// 否则换机导入会把备份机路径写进本机，路径不存在/无权限 ⇒ 下载直接失败。
+const int downloadDirectorySettingIndex = 22;
+
+/// 「回到前台强制重新登录」开关（settings[13]）。
+///
+/// 语义见 `main.dart` 的 `App._requireAuthOnResume`；导入时保留本机值，
+/// 与 [downloadDirectorySettingIndex] 同源对齐原项目行为。
+const int requireAuthOnResumeSettingIndex = 13;
+
 /// 永久保留在本机、导入时**绝不写**的设置槽。
 ///
 /// 与 [kUserDataImportableHighSettings] 互补：这里列的是"明确禁止"，注释说明原因，
@@ -114,6 +138,9 @@ const Map<int, String> kUserDataImportProtectedSettings = <int, String>{
   aiPromptTemplatesSettingIndex: 'AI 提示词标签（受保护 patch，导入不取得写权限）',
   aiPromptTemplatesInitializedSettingIndex: 'AI 标签一次性初始化标记（同上）',
   180: 'AI 默认标签迁移版本（同上）',
+  downloadDirectorySettingIndex:
+      '下载目录：换机导入会把备份机路径写进本机，导致下载失败（对齐原项目保留本机）',
+  requireAuthOnResumeSettingIndex: '回到前台强制登录开关：对齐原项目保留本机',
 };
 
 /// 导入 / 导出的结果。
@@ -610,6 +637,8 @@ class UserDataTransfer {
       }
 
       await _importSettings(entries, details);
+      // 原项目对象格式 appdata 里的屏蔽词/收藏标签（数组格式没有这两项，内部直接返回）。
+      await _importOriginalProjectCollections(entries, details, warnings);
       if (entries['query_collections.json'] case final Uint8List bytes) {
         if (bytes.length > 1024 * 1024) {
           throw const FormatException('查询收藏备份超过上限');
@@ -817,6 +846,11 @@ class UserDataTransfer {
 
   /// settings：只覆盖与原项目含义一致的前缀 + 显式高号白名单。
   ///
+  /// **对象格式**（原项目 `appdata` = `{settings, firstUse, blockingKeywords,
+  /// favoriteTags}`）**不导入设置**：两边槽位含义并未逐项对齐，导入会写入
+  /// "看起来生效、实际不准"的值，产品上决定只提示、不覆盖；同一份 appdata 里的
+  /// 屏蔽词 / 收藏标签由 [_importOriginalProjectCollections] 单独导入。
+  ///
   /// 本文件只表达需要变化的槽位；实际持久化统一交给
   /// [Appdata.settingsCommit] 的共享提交协调器。
   static Future<void> _importSettings(
@@ -831,7 +865,18 @@ class UserDataTransfer {
     }
     final decoded = jsonDecode(utf8.decode(raw));
     if (decoded is! List) {
-      details.add('跳过 设置（内容不是数组）');
+      // 原项目导出的是对象 {settings, firstUse, blockingKeywords, favoriteTags}
+      // （上游 `PicaComic/lib/base.dart:243-248`）。本项目设置数组是"原项目纯追加"
+      // 而来，但两边的槽位含义并未逐项对齐（且本项目有自己的新增/演化槽），
+      // 导入对象格式的设置会写入"看起来生效、实际不准"的值，因此产品上决定
+      // **不导入设置**；同一份 appdata 里的屏蔽词/收藏标签仍由
+      // `_importOriginalProjectCollections` 导入。
+      //
+      // 非数组、也非对象的内容维持原来的提示（数组分支一字未动）。
+      details.add(decoded is Map
+          ? '跳过 设置（原项目设置与本项目槽位不完全对应，不导入；'
+              '收藏、历史、屏蔽词、收藏标签仍会导入）'
+          : '跳过 设置（内容不是数组）');
       return;
     }
     final imported = decoded.map((e) => e?.toString() ?? '').toList();
@@ -843,6 +888,10 @@ class UserDataTransfer {
 
     final patch = <int, String>{};
     for (var i = 0; i < take; i++) {
+      // 受保护槽不参与导入：下载目录（22）与强制登录（13）对齐原项目保留本机值；
+      // 其余受保护槽（132/137/180）本就不在前缀内，这里一并防住。
+      // 必须在这里跳过，否则下方"受保护槽不应进入 patch"的断言会直接抛错。
+      if (kUserDataImportProtectedSettings.containsKey(i)) continue;
       patch[i] = imported[i];
     }
 
@@ -882,9 +931,177 @@ class UserDataTransfer {
           : null,
     );
 
+    // 前缀里被保护跳过的槽数：22/13 都在前 95 项内，所以实际覆盖项数要减去它们，
+    // details 必须报"真正写下去"的项数，不能还按 take 说。
+    final protectedInPrefix = kUserDataImportProtectedSettings.keys
+        .where((index) => index < take)
+        .length;
+    final coveredPrefix = take - protectedInPrefix;
     final protectedKept = kUserDataImportProtectedSettings.keys.length;
-    details.add('设置（覆盖前 $take 项与 ${patch.length - take} 个同版本高号项，'
-        '保留本机 $protectedKept 个受保护槽及其余新增项）');
+    details.add('设置（覆盖前 $coveredPrefix 项与 '
+        '${patch.length - coveredPrefix} 个同版本高号项，'
+        '保留本机 $protectedKept 个受保护槽及其余新增项；'
+        '下载目录与强制登录保留本机值）');
+  }
+
+  /// 原项目对象格式 `appdata` 里的屏蔽词与收藏标签并入 `QueryCollections`。
+  ///
+  /// 只在**对象格式**包（原项目 PicaComic）里存在这两个字段；旧版 PicaKeep /
+  /// 本应用导出的 `appdata` 是数组，没有这两项，本函数解析后直接返回。
+  ///
+  /// 写入走 `QueryCollections.importSnapshot` —— 它是这两个集合**唯一 owner 的
+  /// 公开合并 API**：在一个串行任务里做集合合并 + 一次持久化，天然幂等；失败时
+  /// 它会整体放弃（不留下半份状态），这里只记 warning，**不中断整个导入**。
+  /// 不直接写 `appdata.blockingKeyword` / `appdata.favoriteTags`。
+  static Future<void> _importOriginalProjectCollections(
+    Map<String, Uint8List> entries,
+    List<String> details,
+    List<String> warnings,
+  ) async {
+    final raw = entries['appdata'] ?? entries['settings'];
+    if (raw == null) return;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(raw));
+    } catch (error) {
+      // 同一份字节在 `_importSettings` 里已经会失败并终止导入；这里只作防御兜底。
+      warnings.add('原项目屏蔽词/收藏标签未导入（appdata 解析失败）：$error');
+      return;
+    }
+    if (decoded is! Map) return;
+
+    final blocking = _validBlockingKeywords(decoded['blockingKeywords'], warnings);
+    final favorites = _convertedFavoriteTags(decoded['favoriteTags'], warnings);
+    if (blocking.isEmpty && favorites.isEmpty) return;
+
+    final blockedBefore = appdata.blockingKeyword.length;
+    final favoritesBefore = QueryCollections.favorites.length;
+    try {
+      await QueryCollections.importSnapshot(<String, Object>{
+        'version': 2,
+        // 值已逐项清洗成 List<String>；这里只借用"集合合并 + 一次写"的语义。
+        'favoriteTags': favorites,
+        'blockingKeyword': blocking,
+      });
+    } catch (error, stack) {
+      LogManager.addLog(
+        LogLevel.error,
+        'UserDataTransfer',
+        'import original project collections failed: $error\n$stack',
+      );
+      warnings.add('原项目屏蔽词与收藏标签合并失败（不影响其它导入）：$error');
+      return;
+    }
+
+    // "本次新增"按集合差算，重复导入时是 0 —— 幂等行为在 details 里可见。
+    final blockedAdded = appdata.blockingKeyword.length - blockedBefore;
+    final favoritesAdded = QueryCollections.favorites.length - favoritesBefore;
+    if (blocking.isNotEmpty) {
+      details.add('屏蔽词 ${blocking.length} 条（原项目对象格式，已合并；'
+          '本次新增 $blockedAdded 条）');
+    }
+    if (favorites.isNotEmpty) {
+      details.add('收藏标签 ${favorites.length} 个（原项目对象格式，'
+          '已按本应用来源键合并；本次新增 $favoritesAdded 个）');
+    }
+  }
+
+  /// 清洗原项目 `blockingKeywords`：元素必须是字符串，空/空白项丢弃并记 warning。
+  ///
+  /// 原项目把**每个关键词单独存一项**（`PicaComic/lib/base.dart:150` 的
+  /// `List<String> blockingKeyword`），不拆 `;`。因此这里不能沿用
+  /// `QueryCollections.addBlocking` 的 `;` 拆分（那会把含分号的关键词拆散），
+  /// 只按项清洗后交给集合合并去重。
+  static List<String> _validBlockingKeywords(
+    Object? raw,
+    List<String> warnings,
+  ) {
+    if (raw == null) return const <String>[];
+    if (raw is! List) {
+      warnings.add('跳过 屏蔽词（原项目包的 blockingKeywords 不是数组）');
+      return const <String>[];
+    }
+    final result = <String>{};
+    var dropped = 0;
+    for (final value in raw) {
+      if (value is! String) {
+        dropped++;
+        continue;
+      }
+      final keyword = value.trim();
+      if (keyword.isEmpty) {
+        dropped++;
+        continue;
+      }
+      result.add(keyword);
+    }
+    if (dropped > 0) {
+      warnings.add('屏蔽词：跳过 $dropped 项（不是字符串或为空）');
+    }
+    return result.toList();
+  }
+
+  /// 清洗并转换原项目 `favoriteTags`；无法可靠转换的项丢弃并记 warning。
+  ///
+  /// 上游产生位置唯一：`PicaComic/lib/pages/comic_page.dart:1088-1100`
+  /// （`var res = source.tlEN; ... res += ":$text"`），所以元素形如
+  /// `<来源英文显示名>:<rawQuery>`，与"纯 tag"不同。本应用存
+  /// `<canonical sourceKey>:<rawQuery>`（`query_collections.dart:239-241`），
+  /// 两者只差来源前缀的写法；rawQuery 逐字保留 —— EHentai 的 `key:tag`、带引号
+  /// 的空格查询本身就可能含冒号，因此只切**第一个**冒号。
+  static List<String> _convertedFavoriteTags(
+    Object? raw,
+    List<String> warnings,
+  ) {
+    if (raw == null) return const <String>[];
+    if (raw is! List) {
+      warnings.add('跳过 收藏标签（原项目包的 favoriteTags 不是数组）');
+      return const <String>[];
+    }
+    final result = <String>{};
+    var dropped = 0;
+    for (final value in raw) {
+      final converted =
+          value is String ? _convertOriginalProjectFavoriteTag(value) : null;
+      if (converted == null) {
+        dropped++;
+        continue;
+      }
+      result.add(converted);
+    }
+    if (dropped > 0) {
+      warnings.add('收藏标签：跳过 $dropped 项（缺少来源前缀 / 查询为空 / 不是字符串）');
+    }
+    return result.toList();
+  }
+
+  /// 原项目 favoriteTags 元素 → 本应用 `<canonical sourceKey>:<rawQuery>`。
+  ///
+  /// 来源显示名 → key 的映射取自上游自己的消费入口
+  /// `PicaComic/lib/pages/pre_search_page.dart:713-721`（同一份 switch；其中
+  /// 小写 `hitomi` 与 `HtComic` 是 `FavoriteQuery.canonicalSource` 未覆盖的写法）；
+  /// 其余别名交给 `FavoriteQuery.canonicalSource`。未知前缀**保持原样**：上游对
+  /// 未知前缀同样"当作已经是 key 直接用"（同处 `_ =>` 分支），本应用的收藏解析
+  /// 也不校验来源是否存在，保留原值不会写坏数据。
+  ///
+  /// 无法可靠转换（没有冒号 / 来源为空 / 查询为空）返回 null。
+  static String? _convertOriginalProjectFavoriteTag(String stored) {
+    final value = stored.trim();
+    final colon = value.indexOf(':');
+    if (colon <= 0) return null;
+    final rawQuery = value.substring(colon + 1);
+    if (rawQuery.trim().isEmpty) return null;
+    final displayedSource = value.substring(0, colon);
+    final source = const <String, String>{
+      'Picacg': 'picacg',
+      'EHentai': 'ehentai',
+      'JMComic': 'jm',
+      'hitomi': 'hitomi',
+      'HtComic': 'htmanga',
+      'Nhentai': 'nhentai',
+    }[displayedSource] ??
+        FavoriteQuery.canonicalSource(displayedSource);
+    return '$source:$rawQuery';
   }
 
   /// 提交设置 patch；[targetMode] 非空表示这次导入改变了数据源模式（settings[75]）。

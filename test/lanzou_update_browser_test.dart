@@ -9,7 +9,7 @@ import 'package:picakeep/foundation/lanzou_update_source.dart';
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
-  const channel = MethodChannel('lingxue.picakeep/app_update_browser');
+  const channel = MethodChannel('shiki.picakeep/app_update_browser');
   final request = LanzouBrowserRequest(
       url: Uri.parse('https://slsstm2.dmpdmp.com/file/?fake-token'),
       headers: {

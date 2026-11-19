@@ -53,7 +53,7 @@
     源应用包名，默认 `com.github.pacalini.pica_comic`。
 
 .PARAMETER TargetPackage
-    目标应用包名，默认 `lingxue.picakeep`。
+    目标应用包名，默认 `shiki.picakeep`。
 
 .PARAMETER Device
     adb 设备序列号；省略时自动选择唯一在线设备，多台在线会要求显式指定。
@@ -78,7 +78,7 @@
 [CmdletBinding()]
 param(
     [string]$SourcePackage = 'com.github.pacalini.pica_comic',
-    [string]$TargetPackage = 'lingxue.picakeep',
+    [string]$TargetPackage = 'shiki.picakeep',
     [string]$Device = '',
     [switch]$Force,
     [switch]$SkipCookies

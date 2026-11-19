@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="lingxue.picakeep">
+    package="shiki.picakeep">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -22,7 +22,7 @@
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
-        android:label="picakeep"
+        android:label="Pica Keep"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher_blue"
         android:roundIcon="@mipmap/ic_launcher_blue_round"
@@ -64,7 +64,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_blue"
             android:roundIcon="@mipmap/ic_launcher_blue_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -83,7 +83,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_coral"
             android:roundIcon="@mipmap/ic_launcher_coral_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -102,7 +102,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_red"
             android:roundIcon="@mipmap/ic_launcher_red_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -121,7 +121,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_pink"
             android:roundIcon="@mipmap/ic_launcher_pink_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -140,7 +140,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_purple"
             android:roundIcon="@mipmap/ic_launcher_purple_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -159,7 +159,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_indigo"
             android:roundIcon="@mipmap/ic_launcher_indigo_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -178,7 +178,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_cyan"
             android:roundIcon="@mipmap/ic_launcher_cyan_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -197,7 +197,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_teal"
             android:roundIcon="@mipmap/ic_launcher_teal_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -216,7 +216,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_green"
             android:roundIcon="@mipmap/ic_launcher_green_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -235,7 +235,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_lime"
             android:roundIcon="@mipmap/ic_launcher_lime_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -254,7 +254,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_yellow"
             android:roundIcon="@mipmap/ic_launcher_yellow_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -273,7 +273,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_amber"
             android:roundIcon="@mipmap/ic_launcher_amber_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>
@@ -292,7 +292,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_orange"
             android:roundIcon="@mipmap/ic_launcher_orange_round"
-            android:label="picakeep"
+            android:label="Pica Keep"
             android:theme="@style/SplashTheme"
             android:targetActivity=".MainActivity">
             <intent-filter>

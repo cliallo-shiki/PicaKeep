@@ -1,4 +1,4 @@
-group 'lingxue.picakeep.image_engine'
+group 'shiki.picakeep.image_engine'
 version '0.1.0'
 buildscript {
     repositories { google(); mavenCentral() }
@@ -10,7 +10,7 @@ buildscript {
 apply plugin: 'com.android.library'
 apply plugin: 'kotlin-android'
 android {
-    namespace 'lingxue.picakeep.image_engine'
+    namespace 'shiki.picakeep.image_engine'
     compileSdk 36
     ndkVersion '28.2.13676358'
     defaultConfig {

@@ -9,7 +9,7 @@
 /// flutter build apk --profile --target-platform android-arm64 `
 ///   -t tool/bench/copy_raw_bench.dart
 /// adb -s 192.168.5.33:5555 install -r build/app/outputs/flutter-apk/app-profile.apk
-/// adb -s 192.168.5.33:5555 shell am start -n lingxue.picakeep/.MainActivity
+/// adb -s 192.168.5.33:5555 shell am start -n shiki.picakeep/.MainActivity
 /// ```
 ///
 /// ## 5 组（4 并发 × 每组 3 次，组间 sync + 静置 ≥20 s）

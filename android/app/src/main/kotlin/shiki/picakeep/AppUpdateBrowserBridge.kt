@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.app.Activity
 import android.app.Dialog
@@ -46,7 +46,7 @@ class AppUpdateBrowserBridge private constructor(
     messenger: BinaryMessenger,
 ) : AutoCloseable {
     companion object {
-        private const val CHANNEL = "lingxue.picakeep/app_update_browser"
+        private const val CHANNEL = "shiki.picakeep/app_update_browser"
         private const val FAILURE = "app_update_browser_failed"
         private const val CANCELLED = "verification_cancelled"
         private const val TIMEOUT = "verification_timeout"

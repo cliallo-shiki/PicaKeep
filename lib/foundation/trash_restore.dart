@@ -47,8 +47,9 @@ extension TrashManagerRestore on TrashManager {
     if (originalState == _LocalPathState.exists) {
       throw StateError('original path already exists');
     }
-    final mustUsePrivileged = _shouldForcePrivilegedIo(record.trashedPath) ||
-        _shouldForcePrivilegedIo(record.originalPath);
+    final mustUsePrivileged =
+        await _shouldForcePrivilegedIo(record.trashedPath) ||
+            await _shouldForcePrivilegedIo(record.originalPath);
     if (!mustUsePrivileged && trashedDir.existsSync()) {
       originalDir.parent.createSync(recursive: true);
       await _moveDirectory(trashedDir, originalDir);
@@ -126,8 +127,9 @@ extension TrashManagerRestore on TrashManager {
       if (originalState == _LocalPathState.exists) {
         throw StateError('original path already exists');
       }
-      final mustUsePrivileged = _shouldForcePrivilegedIo(record.trashedPath) ||
-          _shouldForcePrivilegedIo(record.originalPath);
+      final mustUsePrivileged =
+          await _shouldForcePrivilegedIo(record.trashedPath) ||
+              await _shouldForcePrivilegedIo(record.originalPath);
       if (!mustUsePrivileged && trashedDir.existsSync()) {
         originalDir.parent.createSync(recursive: true);
         await _moveDirectory(trashedDir, originalDir);

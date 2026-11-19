@@ -40,7 +40,7 @@ const String kDownloadRootMediaVisiblePrefsKey = 'download_root_media_visible';
 /// 方法：`scanFiles`（新增/刷新索引）、`forgetPaths`（删除旧根残留记录）。
 /// 两侧都必须**静默降级**：通道不存在、权限不足、Android 14 限制都只返回 0。
 const MethodChannel kMigrationMediaChannel =
-    MethodChannel('lingxue.picakeep/migration_media');
+    MethodChannel('shiki.picakeep/migration_media');
 
 /// 一次批量扫描最多通知多少个文件。
 ///

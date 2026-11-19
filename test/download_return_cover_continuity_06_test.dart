@@ -16,24 +16,34 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_local_owners.dart';
+import 'package:picakeep/foundation/cover_owner_bindings.dart';
+import 'package:picakeep/foundation/cover_thumbnail_cache.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
+import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
+import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/local_trash_store.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/pages/download_page.dart';
 import 'package:picakeep/pages/local_comic_detail_page.dart';
+import 'package:picakeep/pages/me_page.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'support/cover_lifecycle_fixture.dart';
 import 'support/image_disk_quota_fixture.dart';
+
+part 'download_return_cover_continuity_11.dart';
+part 'download_return_me_host_11_cases.dart';
 
 const _colors = <String, List<int>>{
   'Alpha': [211, 47, 47, 255],
@@ -150,6 +160,59 @@ Rect _paintRect(RenderObject? render, Rect screen) {
     }
   }
   return rect.isEmpty ? Rect.zero : rect;
+}
+
+// 退出测试前仍需推进 fake 帧并给真实文件 I/O 留机会，不能把该测试的 Future
+// 留给下一条用例。先卸载 UI；不在受测动作窗口里介入缓存或后台队列。
+Future<void> _unmountDownloadFixture(WidgetTester tester) async {
+  final images = PaintingBinding.instance.imageCache;
+  // 先让已提交的可见解码在所属用例内完成，再释放组件订阅。
+  for (var i = 0; i < 180 && images.pendingImageCount != 0; i++) {
+    await _io11(tester);
+    await tester.pump(_step11);
+  }
+  await tester.pumpWidget(const SizedBox.shrink());
+  for (var pass = 0; pass < 2; pass++) {
+    var drained = false;
+    final pending = () async {
+      await CoverThumbnailCache.waitForProviderPersistenceForTesting();
+      await CoverThumbnailCache.waitForMaintenanceForTesting();
+      await flushWorkCoverPreparation();
+      await flushLocalCoverOwnerPublications();
+      await coverOwnerBindingsSettledForTesting();
+      await CoverCache.instance.flush();
+      await ImageDiskQuota.shared.drain();
+    }()
+        .whenComplete(() => drained = true);
+    bool idle() =>
+        drained &&
+        !ImageWorkScheduler.shared.hasWork &&
+        images.pendingImageCount == 0 &&
+        ImageDiskQuota.shared.pendingOperations == 0;
+    for (var i = 0; i < 350 && !idle(); i++) {
+      await _io11(tester);
+      await tester.pump(_step11);
+    }
+    expect(idle(), isTrue,
+        reason: '夹具后台队列未排空：drained=$drained '
+            'images=${images.pendingImageCount} '
+            'work=${ImageWorkScheduler.shared.pendingCount} '
+            'quota=${ImageDiskQuota.shared.pendingOperations}');
+    await pending;
+  }
+  images.clear();
+  images.clearLiveImages();
+  BaseImageProvider.clearCache();
+}
+
+void _testDownloadFixture(String description, WidgetTesterCallback body) {
+  testWidgets(description, (tester) async {
+    try {
+      await body(tester);
+    } finally {
+      await _unmountDownloadFixture(tester);
+    }
+  });
 }
 
 List<Rect> _subtract(Rect rect, Rect cover) {
@@ -496,6 +559,8 @@ void main() {
     } finally {
       db.dispose();
     }
+    // 账本与保护快照属于组级资源，初始化不得落进第一条 widget 测试的短生命周期。
+    await CoverCache.instance.refreshProtection();
   });
   tearDownAll(() async {
     downloadManager.dispose();
@@ -520,7 +585,16 @@ void main() {
     appdata.settings
       ..clear()
       ..addAll(savedSettings);
-    await workspace.delete(recursive: true);
+    // Windows 下文件句柄可能晚于异步完成通知释放；只重试本组创建的临时目录。
+    for (var i = 0; i < 12; i++) {
+      try {
+        await workspace.delete(recursive: true);
+        break;
+      } on FileSystemException {
+        if (i == 11) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+    }
   });
   setUp(() {
     CoverObservation.setEnabled(true);
@@ -543,20 +617,13 @@ void main() {
   tearDown(() {
     CoverObservation.setEnabled(false);
     CoverObservation.clear();
-    // 再换一次：把本用例可能残留的命令丢弃，tearDownAll 的 `drain()` 才不会
-    // 去等一条已经失去 zone 的前序操作。
-    installTaskDiskQuota(() => [App.dataPath, App.cachePath]);
   });
 
+  // 冷详情必须先于共享 LocalLibraryManager 的任何初始化。
+  _registerDownloadReturnMeHost11Cases();
+
   Future<_Probe> open(WidgetTester tester, GlobalKey boundary) async {
-    tester.view.physicalSize = const Size(400, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
-    await tester.pumpWidget(RepaintBoundary(
-        key: boundary,
-        child: MaterialApp(
-            navigatorKey: App.navigatorKey,
-            home: const DownloadPage(forceLocal: true))));
+    await _mountDownloadFixture(tester, boundary, suppressTapInk: true);
     // 下载页的卡是 `_DownloadedPageComicTile`（`DownloadedComicTile` 的子类），
     // 而 `find.byType` 只匹配 `runtimeType == widgetType`。原先写
     // `find.byType(DownloadedComicTile)` 恒为空，这个"等两卡出帧"的循环一次都
@@ -630,9 +697,11 @@ void main() {
         () => find.byWidget(leaving, skipOffstage: false).evaluate().isEmpty);
   }
 
-  Future<void> read(_Probe probe, {String title = 'Alpha'}) async {
-    await probe.action(
-        'reader-open', () => probe.tester.tap(find.text('阅读').first));
+  Future<void> read(_Probe probe,
+      {String title = 'Alpha', Finder? entry}) async {
+    final button = (entry ?? find.text('阅读')).hitTestable();
+    expect(button, findsOneWidget);
+    await probe.action('reader-open', () => probe.tester.tap(button));
     await probe.until(() => present(ComicReadingPage));
     expect(
         probe.tester
@@ -680,7 +749,7 @@ void main() {
     await probe.tester.pumpAndSettle();
   }
 
-  testWidgets('路径A：已下载→底弹层→查看详情→返回，逐卡贯穿首pump', (tester) async {
+  _testDownloadFixture('路径A：已下载→底弹层→查看详情→返回，逐卡贯穿首pump', (tester) async {
     final probe = await open(tester, GlobalKey());
     await openSheet(probe);
     await probe.action('detail-open', () => tester.tap(find.text('查看详情')));
@@ -688,7 +757,7 @@ void main() {
     await pop(probe, LocalComicDetailPage);
     await finish(probe);
   });
-  testWidgets('路径B：阅读返回后再开/收弹层，warm资格不重置', (tester) async {
+  _testDownloadFixture('路径B：阅读返回后再开/收弹层，warm资格不重置', (tester) async {
     final probe = await open(tester, GlobalKey());
     await openSheet(probe);
     await read(probe);
@@ -703,13 +772,13 @@ void main() {
     });
     await finish(probe);
   });
-  testWidgets('路径C：底弹层→阅读→返回后不做其他动作', (tester) async {
+  _testDownloadFixture('路径C：底弹层→阅读→返回后不做其他动作', (tester) async {
     final probe = await open(tester, GlobalKey());
     await openSheet(probe);
     await read(probe);
     await finish(probe);
   });
-  testWidgets('路径D：Alpha详情→点Beta推荐→Beta阅读核蓝色→逐层返回', (tester) async {
+  _testDownloadFixture('路径D：Alpha详情→点Beta推荐→Beta阅读核蓝色→逐层返回', (tester) async {
     final probe = await open(tester, GlobalKey());
     await openSheet(probe);
     await probe.action('detail-open', () => tester.tap(find.text('查看详情')));
@@ -739,63 +808,90 @@ void main() {
             .comic
             .name,
         'Beta');
-    await read(probe, title: 'Beta');
+    await read(probe, title: 'Beta', entry: find.text('从头开始'));
     await pop(probe, LocalComicDetailPage);
     // pop Beta 后 Alpha 重新出现，不能等所有同类型页面消失。
     if (present(LocalComicDetailPage)) await pop(probe, LocalComicDetailPage);
     await finish(probe);
   });
-  testWidgets('路径E：受控新增Gamma，继续追踪既有Alpha/Beta而非tiles.first', (tester) async {
-    final probe = await open(tester, GlobalKey());
-    await probe.action('controlled-download-complete', () async {
-      await tester.runAsync(() async {
-        final dir = await Directory(p.join(appdata.settings[22], 'Gamma'))
-            .create(recursive: true);
-        final bytes = img.encodePng(img.Image(width: 72, height: 104)
-          ..clear(img.ColorRgba8(56, 142, 60, 255)));
-        await File(p.join(dir.path, 'cover.png')).writeAsBytes(bytes);
-        await File(p.join(dir.path, '1.png')).writeAsBytes(bytes);
-        final db = sqlite3.open(p.join(appdata.settings[22], 'download.db'));
-        try {
-          db.execute('INSERT INTO download VALUES(?,?,?,?,?,?,?)', [
-            'jm1003',
-            'Gamma',
-            'Author',
-            1710000002000,
-            'Gamma',
-            1.0,
-            jsonEncode({
-              'comicId': '1003',
-              'name': 'Gamma',
-              'author': 'Author',
-              'downloadedChapters': [0],
-              'epNames': ['First']
-            })
-          ]);
-        } finally {
-          db.dispose();
-        }
-        App.notifyLocalDataChanged();
-      });
+  _register11Tests(() => appdata.settings[22]);
+
+  // 真实资料通知单独收在最后，前面的纯导航用例不继承这次变更。
+  _testDownloadFixture('路径E：新增Gamma后同页重新出图，再从详情返回', (tester) async {
+    final (before, _, _) = await _openJmPair11(tester, withHost: false);
+    final logic = StateController.find<DownloadPageLogic>();
+    final originalIds = logic.baseComics.map((item) => item.id).toSet();
+    // 同一页面先走真实详情，让变更发生前确实存在旧目录。
+    await _openJmSheet11(before);
+    await _returnJm11(before, await _enterJmDetail11(before), '资料变更前详情返回');
+    expect(LocalLibraryManager().isLoaded, isTrue);
+    expect(logic.baseComics.any((item) => item.name == 'Gamma'), isFalse);
+    final version = App.localDataVersion.value;
+    CoverObservation.beginAction('controlled-download-complete');
+    await tester.runAsync(() async {
+      final dir = await Directory(p.join(appdata.settings[22], 'Gamma'))
+          .create(recursive: true);
+      final bytes = img.encodePng(img.Image(width: 72, height: 104)
+        ..clear(img.ColorRgba8(56, 142, 60, 255)));
+      await File(p.join(dir.path, 'cover.png')).writeAsBytes(bytes);
+      await File(p.join(dir.path, '1.png')).writeAsBytes(bytes);
+      final db = sqlite3.open(p.join(appdata.settings[22], 'download.db'));
+      try {
+        db.execute('INSERT INTO download VALUES(?,?,?,?,?,?,?)', [
+          'jm1003',
+          'Gamma',
+          'Author',
+          1710000002000,
+          'Gamma',
+          1.0,
+          jsonEncode({
+            'comicId': '1003',
+            'name': 'Gamma',
+            'author': 'Author',
+            'downloadedChapters': [0],
+            'epNames': ['First']
+          })
+        ]);
+      } finally {
+        db.dispose();
+      }
+      App.notifyLocalDataChanged();
     });
-    await probe.until(
-        () => StateController.find<DownloadPageLogic>().baseComics.length == 3);
-    expect(probe.expected.keys, hasLength(2),
-        reason: 'Gamma不能取代动作前warm的Alpha/Beta');
-    final gamma = StateController.find<DownloadPageLogic>()
-        .baseComics
-        .singleWhere((item) => item.name == 'Gamma');
-    final rawGamma = find.descendant(
-        of: probe.card(gamma.id), matching: find.byType(RawImage));
-    await probe.until(() =>
-        rawGamma.evaluate().isNotEmpty &&
-        tester.renderObject<RenderImage>(rawGamma.first).image != null);
+    expect(App.localDataVersion.value, version + 1);
+    await _wait11(
+        tester,
+        () => logic.baseComics.any((item) => item.name == 'Gamma'),
+        () => '资料变更后列表没有 Gamma');
+    expect(logic.baseComics.map((item) => item.id).toSet(),
+        containsAll(originalIds));
+    final gamma = logic.baseComics.singleWhere((item) => item.name == 'Gamma');
+    final rawGamma = _in11(_card11(gamma.id), RawImage);
+    await _wait11(
+        tester,
+        () =>
+            rawGamma.evaluate().isNotEmpty &&
+            tester.renderObject<RenderImage>(rawGamma.first).image != null,
+        () => '变更后 Gamma 未出图');
     final bytes = (await tester.runAsync(() => tester
         .renderObject<RenderImage>(rawGamma.first)
         .image!
         .toByteData(format: ui.ImageByteFormat.rawRgba)))!;
     expect(bytes.buffer.asUint8List().take(4).toList(), _colors['Gamma']);
-    await finish(probe);
+    // 真实资料变更允许重新解码；下一次纯导航从新的暖图基线开始取证。
+    final after = await _warmJmPair11(tester, before.boundary, '资料变更后已上屏');
+    expect(after.ids, before.ids);
+    expect(StateController.find<DownloadPageLogic>(), same(logic));
+    await _openJmSheet11(after);
+    final returned =
+        await _returnJm11(after, await _enterJmDetail11(after), '资料变更后同页详情返回');
+    expect(App.localDataVersion.value, version + 1, reason: '详情未触发第二次资料变更');
+    expect(StateController.find<DownloadPageLogic>(), same(logic));
+    final firstFrames = returned.firstVerified.values.toSet();
+    final evidence = after.timeline.where((line) => firstFrames
+        .any((frame) => line.startsWith('${returned.name}/$frame ')));
+    // ignore: avoid_print
+    print('[11 E] 重暖基线：${after.timeline.first}\n'
+        '[11 E] 首露出：${evidence.join('\n')}');
   });
 
   testWidgets('采样器负控：warm后首白帧/错图必失败，离屏有size不算visible', (tester) async {

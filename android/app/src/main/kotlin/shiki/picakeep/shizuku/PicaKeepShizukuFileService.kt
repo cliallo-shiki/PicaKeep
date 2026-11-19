@@ -1,4 +1,4 @@
-package lingxue.picakeep.shizuku
+package shiki.picakeep.shizuku
 
 import android.content.Context
 import android.content.pm.PackageInfo
@@ -455,7 +455,11 @@ class PicaKeepShizukuFileService() : IPicaKeepShizukuFileService.Stub() {
 
     companion object {
         private const val TAG = "PicaKeepShizukuFs"
-        private const val DEFAULT_PACKAGE_NAME = "lingxue.picakeep"
+
+        // 仅作回退：正常路径用 `serviceContext?.packageName`（运行时 applicationId）。
+        // 换 applicationId 时这里的旧名不会被优先使用，但也不要指望它适应新包名——
+        // 没有 serviceContext 的极端场景下它只是让 IPC 调用参数保持非空。
+        private const val DEFAULT_PACKAGE_NAME = "shiki.picakeep"
         private const val ANDROID_DATA_PACKAGE_QUERY_FLAGS = 0x00002000 or 0x00000200
         private val KNOWN_ANDROID_DATA_TOP_LEVEL_FILES = listOf(".nomedia")
     }

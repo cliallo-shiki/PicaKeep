@@ -188,7 +188,7 @@ Future<void> handleLocalAppLinks(String url) async {
 /// 会被整段塞进 JSON success envelope，在主线程逐字符转义，造成数秒级 ANR。
 /// 原生侧先按 MIME 过滤非纯文本、再按 [maxChars] 截断后才返回，envelope 极小。
 const MethodChannel _clipboardChannel =
-    MethodChannel('lingxue.picakeep/clipboard');
+    MethodChannel('shiki.picakeep/clipboard');
 
 Future<String?> _readClipboardTextTruncated({int maxChars = 10000}) async {
   try {

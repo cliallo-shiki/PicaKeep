@@ -37,7 +37,7 @@ class LocalDirectoryEntry {
 ///
 /// The UI-side "Me" page reads comics from a restricted Android download
 /// directory via `LocalLibraryManager`'s private helpers, which try
-/// `dart:io` first and fall back to the `lingxue.picakeep/storage_access`
+/// `dart:io` first and fall back to the `shiki.picakeep/storage_access`
 /// platform channel when the path is inaccessible. The HTTP server needs
 /// the exact same capability: on a device where the download directory is
 /// restricted, the scanner must be able to enumerate entries and the HTTP
@@ -57,7 +57,7 @@ class PrivilegedStorageAccess {
   static bool get _isAndroid => androidPlatformOverride ?? Platform.isAndroid;
 
   static const MethodChannel _storageAccessChannel =
-      MethodChannel('lingxue.picakeep/storage_access');
+      MethodChannel('shiki.picakeep/storage_access');
 
   static Future<PrivilegedFileStat?> fileStat(String path) async {
     final method = _androidPrivilegedAccessMethod('statFile');

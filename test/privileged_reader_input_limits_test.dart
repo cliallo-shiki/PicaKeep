@@ -20,7 +20,7 @@ import 'support/image_disk_quota_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  const channel = MethodChannel('lingxue.picakeep/storage_access');
+  const channel = MethodChannel('shiki.picakeep/storage_access');
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final savedQuota = ImageDiskQuota.overrideForTesting;

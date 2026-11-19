@@ -99,7 +99,7 @@ Future<void> _createDownloadDb(String root, int rows) async {
 
 Future<PackageInfo> _packageInfo() async => PackageInfo(
       appName: 'PicaKeep',
-      packageName: 'lingxue.picakeep',
+      packageName: 'shiki.picakeep',
       version: 'test',
       buildNumber: '0',
     );

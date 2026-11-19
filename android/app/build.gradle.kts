@@ -16,7 +16,7 @@ val hasReleaseKeystore =
         keystoreProperties.getProperty("keyAlias")?.isNotBlank() == true
 
 android {
-    namespace = "lingxue.picakeep"
+    namespace = "shiki.picakeep"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = "28.2.13676358"
 
@@ -33,7 +33,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "lingxue.picakeep"
+        applicationId = "shiki.picakeep"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

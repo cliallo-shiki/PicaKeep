@@ -4,8 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/download_model.dart';
 
-/// 真机（`lingxue.picakeep`，33 号执行时用 `adb` 从
-/// `/data/data/lingxue.picakeep/files/download/download.db` 拉出来的 `json` 列）
+/// 真机（`shiki.picakeep`，33 号执行时用 `adb` 从
+/// `/data/data/shiki.picakeep/files/download/download.db` 拉出来的 `json` 列）
 /// 里的三条 **Pixiv** 记录。
 ///
 /// 为什么把真数据原样抄进测试：33 号的核心假设是

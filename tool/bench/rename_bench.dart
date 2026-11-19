@@ -9,7 +9,7 @@
 /// flutter build apk --profile --target-platform android-arm64 `
 ///   -t tool/bench/rename_bench.dart
 /// adb -s 192.168.5.14:5555 install -r build/app/outputs/flutter-apk/app-profile.apk
-/// adb -s 192.168.5.14:5555 shell am start -n lingxue.picakeep/.MainActivity
+/// adb -s 192.168.5.14:5555 shell am start -n shiki.picakeep/.MainActivity
 /// ```
 library;
 

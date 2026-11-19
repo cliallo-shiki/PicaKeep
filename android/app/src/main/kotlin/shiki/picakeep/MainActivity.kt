@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.Manifest
 import android.app.UiModeManager
@@ -45,8 +45,8 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.ConcurrentHashMap
 import java.security.MessageDigest
 import java.util.UUID
-import lingxue.picakeep.shizuku.IPicaKeepShizukuFileService
-import lingxue.picakeep.shizuku.PicaKeepShizukuFileService
+import shiki.picakeep.shizuku.IPicaKeepShizukuFileService
+import shiki.picakeep.shizuku.PicaKeepShizukuFileService
 import rikka.shizuku.Shizuku
 
 class MainActivity : FlutterActivity() {
@@ -481,6 +481,11 @@ class MainActivity : FlutterActivity() {
             STORAGE_ACCESS_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                // 运行时自身 applicationId（`context.packageName`）。
+                // Dart 侧用它判断 Android/data/<pkg> 是不是自己的容器，避免换
+                // applicationId 后把新包自己的容器误判成「别的应用」而去申请
+                // root/Shizuku。通道名只是两侧约定的标识符，不随包名变化。
+                "getApplicationId" -> result.success(packageName)
                 "hasManageAllFilesAccess" -> result.success(hasManageAllFilesAccess())
                 "getStorageAccessStatus" -> result.success(getStorageAccessStatus())
                 "requestLegacyStoragePermission" ->
@@ -2250,23 +2255,23 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val TAG = "PicaKeepStartup"
         private const val FOREGROUND_SERVICE_CHANNEL =
-            "lingxue.picakeep/foreground_service"
+            "shiki.picakeep/foreground_service"
         private const val KEEP_SCREEN_ON_CHANNEL =
-            "lingxue.picakeep/keepScreenOn"
+            "shiki.picakeep/keepScreenOn"
         private const val MULTICAST_LOCK_CHANNEL =
-            "lingxue.picakeep/multicast_lock"
+            "shiki.picakeep/multicast_lock"
         private const val APP_ICON_CHANNEL =
-            "lingxue.picakeep/app_icon"
+            "shiki.picakeep/app_icon"
         private const val NIGHT_MODE_CHANNEL =
-            "lingxue.picakeep/night_mode"
+            "shiki.picakeep/night_mode"
         private const val DYNAMIC_THEME_CHANNEL =
-            "lingxue.picakeep/dynamic_theme"
+            "shiki.picakeep/dynamic_theme"
         private const val STORAGE_ACCESS_CHANNEL =
-            "lingxue.picakeep/storage_access"
+            "shiki.picakeep/storage_access"
         private const val CLIPBOARD_CHANNEL =
-            "lingxue.picakeep/clipboard"
+            "shiki.picakeep/clipboard"
         private const val SYSTEM_PROXY_CHANNEL =
-            "lingxue.picakeep/system_proxy"
+            "shiki.picakeep/system_proxy"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 1001
         private const val REQUEST_CODE_SHIZUKU = 1002
         private const val REQUEST_CODE_LEGACY_STORAGE = 1003

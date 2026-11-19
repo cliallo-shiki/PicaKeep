@@ -13,7 +13,7 @@
     然后**卸载应用**再装。Android 卸载会连应用私有目录一起删掉，而 PicaKeep 的
     默认下载根目录正是私有目录：
 
-        /data/user/0/lingxue.picakeep/files/download
+        /data/user/0/shiki.picakeep/files/download
 
     里面装着 `download.db`（下载记录/收藏元数据）与**已下载的漫画本体**。
     实测发生过一次：profile APK 65.8 MB（三 ABI 的 fat 包）+ 设备空间不足
@@ -52,7 +52,7 @@
       只要设备上装过任何 versionCode > 1 的包，之后所有 `+1` 的构建都会降级。
 
     两条路径的共同后果：应用私有目录（含默认下载根目录
-    `/data/user/0/lingxue.picakeep/files/download` 里的 `download.db` 与已下载
+    `/data/user/0/shiki.picakeep/files/download` 里的 `download.db` 与已下载
     漫画）被递归删除，Android 不走回收站，**不可恢复**。
 
 .PARAMETER Mode
@@ -72,8 +72,14 @@
     用干净构建换体积。只在明确不需要时（例如连续多次构建且空间充裕）才加这个开关。
 
 .PARAMETER AppId
-    目标应用包名，默认 `lingxue.picakeep`。用于读取设备上已装包的 versionCode
-    以预判降级。
+    目标应用包名。**省略时自动从构建产物读取** `applicationId`。
+
+    为什么不再写死：包名会变（2026-11-21 `lingxue.picakeep` → `shiki.picakeep`）。
+    写死旧包名时，脚本装完去 `dumpsys` 旧包，读到的永远是旧版本号，会误报
+    「没装上」或「要降级」——2026-11-21 实测踩过：新包 1.10.0/17 已装好并在跑，
+    但查 `lingxue.picakeep` 还是 1.9.99/16，被误判为安装失败。
+
+    只在需要覆盖探测结果时才显式指定。
 
 .EXAMPLE
     pwsh tool\install_android_safe.ps1
@@ -93,7 +99,7 @@ param(
 
     [switch]$SkipClean,
 
-    [string]$AppId = 'lingxue.picakeep'
+    [string]$AppId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -214,6 +220,44 @@ if (-not (Test-Path $apk)) {
 }
 $sizeMb = [math]::Round((Get-Item $apk).Length / 1MB, 1)
 Write-Host "    产物：$apk（${sizeMb} MB）"
+
+# ── 3.5 从产物读取包名（默认，避免硬编码失效）────────────────────────────────
+# 包名会变：2026-11-21 就发生过 `lingxue.picakeep` → `shiki.picakeep`（应用名同时
+# 改为 Pica Keep）。写死旧包名时，后面的 `dumpsys package` 查的是旧包，读到的
+# versionCode 是旧的，会把「已装好」误报成「没装上」或「会降级」。
+if (-not $AppId) {
+    Write-Step '从产物读取包名'
+    $sdkDir = $env:ANDROID_HOME
+    if (-not $sdkDir) { $sdkDir = $env:ANDROID_SDK_ROOT }
+    if (-not $sdkDir) {
+        $localProps = Join-Path $PSScriptRoot '..\android\local.properties'
+        if (Test-Path $localProps) {
+            $sdkLine = Get-Content $localProps | Where-Object { $_ -match '^sdk\.dir=' }
+            if ($sdkLine) { $sdkDir = (($sdkLine -replace '^sdk\.dir=', '').Trim() -replace '\\\\', '\') }
+        }
+    }
+    $aapt2 = $null
+    if ($sdkDir -and (Test-Path $sdkDir)) {
+        $btDir = Get-ChildItem (Join-Path $sdkDir 'build-tools') -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1
+        if ($btDir) {
+            $candidate = Join-Path $btDir.FullName 'aapt2.exe'
+            if (Test-Path $candidate) { $aapt2 = $candidate }
+        }
+    }
+    if ($aapt2) {
+        foreach ($line in (& $aapt2 dump badging $apk 2>&1)) {
+            if ($line -match "^package: name='([^']+)'") { $AppId = $Matches[1]; break }
+        }
+    }
+    if (-not $AppId) {
+        Write-Fail '无法从产物读取包名（找不到 aapt2 或解析失败）。'
+        Write-Host '请用 -AppId <包名> 显式指定。'
+        exit 1
+    }
+}
+Write-Host "    包名：$AppId"
 
 # ── 4. 版本号预检（降级会让 adb install -r 直接失败）────────────────────────
 # Android 要求 versionCode 单调不减。`pubspec.yaml` 的 `version: x.y.z+N` 里 N 就是

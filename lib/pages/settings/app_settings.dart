@@ -721,7 +721,7 @@ class _AndroidStorageAccessController {
       _AndroidStorageAccessController._();
 
   static const MethodChannel _channel =
-      MethodChannel('lingxue.picakeep/storage_access');
+      MethodChannel('shiki.picakeep/storage_access');
 
   /// 读取当前共享存储权限状态。
   ///
@@ -3496,9 +3496,22 @@ class _DownloadRootMediaVisibleTileState
 
 /// 用户数据导入 / 导出，**格式与原项目 PicaComic 的 `.picadata` 互通**。
 ///
-/// 导出走系统分享（与日志导出同一套做法），用户可存到任意位置；导入用系统文件
-/// 选择器挑包。范围是**设置 + 账号 + 历史 + 本地收藏**，不含下载数据 ——
-/// 下载库实测几百 MB，且体积与内容都不适合塞进这个包。
+/// ## 落盘方式（2026-11-21 用户诉求：导出要能选保存位置）
+///
+/// - **Android 导出**两个入口并存：
+///   1. [UserDataExportMode.internalDirectory]：应用内目录浏览器选目录，
+///      写 `<目录>/userData.picadata`；同名先确认覆盖。需要存储权限，
+///      浏览器门禁会引导（直接写裸路径的前提）。
+///   2. [UserDataExportMode.systemSaveDialog]：系统「保存到…」（SAF
+///      `ACTION_CREATE_DOCUMENT`），用户可自选任意位置/云盘并改文件名，
+///      **不需要存储权限**——这就是它必须和 1 并存的理由。
+///   Android 上**不再提供分享入口**（用户明确不要；两个入口已覆盖场景）。
+/// - **桌面**：应用内浏览器不可用（非 Android 直接返回 null），走系统保存
+///   对话框；保存对话框起不来时回退分享面板。
+/// - **导入**：Android 用应用内文件浏览器（只列 `.picadata`），其它平台保留
+///   系统文件选择器。
+///
+/// 导出/导入的数据逻辑全部仍在 `UserDataTransfer`，这里只决定“存到哪、怎么选”。
 class _UserDataTransferTiles extends StatefulWidget {
   const _UserDataTransferTiles();
 
@@ -3506,17 +3519,114 @@ class _UserDataTransferTiles extends StatefulWidget {
   State<_UserDataTransferTiles> createState() => _UserDataTransferTilesState();
 }
 
+/// 导出落盘方式。
+enum UserDataExportMode {
+  /// Android：应用内目录浏览器 → 写 `<目录>/userData.picadata`。
+  internalDirectory,
+
+  /// Android：系统「保存到…」（SAF），不需要存储权限。
+  systemSaveDialog,
+
+  /// 桌面：系统保存对话框（file_selector），选完由本应用写字节。
+  desktopSaveDialog,
+
+  /// 兜底：系统分享面板（没有可用保存对话框的平台）。
+  shareSheet,
+}
+
+/// 导入文件来源。
+enum UserDataImportMode {
+  /// Android：应用内文件浏览器（只列 `.picadata`）。
+  internalFileBrowser,
+
+  /// 其它平台：系统文件选择器。
+  systemFilePicker,
+}
+
+/// 导出/导入的平台判断注入点。
+///
+/// 单测跑在桌面上（`Platform.isAndroid` 恒为 false），没有注入点就永远测不到
+/// Android 分支。做法对齐 `AndroidApplicationId.androidPlatformOverride`：
+/// 生产为 null → 读真实平台；测试注入 true/false 覆盖。
+@visibleForTesting
+class UserDataTransferPlatformOverride {
+  static bool? android;
+  static bool? desktop;
+
+  @visibleForTesting
+  static void reset() {
+    android = null;
+    desktop = null;
+  }
+}
+
+bool _userDataIsAndroid() =>
+    UserDataTransferPlatformOverride.android ?? App.isAndroid;
+
+bool _userDataIsDesktop() =>
+    UserDataTransferPlatformOverride.desktop ?? App.isDesktop;
+
+/// 把“平台”翻译成“可用的导出入口”，顺序即 UI 展示顺序。
+///
+/// 纯函数：不读平台、不碰 channel，所以 Android / 桌面两个分支都能直接断言。
+List<UserDataExportMode> resolveUserDataExportModes({
+  bool? isAndroid,
+  bool? isDesktop,
+}) {
+  final android = isAndroid ?? _userDataIsAndroid();
+  final desktop = isDesktop ?? _userDataIsDesktop();
+  if (android) {
+    // 两个入口都要：应用内选择器适合“我就要存到某个自建目录”，
+    // 系统保存适合“存到任意位置/云盘且不想给存储权限”。
+    return const <UserDataExportMode>[
+      UserDataExportMode.internalDirectory,
+      UserDataExportMode.systemSaveDialog,
+    ];
+  }
+  if (desktop) {
+    return const <UserDataExportMode>[UserDataExportMode.desktopSaveDialog];
+  }
+  return const <UserDataExportMode>[UserDataExportMode.shareSheet];
+}
+
+/// 导入来源按平台分派。纯函数，理由同上。
+UserDataImportMode resolveUserDataImportMode({bool? isAndroid}) =>
+    (isAndroid ?? _userDataIsAndroid())
+        ? UserDataImportMode.internalFileBrowser
+        : UserDataImportMode.systemFilePicker;
+
 class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
   bool _busy = false;
 
-  Future<void> _showDetails(String title, UserDataTransferResult result) {
+  static const String _exportDirectoryPrefsKey = 'user_data_export_directory';
+  static const String _importDirectoryPrefsKey = 'user_data_import_directory';
+
+  Future<void> _showDetails(
+    String title,
+    UserDataTransferResult result, {
+    String? extraLine,
+  }) {
+    // warnings 是“没失败但要用户知道”的事（分组元数据缺失已降级等），
+    // 只显示 details 会让这类信息彻底丢失。
+    final lines = <String>[
+      if (extraLine != null && extraLine.trim().isNotEmpty) ...<String>[
+        extraLine.trim(),
+        '',
+      ],
+      ...result.details,
+      if (result.warnings.isNotEmpty) ...<String>[
+        '',
+        '注意：',
+        ...result.warnings.map((warning) => '· $warning'),
+      ],
+    ];
     return showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(title.tl),
         content: SingleChildScrollView(
           child: Text(
-            '${result.message}\n\n${result.details.join('\n')}',
+            '${result.message}\n\n${lines.join('\n')}',
           ),
         ),
         actions: [
@@ -3529,8 +3639,75 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     );
   }
 
-  Future<void> _export() async {
-    if (_busy) return;
+  String _joinPath(String directory, String name) {
+    final trimmed = directory.trim();
+    if (trimmed.isEmpty) {
+      return name;
+    }
+    return trimmed.endsWith('/') || trimmed.endsWith('\\')
+        ? '$trimmed$name'
+        : '$trimmed/$name';
+  }
+
+  String? _parentOf(String path) {
+    final normalized = path.trim().replaceAll('\\', '/');
+    final index = normalized.lastIndexOf('/');
+    if (index <= 0) {
+      return null;
+    }
+    return normalized.substring(0, index);
+  }
+
+  String _cacheUserDataPath() =>
+      '${App.cachePath}${Platform.pathSeparator}$kUserDataDefaultFileName';
+
+  Future<String?> _savedDirectory(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final value = prefs.getString(key)?.trim() ?? '';
+      return value.isEmpty ? null : value;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _rememberDirectory(String key, String? directory) async {
+    final value = directory?.trim() ?? '';
+    if (value.isEmpty) {
+      return;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, value);
+    } catch (_) {
+      // 记住位置只是便利；写不进去不影响导出，下一次回落到 Download。
+    }
+  }
+
+  /// 共享存储的 Download 目录；取不到就用共享存储根。
+  Future<String> _defaultSharedDownloadDirectory() async {
+    var root = kAndroidDefaultSharedStorageRoot;
+    try {
+      final status =
+          await _AndroidStorageAccessController.instance.getStorageAccessStatus();
+      if (status.externalStorageRoot.trim().isNotEmpty) {
+        root = status.externalStorageRoot.trim();
+      }
+    } catch (_) {
+      // 保持默认根；下一步遍历时若不可读，浏览器会自己报权限问题。
+    }
+    final candidate = _joinPath(root, 'Download');
+    try {
+      if (await Directory(candidate).exists()) {
+        return candidate;
+      }
+    } catch (_) {
+      // 读不到就退到根，别把“判断失败”说成“没有 Download”。
+    }
+    return root;
+  }
+
+  Future<bool> _confirmExport() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -3552,21 +3729,250 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    return confirmed == true && mounted;
+  }
+
+  /// 导出到缓存并返回结果；失败时已弹过错误框，返回 null。
+  Future<({UserDataTransferResult result, String outFile})?> _exportToCache() async {
+    final out = _cacheUserDataPath();
+    final result = await UserDataTransfer.export(outFile: out);
+    if (!mounted) {
+      return null;
+    }
+    if (!result.ok) {
+      await _showDetails('导出失败', result);
+      return null;
+    }
+    return (result: result, outFile: out);
+  }
+
+  // ── 入口 1：应用内目录浏览器 ──────────────────────────────────────────
+
+  Future<void> _exportViaInternalDirectory() async {
+    if (_busy) {
+      return;
+    }
+    if (!await _confirmExport() || !mounted) {
+      return;
+    }
+    final initial = await _savedDirectory(_exportDirectoryPrefsKey) ??
+        await _defaultSharedDownloadDirectory();
+    if (!mounted) {
+      return;
+    }
+    final directory = await openInternalDirectoryBrowser(
+      context,
+      title: '选择导出位置'.tl,
+      purpose: DirectoryBrowserPurpose.downloadDestination,
+      initialPath: initial,
+    );
+    if (directory == null || !mounted) {
+      return;
+    }
+
+    final outFile = _joinPath(directory, kUserDataDefaultFileName);
+    var exists = false;
+    try {
+      exists = await File(outFile).exists();
+    } catch (_) {
+      // 判断失败不当成“已存在”：宁可让写操作自己报错，也不要无谓地弹覆盖确认。
+    }
+    if (!mounted) {
+      return;
+    }
+    if (exists) {
+      final overwrite = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('文件已存在'.tl),
+          content: Text('$outFile\n\n覆盖这个文件？原文件内容会被替换。'.tl),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text('取消'.tl),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text('覆盖'.tl),
+            ),
+          ],
+        ),
+      );
+      if (overwrite != true || !mounted) {
+        return;
+      }
+    }
 
     setState(() => _busy = true);
     try {
-      // 先落到缓存目录，再交给系统分享 —— 用户可以把文件存到任意位置。
-      final out = '${App.cachePath}${Platform.pathSeparator}'
-          '$kUserDataDefaultFileName';
-      final result = await UserDataTransfer.export(outFile: out);
-      if (!mounted) return;
+      final result = await UserDataTransfer.export(outFile: outFile);
+      if (!mounted) {
+        return;
+      }
       if (!result.ok) {
         await _showDetails('导出失败', result);
         return;
       }
+      await _rememberDirectory(_exportDirectoryPrefsKey, directory);
+      if (!mounted) {
+        return;
+      }
+      await _showDetails(
+        '导出完成',
+        result,
+        extraLine: '已保存到：$outFile',
+      );
+      if (!mounted) {
+        return;
+      }
+      _showSettingMessage(context, '已导出到 $outFile');
+    } catch (e) {
+      if (mounted) {
+        _showSettingMessage(context, '导出失败：$e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  // ── 入口 2：系统「保存到…」（Android SAF） ─────────────────────────────
+
+  Future<void> _exportViaSystemSave() async {
+    if (_busy) {
+      return;
+    }
+    if (!await _confirmExport() || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final exported = await _exportToCache();
+      if (exported == null || !mounted) {
+        return;
+      }
+      final bytes = await File(exported.outFile).readAsBytes();
+      if (!mounted) {
+        return;
+      }
+      // file_picker 8.x 的 Android 实现是 ACTION_CREATE_DOCUMENT + 自己写
+      // bytes（FilePickerDelegate.saveFile → contentResolver.openOutputStream），
+      // 所以这里传入 bytes 确实会把文件落盘；返回的是系统算出的参考路径
+      // （Downloads/<文件名>），用户可能存到 SD 卡/云盘，故不当成可验证路径。
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: '保存用户数据'.tl,
+        fileName: kUserDataDefaultFileName,
+        type: FileType.any,
+        bytes: bytes,
+      );
+      if (!mounted || savedPath == null) {
+        // null = 用户取消，不是失败，不弹错误。
+        return;
+      }
+      await _rememberDirectory(_exportDirectoryPrefsKey, _parentOf(savedPath));
+      if (!mounted) {
+        return;
+      }
+      await _showDetails(
+        '导出完成',
+        exported.result,
+        extraLine: '系统保存对话框返回的位置：$savedPath\n'
+            '（若你存到 SD 卡/云盘，以系统里实际保存的结果为准）',
+      );
+      if (!mounted) {
+        return;
+      }
+      _showSettingMessage(context, '已保存 $kUserDataDefaultFileName');
+    } catch (e) {
+      if (mounted) {
+        _showSettingMessage(context, '导出失败：$e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  // ── 桌面：系统保存对话框（选完自己写字节） ─────────────────────────────
+
+  Future<void> _exportViaDesktopSaveDialog() async {
+    if (_busy) {
+      return;
+    }
+    if (!await _confirmExport() || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final exported = await _exportToCache();
+      if (exported == null || !mounted) {
+        return;
+      }
+      FileSaveLocation? location;
+      try {
+        location = await getSaveLocation(suggestedName: kUserDataDefaultFileName);
+      } catch (e) {
+        // 没有可用的系统保存对话框（例如 Linux 缺 portal/zenity）：回退分享，
+        // 与改动前的行为一致，不让桌面用户失去导出能力。
+        await Share.shareXFiles(
+          <XFile>[XFile(exported.outFile)],
+          text: 'PicaKeep 用户数据',
+        );
+        if (mounted) {
+          _showSettingMessage(context, '已交给系统分享面板：$e');
+        }
+        return;
+      }
+      if (location == null || !mounted) {
+        return;
+      }
+      // 桌面版 saveFile 只返回路径、不写字节（file_picker 文档明确），
+      // 这里用 XFile.saveTo 自己落盘 —— 与日志导出的既有做法一致。
+      await XFile(exported.outFile).saveTo(location.path);
+      if (!mounted) {
+        return;
+      }
+      await _rememberDirectory(_exportDirectoryPrefsKey, _parentOf(location.path));
+      if (!mounted) {
+        return;
+      }
+      await _showDetails(
+        '导出完成',
+        exported.result,
+        extraLine: '已保存到：${location.path}',
+      );
+      if (!mounted) {
+        return;
+      }
+      _showSettingMessage(context, '已导出到 ${location.path}');
+    } catch (e) {
+      if (mounted) {
+        _showSettingMessage(context, '导出失败：$e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _exportViaShareSheet() async {
+    if (_busy) {
+      return;
+    }
+    if (!await _confirmExport() || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final exported = await _exportToCache();
+      if (exported == null || !mounted) {
+        return;
+      }
       await Share.shareXFiles(
-        [XFile(out)],
+        <XFile>[XFile(exported.outFile)],
         text: 'PicaKeep 用户数据',
       );
     } catch (e) {
@@ -3579,6 +3985,8 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
       }
     }
   }
+
+  // ── 导入 ──────────────────────────────────────────────────────────────
 
   Future<void> _import() async {
     if (_busy) return;
@@ -3609,6 +4017,30 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     );
     if (confirmed != true || !mounted) return;
 
+    if (resolveUserDataImportMode() == UserDataImportMode.internalFileBrowser) {
+      final initial = await _savedDirectory(_importDirectoryPrefsKey) ??
+          await _defaultSharedDownloadDirectory();
+      if (!mounted) {
+        return;
+      }
+      final path = await openInternalDirectoryBrowser(
+        context,
+        title: '选择要导入的 .picadata'.tl,
+        purpose: DirectoryBrowserPurpose.pickFile,
+        fileExtensions: const <String>['picadata'],
+        initialPath: initial,
+      );
+      if (path == null || !mounted) {
+        return;
+      }
+      await _rememberDirectory(_importDirectoryPrefsKey, _parentOf(path));
+      if (!mounted) {
+        return;
+      }
+      await _runImport(path);
+      return;
+    }
+
     FilePickerResult? picked;
     try {
       picked = await FilePicker.platform.pickFiles();
@@ -3620,7 +4052,10 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     }
     final path = picked?.files.singleOrNull?.path;
     if (path == null || !mounted) return;
+    await _runImport(path);
+  }
 
+  Future<void> _runImport(String path) async {
     setState(() => _busy = true);
     try {
       final result = await UserDataTransfer.import(path);
@@ -3643,27 +4078,96 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     }
   }
 
+  Widget _buildExportActionButton(UserDataExportMode mode) {
+    final (IconData icon, String label) = switch (mode) {
+      UserDataExportMode.internalDirectory => (
+          Icons.folder_open,
+          '选择位置导出'.tl,
+        ),
+      UserDataExportMode.systemSaveDialog => (
+          Icons.save_alt,
+          '系统保存…'.tl,
+        ),
+      UserDataExportMode.desktopSaveDialog => (
+          Icons.save_alt,
+          '保存到…'.tl,
+        ),
+      UserDataExportMode.shareSheet => (
+          Icons.ios_share,
+          '分享'.tl,
+        ),
+    };
+    final onPressed = switch (mode) {
+      UserDataExportMode.internalDirectory => _exportViaInternalDirectory,
+      UserDataExportMode.systemSaveDialog => _exportViaSystemSave,
+      UserDataExportMode.desktopSaveDialog => _exportViaDesktopSaveDialog,
+      UserDataExportMode.shareSheet => _exportViaShareSheet,
+    };
+    return SizedBox(
+      height: 44,
+      child: FilledButton.tonalIcon(
+        onPressed: _busy ? null : onPressed,
+        icon: Icon(icon, size: 18),
+        label: Text(
+          label,
+          style: const TextStyle(fontSize: 12),
+        ),
+        style: FilledButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final modes = resolveUserDataExportModes();
+    final theme = Theme.of(context);
     return Column(
       children: [
         ListTile(
           leading: const Icon(Icons.sim_card_download),
           title: Text('导出用户数据'.tl),
-          subtitle: Text('设置、账号、历史与本地收藏（不含下载数据）'.tl),
+          subtitle: Text(
+            switch (modes) {
+              // Android 两个入口都保留：应用内选目录（需存储权限）/
+              // 系统保存（不需要权限，可自选位置与文件名）。
+              [_, _] => '设置、账号、历史与本地收藏（不含下载数据）；'
+                  '可选应用内目录或系统保存位置'.tl,
+              _ => '设置、账号、历史与本地收藏（不含下载数据）'.tl,
+            },
+          ),
           trailing: _busy
               ? const SizedBox(
                   width: 20,
                   height: 20,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Icon(Icons.arrow_right),
-          onTap: _busy ? null : _export,
+              : null,
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final mode in modes) _buildExportActionButton(mode),
+            ],
+          ),
+        ),
+        if (theme.useMaterial3) const SizedBox(height: 4),
         ListTile(
           leading: const Icon(Icons.data_object),
           title: Text('导入用户数据'.tl),
-          subtitle: Text('从原项目导出的数据包或本应用的备份导入'.tl),
+          subtitle: Text(
+            switch (resolveUserDataImportMode()) {
+              UserDataImportMode.internalFileBrowser =>
+                '从应用内选择 .picadata 文件（原项目导出的数据包或本应用备份）'.tl,
+              UserDataImportMode.systemFilePicker =>
+                '从原项目导出的数据包或本应用的备份导入'.tl,
+            },
+          ),
           trailing: const Icon(Icons.arrow_right),
           onTap: _busy ? null : _import,
         ),
@@ -3671,6 +4175,15 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     );
   }
 }
+
+/// 仅测试用：把用户数据导入/导出区单独渲染出来。
+///
+/// `_UserDataTransferTiles` 是库内私有类；整页 `SettingsPage` 会拉起下载库、
+/// 迁移面板等重 IO，不适合只为断言“有几个导出按钮”就整页挂载。这个入口与
+/// [buildInternalDirectoryBrowserPageForTest] 同做法：只暴露 widget，不碰
+/// 生产路径。**不要在生产代码里调用。**
+@visibleForTesting
+Widget buildUserDataTransferTilesForTest() => const _UserDataTransferTiles();
 
 /// 未完成的迁移入口。没有待续任务时整条不渲染。
 class _PendingDownloadMigrationTile extends StatefulWidget {

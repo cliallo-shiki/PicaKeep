@@ -21,7 +21,7 @@ class LanzouBrowserResult {
 typedef LanzouBrowserVerifier = Future<LanzouBrowserResult> Function(
     LanzouBrowserRequest request, CancelToken cancelToken);
 
-const _channel = MethodChannel('lingxue.picakeep/app_update_browser');
+const _channel = MethodChannel('shiki.picakeep/app_update_browser');
 int _nextRequest = 0;
 
 /// Runs the website in a visible Android WebView, not a JS/CAPTCHA solver.

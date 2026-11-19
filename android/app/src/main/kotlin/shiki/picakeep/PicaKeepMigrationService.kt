@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -30,7 +30,7 @@ import io.flutter.plugin.common.MethodChannel
  * 9527 = 服务端保活，9528 = 下载，**9529 = 迁移**。
  */
 object MigrationRuntime {
-    const val CHANNEL = "lingxue.picakeep/migration_notification"
+    const val CHANNEL = "shiki.picakeep/migration_notification"
     const val EXTRA_ROUTE = "picakeep.migration.route"
     const val NOTIFICATION_ID = 9529
     const val CHANNEL_ID = "picakeep_migration"

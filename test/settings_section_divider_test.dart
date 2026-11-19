@@ -52,7 +52,7 @@ class _Paths extends PathProviderPlatform {
 
 Future<PackageInfo> _packageInfo() async => PackageInfo(
       appName: 'PicaKeep',
-      packageName: 'lingxue.picakeep',
+      packageName: 'shiki.picakeep',
       version: 'test',
       buildNumber: '0',
     );

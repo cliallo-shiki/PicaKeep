@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 import '../base.dart';
+import 'android_application_id.dart';
 import 'download_directory_migration.dart';
 import 'download_model.dart';
 import 'cover_local_owners.dart';
@@ -14,11 +15,8 @@ import 'download_author_resolver.dart';
 import 'local_library_settings.dart';
 import 'local_trash_store.dart';
 
-const _storageAccessChannelName = 'lingxue.picakeep/storage_access';
-const _androidApplicationId = 'lingxue.picakeep';
-
 const MethodChannel _storageAccessChannel =
-    MethodChannel(_storageAccessChannelName);
+    MethodChannel(kStorageAccessChannelName);
 
 enum _PrivilegedDeleteMode {
   root,
@@ -118,7 +116,16 @@ String _normalizeAndroidStoragePath(String path) {
   return normalized;
 }
 
-bool _isOtherAppAndroidContainerRoot(String path) {
+/// 路径是否落在**别的应用**的 `Android/data/<pkg>` 或 `Android/obb/<pkg>` 里。
+///
+/// 自身包名运行时从 [AndroidApplicationId.resolve] 取，不再写死——换
+/// applicationId 后新包自己的容器不会被误判成「别人的应用」。
+///
+/// 自身包名取不到（非 Android / 通道不可用 / 返回空）时返回 `false`，即**按
+/// 安全侧当作自己的容器**：不启用 root / Shizuku。理由见
+/// [AndroidApplicationId] 的类注释——误判成别人的代价是主动申请特权越权，
+/// 误判成自己的最多只是这次直接 IO 失败后走既有错误分支。
+Future<bool> _isOtherAppAndroidContainerRoot(String path) async {
   if (!Platform.isAndroid) {
     return false;
   }
@@ -134,7 +141,15 @@ bool _isOtherAppAndroidContainerRoot(String path) {
     return false;
   }
   final packageName = segments[androidIndex + 2];
-  return packageName.isNotEmpty && packageName != _androidApplicationId;
+  if (packageName.isEmpty) {
+    return false;
+  }
+  final ownApplicationId = await AndroidApplicationId.resolve();
+  if (ownApplicationId == null) {
+    // 未知 ⇒ 安全侧：当作自己的容器。
+    return false;
+  }
+  return packageName != ownApplicationId;
 }
 
 Future<void> _deletePathWithPrivilegedMode(
@@ -245,7 +260,8 @@ class DownloadManager with _DownloadDb {
       path = appdata.settings[22];
     }
     final dir = Directory(path!);
-    final shouldUsePrivilegedExists = _isOtherAppAndroidContainerRoot(path!);
+    final shouldUsePrivilegedExists =
+        await _isOtherAppAndroidContainerRoot(path!);
     if (shouldUsePrivilegedExists) {
       final mode = await _resolvePrivilegedDeleteMode(forceRefresh: true);
       if (mode == null ||

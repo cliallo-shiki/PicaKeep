@@ -4,7 +4,7 @@ import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _root = '/storage/emulated/0';
-const _appPrivate = '/data/user/0/lingxue.picakeep';
+const _appPrivate = '/data/user/0/shiki.picakeep';
 
 /// 目录浏览器响应式布局测试用的注入内容。
 Future<List<DirectoryBrowserTestEntry>> _fakeListEntries(String path) async {

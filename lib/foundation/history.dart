@@ -271,6 +271,9 @@ class History {
 class HistoryManager {
   static HistoryManager? cache;
 
+  /// 阅读进度只影响「我」页的历史预览，不代表本地库或收藏数量变化。
+  static const readingPreviewTag = 'me_page.reading_history';
+
   HistoryManager.create();
 
   @visibleForTesting
@@ -644,7 +647,8 @@ class HistoryManager {
     ]);
     if (updateMePage) {
       Future.microtask(() {
-        StateController.findOrNull<SimpleController>(tag: "me_page")?.update();
+        StateController.findOrNull<SimpleController>(tag: readingPreviewTag)
+            ?.update();
       });
     }
   }

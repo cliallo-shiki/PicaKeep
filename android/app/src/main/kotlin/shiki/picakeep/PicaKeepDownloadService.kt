@@ -1,4 +1,4 @@
-package lingxue.picakeep
+package shiki.picakeep
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -26,7 +26,7 @@ import java.util.Locale
 
 /** Native queue state survives Activity recreation; it never owns download files. */
 object DownloadRuntime {
-    const val CHANNEL = "lingxue.picakeep/download_notification"
+    const val CHANNEL = "shiki.picakeep/download_notification"
     const val EXTRA_ROUTE = "picakeep.download.route"
     const val NOTIFICATION_ID = 9528
     const val CHANNEL_ID = "picakeep_download"

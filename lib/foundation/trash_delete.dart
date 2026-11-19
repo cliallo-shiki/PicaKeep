@@ -100,7 +100,8 @@ extension TrashManagerDelete on TrashManager {
     print(
       '[PicaKeep][Trash] move local item to trash path=${target.originalPath} db=${target.sourceDbPath ?? ''} directory=${target.sourceDirectory ?? ''}',
     );
-    if (_isUnsafeLocalDeleteRoot(target.originalPath, target.sourceDbPath)) {
+    if (await _isUnsafeLocalDeleteRoot(
+        target.originalPath, target.sourceDbPath)) {
       print(
           '[PicaKeep][Trash] refuse unsafe delete root: ${target.originalPath}');
       return DeleteItemResult.failure(deleteFailureLocalPathNotFound);
@@ -164,7 +165,8 @@ extension TrashManagerDelete on TrashManager {
       }
 
       if (pathState == _LocalPathState.exists) {
-        final mustUsePrivileged = _shouldForcePrivilegedIo(target.originalPath);
+        final mustUsePrivileged =
+            await _shouldForcePrivilegedIo(target.originalPath);
         final canDirectIo = !mustUsePrivileged && sourceDir.existsSync();
         // 07 诊断 §7 第 5 条要求的耗时分解：目录移入回收站。
         await _timeDeleteStage<void>(
@@ -224,8 +226,9 @@ extension TrashManagerDelete on TrashManager {
       if (directoryMoved) {
         try {
           final trashedDir = Directory(trashedPath);
-          final mustUsePrivileged = _shouldForcePrivilegedIo(trashedPath) ||
-              _shouldForcePrivilegedIo(target.originalPath);
+          final mustUsePrivileged =
+              await _shouldForcePrivilegedIo(trashedPath) ||
+                  await _shouldForcePrivilegedIo(target.originalPath);
           if (!mustUsePrivileged && trashedDir.existsSync()) {
             await _moveDirectory(trashedDir, Directory(target.originalPath));
             relocateLocalCoverIdentities(trashedPath, target.originalPath);
@@ -306,7 +309,8 @@ extension TrashManagerDelete on TrashManager {
     }
 
     try {
-      final mustUsePrivileged = _shouldForcePrivilegedIo(target.originalPath);
+      final mustUsePrivileged =
+          await _shouldForcePrivilegedIo(target.originalPath);
       // 07 诊断 §7 第 5 条要求的耗时分解：文件移动/删除阶段。
       // 原逻辑在两处分支里各写了一遍「目录存在就删」，这里收敛成一个带计时的
       // 局部函数，执行时机与判定条件逐条保持不变（含 mode==null 直接返回
@@ -411,7 +415,7 @@ extension TrashManagerDelete on TrashManager {
           }
           if (dirState == _LocalPathState.exists) {
             final mustUsePrivileged =
-                _shouldForcePrivilegedIo(record.trashedPath);
+                await _shouldForcePrivilegedIo(record.trashedPath);
             if (!mustUsePrivileged && dir.existsSync()) {
               await dir.delete(recursive: true);
             } else {
@@ -457,7 +461,7 @@ extension TrashManagerDelete on TrashManager {
         }
         if (dirState == _LocalPathState.exists) {
           final mustUsePrivileged =
-              _shouldForcePrivilegedIo(record.trashedPath);
+              await _shouldForcePrivilegedIo(record.trashedPath);
           if (!mustUsePrivileged && dir.existsSync()) {
             await dir.delete(recursive: true);
           } else {
@@ -728,7 +732,7 @@ extension TrashManagerDelete on TrashManager {
     // 文件不存在时不进快路径：`FileMode.append` 探测会顺手创建空文件，而
     // `skipIfMissing` / `createIfMissing` 的语义要求"不存在"这件事在这里被
     // 原样交给下面那段判断（skip → true，不 create → false，create → 建库）。
-    if (!_shouldForcePrivilegedIo(sourceDbPath) &&
+    if (!await _shouldForcePrivilegedIo(sourceDbPath) &&
         _sourceDbExistsForFastPath(file)) {
       if (_canOpenSourceDbInPlace(file)) {
         final fastWatch = Stopwatch()..start();
@@ -850,7 +854,7 @@ extension TrashManagerDelete on TrashManager {
         db.dispose();
       }
       final nextBytes = await tempFile.readAsBytes();
-      final mustUsePrivileged = _shouldForcePrivilegedIo(sourceDbPath);
+      final mustUsePrivileged = await _shouldForcePrivilegedIo(sourceDbPath);
       if (mustUsePrivileged) {
         final mode = await _resolvePrivilegedWriteModeForOperation();
         if (mode == null) {

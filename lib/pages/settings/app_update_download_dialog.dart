@@ -26,7 +26,7 @@ class AppUpdateDownloadDialog extends StatefulWidget {
 }
 
 class _AppUpdateDownloadDialogState extends State<AppUpdateDownloadDialog> {
-  static const _channel = MethodChannel('lingxue.picakeep/app_update_download');
+  static const _channel = MethodChannel('shiki.picakeep/app_update_download');
   Timer? _timer;
   int _generation = 0;
   bool _querying = false;

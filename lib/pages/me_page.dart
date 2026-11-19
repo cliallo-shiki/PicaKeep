@@ -120,6 +120,9 @@ class _MePageState extends State<MePage> {
   int _historyTotal = 0;
   bool _historyLoaded = false;
   late final MePageDownloadCountLoader _downloadCountLoader;
+  // 新旧页面可能短暂共存；销毁时只注销本实例注册的控制器。
+  late final SimpleController _pageController;
+  late final SimpleController _readingPreviewController;
   bool _localLibraryCountLoaded = false;
   bool _loadingRemoteSummary = false;
   bool _remoteSummaryResolved = false;
@@ -159,13 +162,18 @@ class _MePageState extends State<MePage> {
       },
     );
     _restoreCachedState();
-    StateController.putSimpleController(() {
+    _pageController = StateController.putSimpleController(() {
       if (!mounted) {
         return;
       }
       setState(() {});
       _scheduleProgressiveLoads(forceRefresh: true);
     }, "me_page");
+    _readingPreviewController = StateController.putSimpleController(() {
+      if (!mounted) return;
+      _historyLoadTimer?.cancel();
+      _historyLoadTimer = Timer(_historyLoadDelay, _loadHistoryPreview);
+    }, HistoryManager.readingPreviewTag);
     App.localDataVersion.addListener(_handleLocalDataChanged);
     App.serviceConfigVersion.addListener(_handleServiceStateChanged);
     App.serviceRuntimeVersion.addListener(_handleServiceStateChanged);
@@ -190,7 +198,8 @@ class _MePageState extends State<MePage> {
     App.serviceRuntimeVersion.removeListener(_handleServiceStateChanged);
     App.toolDisplayConfigVersion
         .removeListener(_handleToolDisplayConfigChanged);
-    StateController.remove<SimpleController>("me_page");
+    _pageController.dispose();
+    _readingPreviewController.dispose();
     super.dispose();
   }
 
