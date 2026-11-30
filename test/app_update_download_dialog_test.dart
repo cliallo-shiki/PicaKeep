@@ -355,7 +355,7 @@ void main() {
           calls.add(method);
           return _snapshot('idle');
         });
-    expect(find.text('正在解析蓝奏云下载地址…'), findsOneWidget);
+    expect(find.text('正在准备下载…'), findsOneWidget);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
     pending.complete(_request);

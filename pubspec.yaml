@@ -115,6 +115,8 @@ flutter:
     - assets/app_icon.png
     - assets/tags.json
     - assets/translation.json
+    # 内置更新日志（离线）：关于 → 更新日志直接读取，发版时在文件顶部追加章节。
+    - assets/CHANGELOG.md
     - assets/tags_tw.json
     - assets/tray_icon.ico
     - assets/web_console/

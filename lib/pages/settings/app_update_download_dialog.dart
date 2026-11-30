@@ -199,7 +199,7 @@ class _AppUpdateDownloadDialogState extends State<AppUpdateDownloadDialog> {
   Widget build(BuildContext context) {
     final progress = _total > 0 ? (_received / _total).clamp(0.0, 1.0) : null;
     final label = switch (_state) {
-      'resolving' => '正在解析蓝奏云下载地址…',
+      'resolving' => '正在准备下载…',
       'pending' => '已交给系统，等待开始下载',
       'running' => '正在下载安装包',
       'paused' => '系统下载暂时等待，请检查网络',

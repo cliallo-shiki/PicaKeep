@@ -27,9 +27,10 @@ docs/架构/：当前模块现状
 ## Flutter 构建与安装
 
 - 应用构建只允许 `debug` 和 `profile` 模式。
-- 禁止运行或推荐 `flutter build ... --release`、由仅发布版脚本或封装调用的 `flutter build ... --dart-define=...`，以及任何等价的 release 构建命令。
+- 禁止运行或推荐 `flutter build ... --release`、由仅发布版脚本或封装调用的 `flutter build ... --dart-define=...`，以及任何等价的 release 构建命令，当然用户一次性授权允许的情况下除外。
+- CI 的 `release` 构建属发布用途，不在上述「禁止 release 构建」约束内；该例外只覆盖 CI 发布流程，本地 AI 执行仍禁止 release 构建，这条指的是发布的并且其中cl不包含Android端的构建，最终Android构建仍由本地来完成。
 - 禁止使用带 `release` 模式的安装辅助工具或脚本。安装前先确认 APK 已生成，并指定明确的设备 ID；不得把卸载现有应用作为准备步骤。
-- 常规设备验证构建只能使用 `flutter build apk --debug` 或 `flutter build apk --profile`。桌面验证可使用 `flutter build windows --debug`、`flutter build windows --profile`、`flutter build linux --debug` 或 `flutter build linux --profile`。
+- 常规设备验证构建建议使用 `flutter build apk --debug` 或 `flutter build apk --profile`。桌面验证可使用 `flutter build windows --debug`、`flutter build windows --profile`、`flutter build linux --debug` 或 `flutter build linux --profile`，这些仅仅是建议因为构建验证速度考虑而已。
 - 如果现有脚本、CI、README 或计划与以上限制冲突，先停止相关操作，并更新冲突说明或询问用户。
 - 安装 debug/profile 包必须保留用户数据。未经用户明确批准，不得运行 `adb uninstall`、APK 路径未经确认的 `flutter install`，或任何可能删除应用数据的命令。
 
