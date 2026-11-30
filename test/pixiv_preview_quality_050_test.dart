@@ -1,16 +1,31 @@
+import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/built_in/pixiv.dart' as built_in;
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
+import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/pixiv_detail_preview.dart';
+import 'package:picakeep/foundation/work_cover_provider.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_parsing.dart';
+import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/pages/online_comic/pixiv_comic_page_v2.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
+import 'package:path/path.dart' as p;
+
+import 'support/cover_lifecycle_fixture.dart';
+import 'support/image_disk_quota_fixture.dart';
 
 const _id = '150120670';
 const _cover = 'https://i.pximg.net/c/250x250_80_a2/img-master/img/'
@@ -19,6 +34,23 @@ const _headers = <String, String>{
   'Referer': 'https://www.pixiv.net/',
   'User-Agent': 'fixture',
 };
+
+class _CandidateFailureAdapter implements HttpClientAdapter {
+  final requests = <String>[];
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    requests.add(options.uri.toString());
+    return ResponseBody.fromBytes(const <int>[], HttpStatus.notFound,
+        headers: const {
+          'content-type': ['image/png']
+        });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
 
 PixivComicBrief _comic({
   String id = _id,
@@ -55,9 +87,9 @@ ComicSource _source({
     );
 
 ImageProvider<Object> _display(String url, int cacheWidth,
-        {Map<String, String> headers = const {}}) =>
-    ResizeImage.resizeIfNeeded(
-        cacheWidth, null, onlineCoverProvider(url: url, headers: headers));
+        {Map<String, String> headers = const {}, CoverIdentity? identity}) =>
+    ResizeImage.resizeIfNeeded(cacheWidth, null,
+        onlineCoverProvider(url: url, headers: headers, identity: identity));
 
 Future<void> _cacheFrame(
     WidgetTester tester, ImageProvider<Object> provider) async {
@@ -91,8 +123,37 @@ Widget _host(Widget child, {double dpr = 1}) => MaterialApp(
       ),
     );
 
+Future<void> _pumpUntil(WidgetTester tester, bool Function() condition) async {
+  for (var attempt = 0; attempt < 180 && !condition(); attempt++) {
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await tester.pump(const Duration(milliseconds: 20));
+    });
+  }
+  expect(condition(), isTrue);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  final savedQuota = ImageDiskQuota.overrideForTesting;
+  late Directory workspace;
+  setUpAll(() async {
+    configureCoverLifecycleSqlite();
+    workspace = await Directory.systemTemp.createTemp('pixiv_preview_quality_');
+    await App.init(
+      dataPathOverride: p.join(workspace.path, 'data'),
+      cachePathOverride: p.join(workspace.path, 'cache'),
+    );
+    installTaskDiskQuota(() => [App.dataPath, App.cachePath]);
+  });
+  tearDownAll(() async {
+    await flushWorkCoverPreparation();
+    await CoverCache.instance.flush();
+    await ImageDiskQuota.shared.drain();
+    await closeCoverLifecycleFixture();
+    ImageDiskQuota.overrideForTesting = savedQuota;
+    await workspace.delete(recursive: true);
+  });
   setUp(() {
     PixivDetailPreviewRegistry.shared.clear();
     clearOnlineCoverProviderCache();
@@ -200,12 +261,17 @@ void main() {
       final cold = seed.provider as ResizeImage;
       expect((cold.width, cold.height, cold.policy, cold.allowUpscaling),
           (360, 360, ResizeImagePolicy.fit, false));
+      final identity = CoverIdentity.fromSource(source.key, _id);
       expect(
           cold.imageProvider,
           same(onlineCoverProvider(
-              url: pixivProportionalThumbUrl(_cover), headers: _headers)));
-      expect((seed.fallbackProvider! as ResizeImage).imageProvider,
-          same(onlineCoverProvider(url: _cover, headers: _headers)));
+              url: pixivProportionalThumbUrl(_cover),
+              headers: _headers,
+              identity: identity)));
+      expect(
+          (seed.fallbackProvider! as ResizeImage).imageProvider,
+          same(onlineCoverProvider(
+              url: _cover, headers: _headers, identity: identity)));
       source.data['token'] = 'account-b';
       expect(seed.isCurrent, isFalse);
     });
@@ -215,7 +281,8 @@ void main() {
       final source = _source();
       final provider = _display(
           pixivWaterfallThumbUrls(_cover, targetLongestEdge: 700).first, 235,
-          headers: _headers);
+          headers: _headers,
+          identity: CoverIdentity.fromSource(source.key, _id));
       PixivDetailPreviewRegistry.shared.rememberReady(
         workId: _id,
         coverUrl: _cover,
@@ -223,6 +290,7 @@ void main() {
         accountIdentity: 'account-a',
         provider: provider,
       );
+
       final seed = onlinePixivDetailPreview(source, _comic())!;
       expect(seed.provider, same(provider));
       expect(await seed.provider.obtainKey(ImageConfiguration.empty),
@@ -281,8 +349,11 @@ void main() {
       final source = _source();
       final seed = onlinePixivDetailPreview(source, _comic(cover: raw))!;
       final provider = seed.provider as ResizeImage;
-      expect(provider.imageProvider,
-          same(onlineCoverProvider(url: raw, headers: _headers)));
+      final identity = CoverIdentity.fromSource(source.key, _id);
+      expect(
+          provider.imageProvider,
+          same(onlineCoverProvider(
+              url: raw, headers: _headers, identity: identity)));
       expect(provider.policy, ResizeImagePolicy.fit);
       expect(seed.fallbackProvider, isNull);
     });
@@ -296,6 +367,7 @@ void main() {
         OnlineWaterfallCard(
           title: 'preview',
           cover: pixivProportionalThumbUrl(_cover),
+          coverIdentity: CoverIdentity.fromSource('pixiv', _id),
           imageHeaders: const {},
           width: 600,
           height: 1200,
@@ -310,23 +382,25 @@ void main() {
     final display = image.image as ResizeImage;
     expect(display.width, 705); // 174 inner dp × capped DPR3 × 1.35.
     expect(budget, closeTo(1409.4, .001)); // portrait 1:2 long edge.
-    expect((display.imageProvider as NetworkImage).url,
-        contains('/c/1200x1200_80/'));
+    final firstCandidate =
+        pixivWaterfallThumbUrls(_cover, targetLongestEdge: budget).first;
+    final displayProvider = display.imageProvider as StreamImageProvider;
+    expect(displayProvider, isA<WorkCoverProvider>());
+    expect(displayProvider.imageKey, contains(firstCandidate));
+    expect(
+        displayProvider,
+        same(onlineCoverProvider(
+            url: firstCandidate,
+            identity: CoverIdentity.fromSource('pixiv', _id))));
     expect(image.fit, BoxFit.contain);
     expect(tester.takeException(), isNull);
     await tester.pumpAndSettle();
-    final finalImages = tester.widgetList<Image>(find.byType(Image)).toList();
-    expect(finalImages, hasLength(3));
-    expect(
-        finalImages.map((image) =>
-            ((image.image as ResizeImage).imageProvider as NetworkImage).url),
-        pixivWaterfallThumbUrls(_cover, targetLongestEdge: budget));
-    expect(find.byIcon(Icons.image_not_supported_outlined), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-      'landscape uses width budget and generic default remains one fallback',
+      'landscape uses width budget and generic fallback keeps one active image',
       (tester) async {
     double? budget;
     await tester.pumpWidget(_host(
@@ -353,8 +427,7 @@ void main() {
       onTap: () {},
     )));
     await tester.pumpAndSettle();
-    expect(find.byType(Image), findsNWidgets(2));
-    expect(find.byIcon(Icons.image_not_supported_outlined), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -365,7 +438,8 @@ void main() {
     final bookmarks = RecommendationBookmarkController();
     addTearDown(bookmarks.dispose);
     final url = pixivWaterfallThumbUrls(_cover, targetLongestEdge: 469.8).first;
-    await _cacheFrame(tester, _display(url, 235));
+    final identity = CoverIdentity.fromSource(source.key, _id);
+    await _cacheFrame(tester, _display(url, 235, identity: identity));
     await tester.pumpWidget(_host(OnlineRecommendationCard(
       source: source,
       comic: _comic(),
@@ -383,24 +457,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('finite errors fall back to a ready API provider and remember it',
+  testWidgets(
+      'finite CDN errors fall back to a ready API provider and remember it',
       (tester) async {
     final source = _source(headers: const {});
     final bookmarks = RecommendationBookmarkController();
     addTearDown(bookmarks.dispose);
-    await _cacheFrame(tester, _display(_cover, 235));
+    final identity = CoverIdentity.fromSource(source.key, _id);
+    await _cacheFrame(tester, _display(_cover, 235, identity: identity));
+    final adapter = _CandidateFailureAdapter();
+    final dio = Dio()..httpClientAdapter = adapter;
+    final priorManager = workCoverImageManagerForTesting;
+    workCoverImageManagerForTesting = OnlineImageManager.forTesting(dio);
+    addTearDown(() {
+      workCoverImageManagerForTesting = priorManager;
+      dio.close(force: true);
+    });
+    final candidates =
+        pixivWaterfallThumbUrls(_cover, targetLongestEdge: 469.8);
     await tester.pumpWidget(_host(OnlineRecommendationCard(
       source: source,
       comic: _comic(),
       bookmarks: bookmarks,
       onAccountsChanged: () {},
     )));
-    await tester.pumpAndSettle();
-    final images = tester.widgetList<Image>(find.byType(Image)).toList();
-    expect(images, hasLength(3));
-    final finalProvider = images.last.image;
-    expect(((finalProvider as ResizeImage).imageProvider as NetworkImage).url,
-        _cover);
+    await _pumpUntil(
+        tester, () => PixivDetailPreviewRegistry.shared.length == 1);
+    expect(adapter.requests, candidates.take(2));
+    final image = tester.widgetList<Image>(find.byType(Image)).single;
+    final finalProvider = image.image as ResizeImage;
+    final apiProvider = finalProvider.imageProvider as StreamImageProvider;
+    expect(apiProvider, isA<WorkCoverProvider>());
+    expect(apiProvider.imageKey, contains(_cover));
+    expect(
+        apiProvider,
+        same(onlineCoverProvider(
+            url: _cover, identity: identity, headers: const {})));
     expect(onlinePixivDetailPreview(source, _comic())!.provider,
         same(finalProvider));
     expect(find.byIcon(Icons.image_not_supported_outlined), findsNothing);

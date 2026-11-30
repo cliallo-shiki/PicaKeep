@@ -38,6 +38,7 @@ import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_parsing.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
+import 'online_comic_context_menu.dart';
 
 /// 在线列表卡片的固定高度（164dp 基线，与搜索页/网络收藏页一致）。
 const double onlineComicListItemHeight = 164;
@@ -123,7 +124,7 @@ ImageProvider onlineCoverProvider({
   // 身份和异步请求共享同一快照，调用方后续修改 Map 不能改变已创建的请求。
   final requestHeaders = Map<String, String>.unmodifiable(headers);
   final key =
-      'cover|${identity?.key}|$url|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.localDataVersion.value}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
+      'cover|${identity?.key}|$url|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.onlineCoverResolutionKey(identity)}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
   return _cachedCoverProvider(
     key,
     () => identity == null
@@ -172,7 +173,7 @@ ImageProvider onlineComicCoverProvider({
       installationId: runtime?.installationId);
   final requestHeaders = Map<String, String>.unmodifiable(effectiveHeaders);
   final key =
-      'work|${identity?.key}|$url|${runtime?.scope}|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.localDataVersion.value}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
+      'work|${identity?.key}|$url|${runtime?.scope}|${_headersKey(requestHeaders)}|${requestCategory?.name}|${CoverCache.instance.viewRevision}|${App.onlineCoverResolutionKey(identity)}|${App.serviceConfigVersion.value}|${App.serviceRuntimeVersion.value}';
   final provider = _cachedCoverProvider(
       key,
       () => WorkCoverProvider(
@@ -254,6 +255,8 @@ class OnlineComicListItem extends StatelessWidget {
     required this.source,
     required this.comic,
     this.onTap,
+    this.onLongPress,
+    this.onBatchDownload,
     this.trailing,
     this.highlighted = false,
     this.requestCategory,
@@ -264,6 +267,8 @@ class OnlineComicListItem extends StatelessWidget {
 
   /// 自定义点击行为；为空时默认打开该源详情页。
   final void Function()? onTap;
+  final VoidCallback? onLongPress;
+  final VoidCallback? onBatchDownload;
 
   /// 卡片右侧附加内容（探索页用于"已屏蔽"占位说明）。
   final Widget? trailing;
@@ -347,13 +352,28 @@ class OnlineComicListItem extends StatelessWidget {
     final coverAccount = pixivDetailAccountIdentity(source);
     final coverId = comic.id;
     final coverUrl = comic.cover;
-    // 只有 Pixiv 为了写 registry 需要预计算 headers；其他源交给 helper 调一次，
-    // 避免声明式/自定义源的 imageProviderBuilder 已优先时仍无谓调用
-    // imageHeadersBuilder。
-    final coverHeaders = source.key == 'pixiv'
-        ? Map<String, String>.unmodifiable(
-            source.imageHeadersBuilder?.call(comic) ?? const <String, String>{})
-        : const <String, String>{};
+    final runtime = DeclarativeSources.runtimes[source.key];
+    final hasCustomBuilder =
+        source.imageProviderBuilder != null && runtime == null;
+    // Capture headers once so provider loading and display identity use the same account scope.
+    final coverHeaders = hasCustomBuilder
+        ? const <String, String>{}
+        : Map<String, String>.unmodifiable(
+            source.imageHeadersBuilder?.call(comic) ??
+                const <String, String>{});
+    // Local-data invalidation changes resolution, not the identity of the visible work.
+    final coverContentIdentity = [
+      source.key,
+      comic.id,
+      coverUrl,
+      coverAccount,
+      _headersKey(coverHeaders),
+      runtime?.scope,
+      requestCategory?.name,
+      CoverCache.instance.viewRevision,
+      App.serviceConfigVersion.value,
+      App.serviceRuntimeVersion.value,
+    ].join('|');
     String? observedBranch;
     final observationId = CoverObservation.enabled
         ? onlineCoverObservationId(source, comic)
@@ -361,7 +381,7 @@ class OnlineComicListItem extends StatelessWidget {
     final coverProvider = onlineComicCoverProvider(
       source: source,
       comic: comic,
-      headers: source.key == 'pixiv' ? coverHeaders : null,
+      headers: hasCustomBuilder ? null : coverHeaders,
       requestCategory: requestCategory,
       observeBranch:
           CoverObservation.enabled ? (branch) => observedBranch = branch : null,
@@ -401,6 +421,9 @@ class OnlineComicListItem extends StatelessWidget {
           : authors,
       imagePath: File(''),
       imageProvider: coverProvider,
+      // Resolution may refresh after a download while this visible work keeps its frame identity.
+      coverKey: ValueKey<String>('online-cover-$coverContentIdentity'),
+      gaplessCoverPlayback: true,
       onCoverError: (error, _) =>
           reportOnlineCoverFailure(source, comic, error),
       onCoverReady: source.key != 'pixiv'
@@ -436,8 +459,13 @@ class OnlineComicListItem extends StatelessWidget {
               ? Text('ID: ${comic.id}')
               : null,
       onTap: onTap ?? () => openOnlineComic(context, source, comic),
-      onLongTap: () => showComicBlocking(context, comic),
-      onSecondaryTap: (_) => showComicBlocking(context, comic),
+      onLongTap: onLongPress ?? () => showComicBlocking(context, comic),
+      onSecondaryTap: (details) => showOnlineComicContextMenu(
+        context: context,
+        comic: comic,
+        globalPosition: details.globalPosition,
+        onBatchDownload: onBatchDownload,
+      ),
     );
     final trailingWidget = trailing;
     if (trailingWidget == null) return tile;

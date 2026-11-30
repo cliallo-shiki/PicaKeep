@@ -11,12 +11,15 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app.dart' show App;
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart'
     show illustWaterfallColumnsSettingIndex;
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
 import 'package:picakeep/network/res.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show OnlineBatchDownloadEntryBuilder;
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
@@ -27,9 +30,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 // ─────────────────────────────────────────────────────────────────────────────
 //  067 P0：Pixiv 搜索结果瀑布流
 //
-//  只测"Pixiv 分支"的正向行为 + "非 Pixiv 不变"的负向行为。既有 2770 行的
-//  `online_search_result_page_test.dart` 不动（它的夹具全是 alpha/beta 等非 Pixiv
-//  源，换布局不影响它们）。
+//  只测"Pixiv 分支"的正向行为 + "非 Pixiv 不变"的负向行为；瀑布流长按多选
+//  也在这里覆盖，避免把推荐卡的手势路由只留在普通列表测试中。
 // ─────────────────────────────────────────────────────────────────────────────
 
 class _Paths extends PathProviderPlatform {
@@ -126,8 +128,7 @@ class _Handle {
   final String key;
   final requests = <({String keyword, int page, String option})>[];
   final List<Completer<Res<List<BaseComic>>>> pending = [];
-  Future<Res<List<BaseComic>>> load(
-      String keyword, int page, String option) {
+  Future<Res<List<BaseComic>>> load(String keyword, int page, String option) {
     requests.add((keyword: keyword, page: page, option: option));
     final completer = Completer<Res<List<BaseComic>>>();
     pending.add(completer);
@@ -139,8 +140,7 @@ class _Handle {
   }
 }
 
-PixivComicBrief _pixiv(String id, {int? width, int? height}) =>
-    PixivComicBrief(
+PixivComicBrief _pixiv(String id, {int? width, int? height}) => PixivComicBrief(
       id: id,
       title: '作品$id',
       author: '作者$id',
@@ -160,8 +160,7 @@ ComicSource _pixivSource(_Handle handle) => ComicSource.named(
       data: <String, dynamic>{'token': 'offline-account'},
       searchPageData: SearchPageData(
         defaultOption: 'date_d',
-        loadPage: (keyword, page, option) =>
-            handle.load(keyword, page, option),
+        loadPage: (keyword, page, option) => handle.load(keyword, page, option),
       ),
       comicPageBuilder: (comic) => Scaffold(body: Text('detail-${comic.id}')),
       imageHeadersBuilder: (_) => const {
@@ -176,8 +175,7 @@ ComicSource _otherSource(_Handle handle) => ComicSource.named(
       data: <String, dynamic>{'token': 'offline-account'},
       searchPageData: SearchPageData(
         defaultOption: 'a1',
-        loadPage: (keyword, page, option) =>
-            handle.load(keyword, page, option),
+        loadPage: (keyword, page, option) => handle.load(keyword, page, option),
       ),
       comicPageBuilder: (comic) => Scaffold(body: Text('detail-${comic.id}')),
     );
@@ -261,8 +259,12 @@ void main() {
       ..addAll(sources);
   }
 
-  Future<void> pumpPage(WidgetTester tester, ComicSource source,
-      {Size size = const Size(390, 844)}) async {
+  Future<void> pumpPage(
+    WidgetTester tester,
+    ComicSource source, {
+    Size size = const Size(390, 844),
+    OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
+  }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -271,6 +273,7 @@ void main() {
         source: source,
         keyword: 'kw',
         option: '',
+        batchDownloadEntryBuilder: batchDownloadEntryBuilder,
       ),
     ));
     await tester.pump();
@@ -279,10 +282,9 @@ void main() {
   SliverMasonryGrid masonry(WidgetTester tester) =>
       tester.widget<SliverMasonryGrid>(find.byType(SliverMasonryGrid));
 
-  int columns(WidgetTester tester) =>
-      (masonry(tester).gridDelegate
-              as SliverSimpleGridDelegateWithFixedCrossAxisCount)
-          .crossAxisCount;
+  int columns(WidgetTester tester) => (masonry(tester).gridDelegate
+          as SliverSimpleGridDelegateWithFixedCrossAxisCount)
+      .crossAxisCount;
 
   /// 取某张卡的可视矩形（按 id 定位里层 `ValueKey`）。
   Rect cardRect(WidgetTester tester, String id) =>
@@ -297,8 +299,7 @@ void main() {
       await pumpPage(tester, ComicSource.sources.single);
       handle.complete(
           0,
-          Res<List<BaseComic>>(
-              [for (var i = 0; i < 6; i++) _pixiv('$i')],
+          Res<List<BaseComic>>([for (var i = 0; i < 6; i++) _pixiv('$i')],
               subData: 3));
       await tester.pumpAndSettle();
 
@@ -348,8 +349,9 @@ void main() {
       final rects = {for (final id in ids) id: cardRect(tester, id)};
       final byLeft = <double, List<({String id, Rect rect})>>{};
       for (final entry in rects.entries) {
-        byLeft.putIfAbsent(entry.value.left, () => []).add(
-            (id: entry.key, rect: entry.value));
+        byLeft
+            .putIfAbsent(entry.value.left, () => [])
+            .add((id: entry.key, rect: entry.value));
       }
       expect(byLeft, hasLength(2), reason: '2 列 = 两个 left 边界');
 
@@ -385,14 +387,12 @@ void main() {
 
       handle.complete(
           0,
-          Res<List<BaseComic>>(
-              [for (var i = 0; i < 12; i++) _pixiv('$i')],
+          Res<List<BaseComic>>([for (var i = 0; i < 12; i++) _pixiv('$i')],
               subData: 3));
       await tester.pumpAndSettle();
       expect(handle.requests, hasLength(1));
 
-      await tester.drag(
-          find.byType(CustomScrollView), const Offset(0, -4000));
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -4000));
       // 续页请求会挂起（loading 态一直转圈），不能用 pumpAndSettle。
       await tester.pump();
       await tester.pump();
@@ -426,16 +426,45 @@ void main() {
       expect(handle.requests.last.page, 1);
     });
 
-    testWidgets('卡片长按打开屏蔽菜单（瀑布流入门既有行为）', (tester) async {
+    testWidgets('瀑布流长按开启多选，点选与统一下载不提前入队', (tester) async {
       final handle = _Handle('pixiv');
       useSources(<ComicSource>[_pixivSource(handle)]);
-      await pumpPage(tester, ComicSource.sources.single);
-      handle.complete(0, Res<List<BaseComic>>([_pixiv('x')], subData: 1));
+      final resolved = <String>[];
+      final enqueued = <String>[];
+      await pumpPage(
+        tester,
+        ComicSource.sources.single,
+        batchDownloadEntryBuilder: (context, source, comic, key) async {
+          resolved.add(comic.id);
+          return BatchDownloadEntry(
+            key: key,
+            title: comic.title,
+            enqueue: () async {
+              enqueued.add(comic.id);
+              return const Res<bool>(true);
+            },
+          );
+        },
+      );
+      handle.complete(
+          0, Res<List<BaseComic>>([_pixiv('x'), _pixiv('y')], subData: 1));
       await tester.pumpAndSettle();
 
       await tester.longPress(find.byKey(const ValueKey('pixiv-search-item-x')));
       await tester.pumpAndSettle();
-      expect(find.text('屏蔽'), findsWidgets);
+      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(find.text('屏蔽'), findsNothing, reason: '搜索瀑布流长按优先进入多选');
+
+      await tester.tap(find.byKey(const ValueKey('pixiv-search-item-y')));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 2 项'), findsOneWidget);
+      expect(resolved, ['x', 'y']);
+      expect(enqueued, isEmpty, reason: '选择作品阶段不得直接提交下载');
+
+      await tester.tap(find.widgetWithText(FilledButton, '下载'));
+      await tester.pumpAndSettle();
+      expect(enqueued, ['x', 'y'], reason: '按选择顺序统一加入队列');
+      expect(find.text('已选 2 项'), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
@@ -471,8 +500,7 @@ void main() {
       await tester.pump();
       expect(handle.requests, hasLength(2));
       handle.complete(
-          1,
-          Res<List<BaseComic>>([_pixiv('dup'), _pixiv('p2')], subData: 3));
+          1, Res<List<BaseComic>>([_pixiv('dup'), _pixiv('p2')], subData: 3));
       await tester.pumpAndSettle();
 
       expect(tester.takeException(), isNull,
@@ -485,8 +513,7 @@ void main() {
     // `_visibleItems` 在 `83='1'` 时直接隐藏被屏蔽条目（不占位），
     // 只有 `83='0'` 才会把 `blockedBy` 传给卡片、由卡片渲染**带比例的占位卡**。
     // 这条路径此前没有任何测试覆盖，属于验收项"不重叠、不越界"的空白。
-    testWidgets('settings[83]=0 时被屏蔽作品显示带比例占位卡，不重叠不越界',
-        (tester) async {
+    testWidgets('settings[83]=0 时被屏蔽作品显示带比例占位卡，不重叠不越界', (tester) async {
       final handle = _Handle('pixiv');
       useSources(<ComicSource>[_pixivSource(handle)]);
       appdata.settings[illustWaterfallColumnsSettingIndex] = '2';
@@ -530,8 +557,7 @@ void main() {
         expect(rects[i].left, greaterThanOrEqualTo(-0.5));
         expect(rects[i].right, lessThanOrEqualTo(pageWidth + 0.5));
         for (var j = i + 1; j < rects.length; j++) {
-          expect(rects[i].overlaps(rects[j]), isFalse,
-              reason: '占位卡与普通卡不得重叠');
+          expect(rects[i].overlaps(rects[j]), isFalse, reason: '占位卡与普通卡不得重叠');
         }
       }
     });
@@ -544,8 +570,7 @@ void main() {
       await pumpPage(tester, ComicSource.sources.single);
       handle.complete(
           0,
-          Res<List<BaseComic>>(
-              [for (var i = 0; i < 8; i++) _FakeComic('a$i')],
+          Res<List<BaseComic>>([for (var i = 0; i < 8; i++) _FakeComic('a$i')],
               subData: 2));
       await tester.pumpAndSettle();
 
@@ -590,10 +615,9 @@ void main() {
       expect(card.source.key, 'pixiv');
       expect(card.bookmarks, isNotNull);
       expect(card.actionsEnabled, isTrue);
-      final waterfall = tester.widget<OnlineWaterfallCard>(
-          find.descendant(
-              of: find.byKey(const ValueKey('pixiv-search-item-y')),
-              matching: find.byType(OnlineWaterfallCard)));
+      final waterfall = tester.widget<OnlineWaterfallCard>(find.descendant(
+          of: find.byKey(const ValueKey('pixiv-search-item-y')),
+          matching: find.byType(OnlineWaterfallCard)));
       // 关键：必须是 recommendTags（false），不是 search 档（true）。
       expect(waterfall.tagConfig.showTags, isFalse,
           reason: '搜索页换卡后应读 recommendTags，旧 search 档不再生效');

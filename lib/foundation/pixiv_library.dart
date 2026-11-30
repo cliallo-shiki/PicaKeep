@@ -19,8 +19,10 @@ import 'pixiv_snapshot_copy_worker.dart';
 
 part 'pixiv_library_maintenance.dart';
 
-const pixivTransferPolicyIndex = 161;
-const pixivFolderDeletePolicyIndex = 162;
+/// 18 计划 §6.3 步骤 2.3：新布局索引 149（原旧 161）。
+const pixivTransferPolicyIndex = 149;
+/// 新布局索引 150（原旧 162）。
+const pixivFolderDeletePolicyIndex = 150;
 
 /// M3 batch journal 的增量写间隔 K（074 §4 P1-2）。
 ///
@@ -479,8 +481,23 @@ class PixivLibrary {
     }
   }
 
-  PixivRecord? find(String folderId, String workId) =>
-      records(folder(folderId)).where((r) => r.id == workId).firstOrNull;
+  PixivRecord? find(String folderId, String workId) {
+    final target = folder(folderId);
+    final file = p.join(target.path, 'download.db');
+    if (!File(file).existsSync()) return null;
+    final db = sqlite3.open(file, mode: OpenMode.readOnly);
+    try {
+      final rows = db.select('SELECT * FROM download WHERE id = ? LIMIT 1', [
+        workId,
+      ]);
+      return rows.isEmpty
+          ? null
+          : PixivRecord(target, Map<String, Object?>.from(rows.single));
+    } finally {
+      db.dispose();
+    }
+  }
+
   List<PixivRecord> copiesOf(String workId) =>
       [for (final f in folders()) ...records(f).where((r) => r.id == workId)];
 

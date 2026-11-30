@@ -49,14 +49,64 @@ Future<bool> showOnlineChapterDownloadSelection(
   });
 }
 
+/// Selects available chapters without enqueueing them. The caller owns the
+/// returned indexes and may stage them in a page-scoped batch session.
+Future<List<int>?> showOnlineChapterDownloadSelectionDeferred(
+  BuildContext context, {
+  required String title,
+  required List<String> chapterNames,
+  required String sourceKey,
+  required List<String> candidateIds,
+  Map<int, ChapterDownloadStatus>? initialStatuses,
+  bool Function()? initialStatusesAreCurrent,
+  bool refreshStatusesOnQueueChange = true,
+}) async {
+  final source = ComicSource.find(sourceKey);
+  final account = source?.data['token'];
+  List<int>? selectedIndexes;
+  final confirmed = await showChapterDownloadSelection(
+    context,
+    title: title,
+    chapterNames: chapterNames,
+    identity: '$sourceKey/${candidateIds.join("|")}',
+    loadStatuses: () => OnlineDownloadManager.instance.chapterStatuses(
+        sourceKey: sourceKey,
+        candidateIds: candidateIds,
+        chapterCount: chapterNames.length),
+    statusChanges: refreshStatusesOnQueueChange
+        ? Listenable.merge(
+            [OnlineDownloadManager.instance.version, App.localDataVersion])
+        : null,
+    deferEnqueue: true,
+    initialStatuses: initialStatuses,
+    initialStatusesAreCurrent: initialStatusesAreCurrent,
+    onSubmit: (indexes) async {
+      if (!identical(source, ComicSource.find(sourceKey)) ||
+          source?.data['token'] != account) {
+        return const Res.error('账号或来源已改变，请重新选择');
+      }
+      selectedIndexes = List<int>.unmodifiable(indexes);
+      return const Res(true);
+    },
+    onSelection: (indexes) {
+      selectedIndexes = List<int>.unmodifiable(indexes);
+    },
+  );
+  return confirmed ? selectedIndexes : null;
+}
+
 Future<bool> showChapterDownloadSelection(
   BuildContext context, {
   required String title,
   required List<String> chapterNames,
   required Future<Map<int, ChapterDownloadStatus>> Function() loadStatuses,
   required Future<Res<bool>> Function(List<int>) onSubmit,
+  void Function(List<int>)? onSelection,
   Listenable? statusChanges,
   String? identity,
+  bool deferEnqueue = false,
+  Map<int, ChapterDownloadStatus>? initialStatuses,
+  bool Function()? initialStatusesAreCurrent,
 }) async {
   if (identity != null && !_openChapterPanels.add(identity)) return false;
   try {
@@ -74,6 +124,10 @@ Future<bool> showChapterDownloadSelection(
               loadStatuses: loadStatuses,
               statusChanges: statusChanges,
               onSubmit: onSubmit,
+              onSelection: onSelection,
+              deferEnqueue: deferEnqueue,
+              initialStatuses: initialStatuses,
+              initialStatusesAreCurrent: initialStatusesAreCurrent,
               onSuccess: () => Navigator.of(sheetContext).pop(true),
               onCancel: () => Navigator.of(sheetContext).pop(false),
             ),
@@ -105,7 +159,11 @@ class ChapterDownloadSelection extends StatefulWidget {
     required this.onSubmit,
     required this.onSuccess,
     required this.onCancel,
+    this.onSelection,
+    this.deferEnqueue = false,
     this.statusChanges,
+    this.initialStatuses,
+    this.initialStatusesAreCurrent,
   });
   final String title;
   final List<String> chapterNames;
@@ -113,7 +171,11 @@ class ChapterDownloadSelection extends StatefulWidget {
   final Future<Res<bool>> Function(List<int>) onSubmit;
   final VoidCallback onSuccess;
   final VoidCallback onCancel;
+  final void Function(List<int>)? onSelection;
+  final bool deferEnqueue;
   final Listenable? statusChanges;
+  final Map<int, ChapterDownloadStatus>? initialStatuses;
+  final bool Function()? initialStatusesAreCurrent;
 
   @override
   State<ChapterDownloadSelection> createState() =>
@@ -150,7 +212,14 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
     super.initState();
     _ticker = createTicker(_autoScroll);
     widget.statusChanges?.addListener(_scheduleRefresh);
-    _refresh();
+    final initialStatuses = widget.initialStatuses;
+    if (initialStatuses != null &&
+        (widget.initialStatusesAreCurrent?.call() ?? true)) {
+      _statuses = Map.of(initialStatuses);
+      _loading = false;
+    } else {
+      _refresh();
+    }
   }
 
   @override
@@ -354,19 +423,27 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
       _submitting = true;
       _submitError = null;
     });
-    final ticket = beginOperationFeedback(context, '正在加入下载队列…',
-        kind: OperationFeedbackKind.download);
+    final ticket = beginOperationFeedback(
+      context,
+      widget.deferEnqueue ? '正在暂存章节选择…' : '正在加入下载队列…',
+      kind: OperationFeedbackKind.download,
+    );
     try {
       final result = await widget.onSubmit(indexes);
       if (!mounted || generation != _generation) return;
       if (result.error || result.data != true) {
-        ticket.finish('入队失败，请重试', status: OperationFeedbackStatus.failed);
+        ticket.finish(widget.deferEnqueue ? '暂存失败，请重试' : '入队失败，请重试',
+            status: OperationFeedbackStatus.failed);
         setState(() {
-          _submitError =
-              result.error ? result.errorMessageWithoutNull : '未加入下载队列';
+          _submitError = result.error
+              ? result.errorMessageWithoutNull
+              : widget.deferEnqueue
+                  ? '未暂存章节选择'
+                  : '未加入下载队列';
         });
       } else {
         ticket.cancel();
+        widget.onSelection?.call(List<int>.unmodifiable(indexes));
         setState(() {
           _submitting = false;
           _completed = true;
@@ -376,7 +453,8 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
         });
       }
     } catch (error) {
-      ticket.finish('入队失败，请重试', status: OperationFeedbackStatus.failed);
+      ticket.finish(widget.deferEnqueue ? '暂存失败，请重试' : '入队失败，请重试',
+          status: OperationFeedbackStatus.failed);
       if (mounted && generation == _generation) {
         setState(() {
           _submitError = '加入下载队列失败：$error';
@@ -577,10 +655,14 @@ class _ChapterDownloadSelectionState extends State<ChapterDownloadSelection>
                                 ? _submit
                                 : null,
                             child: Text(_completed
-                                ? '已加入队列'
+                                ? widget.deferEnqueue
+                                    ? '已暂存'
+                                    : '已加入队列'
                                 : _submitting
-                                    ? '正在加入队列'
-                                    : '下载所选（${_selected.length}）'))),
+                                    ? widget.deferEnqueue
+                                        ? '正在暂存'
+                                        : '正在加入队列'
+                                    : '${widget.deferEnqueue ? "暂存所选" : "下载所选"}（${_selected.length}）'))),
                   ]),
                 ]),
           )));

@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show SemanticsAction;
+import 'dart:ui' show ImageByteFormat, SemanticsAction;
 
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/built_in/ehentai.dart';
 import 'package:picakeep/comic_source/built_in/jm.dart';
@@ -18,18 +22,36 @@ import 'package:picakeep/pages/online_search/online_search_page.dart';
 import 'package:picakeep/pages/online_search/online_search_logic.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
+import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/image_pipeline/image_disk_quota.dart';
 import 'package:picakeep/foundation/eh_site_filter_preference.dart';
+import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/local_favorite_group_service.dart';
+import 'package:picakeep/foundation/local_trash_store.dart';
+import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/nhentai_network/models.dart';
 import 'package:picakeep/network/res.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show OnlineBatchDownloadEntryBuilder;
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
+import 'package:picakeep/network/online_image/online_image_manager.dart';
+
+import 'support/http_image_fixture.dart';
+import 'support/cover_lifecycle_fixture.dart';
+import 'support/image_disk_quota_fixture.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  测试替身:路径、图片 HTTP、假源、假漫画
@@ -123,16 +145,19 @@ class _FakeHttpResponse implements HttpClientResponse {
 }
 
 class _FakeComic extends BaseComic {
-  _FakeComic(this.id, {String? title, List<String>? tags, String? author})
+  _FakeComic(this.id,
+      {String? title, List<String>? tags, String? author, String? coverUrl})
       : _title = title ?? 'comic-$id',
         _tags = tags ?? const <String>[],
-        _author = author ?? 'author-$id';
+        _author = author ?? 'author-$id',
+        _coverUrl = coverUrl ?? 'https://example.invalid/$id.jpg';
 
   @override
   final String id;
   final String _title;
   final List<String> _tags;
   final String _author;
+  String _coverUrl;
 
   @override
   String get title => _title;
@@ -141,7 +166,9 @@ class _FakeComic extends BaseComic {
   String get subTitle => _author;
 
   @override
-  String get cover => 'https://example.invalid/$id.jpg';
+  String get cover => _coverUrl;
+
+  set cover(String value) => _coverUrl = value;
 
   @override
   List<String> get tags => _tags;
@@ -205,6 +232,7 @@ ComicSource _buildSource({
   bool loggedIn = true,
   String? detailLabel,
   ImageHeadersBuilder? headersBuilder,
+  ImageProvider Function(String url)? coverBuilder,
 }) {
   return ComicSource.named(
     key: key,
@@ -227,6 +255,7 @@ ComicSource _buildSource({
             handle.headerBuilds++;
             return headersBuilder(comic);
           },
+    imageProviderBuilder: coverBuilder,
   );
 }
 
@@ -260,6 +289,15 @@ void main() {
   });
 
   tearDownAll(() async {
+    await flushWorkCoverPreparation();
+    await CoverCache.instance.flush();
+    await LocalFavoritesManager().settleQueue();
+    await LocalFavoriteGroupService.instance.dispose();
+    await LocalFavoritesManager().dispose();
+    await LocalFavoriteGroupService.instance.debugReset();
+    LocalTrashStore.instance.dispose();
+    await ImageDiskQuota.overrideForTesting?.drain();
+    await closeCoverLifecycleFixture();
     await LogFileService.instance.dispose();
     HttpOverrides.global = originalHttpOverrides;
     PathProviderPlatform.instance = originalPaths;
@@ -311,6 +349,7 @@ void main() {
     String keyword = 'kw',
     String option = '',
     Size? size,
+    OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
   }) async {
     if (size != null) {
       tester.view.physicalSize = size;
@@ -323,6 +362,7 @@ void main() {
           source: source,
           keyword: keyword,
           option: option,
+          batchDownloadEntryBuilder: batchDownloadEntryBuilder,
         ),
       ),
     );
@@ -372,6 +412,231 @@ void main() {
       List<BaseComic>.generate(8, (i) => _FakeComic('$page-$i'));
 
   // ───────────────────────────────────────────────────────────────────────────
+  testWidgets('普通搜索结果保留稳定条目 key 并启用封面旧帧连续性', (tester) async {
+    final handle = _Handle('alpha');
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources(<ComicSource>[source]);
+
+    await pumpPage(tester, source);
+    handle.complete(0, ok(scrollablePage(1)));
+    await tester.pump();
+
+    final itemFinder = find.byKey(const ValueKey('online-search-alpha-1-0'));
+    expect(itemFinder, findsOneWidget);
+    final tile = tester.widget<DownloadedComicTile>(find.descendant(
+      of: itemFinder,
+      matching: find.byType(DownloadedComicTile),
+    ));
+    expect(tile.gaplessCoverPlayback, isTrue);
+  });
+
+  testWidgets('连续搜索续页保留同一查询的入场历史', (tester) async {
+    final handle = _Handle('alpha');
+    configureCoverLifecycleSqlite();
+    final previousMotion = appdata.settings[coverMotionEnabledSettingIndex];
+    appdata.settings[coverMotionEnabledSettingIndex] = '1';
+    addTearDown(() => appdata.settings[coverMotionEnabledSettingIndex] = previousMotion);
+    final source = _buildSource(
+      key: 'alpha',
+      name: 'Alpha',
+      handle: handle,
+      coverBuilder: (_) => MemoryImage(_transparentPng),
+    );
+    useSources(<ComicSource>[source]);
+
+    await pumpPage(tester, source, size: const Size(400, 800));
+    handle.complete(0, ok(scrollablePage(1), subData: 2));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+
+    final hostFinder = find.byType(CoverMotionPageHost);
+    final firstCard = find.byKey(const ValueKey('online-search-alpha-1-0'));
+    expect(firstCard, findsOneWidget);
+    double entranceOpacity(Finder card) {
+      final opacities = find.ancestor(of: card, matching: find.byType(Opacity));
+      return opacities.evaluate().isEmpty
+          ? 1
+          : tester.widget<Opacity>(opacities.first).opacity;
+    }
+
+    final firstScope = CoverMotionScope.maybeOf(tester.element(firstCard))!;
+    final firstPlayedIds = Set<String>.of(firstScope.playedIds);
+    expect(firstPlayedIds, isNotEmpty, reason: '首屏卡片完成入场后应记录在搜索宿主中');
+    expect(entranceOpacity(firstCard), 1);
+    final firstPageScope =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    expect(handle.requests.map((request) => request.page), [1]);
+
+    await tester.drag(find.byType(ListView).first, const Offset(0, -2000));
+    await tester.pump();
+    expect(handle.requests.map((request) => request.page), [1, 2]);
+
+    handle.complete(1, ok(scrollablePage(2), subData: 2));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+
+    final extendedScope =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    expect(extendedScope, firstPageScope, reason: '连续续页新增条目不应清空已播放卡片的历史');
+    final nextPageCard = find.byKey(const ValueKey('online-search-alpha-2-0'));
+    expect(nextPageCard, findsOneWidget);
+    expect(
+      CoverMotionScope.maybeOf(tester.element(nextPageCard))!.playedIds,
+      containsAll(firstPlayedIds),
+    );
+
+    await tester.drag(find.byType(ListView).first, const Offset(0, 2000));
+    await tester.pump();
+    await tester.pump();
+    expect(firstCard, findsOneWidget);
+    expect(entranceOpacity(firstCard), 1, reason: '续页后滚回已播卡片时应保持入场终态');
+  });
+
+  testWidgets('生产搜索列表在本地数据通知期间保留邻卡帧和目标旧帧', (tester) async {
+    final red = img.encodePng(img.Image(width: 24, height: 32)
+      ..clear(img.ColorRgba8(210, 35, 45, 255)));
+    final blue = img.encodePng(img.Image(width: 24, height: 32)
+      ..clear(img.ColorRgba8(35, 90, 215, 255)));
+    final fixture = await HttpImageFixture.start((uri, _) {
+      if (uri.path == '/target-old.png') return HttpImageReply(red);
+      return HttpImageReply(blue);
+    });
+    final previousImageManager = workCoverImageManagerForTesting;
+    final previousQuota = ImageDiskQuota.overrideForTesting;
+    configureCoverLifecycleSqlite();
+    installTaskDiskQuota(() => [App.dataPath, App.cachePath]);
+    addTearDown(() => ImageDiskQuota.overrideForTesting = previousQuota);
+    addTearDown(fixture.close);
+    final imageDio = directImageDio();
+    workCoverImageManagerForTesting = OnlineImageManager.forTesting(imageDio);
+    addTearDown(() {
+      workCoverImageManagerForTesting = previousImageManager;
+      imageDio.close(force: true);
+    });
+
+    final previousMotion = appdata.settings[coverMotionEnabledSettingIndex];
+    appdata.settings[coverMotionEnabledSettingIndex] = '0';
+    addTearDown(() => appdata.settings[coverMotionEnabledSettingIndex] = previousMotion);
+
+    final target = _FakeComic('1-0', coverUrl: fixture.url('/target-old.png'));
+    final neighbor = _FakeComic('1-1', coverUrl: fixture.url('/neighbor.png'));
+    final handle = _Handle('alpha')
+      ..responder = (_, __, ___) async => ok(<BaseComic>[
+            target,
+            neighbor,
+            for (var i = 2; i < 8; i++)
+              _FakeComic('1-$i', coverUrl: fixture.url('/other-$i.png')),
+          ], subData: 8);
+    final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+    useSources(<ComicSource>[source]);
+
+    final rebuildVersion = ValueNotifier<int>(0);
+    final previousUpdater = App.updater;
+    var appRefreshCalls = 0;
+    App.updater = () {
+      appRefreshCalls++;
+      rebuildVersion.value++;
+    };
+    addTearDown(() {
+      App.updater = previousUpdater;
+      rebuildVersion.dispose();
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      home: ValueListenableBuilder<int>(
+        valueListenable: rebuildVersion,
+        builder: (context, _, __) => OnlineSearchResultPage(
+          source: source,
+          keyword: 'kw',
+          option: '',
+        ),
+      ),
+    ));
+    await tester.pump();
+
+    final targetCard = find.byKey(const ValueKey('online-search-alpha-1-0'));
+    final neighborCard = find.byKey(const ValueKey('online-search-alpha-1-1'));
+    for (var attempt = 0;
+        attempt < 40 &&
+            (targetCard.evaluate().isEmpty || neighborCard.evaluate().isEmpty);
+        attempt++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(targetCard, findsOneWidget);
+    expect(neighborCard, findsOneWidget);
+    List<RenderImage> coverRenders() => find
+        .byType(RawImage)
+        .evaluate()
+        .map((element) => element.renderObject)
+        .whereType<RenderImage>()
+        .toList(growable: false);
+    bool hasFrames() {
+      final renders = coverRenders();
+      return renders.length >= 2 &&
+          renders[0].image != null &&
+          renders[1].image != null;
+    }
+
+    for (var attempt = 0; attempt < 240 && !hasFrames(); attempt++) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(
+      hasFrames(),
+      isTrue,
+      reason: '真实搜索卡片必须先有可见封面帧；'
+          'requests=${fixture.requests.map((uri) => uri.path).toList()} '
+          'logs=${LogManager.logs.reversed.take(5).map((log) => log.content).toList()}',
+    );
+
+    Future<List<int>> centerPixel(int index) async {
+      final frame = coverRenders()[index].image!;
+      final bytes = (await tester
+          .runAsync(() => frame.toByteData(format: ImageByteFormat.rawRgba)))!;
+      final pixelOffset =
+          ((frame.height ~/ 2) * frame.width + (frame.width ~/ 2)) * 4;
+      return bytes.buffer
+          .asUint8List(bytes.offsetInBytes, bytes.lengthInBytes)
+          .sublist(pixelOffset, pixelOffset + 4);
+    }
+
+    expect(await centerPixel(0), [210, 35, 45, 255]);
+    expect(await centerPixel(1), [35, 90, 215, 255]);
+
+    final list = find.byType(ListView);
+    await tester.drag(list, const Offset(0, -70));
+    await tester.pump(const Duration(milliseconds: 16));
+    final scrollController = tester.widget<ListView>(list).controller!;
+    expect(scrollController.position.maxScrollExtent, greaterThan(0));
+    expect(scrollController.position.pixels, greaterThan(0));
+
+    final gesture = await tester.startGesture(tester.getCenter(list));
+    await gesture.moveBy(const Offset(0, -30));
+    await tester.pump(const Duration(milliseconds: 16));
+
+    final requestsBeforeNotification = fixture.requests.length;
+    final localVersion = App.localDataVersion.value;
+    App.notifyLocalDataChanged(
+      refreshApp: false,
+      coverIdentity: CoverIdentity.fromSource('alpha', target.id),
+    );
+    expect(App.localDataVersion.value, localVersion + 1);
+    await tester.pump();
+    expect(appRefreshCalls, 0, reason: '普通下载提交不应触发根 App.updater 重建整个导航树');
+    expect(await centerPixel(0), [210, 35, 45, 255]);
+    expect(await centerPixel(1), [35, 90, 215, 255]);
+    expect(fixture.requests, hasLength(requestsBeforeNotification),
+        reason: '提交通知不得使搜索宿主重新解析当前结果封面');
+    expect(scrollController.position.pixels, greaterThan(0),
+        reason: '下载完成通知期间列表仍处于滚动位置');
+    await gesture.up();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+  });
+
   //  A01 初始选项规范化
   // ───────────────────────────────────────────────────────────────────────────
 
@@ -544,8 +809,7 @@ void main() {
   // ───────────────────────────────────────────────────────────────────────────
 
   group('A03 顶栏自适应', () {
-    testWidgets('400dp 顶栏只有切源与选项两个图标,399dp 与 360dp 折叠为更多菜单',
-        (tester) async {
+    testWidgets('400dp 顶栏只有切源与选项两个图标,399dp 与 360dp 折叠为更多菜单', (tester) async {
       final handle = _Handle('alpha');
       final source = _buildSource(
         key: 'alpha',
@@ -1284,8 +1548,7 @@ void main() {
       final beforeRetry = handle.requests.length;
       await tester.drag(find.byType(ListView), const Offset(0, -3000));
       await tester.pump();
-      expect(handle.requests.length, beforeRetry,
-          reason: '续页失败后滚动触底不得自动重发同一页');
+      expect(handle.requests.length, beforeRetry, reason: '续页失败后滚动触底不得自动重发同一页');
       expect(handle.requests.last.page, 2);
 
       // 显式重试才重发:错误条「重试」走 `_search(loadMore: true, targetPage: _failedPage)`。
@@ -1309,8 +1572,7 @@ void main() {
 
       expect(find.text('boom'), findsOneWidget);
       expect(find.text('继续加载'), findsNothing);
-      expect(handle.requests.map((r) => r.page), [1],
-          reason: '错误态下自动续页必须退出');
+      expect(handle.requests.map((r) => r.page), [1], reason: '错误态下自动续页必须退出');
 
       await tester.tap(find.text('重试'));
       await tester.pumpAndSettle();
@@ -1338,16 +1600,14 @@ void main() {
       await pumpPage(tester, source);
       await tester.pumpAndSettle();
 
-      expect(requests, [1, 2, 3, 4],
-          reason: '首屏 1 次 + 自动续页上限 3 次,之后不得再发');
-      expect(find.text('已自动续页多次仍无可用结果，请调整筛选或重新搜索'),
-          findsOneWidget);
+      expect(requests, [1, 2, 3, 4], reason: '首屏 1 次 + 自动续页上限 3 次,之后不得再发');
+      expect(find.text('已自动续页多次仍无可用结果，请调整筛选或重新搜索'), findsOneWidget);
     });
 
     testWidgets('短列表自动续页直到可滚动', (tester) async {
       final handle = _Handle('alpha')
-        ..responder = (_, page, __) async => ok(
-            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+        ..responder = (_, page, __) async =>
+            ok(List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
 
@@ -1364,8 +1624,8 @@ void main() {
 
     testWidgets('短列表到末页即停', (tester) async {
       final handle = _Handle('alpha')
-        ..responder = (_, page, __) async => ok(
-            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 2);
+        ..responder = (_, page, __) async =>
+            ok(List.generate(2, (i) => _FakeComic('$page-$i')), subData: 2);
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
 
@@ -1969,8 +2229,9 @@ void main() {
     await tester.pump();
     expect(find.text('comic-1-0'), findsOneWidget);
     // 分段仍是 1..3:列表项数 = 3 页 × 8 条(没有因为切模式丢 raw 页)。
-    final delegate = tester.widget<ListView>(find.byType(ListView)).childrenDelegate
-        as SliverChildBuilderDelegate;
+    final delegate = tester
+        .widget<ListView>(find.byType(ListView))
+        .childrenDelegate as SliverChildBuilderDelegate;
     expect(delegate.childCount, 24);
     // 第 2 页的条目仍在同一分段里(滚到它所在位置即可见)。
     tester
@@ -2151,8 +2412,7 @@ void main() {
     expect((await session(1)).subData, 2);
     expect((await session(2)).subData, 2);
   });
-  testWidgets(
-      'Round 19 remote empty page with real next auto-continues',
+  testWidgets('Round 19 remote empty page with real next auto-continues',
       (tester) async {
     final requests = <int>[];
     final source = ComicSource.named(
@@ -2211,14 +2471,15 @@ void main() {
   group('A18 返回重载与账号摘要判废', () {
     /// 用真实内置 key，才走 `searchSourceLoginDigest` 的账号摘要分支；合成
     /// key（如 `alpha`）落在 default，仍是整份 data 的哈希，测不到修复。
-    _Handle handleWithPages({int pages = 3, int perPage = 2}) => _Handle('picacg')
-      ..responder = (_, page, __) async => ok(
-          List.generate(perPage, (i) => _FakeComic('$page-$i')), subData: pages);
+    _Handle handleWithPages({int pages = 3, int perPage = 2}) =>
+        _Handle('picacg')
+          ..responder = (_, page, __) async => ok(
+              List.generate(perPage, (i) => _FakeComic('$page-$i')),
+              subData: pages);
 
     testWidgets('甲 详情期间写非登录字段返回后不重搜、已加载页保留', (tester) async {
       final handle = handleWithPages();
-      final source =
-          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      final source = _buildSource(key: 'picacg', name: 'Pica', handle: handle);
       useSources([source]);
 
       await pumpPage(tester, source);
@@ -2236,18 +2497,15 @@ void main() {
       Navigator.of(tester.element(find.text('detail-1-0'))).pop();
       await tester.pumpAndSettle();
 
-      expect(handle.requests.length, requests,
-          reason: '非登录字段写入不得判废整个查询会话');
+      expect(handle.requests.length, requests, reason: '非登录字段写入不得判废整个查询会话');
       expect(find.text('comic-1-0'), findsOneWidget);
       expect(find.text('comic-2-0'), findsOneWidget);
       expect(find.text('该源已停用或登录状态已改变'), findsNothing);
     });
 
-    testWidgets('乙 详情期间写登录态字段（换账号）返回后确实重搜且回到第 1 页',
-        (tester) async {
+    testWidgets('乙 详情期间写登录态字段（换账号）返回后确实重搜且回到第 1 页', (tester) async {
       final handle = handleWithPages();
-      final source =
-          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      final source = _buildSource(key: 'picacg', name: 'Pica', handle: handle);
       useSources([source]);
 
       await pumpPage(tester, source);
@@ -2268,22 +2526,19 @@ void main() {
       // “新会话从第 1 页开始”这一段请求序列,不锁精确总数。
       expect(handle.requests.length, greaterThan(requests),
           reason: '真换账号必须判废并重搜，修复不得宽到把这条也放过');
-      final afterReauth = handle.requests.skip(requests).map((r) => r.page).toList();
-      expect(afterReauth.first, 1,
-          reason: '重搜必须从第 1 页开始');
+      final afterReauth =
+          handle.requests.skip(requests).map((r) => r.page).toList();
+      expect(afterReauth.first, 1, reason: '重搜必须从第 1 页开始');
       expect(afterReauth, contains(1));
       expect(handle.requests.last.keyword, 'kw');
       // 旧的 raw 页在重搜时已被清空;当前列表里的 comic-2-0 只可能来自重搜后
       // 自动续页重新请求的第 2 页,与本用例锁定的“会话判废”无冲突。
-      expect(find.text('comic-1-0'), findsOneWidget,
-          reason: '重搜后第 1 页条目重新渲染');
+      expect(find.text('comic-1-0'), findsOneWidget, reason: '重搜后第 1 页条目重新渲染');
     });
 
-    testWidgets('丙 分页模式第 3 页进详情返回仍在第 3 页且 raw 页缓存未被清',
-        (tester) async {
+    testWidgets('丙 分页模式第 3 页进详情返回仍在第 3 页且 raw 页缓存未被清', (tester) async {
       final handle = handleWithPages(pages: 6);
-      final source =
-          _buildSource(key: 'picacg', name: 'Pica', handle: handle);
+      final source = _buildSource(key: 'picacg', name: 'Pica', handle: handle);
       useSources([source]);
       appdata.settings[25] = '1';
 
@@ -2311,12 +2566,10 @@ void main() {
       await tester.tap(find.byTooltip('上一页'));
       await tester.pumpAndSettle();
       expect(find.text('comic-2-0'), findsOneWidget);
-      expect(handle.requests.length, requests,
-          reason: '第 2 页缓存仍在，不得重取');
+      expect(handle.requests.length, requests, reason: '第 2 页缓存仍在，不得重取');
     });
 
-    testWidgets('丁 账号摘要逐项：登录字段变化判废、非登录字段变化不判废',
-        (tester) async {
+    testWidgets('丁 账号摘要逐项：登录字段变化判废、非登录字段变化不判废', (tester) async {
       final base = <String, dynamic>{
         'token': 't0',
         'user': <String, dynamic>{'id': 'u0', 'name': 'n0'},
@@ -2326,11 +2579,9 @@ void main() {
       final baseline = searchSourceLoginDigest(source);
 
       source.data['someCache'] = 'x';
-      expect(searchSourceLoginDigest(source), baseline,
-          reason: '非账号字段不得进入身份');
+      expect(searchSourceLoginDigest(source), baseline, reason: '非账号字段不得进入身份');
       source.data['user'] = <String, dynamic>{'id': 'u0', 'name': 'renamed'};
-      expect(searchSourceLoginDigest(source), baseline,
-          reason: '昵称改写给进来不算换账号');
+      expect(searchSourceLoginDigest(source), baseline, reason: '昵称改写给进来不算换账号');
       source.data['user'] = <String, dynamic>{'id': 'u1', 'name': 'n0'};
       expect(searchSourceLoginDigest(source), isNot(baseline),
           reason: '换账号换了 user.id 必须判废');
@@ -2341,8 +2592,7 @@ void main() {
           reason: 'token 变化必须判废');
     });
 
-    testWidgets('戊 认不出的源（声明式）保守保留整份 data 哈希口径',
-        (tester) async {
+    testWidgets('戊 认不出的源（声明式）保守保留整份 data 哈希口径', (tester) async {
       final source = ComicSource.named(
           key: 'custom-declared',
           name: 'Custom',
@@ -2390,8 +2640,7 @@ void main() {
       expect(find.byTooltip('搜索'), findsNWidgets(2));
     });
 
-    testWidgets('同词重跑：不碰输入框直接按 FAB 会重发第 1 页且关键词不变',
-        (tester) async {
+    testWidgets('同词重跑：不碰输入框直接按 FAB 会重发第 1 页且关键词不变', (tester) async {
       final handle = _Handle('alpha');
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
@@ -2429,11 +2678,10 @@ void main() {
       expect(appdata.searchHistory, contains('draft-fab-kw'));
     });
 
-    testWidgets('显隐：向上滚隐藏、向上回滚显示，程序化 jumpTo 不误触发',
-        (tester) async {
+    testWidgets('显隐：向上滚隐藏、向上回滚显示，程序化 jumpTo 不误触发', (tester) async {
       final handle = _Handle('alpha')
-        ..responder = (_, page, __) async => ok(
-            List.generate(40, (i) => _FakeComic('$page-$i')), subData: 1);
+        ..responder = (_, page, __) async =>
+            ok(List.generate(40, (i) => _FakeComic('$page-$i')), subData: 1);
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
 
@@ -2482,8 +2730,7 @@ void main() {
       expect(fabScale(), 1);
     });
 
-    testWidgets('可达性：FAB 不与输入框矩形重叠，且可经 Semantics 激活',
-        (tester) async {
+    testWidgets('可达性：FAB 不与输入框矩形重叠，且可经 Semantics 激活', (tester) async {
       final handle = _Handle('alpha');
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
@@ -2497,8 +2744,7 @@ void main() {
 
         final fabRect = tester.getRect(submitButton);
         final inputRect = tester.getRect(find.byType(TextField));
-        expect(inputRect.overlaps(fabRect), isFalse,
-            reason: 'FAB 不得压住输入框');
+        expect(inputRect.overlaps(fabRect), isFalse, reason: 'FAB 不得压住输入框');
         expect(fabRect.width, greaterThanOrEqualTo(48));
         expect(fabRect.height, greaterThanOrEqualTo(48));
 
@@ -2511,8 +2757,7 @@ void main() {
         });
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
-        expect(handle.requests.length, before + 1,
-            reason: '语义点击必须真的触发一次重跑');
+        expect(handle.requests.length, before + 1, reason: '语义点击必须真的触发一次重跑');
       } finally {
         semantics.dispose();
       }
@@ -2532,8 +2777,8 @@ void main() {
 
     testWidgets('分页 → 连续：列表按连续模式重排，且不重取任何页', (tester) async {
       final handle = _Handle('alpha')
-        ..responder = (_, page, __) async => ok(
-            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+        ..responder = (_, page, __) async =>
+            ok(List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
       appdata.settings[25] = '1';
@@ -2543,8 +2788,7 @@ void main() {
       await tester.tap(find.byTooltip('下一页'));
       await tester.pumpAndSettle();
       expect(find.text('comic-2-0'), findsOneWidget);
-      expect(find.text('comic-1-0'), findsNothing,
-          reason: '分页模式只渲染当前页');
+      expect(find.text('comic-1-0'), findsNothing, reason: '分页模式只渲染当前页');
       final requests = handle.requests.map((r) => r.page).toList();
       expect(requests, [1, 2]);
 
@@ -2569,8 +2813,8 @@ void main() {
 
     testWidgets('连续 → 分页：只渲染当前页，raw 页缓存保留、不重取', (tester) async {
       final handle = _Handle('alpha')
-        ..responder = (_, page, __) async => ok(
-            List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
+        ..responder = (_, page, __) async =>
+            ok(List.generate(2, (i) => _FakeComic('$page-$i')), subData: 3);
       final source = _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
       useSources([source]);
       appdata.settings[25] = '0';
@@ -2589,8 +2833,7 @@ void main() {
       // 分页模式只渲染 `_rawPages[_page]`；`_page` 停在切模式前的那一页（2）。
       expect(find.text('2 / 3 页'), findsOneWidget);
       expect(find.text('comic-2-0'), findsOneWidget);
-      expect(find.text('comic-1-0'), findsNothing,
-          reason: '分页模式只渲染当前页');
+      expect(find.text('comic-1-0'), findsNothing, reason: '分页模式只渲染当前页');
       expect(handle.requests.length, requests, reason: '改模式不得重取');
     });
   });
@@ -2608,8 +2851,7 @@ void main() {
     // `item 10;`/`item 11;`,保证「只藏一条」的构造成立。
     _Handle buildHandle() => _Handle('alpha')
       ..responder = (_, page, __) async => ok(
-          List.generate(
-              12, (i) => _FakeComic('$page-$i', title: 'item $i;')),
+          List.generate(12, (i) => _FakeComic('$page-$i', title: 'item $i;')),
           subData: 1);
 
     testWidgets('D4 显示设置变化后按列表内边距精确恢复位置', (tester) async {
@@ -2622,9 +2864,8 @@ void main() {
       expect(handle.requests.map((r) => r.page), [1],
           reason: '本用例不应触发续页，测量对象只有第 1 页');
 
-      final controller = tester
-          .widget<ListView>(find.byType(ListView))
-          .controller!;
+      final controller =
+          tester.widget<ListView>(find.byType(ListView)).controller!;
       // 880 = 8(padding) + 5×164 + 52：锚在第 6 条(1-5)内部 52dp 处。
       controller.jumpTo(880);
       await tester.pump();
@@ -2650,8 +2891,7 @@ void main() {
       // 它锁的是「按锚点重新定位、且不回顶、不发请求」这三件事。
       expect(controller.offset, moreOrLessEquals(716, epsilon: 0.01));
       expect(find.text('item 5;'), findsOneWidget);
-      expect(handle.requests.map((r) => r.page), [1],
-          reason: '锚点恢复不得产生任何网络请求');
+      expect(handle.requests.map((r) => r.page), [1], reason: '锚点恢复不得产生任何网络请求');
     });
 
     testWidgets('R3 锚点 id 在重建后丢失时保留当前偏移，不回顶', (tester) async {
@@ -2667,9 +2907,8 @@ void main() {
       await tester.pump();
       expect(handle.requests.map((r) => r.page), [1]);
 
-      final controller = tester
-          .widget<ListView>(find.byType(ListView))
-          .controller!;
+      final controller =
+          tester.widget<ListView>(find.byType(ListView)).controller!;
       controller.jumpTo(880);
       await tester.pump();
 
@@ -2765,6 +3004,195 @@ void main() {
       expect(dialogWidth(tester), 272, reason: '旧实现此处只有 240');
       expect(contentWidth(tester), 224);
       expect(tester.takeException(), isNull);
+    });
+
+    group('长按多选下载接入', () {
+      testWidgets('桌面右键可选多选下载且保留屏蔽操作', (tester) async {
+        configureCoverLifecycleSqlite();
+        final handle = _Handle('alpha');
+        final source =
+            _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+        useSources(<ComicSource>[source]);
+        final resolved = <String>[];
+        await pumpPage(
+          tester,
+          source,
+          batchDownloadEntryBuilder:
+              (context, selectedSource, comic, key) async {
+            resolved.add(comic.id);
+            return BatchDownloadEntry(
+              key: key,
+              title: comic.title,
+              enqueue: () async => const Res<bool>(true),
+            );
+          },
+        );
+        handle.complete(0, ok(scrollablePage(1)));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.text('comic-1-0'),
+          buttons: kSecondaryMouseButton,
+        );
+        await settleDialog(tester);
+        expect(find.text('多选下载'), findsOneWidget);
+        expect(find.text('屏蔽作品关键词'), findsOneWidget);
+
+        await tester.tap(find.text('多选下载'));
+        await tester.pumpAndSettle();
+        expect(resolved, ['1-0']);
+        expect(find.text('已选 1 项'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('详情准备期间可继续多选，最终提交等待全部准备完成', (tester) async {
+        configureCoverLifecycleSqlite();
+        final handle = _Handle('alpha');
+        final source =
+            _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+        useSources(<ComicSource>[source]);
+        final chapterSelection = Completer<BatchDownloadEntry?>();
+        final resolved = <String>[];
+        final enqueued = <String>[];
+        await pumpPage(
+          tester,
+          source,
+          batchDownloadEntryBuilder:
+              (context, selectedSource, comic, key) async {
+            resolved.add(comic.id);
+            if (comic.id == '1-1') return chapterSelection.future;
+            return BatchDownloadEntry(
+              key: key,
+              title: comic.title,
+              enqueue: () async {
+                enqueued.add(comic.id);
+                return const Res<bool>(true);
+              },
+            );
+          },
+        );
+        handle.complete(0, ok(scrollablePage(1)));
+        await tester.pumpAndSettle();
+
+        await tester.longPress(find.text('comic-1-0'));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.text('comic-1-1'));
+        await tester.pump();
+        expect(find.text('已选 2 项'), findsOneWidget,
+            reason: '第二项详情仍在准备时也立即登记选择');
+
+        await tester.longPress(find.text('comic-1-2'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 3 项'), findsOneWidget, reason: '慢请求不得阻止继续选择其他作品');
+        expect(
+          resolved,
+          ['1-0', '1-1', '1-2'],
+          reason: '每个已选作品都进入独立的后台准备流程',
+        );
+
+        await tester.tap(find.widgetWithText(FilledButton, '下载'));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(enqueued, isEmpty, reason: '提交等待尚未完成的详情准备');
+        final submittingButton = tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '下载'));
+        expect(submittingButton.onPressed, isNull, reason: '提交期间按钮置灰，避免重复提交');
+
+        chapterSelection.complete(BatchDownloadEntry(
+          key: 'alpha:1-1',
+          title: 'comic-1-1',
+          enqueue: () async {
+            enqueued.add('1-1');
+            return const Res<bool>(true);
+          },
+        ));
+        await tester.pumpAndSettle();
+        expect(enqueued, ['1-0', '1-1', '1-2']);
+        expect(find.text('已选 3 项'), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('列表长按进入多选，单项取消不清除其他作品，下载按选择顺序提交', (tester) async {
+        configureCoverLifecycleSqlite();
+        final handle = _Handle('alpha');
+        final source =
+            _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+        useSources(<ComicSource>[source]);
+        final resolved = <String>[];
+        final enqueued = <String>[];
+
+        await pumpPage(
+          tester,
+          source,
+          size: const Size(800, 1200),
+          batchDownloadEntryBuilder:
+              (context, selectedSource, comic, key) async {
+            resolved.add(comic.id);
+            if (comic.id == '1-1') return null; // 模拟原章节选择器取消此作品。
+            return BatchDownloadEntry(
+              key: key,
+              title: comic.title,
+              enqueue: () async {
+                enqueued.add(comic.id);
+                return const Res<bool>(true);
+              },
+            );
+          },
+        );
+        handle.complete(0, ok(scrollablePage(1)));
+        await tester.pumpAndSettle();
+
+        await tester.longPress(find.text('comic-1-0'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1 项'), findsOneWidget);
+        await tester.longPress(find.text('comic-1-1'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1 项'), findsOneWidget, reason: '取消第二项只移除当前作品');
+
+        await tester.tap(find.text('comic-1-2'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 2 项'), findsOneWidget);
+        expect(resolved, ['1-0', '1-1', '1-2']);
+        expect(enqueued, isEmpty, reason: '暂存阶段不提交队列');
+
+        await tester.tap(find.widgetWithText(FilledButton, '下载'));
+        await tester.pumpAndSettle();
+        expect(enqueued, ['1-0', '1-2']);
+        expect(find.text('已选 2 项'), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+
+      testWidgets('提交新搜索时清理旧查询的多选状态', (tester) async {
+        configureCoverLifecycleSqlite();
+        final handle = _Handle('alpha');
+        final source =
+            _buildSource(key: 'alpha', name: 'Alpha', handle: handle);
+        useSources(<ComicSource>[source]);
+        await pumpPage(
+          tester,
+          source,
+          batchDownloadEntryBuilder:
+              (context, selectedSource, comic, key) async => BatchDownloadEntry(
+            key: key,
+            title: comic.title,
+            enqueue: () async => const Res<bool>(true),
+          ),
+        );
+        handle.complete(0, ok(scrollablePage(1)));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.text('comic-1-0'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1 项'), findsOneWidget);
+
+        await tester.enterText(find.byType(TextField).first, 'new keyword');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pump();
+        expect(handle.requests, hasLength(2));
+        expect(handle.requests.last.keyword, 'new keyword');
+        expect(find.text('已选 1 项'), findsNothing, reason: '新查询不得继承旧作品的选择');
+        handle.complete(1, ok(scrollablePage(2)));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      });
     });
   });
 }

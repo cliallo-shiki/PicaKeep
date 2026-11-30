@@ -9,6 +9,8 @@ import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/foundation/pixiv_local_detail.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 
 /// Provider-based cards preserve local/ZIP/privileged and remote access.
 class PixivLocalDetailCard extends StatefulWidget {
@@ -72,7 +74,7 @@ class _PixivLocalDetailCardState extends State<PixivLocalDetailCard> {
         : resolveDownloadedAuthors(record).join(', ');
     final config = widget.tagConfig;
     final color = Theme.of(context).colorScheme;
-    return InkWell(
+    final card = InkWell(
       onTap: widget.onTap,
       borderRadius: BorderRadius.circular(4),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -85,20 +87,52 @@ class _PixivLocalDetailCardState extends State<PixivLocalDetailCard> {
                   color: color.surfaceContainerHighest,
                   child: _provider == null
                       ? const Icon(Icons.image_not_supported_outlined)
-                      : LayoutBuilder(
-                          builder: (context, size) => Image(
-                                image: ResizeImage.resizeIfNeeded(
-                                    (size.maxWidth *
-                                            MediaQuery.devicePixelRatioOf(
-                                                context) *
-                                            1.35)
-                                        .ceil(),
-                                    null,
-                                    _provider!),
+                      : LayoutBuilder(builder: (context, size) {
+                          final cacheWidth = (size.maxWidth *
+                                  MediaQuery.devicePixelRatioOf(context) *
+                                  1.35)
+                              .ceil();
+                          final displayProvider = ResizeImage.resizeIfNeeded(
+                              cacheWidth, null, _provider!);
+                          Widget buildImage(VoidCallback? onFirstFrame) =>
+                              Image(
+                                image: displayProvider,
                                 fit: BoxFit.contain,
+                                gaplessPlayback: true,
+                                frameBuilder:
+                                    (imageContext, child, frame, synchronous) {
+                                  if (frame != null || synchronous) {
+                                    onFirstFrame?.call();
+                                  }
+                                  return child;
+                                },
                                 errorBuilder: (_, __, ___) =>
                                     const Icon(Icons.broken_image_outlined),
-                              )),
+                              );
+                          final scope = CoverMotionScope.maybeOf(context);
+                          if (scope == null || !scope.enabled) {
+                            return buildImage(null);
+                          }
+                          final style = scope.settings?.waterfall ??
+                              CoverMotionStyleSettings.waterfallDefaults;
+                          return CoverMotionReadyOverlay(
+                            imageProvider: displayProvider,
+                            imageBuilder: (_, onFirstFrame) =>
+                                buildImage(onFirstFrame),
+                            contentIdentity: identity?.workId ??
+                                identity?.record.id ??
+                                displayProvider,
+                            placeholder: ColoredBox(
+                              color: color.surfaceContainerHighest,
+                              child: const Icon(
+                                  Icons.image_not_supported_outlined),
+                            ),
+                            variant: style.ready,
+                            tuning: style.readyTuning,
+                            radius: 4,
+                            fit: BoxFit.contain,
+                          );
+                        }),
                 ),
                 if (pages != null && pages > 1)
                   Positioned(
@@ -155,6 +189,21 @@ class _PixivLocalDetailCardState extends State<PixivLocalDetailCard> {
                 fontSize: tagChipBaseFontSizeFor(config.maxTagRows)),
         ],
       ]),
+    );
+    if (widget.compact) return card;
+    final scope = CoverMotionScope.maybeOf(context);
+    if (scope == null || !scope.enabled) return card;
+    final style =
+        scope.settings?.waterfall ?? CoverMotionStyleSettings.waterfallDefaults;
+    return CoverMotionEntrance(
+      itemId: item.id,
+      variant: style.entrance.variant,
+      isList: false,
+      v4Tuning: style.v4Tuning,
+      entranceEnabled: scope.enabled && style.entranceEnabled,
+      playOnce: true,
+      entranceMotionOnly: true,
+      child: card,
     );
   }
 }

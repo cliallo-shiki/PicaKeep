@@ -11,6 +11,7 @@ import 'package:picakeep/foundation/download_chapter_display.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/tools/download_notification_controller.dart';
 import 'download_background_support.dart';
 
@@ -143,31 +144,34 @@ class _DownloadingPageState extends State<DownloadingPage> {
             : _buildNormalAppBar(downloading),
         body: tasks.isEmpty
             ? const Center(child: Text('暂无下载任务'))
-            : ListView.builder(
-                // 065：纵向间距完全由卡片的 `ComicSelectionFrame.margin`（竖 2+2）
-                // 提供；左右各 4 与 margin 4 相加 = 屏边 8，与已下载页/收藏夹一致。
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                itemCount: tasks.length,
-                itemBuilder: (context, index) {
-                  final task = tasks[index];
-                  final isSelected = _selected.contains(task.id);
-                  // 065：外层 `GestureDetector` 已删除 —— `DownloadedComicTile`
-                  // 内部的 `InkWell` 会赢过它（命中测试优先级），再包一层等于
-                  // 埋一个"永远不触发"的回调。点击/长按直接接进卡片（见
-                  // `_DownloadingTile` 的 `onSelect` / `onEnterSelectMode`）。
-                  return _DownloadingTile(
-                    task: task,
-                    selectMode: _selectMode,
-                    isSelected: isSelected,
-                    onSelect: () => _toggleSelect(task.id),
-                    onEnterSelectMode: () => _enterSelectMode(task.id),
-                    onPauseResume: () => task.paused
-                        ? _manager.resumeOne(task.id)
-                        : _manager.pauseOne(task.id),
-                    onMoveToFront: () => _manager.moveToFront(task.id),
-                    onRetry: () => _manager.retry(task.id),
-                  );
-                },
+            : CoverMotionPageHost(
+                itemScopeKey: Object.hashAll(tasks.map((task) => task.id)),
+                child: ListView.builder(
+                  // 065：纵向间距完全由卡片的 `ComicSelectionFrame.margin`（竖 2+2）
+                  // 提供；左右各 4 与 margin 4 相加 = 屏边 8，与已下载页/收藏夹一致。
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  itemCount: tasks.length,
+                  itemBuilder: (context, index) {
+                    final task = tasks[index];
+                    final isSelected = _selected.contains(task.id);
+                    // 065：外层 `GestureDetector` 已删除 —— `DownloadedComicTile`
+                    // 内部的 `InkWell` 会赢过它（命中测试优先级），再包一层等于
+                    // 埋一个"永远不触发"的回调。点击/长按直接接进卡片（见
+                    // `_DownloadingTile` 的 `onSelect` / `onEnterSelectMode`）。
+                    return _DownloadingTile(
+                      task: task,
+                      selectMode: _selectMode,
+                      isSelected: isSelected,
+                      onSelect: () => _toggleSelect(task.id),
+                      onEnterSelectMode: () => _enterSelectMode(task.id),
+                      onPauseResume: () => task.paused
+                          ? _manager.resumeOne(task.id)
+                          : _manager.pauseOne(task.id),
+                      onMoveToFront: () => _manager.moveToFront(task.id),
+                      onRetry: () => _manager.retry(task.id),
+                    );
+                  },
+                ),
               ),
       ),
     );
@@ -320,8 +324,8 @@ class _DownloadingTile extends StatelessWidget {
     if (task.cancelled) {
       if (!task.hasRecoverableProgress) {
         return Center(
-          child: Icon(Icons.cancel_outlined,
-              color: colorScheme.onSurfaceVariant),
+          child:
+              Icon(Icons.cancel_outlined, color: colorScheme.onSurfaceVariant),
         );
       }
       return Center(
@@ -349,7 +353,9 @@ class _DownloadingTile extends StatelessWidget {
           tooltip: task.paused ? '继续' : '暂停',
           padding: EdgeInsets.zero,
           icon: Icon(
-            task.paused ? Icons.play_circle_outline : Icons.pause_circle_outline,
+            task.paused
+                ? Icons.play_circle_outline
+                : Icons.pause_circle_outline,
             size: 22,
           ),
           onPressed: onPauseResume,

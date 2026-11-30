@@ -33,6 +33,8 @@ import 'package:picakeep/components/comic_tag_wrap.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/image_pipeline/cover_decode_target.dart';
 import 'package:picakeep/foundation/image_pipeline/cover_thumbnail_size.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 
 import 'package:picakeep/foundation/illust_card_info_config.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
@@ -125,7 +127,7 @@ class IllustCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final spans = _effectiveInfoSpans;
-    return Padding(
+    final card = Padding(
       padding: const EdgeInsets.all(illustCardGap),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -221,6 +223,24 @@ class IllustCard extends StatelessWidget {
         ],
       ),
     );
+    return _withCoverMotion(context, card);
+  }
+
+  Widget _withCoverMotion(BuildContext context, Widget child) {
+    final scope = CoverMotionScope.maybeOf(context);
+    if (scope == null || !scope.enabled) return child;
+    final style =
+        scope.settings?.waterfall ?? CoverMotionStyleSettings.waterfallDefaults;
+    return CoverMotionEntrance(
+      itemId: entry.id,
+      variant: style.entrance.variant,
+      isList: false,
+      v4Tuning: style.v4Tuning,
+      entranceEnabled: scope.enabled && style.entranceEnabled,
+      playOnce: true,
+      entranceMotionOnly: true,
+      child: child,
+    );
   }
 
   /// 给一块区域挂"点击 + 长按"。
@@ -262,8 +282,9 @@ class IllustCard extends StatelessWidget {
   /// 但排版还是按字段各占一行"这种不一致。
   ///
   /// `maxLines` 取"字段值片段数"：每个字段最多占一行，用户配了 4 个长字段也不会
-  /// 把卡片撑得比图片还高；超出部分省略。默认两个字段 = 换行分隔，
-  /// 效果与改动前的"标题一行 + 作者一行、各自 `maxLines: 1`"完全一致。
+  /// 把卡片撑得比图片还高；超出部分省略。默认四个字段（标题/作者/页数/尺寸）+
+  /// 下划线分隔，渲染成单行 `标题_作者_p3_尺寸`；换行形态（每项一行）由用户
+  /// 自己选的分隔符决定，本函数只按同一份拼接结果排版。
   Widget _buildInfoText(ThemeData theme, List<IllustCardInfoSpan> spans,
       List<IllustCardInfoSpan>? layoutSpans) {
     final emphasisStyle = theme.textTheme.bodySmall?.copyWith(
@@ -338,27 +359,43 @@ class IllustCard extends StatelessWidget {
                 frameHeight: target.height,
                 fit: BoxFit.contain)
             : provider;
-        return Image(
-          image: displayProvider,
-          // **不裁切**（用户原话「这个图的比例没有完全显示」）。
-          //
-          // 改动前是 `BoxFit.cover`：格子比例与图不符时**必然**裁掉多出来的部分。
-          // 拿不到真实比例时格子会落到占位 3:4，`cover` 会把一张 0.53 的竖图
-          // 上下各裁掉约 15% —— 用户看到的就是"比例没显示全"。
-          //
-          // `contain` 保证整张图永远完整可见。真实比例生效时格子与图同比例，
-          // `contain` 与 `cover` 视觉等价（只剩浮点误差，而 contain 不会因为
-          // 1~2px 的误差裁边）；比例未知时宁可留出留白，也不裁内容。
+        Widget buildImage(VoidCallback? onFirstFrame) => Image(
+              image: displayProvider,
+              // **不裁切**（用户原话「这个图的比例没有完全显示」）。
+              //
+              // 改动前是 `BoxFit.cover`：格子比例与图不符时**必然**裁掉多出来的部分。
+              // 拿不到真实比例时格子会落到占位 3:4，`cover` 会把一张 0.53 的竖图
+              // 上下各裁掉约 15% —— 用户看到的就是"比例没显示全"。
+              //
+              // `contain` 保证整张图永远完整可见。
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              filterQuality: FilterQuality.medium,
+              frameBuilder: (imageContext, child, frame, synchronous) {
+                if (frame != null || synchronous) onFirstFrame?.call();
+                return child;
+              },
+              errorBuilder: (_, __, ___) {
+                WidgetsBinding.instance.addPostFrameCallback((_) async {
+                  await displayProvider.evict();
+                  onCoverError?.call();
+                });
+                return _brokenImagePlaceholder(context);
+              },
+            );
+        final scope = CoverMotionScope.maybeOf(context);
+        if (scope == null || !scope.enabled) return buildImage(null);
+        final style = scope.settings?.waterfall ??
+            CoverMotionStyleSettings.waterfallDefaults;
+        return CoverMotionReadyOverlay(
+          imageProvider: displayProvider,
+          imageBuilder: (_, onFirstFrame) => buildImage(onFirstFrame),
+          contentIdentity: entry.id,
+          placeholder: _brokenImagePlaceholder(context),
+          variant: style.ready,
+          tuning: style.readyTuning,
+          radius: 4,
           fit: BoxFit.contain,
-          gaplessPlayback: true,
-          filterQuality: FilterQuality.medium,
-          errorBuilder: (_, __, ___) {
-            WidgetsBinding.instance.addPostFrameCallback((_) async {
-              await displayProvider.evict();
-              onCoverError?.call();
-            });
-            return _brokenImagePlaceholder(context);
-          },
         );
       },
     );

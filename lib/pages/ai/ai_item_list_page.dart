@@ -9,6 +9,7 @@ import '../../foundation/app_page_route.dart';
 import '../../foundation/pixiv_detail_session.dart';
 import '../../foundation/remote_library_data_source.dart';
 import '../../foundation/download_model.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import '../../components/comic_tile.dart';
 import '../../components/ai_result_cover.dart';
 import '../../components/layout.dart';
@@ -340,7 +341,9 @@ class _AiItemListPageState extends State<AiItemListPage> {
           ? const Center(
               child: Text('暂无结果'),
             )
-          : CustomScrollView(
+          : CoverMotionPageHost(
+              itemScopeKey: Object.hashAll(widget.items.map((item) => item.id)),
+              child: CustomScrollView(
               slivers: [
                 SliverPadding(
                   padding: const EdgeInsets.all(4),
@@ -406,6 +409,7 @@ class _AiItemListPageState extends State<AiItemListPage> {
                   ),
                 ),
               ],
+              ),
             ),
     );
   }

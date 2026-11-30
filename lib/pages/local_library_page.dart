@@ -23,6 +23,7 @@ import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/archive/archive_password_store.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/download_snapshot_reader.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/illust_card_info_config.dart';
@@ -39,6 +40,7 @@ import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/foundation/trash.dart';
 import 'package:picakeep/foundation/ui_mode.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:picakeep/tools/read_history_helper.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -157,6 +159,8 @@ class _LocalLibraryComicTile extends DownloadedComicTile {
     required super.author,
     required super.imagePath,
     super.imageProvider,
+    super.readingHistoryOverride,
+    super.readingHistoryResolved,
     required super.type,
     required super.tag,
     required super.size,
@@ -761,6 +765,7 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   bool _localDataRefreshRequested = false;
   DateTime? _lastManualRemoteRefreshAt;
   List<DownloadedItem> _items = const <DownloadedItem>[];
+  Map<String, History> _readingHistoryById = const <String, History>{};
   LocalLibrarySource? _localRootSource;
   RemoteLibraryRootSummary? _remoteRootSummary;
   late _LocalLibraryView _view = widget.preferRemoteView || _isRemoteRootPage
@@ -1663,7 +1668,7 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   }
 
   // 本地项首帧可能 localCoverPath 为 null（图集/本地扫描项按需补全），
-  // tile 同步的 _coverFile→resolveLocalComicCover 找不到封面会破图。这里加载后
+  // 首帧 localCoverPath 可能为空（图集/本地扫描项按需补全），这里加载后
   // 异步对这些项走 resolveCoverPathForItem（含目录扫描兜底，会回写 item._localCoverPath），
   // 完成后 setState 刷新让 tile 拿到回写后的封面。一次性、低频，不在滚动帧间隙跑。
   Future<void> _prefetchLocalCovers(List<DownloadedItem> items) async {
@@ -1826,11 +1831,26 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
               : throw const RemoteLibraryDataSourceException('远程服务当前不可用');
           break;
       }
+      final historyIds = items
+          .where((item) =>
+              item is! RemoteLibraryRootItem && item is! RemoteLibraryComicItem)
+          .map((item) => item.id.trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      final readingHistoryById = <String, History>{};
+      if (appdata.settings[73] == '1' && historyIds.isNotEmpty) {
+        final historyManager = HistoryManager();
+        if (!historyManager.isInitialized) {
+          await historyManager.init();
+        }
+        readingHistoryById.addAll(historyManager.findManySync(historyIds));
+      }
       if (!mounted) {
         return;
       }
       setState(() {
         _items = items;
+        _readingHistoryById = readingHistoryById;
         _remoteAvailable = remoteAvailable;
         _clearSelectionState();
         _loading = false;
@@ -1842,6 +1862,7 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
       }
       setState(() {
         _items = const <DownloadedItem>[];
+        _readingHistoryById = const <String, History>{};
         _remoteAvailable = false;
         _clearSelectionState();
         _errorText = e.toString().trim();
@@ -1906,11 +1927,15 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
   }
 
   File _coverFile(DownloadedItem item) {
-    if (item is LocalLibraryComicItem) {
-      return resolveLocalComicCover(item);
+    // 这里只读取扫描快照里已经回写的路径。目录兜底、原件查找和特权读取
+    // 由 coverImageProviderForItem 的异步 loader 完成，构建阶段不得 existsSync。
+    if (item is! LocalLibraryComicItem) {
+      return File('');
     }
     final path = item.localCoverPath?.trim();
-    if (path != null && path.isNotEmpty) {
+    if (path != null &&
+        path.isNotEmpty &&
+        path != LocalLibraryManager.noCoverSentinel) {
       return File(path);
     }
     return File('');
@@ -2489,13 +2514,17 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
         ),
       );
     }
+    final coverProvider = _coverImageProvider(item);
     final tile = _LocalLibraryComicTile(
       comicId: item.id,
       enableLongPress: true,
       name: item.name,
       author: _localLibraryAuthor(item),
-      imagePath: _coverFile(item),
-      imageProvider: _coverImageProvider(item),
+      // provider 已确定时不再同步探测封面文件；provider 缺失时保留 FileImage 回退。
+      imagePath: coverProvider == null ? _coverFile(item) : File(''),
+      imageProvider: coverProvider,
+      readingHistoryOverride: _readingHistoryById[item.id],
+      readingHistoryResolved: true,
       optimizeCoverDecode: true,
       type: item.sourceDisplayName,
       tag: item.tags,
@@ -3044,8 +3073,8 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
       if (entries.isNotEmpty &&
           layout != null &&
           entries.length == layout.entries.length &&
-          entries.indexed.every(
-              (entry) => entry.$2.id == layout.entries[entry.$1].id)) {
+          entries.indexed
+              .every((entry) => entry.$2.id == layout.entries[entry.$1].id)) {
         // 同 id 同序时瀑布流可能不重新 layout（054 实测），不能等它再上报
         // 范围。加载完成会 reset 队列，下一帧用新 entries 恢复可见任务。
         // 非空 setVisible 可能发布结果，必须等 build 结束后再调用。
@@ -3421,6 +3450,18 @@ class _LocalLibraryPageState extends State<LocalLibraryPage>
         ],
       );
     }
+    page = CoverMotionPageHost(
+      itemScopeKey: Object.hash(
+        _view,
+        _illustView,
+        Object.hashAll(
+          _isIllustView
+              ? _illustEntries.map((entry) => entry.id)
+              : items.map((item) => item.id),
+        ),
+      ),
+      child: page,
+    );
     return PopScope(
       canPop: !_isOperationRunning && !_selecting,
       onPopInvokedWithResult: (didPop, result) {

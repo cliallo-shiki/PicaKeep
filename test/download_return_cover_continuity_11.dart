@@ -5,8 +5,8 @@ const _step11 = Duration(milliseconds: 16);
 const _pixelTolerance11 = 8;
 
 Future<void> _mountDownloadFixture(WidgetTester tester, GlobalKey key,
-    {bool suppressTapInk = false, bool withMeHost = false}) {
-  tester.view.physicalSize = _screen11.size;
+    {bool suppressTapInk = false, bool withMeHost = false, Size? viewport}) {
+  tester.view.physicalSize = viewport ?? _screen11.size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   return tester.pumpWidget(RepaintBoundary(

@@ -21,6 +21,7 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
+import 'package:picakeep/foundation/image_pipeline/cover_decode_target.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -30,6 +31,7 @@ import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/foundation/trash.dart';
 import 'package:picakeep/foundation/ui_mode.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'downloading/downloading_page.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
@@ -49,6 +51,20 @@ part 'download_page_logic_loading.dart';
 part 'download_page_logic_cover.dart';
 part 'download_page_logic_actions.dart';
 part 'download_page_logic_view.dart';
+
+ImageProvider<Object> _unwrapCoverDisplayProvider(
+    ImageProvider<Object> provider) {
+  var source = provider;
+  while (true) {
+    if (source is CoverDecodeTarget) {
+      source = source.imageProvider;
+    } else if (source is ResizeImage) {
+      source = source.imageProvider;
+    } else {
+      return source;
+    }
+  }
+}
 
 Future<RemoteLibraryComicItem?> _ensureRemoteArchiveUnlockedFor(
   BuildContext context,
@@ -129,29 +145,6 @@ extension ReadComic on DownloadedItem {
   }
 }
 
-String _translateDownloadedTag(String tag) {
-  try {
-    var value = tag.trim();
-    final separator = value.indexOf(':');
-    final namespace = separator > 0 ? value.substring(0, separator) : 'tags';
-    if (separator > 0) value = value.substring(separator + 1).trim();
-    var suffix = '';
-    if (value.endsWith(' ♀')) {
-      suffix = '♀';
-      value = value.substring(0, value.length - 2).trim();
-    } else if (value.endsWith(' ♂')) {
-      suffix = '♂';
-      value = value.substring(0, value.length - 2).trim();
-    }
-    final result = lookupTagTranslation(value, namespace);
-    if (result.found) {
-      return '${result.displayText}$suffix';
-    }
-    return '$value$suffix';
-  } catch (_) {}
-  return tag;
-}
-
 Iterable<String> _searchTermsForDownloadedTag(String tag) sync* {
   final raw = tag.trim();
   if (raw.isEmpty) {
@@ -168,7 +161,7 @@ Iterable<String> _searchTermsForDownloadedTag(String tag) sync* {
     final value = raw.split(':').last.trim();
     if (value.isNotEmpty) {
       yield value.toLowerCase();
-      yield _translateDownloadedTag(value).trim().toLowerCase();
+      yield translatePrefixedTagLabel(value).trim().toLowerCase();
     }
     return;
   }
@@ -176,7 +169,7 @@ Iterable<String> _searchTermsForDownloadedTag(String tag) sync* {
   final normalized = normalizeTagLabel(raw);
   if (normalized.isNotEmpty) {
     yield normalized.toLowerCase();
-    yield _translateDownloadedTag(normalized).trim().toLowerCase();
+    yield translatePrefixedTagLabel(normalized).trim().toLowerCase();
   }
 }
 
@@ -303,7 +296,7 @@ List<String> _downloadedItemTags(DownloadedItem item) {
 
 List<String> _downloadedItemDisplayTags(DownloadedItem item) {
   final values = _downloadedItemTags(item)
-      .map((tag) => _translateDownloadedTag(tag).trim())
+      .map((tag) => translatePrefixedTagLabel(tag).trim())
       .where((tag) => tag.isNotEmpty)
       .toList(growable: false);
   return values;
@@ -342,6 +335,7 @@ class _DownloadedTileViewModel {
     required this.tags,
     required this.size,
     this.readingHistoryOverride,
+    this.readingHistoryResolved = false,
     this.isFavoriteOverride,
   });
 
@@ -350,6 +344,7 @@ class _DownloadedTileViewModel {
   final List<String> tags;
   final String size;
   final History? readingHistoryOverride;
+  final bool readingHistoryResolved;
   final bool? isFavoriteOverride;
 
   _DownloadedTileViewModel withFavorite(bool value) => _DownloadedTileViewModel(
@@ -358,6 +353,7 @@ class _DownloadedTileViewModel {
         tags: tags,
         size: size,
         readingHistoryOverride: readingHistoryOverride,
+        readingHistoryResolved: readingHistoryResolved,
         isFavoriteOverride: value,
       );
 }
@@ -422,7 +418,9 @@ class _DownloadedPageComicTile extends DownloadedComicTile {
     required super.author,
     required super.imagePath,
     super.imageProvider,
+    super.onCoverReady,
     super.readingHistoryOverride,
+    super.readingHistoryResolved,
     super.isFavoriteOverride,
     super.coverObservationId,
     required super.type,
@@ -765,17 +763,29 @@ class _DownloadPageState extends State<DownloadPage>
               }
               return false;
             },
-            child: SmoothCustomScrollView(
-              cacheExtent: App.isMobile
-                  ? MediaQuery.of(context).size.height
-                  : MediaQuery.of(context).size.height,
-              slivers: [
-                _buildAppbar(context, logic),
-                // 36 号：档位选择从内容区顶部挪到了工具栏
-                // （`_buildActions` 里的 `LibraryViewSelectorAction`），
-                // 所以这里不再有那一行 `SegmentedButton`。
-                _buildComics(context, logic)
-              ],
+            child: CoverMotionPageHost(
+              // 页面实例身份随 `logic`：宿主 State 因整页刷新（本地数据变更触发的
+              // app 级 updater）被重建时沿用已播记录，已显示卡不重播；退出再进是
+              // 新的 logic，首屏入场照常只播一次（16 号 §36）。
+              playedMemoryOwner: logic,
+              // 只取「视图档位 + 远程根」这类稳定页面身份；不能用
+              // `hashAll(全部 id)`：下载完成会新增条目，哈希变化会被误判成
+              // 换范围 → resetPlayed() 清空已播集合 → 已显示的卡重播 V3 整卡
+              // 入场与封面 R5（2026-11-29 实机反馈，16 号 §35）。切档/换远程
+              // 根才算换范围，列表内容更新（下载完成/删除）沿用已播记录。
+              itemScopeKey: Object.hash(logic._view, logic.remoteRootId),
+              child: SmoothCustomScrollView(
+                // 缓存区从 1 屏放到 2 屏：已下载列表滚动/回滚时尽量保留卡片
+                // 元素，本地封面不重新读盘、卡片不重建，减少滚动卡手。
+                cacheExtent: MediaQuery.of(context).size.height * 2,
+                slivers: [
+                  _buildAppbar(context, logic),
+                  // 36 号：档位选择从内容区顶部挪到了工具栏
+                  // （`_buildActions` 里的 `LibraryViewSelectorAction`），
+                  // 所以这里不再有那一行 `SegmentedButton`。
+                  _buildComics(context, logic)
+                ],
+              ),
             ),
           ),
         );
@@ -797,11 +807,17 @@ class _DownloadPageState extends State<DownloadPage>
           // - 多选中：`canPop: false`，回调里先退出多选、**不 pop**——用户说的是
           //   「选中状态下返回一次应该是退出多选状态」，再按一次才退页面；
           // - 否则：`canPop: true`，交给系统正常返回。
-          canPop: !logic.isDeleteOperationRunning && logic.selectedNum == 0,
+          //
+          // **判据必须是 `selecting` 而不是 `selectedNum`**（2026-11-29 实机反馈）：
+          // 顶栏的多选按钮只把 `selecting` 置真、不增加 `selectedNum`（用户还没点
+          // 任何一项时 `selectedNum == 0`）；用 `selectedNum == 0` 判断会让「刚进多选
+          // 还没选」的返回手势直接退掉整个页面，而不是退出多选。长按进入多选恰好会
+          // 顺带 `selectedNum++`，所以长按路径看起来是好的——两条路径行为不一致。
+          canPop: !logic.isDeleteOperationRunning && !logic.selecting,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop) return;
             if (logic.isDeleteOperationRunning) return;
-            if (logic.selectedNum > 0) {
+            if (logic.selecting) {
               logic.exitSelection();
             }
           },
@@ -937,6 +953,13 @@ class _DownloadPageState extends State<DownloadPage>
     // 065：左右各 4 的 SliverPadding + item 的 `ComicSelectionFrame` margin 4，
     // 使屏边 = 8，与收藏夹的 `GridView.padding(left/right: 4)` + margin 4 一致。
     // 网格 delegate（item 仍 164、卡片 160）不动，`layout.dart` 零改动。
+    //
+    // 每项挂稳定 key + `findChildIndexCallback`：下载完成/删除会让列表增删条目并
+    // 整体移位，只有按 key 复用元素，已显示卡的封面帧与动效状态才不会被重建 Flash
+    // （2026-11-30 16 号 §38）。
+    final indexById = <String, int>{
+      for (var i = 0; i < comics.length; i++) comics[i].id: i,
+    };
     return SliverPadding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
       sliver: SliverGrid(
@@ -945,8 +968,15 @@ class _DownloadPageState extends State<DownloadPage>
           addAutomaticKeepAlives: false,
           addRepaintBoundaries: true,
           addSemanticIndexes: false,
+          findChildIndexCallback: (key) {
+            if (key is ValueKey<String>) return indexById[key.value];
+            return null;
+          },
           (context, index) {
-            return _buildItem(context, logic, index);
+            return KeyedSubtree(
+              key: ValueKey<String>(comics[index].id),
+              child: _buildItem(context, logic, index),
+            );
           },
         ),
         gridDelegate: SliverGridDelegateWithComics(
@@ -965,6 +995,8 @@ class _DownloadPageState extends State<DownloadPage>
     final isRootItem = item is RemoteLibraryRootItem;
     final coverProvider = logic.coverImageProviderFor(item);
     final coverFile = coverProvider == null ? logic.coverFor(item) : File('');
+    // 此卡闭包只留最后一个已出帧 provider；不持有 ImageStream 或解码帧。
+    ImageProvider<Object>? readyDisplayProvider;
     return ComicSelectionFrame(
       selected: selected,
       radius: kComicSelectionFrameRadius,
@@ -985,7 +1017,7 @@ class _DownloadPageState extends State<DownloadPage>
           // 而新本地库（`LocalLibraryComicItem`）的 `id` 是**复合形态**
           // （`local_download::current_download::jm123`）—— 直接用它会让
           // **阅读历史与收藏标记双双失效**
-          //（`comic_tile.dart:112` 拿 `comicID` 去 `HistoryManager().findSync`）。
+          //（卡片只消费批量准备好的历史快照）。
           //
           // 新库条目取 `originalId`（db 里的原始记录 id，如 `jm123`）
           // ——**不是** `favoriteTarget`：后者是各源的"来源标识号"，
@@ -996,7 +1028,12 @@ class _DownloadPageState extends State<DownloadPage>
           author: viewModel.author,
           imagePath: coverFile,
           imageProvider: coverProvider,
+          onCoverReady:
+              item is LocalLibraryComicItem && item.isManagedDownloadItem
+                  ? (provider) => readyDisplayProvider = provider
+                  : null,
           readingHistoryOverride: viewModel.readingHistoryOverride,
+          readingHistoryResolved: viewModel.readingHistoryResolved,
           isFavoriteOverride: viewModel.isFavoriteOverride,
           type: viewModel.type,
           tag: viewModel.tags,
@@ -1027,7 +1064,15 @@ class _DownloadPageState extends State<DownloadPage>
                 );
               }
             } else {
-              _showInfo(index, logic, context);
+              _showInfo(
+                index,
+                logic,
+                context,
+                initialCoverProvider:
+                    item is LocalLibraryComicItem && item.isManagedDownloadItem
+                        ? readyDisplayProvider
+                        : null,
+              );
             }
           },
           size: viewModel.size,
@@ -1191,18 +1236,26 @@ class _DownloadPageState extends State<DownloadPage>
             // Remote requests deliberately ignore this value. It is only a
             // local fallback for legacy DownloadedItem records.
             fallbackPath: logic.pathFor(item),
-            translateTag: _translateDownloadedTag,
+            translateTag: translatePrefixedTagLabel,
           ),
         ),
       );
+      if (!context.mounted) return;
+      // 导出偏好（默认字段 + 样式）走 SharedPreferences，不占 settings 227 槽。
+      final prefs = await readDownloadExportPreferences();
       if (!context.mounted) return;
       final page = includeContent
           ? DownloadExportProgressPage(
               requests: requests,
               fields: DownloadExportFieldConfiguration.compact(),
               includeContent: true,
+              style: prefs.style,
             )
-          : DownloadExportFieldConfigPage(requests: requests);
+          : DownloadExportFieldConfigPage(
+              requests: requests,
+              initialFields: prefs.defaultFields,
+              style: prefs.style,
+            );
       await Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => page),
       );
@@ -1219,6 +1272,7 @@ class _DownloadPageState extends State<DownloadPage>
     DownloadPageLogic logic,
     BuildContext context, {
     DownloadedItem? itemOverride,
+    ImageProvider<Object>? initialCoverProvider,
   }) {
     final item = itemOverride ?? logic.comics[index];
     if (CoverObservation.enabled) {
@@ -1261,13 +1315,14 @@ class _DownloadPageState extends State<DownloadPage>
                   ),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: DownloadedComicInfoView(
+                child: DownloadedComicInfoView._withInitialCoverProvider(
                   item,
                   logic,
                   scrollController: scrollController,
                   sheetController: sheetController,
                   sheetMaxSize: maxSize,
                   sheetMinSize: minSize,
+                  initialCoverProvider: initialCoverProvider,
                 ),
               );
             },
@@ -1287,7 +1342,11 @@ class _DownloadPageState extends State<DownloadPage>
     } else {
       showSideBar(
         App.globalContext ?? context,
-        DownloadedComicInfoView(item, logic),
+        DownloadedComicInfoView._withInitialCoverProvider(
+          item,
+          logic,
+          initialCoverProvider: initialCoverProvider,
+        ),
         useSurfaceTintColor: true,
       );
     }
@@ -1422,6 +1481,20 @@ class _DownloadPageState extends State<DownloadPage>
   }
 
   List<Widget> _buildActions(BuildContext context, DownloadPageLogic logic) {
+    const panelTitle = '已下载 · 档位';
+    // 档位项与面板宽度共用同一份列表：宽度按标签实测（见下方 `panelWidth`），
+    // 标题也只写一处，避免面板标题与宽度算式各写一份文案而分叉。
+    final viewEntries = <LibraryViewSelectorEntry<_DownloadedLibraryView>>[
+      for (final view in _DownloadedLibraryView.values)
+        LibraryViewSelectorEntry<_DownloadedLibraryView>(
+          value: view,
+          label: _downloadedLibraryViewLabel(view),
+          icon: _downloadedLibraryViewIcon(view),
+          enabled:
+              view == _DownloadedLibraryView.local || logic.remoteAvailable,
+          disabledReason: '远程服务不可用',
+        ),
+    ];
     return [
       // 档位（本地已下载 / 聚合 / 远程 · 已下载）——36 号从内容区顶部那行
       // `SegmentedButton` 挪到工具栏，改用与图集页同一套的圆角面板选择器
@@ -1431,20 +1504,20 @@ class _DownloadPageState extends State<DownloadPage>
       // 需要远程的两档在远程不可用时**置灰并写明原因**，而不是从面板里消失。
       if (logic.showSourceSelector)
         LibraryViewSelectorAction<_DownloadedLibraryView>(
-          title: '已下载 · 档位',
-          entries: <LibraryViewSelectorEntry<_DownloadedLibraryView>>[
-            for (final view in _DownloadedLibraryView.values)
-              LibraryViewSelectorEntry<_DownloadedLibraryView>(
-                value: view,
-                label: _downloadedLibraryViewLabel(view),
-                icon: _downloadedLibraryViewIcon(view),
-                enabled: view == _DownloadedLibraryView.local ||
-                    logic.remoteAvailable,
-                disabledReason: '远程服务不可用',
-              ),
-          ],
+          title: panelTitle,
+          entries: viewEntries,
           selected: logic._view,
           onSelected: (view) => unawaited(logic._setView(view)),
+          // 2026-11-30 用户真机反馈档位面板「宽过头」，此前固定默认 280。本页有
+          // 「远程 · 已下载」这种长标签，不能套短档位版（上限 200 会折行），所以
+          // 用公共算式的默认上限（280）：默认字号实测行宽 ≈ 218（真实中文字体，
+          // 长标签 98 + 固定件 112 + 呼吸 8）/ 232（测试 Ahem 字体）；字号再大最多
+          // 回到 280，不会比改动前更挤。
+          panelWidth: libraryViewSelectorPanelWidthForLabels(
+            context: context,
+            title: panelTitle,
+            labels: <String>[for (final entry in viewEntries) entry.label],
+          ),
         ),
       if (logic.showManualRemoteRefreshButton)
         Tooltip(
@@ -2010,13 +2083,28 @@ class DownloadedComicInfoView extends StatefulWidget {
     this.sheetController,
     this.sheetMaxSize,
     this.sheetMinSize = 0.3,
-  });
+  })  : _initialCoverProvider = null,
+        _usesDownloadedPageCoverIdentity = false;
+
+  const DownloadedComicInfoView._withInitialCoverProvider(
+    this.item,
+    this.logic, {
+    this.scrollController,
+    this.sheetController,
+    this.sheetMaxSize,
+    this.sheetMinSize = 0.3,
+    required ImageProvider<Object>? initialCoverProvider,
+  })  : _initialCoverProvider = initialCoverProvider,
+        _usesDownloadedPageCoverIdentity = true;
+
   final DownloadedItem item;
   final DownloadPageLogic? logic;
   final ScrollController? scrollController;
   final DraggableScrollableController? sheetController;
   final double? sheetMaxSize;
   final double sheetMinSize;
+  final ImageProvider<Object>? _initialCoverProvider;
+  final bool _usesDownloadedPageCoverIdentity;
 
   @override
   State<DownloadedComicInfoView> createState() =>
@@ -2377,7 +2465,7 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView> {
 
   Widget _buildTagsSection(ThemeData theme) {
     final translatedTags = tags
-        .map(_translateDownloadedTag)
+        .map(translatePrefixedTagLabel)
         .map((tag) => tag.trim())
         .where((tag) => tag.isNotEmpty)
         .toList(growable: false);
@@ -2677,13 +2765,16 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView> {
     // 底栏/侧栏面板封面。本地项一律走 privileged-aware provider，而非裸 Image.file：
     // root/shizuku 模式无 MANAGE_EXTERNAL_STORAGE，Image.file(File(path)) 读外部路径
     // 会静默失败破图——这正是「底栏/侧栏封面只有这两个权限下不显示」的根因。
-    // _resolvedCoverPath 有值 → imageProviderForLocalPath（特权通道）；为空且是本地项
-    // → coverImageProviderForItem（惰性解析+特权通道）；其余非本地项走原 file 回退。
+    // 下载页私有入口的 managed 项固定使用逻辑 provider，避免解析路径后到时换源；
+    // 公共构造及其他调用者保持原 provider 路径。
     final resolvedCoverPath = _resolvedCoverPath?.trim();
     final comic = _comic;
     ImageProvider<Object>? coverProvider;
     if (comic is LocalLibraryComicItem && comic.isManagedDownloadItem) {
-      coverProvider = LocalLibraryManager().coverImageProviderForItem(comic);
+      final logic = widget.logic;
+      coverProvider = !widget._usesDownloadedPageCoverIdentity || logic == null
+          ? LocalLibraryManager().coverImageProviderForItem(comic)
+          : logic.coverImageProviderFor(comic);
     } else if (resolvedCoverPath != null && resolvedCoverPath.isNotEmpty) {
       coverProvider =
           LocalLibraryManager().imageProviderForLocalPath(resolvedCoverPath);
@@ -2696,6 +2787,18 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView> {
 
     final file = widget.logic?.coverFor(comic) ?? File('');
     final hasFile = file.path.trim().isNotEmpty;
+    final keepManagedCover = widget._usesDownloadedPageCoverIdentity &&
+        comic is LocalLibraryComicItem &&
+        comic.isManagedDownloadItem &&
+        coverProvider != null;
+    final sourceProvider =
+        keepManagedCover ? _unwrapCoverDisplayProvider(coverProvider) : null;
+    final initialProvider = widget._initialCoverProvider;
+    final displayProvider = sourceProvider != null &&
+            initialProvider != null &&
+            _unwrapCoverDisplayProvider(initialProvider) == sourceProvider
+        ? initialProvider
+        : coverProvider;
     return ClipRRect(
       borderRadius: const BorderRadius.all(Radius.circular(16)),
       child: Container(
@@ -2704,8 +2807,11 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView> {
         color: theme.colorScheme.surfaceContainerHighest,
         child: coverProvider != null
             ? Image(
-                image: coverProvider,
+                // ValueKey 依据逻辑源 provider：仅 display key 变化可 gapless；源键不变的手动清理不保证换键。
+                key: sourceProvider == null ? null : ValueKey(sourceProvider),
+                image: displayProvider!,
                 fit: BoxFit.cover,
+                gaplessPlayback: sourceProvider != null,
                 errorBuilder: (_, __, ___) => _buildCoverPlaceholder(theme),
               )
             : hasFile

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/history_cover.dart';
 import 'package:picakeep/components/components.dart';
@@ -336,134 +337,137 @@ class _HistoryPageState extends State<HistoryPage> {
     final list = searchMode ? results : comics;
     final colorScheme = Theme.of(context).colorScheme;
     final page = Scaffold(
-      body: SmoothCustomScrollView(
-        slivers: [
-          SliverAppbar(
-            title: buildTitle(),
-            // 多选态的顶部：`SliverAppbar` 已支持 `leading` 与 `color`
-            // （`components/appbar.dart`），照 `local_library_page.dart` 的
-            // 用法接管返回箭头并换底色，**不另造一条选择条**。
-            color: _selecting ? colorScheme.primaryContainer : null,
-            leading: _selecting
-                ? IconButton(
-                    onPressed: _exitSelectMode,
-                    icon: const Icon(Icons.close),
-                  )
-                : null,
-            // 多选态下隐藏「清除」与「搜索」：更要紧的是**不能让用户在多选态
-            // 误触「清除全部」**（那会清掉未选中的记录）。
-            actions: _selecting
-                ? const []
-                : [
-                    Tooltip(
-                      message: "清除".tl,
-                      child: IconButton(
-                        icon: const Icon(Icons.delete_forever),
-                        onPressed: comics.isEmpty ? null : _clearAll,
+      body: CoverMotionPageHost(
+        itemScopeKey: Object.hashAll(list.map((item) => item.target)),
+        child: SmoothCustomScrollView(
+          slivers: [
+            SliverAppbar(
+              title: buildTitle(),
+              // 多选态的顶部：`SliverAppbar` 已支持 `leading` 与 `color`
+              // （`components/appbar.dart`），照 `local_library_page.dart` 的
+              // 用法接管返回箭头并换底色，**不另造一条选择条**。
+              color: _selecting ? colorScheme.primaryContainer : null,
+              leading: _selecting
+                  ? IconButton(
+                      onPressed: _exitSelectMode,
+                      icon: const Icon(Icons.close),
+                    )
+                  : null,
+              // 多选态下隐藏「清除」与「搜索」：更要紧的是**不能让用户在多选态
+              // 误触「清除全部」**（那会清掉未选中的记录）。
+              actions: _selecting
+                  ? const []
+                  : [
+                      Tooltip(
+                        message: "清除".tl,
+                        child: IconButton(
+                          icon: const Icon(Icons.delete_forever),
+                          onPressed: comics.isEmpty ? null : _clearAll,
+                        ),
                       ),
-                    ),
-                    Tooltip(
-                      message: "搜索".tl,
-                      child: IconButton(
-                        icon: const Icon(Icons.search),
-                        onPressed: () {
-                          setState(() {
-                            searchMode = !searchMode;
-                            searchInit = true;
-                            if (!searchMode) {
-                              keyword = "";
-                            }
-                          });
-                        },
+                      Tooltip(
+                        message: "搜索".tl,
+                        child: IconButton(
+                          icon: const Icon(Icons.search),
+                          onPressed: () {
+                            setState(() {
+                              searchMode = !searchMode;
+                              searchInit = true;
+                              if (!searchMode) {
+                                keyword = "";
+                              }
+                            });
+                          },
+                        ),
                       ),
-                    ),
-                  ],
-          ),
-          _buildSelectionBar(),
-          if (list.isEmpty)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Center(child: Text("暂无历史记录".tl)),
-              ),
-            )
-          else
-            SliverGrid(
-              delegate: SliverChildBuilderDelegate(
-                childCount: list.length,
-                (context, i) {
-                  final comic = list[i];
-                  final selected = _selectedTargets.contains(comic.target);
-                  final tile = Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: HistoryCoverBuilder(
-                      key: ValueKey(comic.target),
-                      item: comic,
-                      builder: (context, provider) =>
-                          _HistoryDownloadedComicTile(
-                        comicId: comic.target,
-                        name: comic.title,
-                        author: comic.subtitle,
-                        imagePath: File(''),
-                        imageProvider: provider,
-                        type: _typeLabel(comic),
-                        tag: const [],
-                        size: _formatTime(comic.time),
-                        onTap: () {
-                          if (_toggleSelected(comic)) {
-                            return;
-                          }
-                          _openComic(comic);
-                        },
-                        // 长按：已在多选态 = 切换选中；不在多选态 = 进入多选
-                        // 并把该条选中。状态机照 `local_favorites.dart` 的
-                        // `if (_selecting) _toggleSelected else _enterSelectMode`。
-                        onLongTap: () {
-                          if (_selecting) {
-                            _toggleSelected(comic);
-                            return;
-                          }
-                          _enterSelectMode(comic);
-                        },
-                        onSecondaryTap: (_) {},
-                      ),
-                    ),
-                  );
-                  // 选中态视觉照搬 `local_favorites.dart` 的
-                  // `AnimatedContainer`：160ms、2/4 外边距、`primary`
-                  // 0.14 浅底 + 0.75 描边、圆角 12。
-                  //
-                  // 历史页卡片外层是 `Padding(all: 2)`、**没有** `ClipRRect`，
-                  // 所以直接包 `AnimatedContainer` 不会撞上裁切问题
-                  //（已下载页那边覆盖层必须贴进 `ClipRRect(16)`，是另一回事）。
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    margin:
-                        const EdgeInsets.symmetric(vertical: 2, horizontal: 4),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? colorScheme.primary.withValues(alpha: 0.14)
-                          : null,
-                      border: selected
-                          ? Border.all(
-                              color:
-                                  colorScheme.primary.withValues(alpha: 0.75),
-                              width: 1.2,
-                            )
-                          : null,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: tile,
-                  );
-                },
-              ),
-              gridDelegate: SliverGridDelegateWithComics(),
+                    ],
             ),
-          SliverPadding(
-            padding:
-                EdgeInsets.only(top: MediaQuery.of(context).padding.bottom),
-          ),
-        ],
+            _buildSelectionBar(),
+            if (list.isEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Center(child: Text("暂无历史记录".tl)),
+                ),
+              )
+            else
+              SliverGrid(
+                delegate: SliverChildBuilderDelegate(
+                  childCount: list.length,
+                  (context, i) {
+                    final comic = list[i];
+                    final selected = _selectedTargets.contains(comic.target);
+                    final tile = Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: HistoryCoverBuilder(
+                        key: ValueKey(comic.target),
+                        item: comic,
+                        builder: (context, provider) =>
+                            _HistoryDownloadedComicTile(
+                          comicId: comic.target,
+                          name: comic.title,
+                          author: comic.subtitle,
+                          imagePath: File(''),
+                          imageProvider: provider,
+                          type: _typeLabel(comic),
+                          tag: const [],
+                          size: _formatTime(comic.time),
+                          onTap: () {
+                            if (_toggleSelected(comic)) {
+                              return;
+                            }
+                            _openComic(comic);
+                          },
+                          // 长按：已在多选态 = 切换选中；不在多选态 = 进入多选
+                          // 并把该条选中。状态机照 `local_favorites.dart` 的
+                          // `if (_selecting) _toggleSelected else _enterSelectMode`。
+                          onLongTap: () {
+                            if (_selecting) {
+                              _toggleSelected(comic);
+                              return;
+                            }
+                            _enterSelectMode(comic);
+                          },
+                          onSecondaryTap: (_) {},
+                        ),
+                      ),
+                    );
+                    // 选中态视觉照搬 `local_favorites.dart` 的
+                    // `AnimatedContainer`：160ms、2/4 外边距、`primary`
+                    // 0.14 浅底 + 0.75 描边、圆角 12。
+                    //
+                    // 历史页卡片外层是 `Padding(all: 2)`、**没有** `ClipRRect`，
+                    // 所以直接包 `AnimatedContainer` 不会撞上裁切问题
+                    //（已下载页那边覆盖层必须贴进 `ClipRRect(16)`，是另一回事）。
+                    return AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      margin: const EdgeInsets.symmetric(
+                          vertical: 2, horizontal: 4),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? colorScheme.primary.withValues(alpha: 0.14)
+                            : null,
+                        border: selected
+                            ? Border.all(
+                                color:
+                                    colorScheme.primary.withValues(alpha: 0.75),
+                                width: 1.2,
+                              )
+                            : null,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: tile,
+                    );
+                  },
+                ),
+                gridDelegate: SliverGridDelegateWithComics(),
+              ),
+            SliverPadding(
+              padding:
+                  EdgeInsets.only(top: MediaQuery.of(context).padding.bottom),
+            ),
+          ],
+        ),
       ),
     );
     // 多选态拦截返回键：先退出多选，而不是退出页面。

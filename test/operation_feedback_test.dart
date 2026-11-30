@@ -4,6 +4,36 @@ import 'package:picakeep/components/favorite_fill_glyph.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 
 void main() {
+  testWidgets('root overlay operation feedback does not block page taps',
+      (tester) async {
+    late BuildContext context;
+    var taps = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(builder: (value) {
+          context = value;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => taps++,
+            child: const SizedBox.expand(),
+          );
+        }),
+      ),
+    ));
+    final ticket = beginOperationFeedback(
+      context,
+      '正在准备下载…',
+      kind: OperationFeedbackKind.download,
+      rootOverlay: true,
+    );
+    await tester.pump();
+    await tester.tap(find.text('正在准备下载…'));
+    expect(taps, 1);
+    ticket.cancel();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
       'accepted operations settle independently and navigation invalidates',
       (tester) async {
@@ -219,11 +249,9 @@ void main() {
       return Theme.of(context).colorScheme;
     }
 
-    Material capsuleMaterial(WidgetTester tester) => tester.widget<Material>(
-        find
-            .ancestor(
-                of: find.text('已收藏搜索词'),
-                matching: find.byType(Material))
+    Material capsuleMaterial(WidgetTester tester) =>
+        tester.widget<Material>(find
+            .ancestor(of: find.text('已收藏搜索词'), matching: find.byType(Material))
             .first);
 
     /// 该组件用全局 `_hosts`，不清宿主会串到下一个用例。
@@ -246,8 +274,7 @@ void main() {
       await disposeCapsule(tester);
     });
 
-    testWidgets('浅色模式文字与图标取 onSurface，不再取 onInverseSurface',
-        (tester) async {
+    testWidgets('浅色模式文字与图标取 onSurface，不再取 onInverseSurface', (tester) async {
       final scheme = await pumpCapsule(tester, ThemeMode.light);
 
       final label = tester.widget<Text>(find.text('已收藏搜索词'));
@@ -260,8 +287,7 @@ void main() {
       await disposeCapsule(tester);
     });
 
-    testWidgets('深色模式胶囊底色是 surfaceContainerHigh，不再是近白反色',
-        (tester) async {
+    testWidgets('深色模式胶囊底色是 surfaceContainerHigh，不再是近白反色', (tester) async {
       final scheme = await pumpCapsule(tester, ThemeMode.dark);
       final capsule = capsuleMaterial(tester);
 
@@ -328,9 +354,7 @@ void main() {
 
     ({double fill, double iconScale, double ring}) motion(
             WidgetTester tester) =>
-        tester
-            .widget<FavoriteFillGlyph>(find.byType(FavoriteFillGlyph))
-            .motion;
+        tester.widget<FavoriteFillGlyph>(find.byType(FavoriteFillGlyph)).motion;
 
     Future<void> disposeAll(WidgetTester tester) async {
       await tester.pumpWidget(const SizedBox());
@@ -367,8 +391,7 @@ void main() {
       await disposeAll(tester);
     });
 
-    testWidgets('D 方案曲线节点与实验室一致：收缩段 0.7、过冲峰值 1.15',
-        (tester) async {
+    testWidgets('D 方案曲线节点与实验室一致：收缩段 0.7、过冲峰值 1.15', (tester) async {
       // 直接锁纯函数，避开假时钟 100ms 步进带来的落点漂移。
       // 注意 `shrinkEnd = .3` 是开区间：t == .3 已进入"过冲+填充"段。
       final shrink = favoriteFillMotion(.3 - 1e-9);
@@ -465,8 +488,7 @@ void main() {
       await disposeAll(tester);
     });
 
-    testWidgets('existing 但未声明方向时仍走信息图标（「当前未收藏」不得显示实心）',
-        (tester) async {
+    testWidgets('existing 但未声明方向时仍走信息图标（「当前未收藏」不得显示实心）', (tester) async {
       await pumpHost(tester);
       // 真实调用点：base_online_comic_page 的「当前未收藏，无需取消」。
       showOperationFeedback(context, '当前未收藏，无需取消',
@@ -562,8 +584,8 @@ void main() {
 ///
 /// `find.byType(FadeTransition)` also matches framework-internal fades, so the
 /// capsule's own nodes carry keys and are looked up by key instead.
-double _entranceOpacity(WidgetTester tester) => _fade(tester,
-    const ValueKey('operation-feedback-entrance-opacity'));
+double _entranceOpacity(WidgetTester tester) =>
+    _fade(tester, const ValueKey('operation-feedback-entrance-opacity'));
 
 /// Opacity of the capsule's exit fade (1.0 until the exit starts).
 double _exitOpacity(WidgetTester tester) =>

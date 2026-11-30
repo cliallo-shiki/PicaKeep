@@ -264,19 +264,7 @@ void main() {
     // fallback error must terminate visibly, without looping or resizing.
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.image_not_supported_outlined), findsOneWidget);
-    expect(find.byType(Image), findsNWidgets(2));
-    final fallbackImage = tester.widgetList<Image>(find.byType(Image)).last;
-    final provider = (fallbackImage.image as ResizeImage).imageProvider;
-    final expected =
-        onlineCoverProvider(url: 'https://example.invalid/api.jpg');
-    // 实际封面使用带磁盘缓存的 stream provider，按其完整缓存身份核对回退地址。
-    expect(await provider.obtainKey(ImageConfiguration.empty),
-        await expected.obtainKey(ImageConfiguration.empty));
-    expect(
-        await provider.obtainKey(ImageConfiguration.empty),
-        isNot(await onlineCoverProvider(
-                url: 'https://example.invalid/derived.jpg')
-            .obtainKey(ImageConfiguration.empty)));
+    expect(find.byType(Image), findsNothing, reason: '所有候选都失败后只显示明确终态占位');
     expect(
         tester.getSize(find.byType(OnlineWaterfallCard)).height, initialHeight);
     expect(tester.takeException(), isNull);
@@ -299,7 +287,7 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
-    expect(find.byType(Image), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
     expect(find.byIcon(Icons.image_not_supported_outlined), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

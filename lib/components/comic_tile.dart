@@ -20,6 +20,8 @@ import 'package:picakeep/foundation/image_pipeline/cover_thumbnail_size.dart';
 import 'package:picakeep/foundation/image_loader/base_image_provider.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/work_cover_provider.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 
 /// 一条封面连续性观察事件（S0b 采证专用）。
 ///
@@ -231,12 +233,15 @@ class CoverObservation {
   static String sourceDigest(ImageProvider<Object> provider) {
     final source = sourceProvider(provider);
     if (source is BaseImageProvider) return summarizeKey(source.key);
-    if (source is FileImage)
+    if (source is FileImage) {
       return digest(jsonEncode([source.file.path, source.scale]));
-    if (source is MemoryImage)
+    }
+    if (source is MemoryImage) {
       return digest(jsonEncode([identityHashCode(source.bytes), source.scale]));
-    if (source is NetworkImage)
+    }
+    if (source is NetworkImage) {
       return digest(jsonEncode([source.url, source.scale]));
+    }
     return 'unknown';
   }
 
@@ -289,8 +294,9 @@ class CoverObservation {
     }
     if (key is ImageProvider<Object>) return displayDigest(key);
     if (key is String) return digest(key);
-    if (key is ResizeImageKey)
+    if (key is ResizeImageKey) {
       return 'opaque:${digest('${key.runtimeType}:${key.hashCode}')}';
+    }
     return 'unknown';
   }
 
@@ -340,7 +346,9 @@ class CoverObservation {
       final target = provider as CoverDecodeTarget;
       // 会按目标选变体或承诺 bounded 的 provider 必须由业务实际选键；观察不触发它。
       if (target.imageProvider is CoverTargetProvider ||
-          target.imageProvider is BoundedCoverProvider) return null;
+          target.imageProvider is BoundedCoverProvider) {
+        return null;
+      }
       final inner = _knownDisplayKey(target.imageProvider);
       return inner == null
           ? null
@@ -416,8 +424,9 @@ class CoverObservation {
     final key = sourceKeyOf(source);
     final managed = managedVersions(key);
     if (managed != null) return managed;
-    if (key == null || !(key.startsWith('cover|') || key.startsWith('work|')))
+    if (key == null || !(key.startsWith('cover|') || key.startsWith('work|'))) {
       return null;
+    }
     final count = source is WorkCoverProvider ? 5 : 4;
     final parts = key.split('|');
     if (parts.length <= count) return null;
@@ -451,10 +460,12 @@ class DownloadedComicTile extends StatelessWidget {
     this.onCoverReady,
     this.onCoverError,
     this.readingHistoryOverride,
+    this.readingHistoryResolved = false,
     this.isFavoriteOverride,
     this.favoriteTarget,
     this.favoriteType,
     this.optimizeCoverDecode = false,
+    this.gaplessCoverPlayback = false,
     this.maxTagRows,
     this.cardDisplayConfig,
     this.descriptionLeading,
@@ -483,12 +494,20 @@ class DownloadedComicTile extends StatelessWidget {
   /// 情况）不触发。调用方负责脱敏与去重。
   final void Function(Object error, StackTrace? stackTrace)? onCoverError;
   final History? readingHistoryOverride;
+
+  /// 调用方已完成批量历史查询时设为 true。
+  /// 此时 override 为 null 表示明确没有阅读记录；卡片不会再回查历史数据库。
+  final bool readingHistoryResolved;
   final bool? isFavoriteOverride;
 
   /// Explicit online identity; titles are not stable favorite identifiers.
   final String? favoriteTarget;
   final FavoriteType? favoriteType;
   final bool optimizeCoverDecode;
+
+  /// 保留网络封面旧帧直到替换 provider 首帧到达。默认关闭以保持其他卡片语义。
+  final bool gaplessCoverPlayback;
+
 
   /// Limits the number of visual tag rows when set. Other callers keep the
   /// historical unrestricted tag layout by leaving this null.
@@ -587,9 +606,12 @@ class DownloadedComicTile extends StatelessWidget {
 
   bool get showReadingPosition => appdata.settings[73] == '1';
 
-  History? get readingHistory =>
-      readingHistoryOverride ??
-      (comicID == null ? null : HistoryManager().findSync(comicID!));
+  /// 阅读位置只使用宿主提供的批量快照。
+  ///
+  /// 列表卡片可能在滚动帧中反复 build，不能在这里回查本地数据库；
+  /// [readingHistoryResolved] 保留为宿主的解析状态声明，便于调用方明确
+  /// `null` 是“已知无记录”还是尚未加载。
+  History? get readingHistory => readingHistoryOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -602,15 +624,38 @@ class DownloadedComicTile extends StatelessWidget {
     final child =
         detailedMode ? _buildDetailedMode(context) : _buildBriefMode(context);
 
-    if (!showFavorite) return child;
+    if (!showFavorite) return _withCoverMotion(context, child, detailedMode);
     if (isFavoriteOverride != null) {
-      return _withFavoriteBadge(child, detailedMode, isFavoriteOverride!);
+      return _withCoverMotion(
+          context,
+          _withFavoriteBadge(child, detailedMode, isFavoriteOverride!),
+          detailedMode);
     }
     // Keep the expensive card content intact when only membership changes.
     return StreamBuilder<List<FavGroup>>(
       stream: LocalFavoritesManager().allFoldersStream,
-      builder: (context, snapshot) =>
+      builder: (context, snapshot) => _withCoverMotion(
+          context,
           _withFavoriteBadge(child, detailedMode, _resolveFavoriteState()),
+          detailedMode),
+    );
+  }
+
+  Widget _withCoverMotion(
+      BuildContext context, Widget child, bool detailedMode) {
+    final scope = CoverMotionScope.maybeOf(context);
+    if (scope == null || !scope.enabled) return child;
+    final style = scope.settings?.list ?? CoverMotionStyleSettings.listDefaults;
+    final itemId = coverObservationId ?? comicID ?? '$name|$author';
+    return CoverMotionEntrance(
+      itemId: itemId,
+      variant: style.entrance.variant,
+      isList: true,
+      brief: !detailedMode,
+      v4Tuning: style.v4Tuning,
+      entranceEnabled: scope.enabled && style.entranceEnabled,
+      playOnce: true,
+      child: child,
     );
   }
 
@@ -847,8 +892,8 @@ class DownloadedComicTile extends StatelessWidget {
       return const Center(child: Icon(Icons.image_not_supported));
     }
     if (!optimizeCoverDecode) {
-      return _buildCoverImage(resolvedProvider, resolvedProvider,
-          gaplessPlayback: false);
+      return _buildCoverImage(context, resolvedProvider, resolvedProvider,
+          gaplessPlayback: gaplessCoverPlayback);
     }
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -865,7 +910,7 @@ class DownloadedComicTile extends StatelessWidget {
                 frameHeight: target.height,
                 fit: BoxFit.cover)
             : resolvedProvider;
-        return _buildCoverImage(resolvedProvider, displayProvider,
+        return _buildCoverImage(context, resolvedProvider, displayProvider,
             gaplessPlayback: true);
       },
     );
@@ -888,56 +933,90 @@ class DownloadedComicTile extends StatelessWidget {
     }
   }
 
-  Widget _buildCoverImage(ImageProvider<Object> sourceProvider,
+  Widget _buildCoverImage(
+      BuildContext context,
+      ImageProvider<Object> sourceProvider,
       ImageProvider<Object> displayProvider,
       {required bool gaplessPlayback}) {
+    final scope = CoverMotionScope.maybeOf(context);
     final isLocal = sourceProvider is FileImage ||
         (sourceProvider is StreamImageProvider &&
             (sourceProvider.imageKey.startsWith('local_cover::') ||
                 sourceProvider.imageKey.startsWith('local_file::')));
-    if (isLocal) {
-      return _RecoverableLocalComicCover(
-          sourceProvider: sourceProvider,
-          displayProvider: displayProvider,
-          gaplessPlayback: gaplessPlayback,
-          observationId: coverObservationId);
+    Widget buildImage(ValueChanged<bool>? onFirstFrame) {
+      if (isLocal) {
+        return _RecoverableLocalComicCover(
+            sourceProvider: sourceProvider,
+            displayProvider: displayProvider,
+            gaplessPlayback: gaplessPlayback,
+            onCoverReady: onCoverReady,
+            onFirstFrame: onFirstFrame,
+            observationId: coverObservationId);
+      }
+      final reportable = !_isArchiveCover(sourceProvider);
+      // 未开观察、未接入 ready 动效且调用方不需要回调时保持原样，避免给所有卡片
+      // 无条件新增 frameBuilder。
+      final needsFrameBuilder = onCoverReady != null ||
+          CoverObservation.enabled ||
+          onFirstFrame != null;
+      return Image(
+        image: displayProvider,
+        frameBuilder: !needsFrameBuilder
+            ? null
+            : (imageContext, child, frame, synchronous) {
+                if (frame != null || synchronous) {
+                  onFirstFrame?.call(synchronous);
+                }
+                if (onCoverReady != null && (frame != null || synchronous)) {
+                  onCoverReady!(displayProvider);
+                }
+                if (CoverObservation.enabled) {
+                  CoverObservation.observeFrame(imageContext, displayProvider,
+                      action: 'tile',
+                      frame: frame,
+                      canonicalId: coverObservationId);
+                }
+                return child;
+              },
+        fit: BoxFit.cover,
+        height: double.infinity,
+        gaplessPlayback: gaplessPlayback,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, error, stackTrace) {
+          if (reportable) onCoverError?.call(error, stackTrace);
+          if (CoverObservation.enabled) {
+            CoverObservation.record(
+              'tile',
+              'error',
+              subject:
+                  _observationSubjectFor(coverObservationId, sourceProvider),
+              detail: CoverObservation.digest(error.runtimeType),
+            );
+          }
+          return const Center(child: Icon(Icons.image_not_supported));
+        },
+      );
     }
-    final reportable = !_isArchiveCover(sourceProvider);
-    // 未开观察且调用方不需要 ready 回调时保持原样（frameBuilder 为 null），
-    // 避免给所有卡片无条件新增一层 builder。
-    final needsFrameBuilder = onCoverReady != null || CoverObservation.enabled;
-    return Image(
-      image: displayProvider,
-      frameBuilder: !needsFrameBuilder
-          ? null
-          : (imageContext, child, frame, synchronous) {
-              if (onCoverReady != null && (frame != null || synchronous)) {
-                onCoverReady!(displayProvider);
-              }
-              if (CoverObservation.enabled) {
-                CoverObservation.observeFrame(imageContext, displayProvider,
-                    action: 'tile',
-                    frame: frame,
-                    canonicalId: coverObservationId);
-              }
-              return child;
-            },
+
+    if (scope == null || !scope.enabled) return buildImage(null);
+    final style = scope.settings?.list ?? CoverMotionStyleSettings.listDefaults;
+    final itemId = coverObservationId ?? comicID ?? '$name|$author';
+    return CoverMotionReadyOverlay(
+      imageProvider: displayProvider,
+      imageBuilderWithSyncInfo: (_, onFirstFrame) => buildImage(onFirstFrame),
+      previouslySeen: scope.playedIds.contains(itemId),
+      itemScopeKey: scope.itemScopeKey,
+      contentIdentity: coverKey ?? coverObservationId ?? "$name|$author",
+      placeholder: const Center(child: Icon(Icons.image_not_supported)),
+      variant: style.ready,
+      tuning: style.readyTuning,
+      radius: 8,
       fit: BoxFit.cover,
-      height: double.infinity,
-      gaplessPlayback: gaplessPlayback,
-      filterQuality: FilterQuality.medium,
-      errorBuilder: (_, error, stackTrace) {
-        if (reportable) onCoverError?.call(error, stackTrace);
-        if (CoverObservation.enabled) {
-          CoverObservation.record(
-            'tile',
-            'error',
-            subject: _observationSubjectFor(coverObservationId, sourceProvider),
-            detail: CoverObservation.digest(error.runtimeType),
-          );
-        }
-        return const Center(child: Icon(Icons.image_not_supported));
-      },
+      // gapless 在线 provider 刷新解析结果时，作品显示身份保持不变，沿用旧帧即可。
+      replayOnProviderChange: !gaplessPlayback,
+      // 首次进入且用户还没滚动时，同步热缓存帧也播 R1（第一次进页面有封面
+      // 过渡）；滚动后新出现的卡保持直接终态，避免回挂时重复淡入。
+      animateSynchronousFrame: !scope.lateEntranceClosed,
     );
   }
 
@@ -958,11 +1037,15 @@ class _RecoverableLocalComicCover extends StatefulWidget {
     required this.sourceProvider,
     required this.displayProvider,
     required this.gaplessPlayback,
+    this.onCoverReady,
+    this.onFirstFrame,
     this.observationId,
   });
 
   final ImageProvider<Object> sourceProvider, displayProvider;
   final bool gaplessPlayback;
+  final ValueChanged<ImageProvider<Object>>? onCoverReady;
+  final ValueChanged<bool>? onFirstFrame;
   final String? observationId;
 
   @override
@@ -977,6 +1060,14 @@ class _RecoverableLocalComicCoverState
   bool _failed = false, _retryUsed = false, _retrying = false;
   bool _routeActive = true, _appActive = true;
   int _revision = 0, _sourceGeneration = 0;
+
+  /// 只用于「错误重试」时强制重建 `Image` 元素重新 resolve。
+  ///
+  /// 不能把它绑到 [revision]（每次源/显示 provider 变化都 +1）：那会让下载完成
+  /// 等本地数据变化引起的 provider 重建把 `Image` 元素整个换掉，`gaplessPlayback`
+  /// 失去旧帧可保持，封面在异步读盘期间露出占位 → 实机表现为成片闪烁
+  /// （2026-11-30 16 号 §37）。
+  int _resolveRevision = 0;
   late ImageProvider<Object> _displayProvider;
 
   bool get _canRetry => mounted && _routeActive && _appActive;
@@ -1114,6 +1205,7 @@ class _RecoverableLocalComicCoverState
       _failed = false;
       _displayProvider = widget.displayProvider;
       _revision++;
+      _resolveRevision++;
     });
   }
 
@@ -1126,13 +1218,19 @@ class _RecoverableLocalComicCoverState
 
   @override
   Widget build(BuildContext context) => Image(
-        key: ValueKey(_revision),
+        key: ValueKey(_resolveRevision),
         image: _displayProvider,
         fit: BoxFit.cover,
         height: double.infinity,
         gaplessPlayback: widget.gaplessPlayback,
         filterQuality: FilterQuality.medium,
-        frameBuilder: (imageContext, child, frame, __) {
+        frameBuilder: (imageContext, child, frame, synchronous) {
+          if (frame != null || synchronous) {
+            widget.onFirstFrame?.call(synchronous);
+          }
+          if (frame != null || synchronous) {
+            widget.onCoverReady?.call(_displayProvider);
+          }
           if (frame != null) {
             _failed = false;
             _cancelRetry();
@@ -1297,39 +1395,10 @@ class _ComicDescription extends StatelessWidget {
               // upper area. The footer has already reserved its own height.
               Flexible(
                 flex: 3,
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final maxTagWidth = math.max(
-                      0.0,
-                      constraints.maxWidth - comicTagTrailingGap,
-                    );
-                    final textScaler = MediaQuery.textScalerOf(context);
-                    final textDirection = Directionality.of(context);
-                    final locale = Localizations.maybeLocaleOf(context);
-                    final tagStyle = DefaultTextStyle.of(context).style;
-
-                    final baseFontSize = tagChipBaseFontSizeFor(maxTagRows);
-                    // 自适应："显示不全就调小字号"——缩小字号本身就能让更多标签挤进
-                    // 同一空间，所以直接对**完整标签列表**求解，取"不减少可见标签数"
-                    // 前提下能放下的最小字号。
-                    final fontSize = fitComicTagFontSize(
-                      tags: visibleTags,
-                      baseFontSize: baseFontSize,
-                      maxRows: maxTagRows!,
-                      maxWidth: constraints.maxWidth,
-                      maxHeight: constraints.maxHeight,
-                      maxTagWidth: maxTagWidth,
-                      tagStyle: tagStyle,
-                      textScaler: textScaler,
-                      textDirection: textDirection,
-                      locale: locale,
-                    );
-                    return ComicTagWrap(
-                      tags: visibleTags,
-                      maxRows: maxTagRows!,
-                      fontSize: fontSize,
-                    );
-                  },
+                child: ComicTagWrap.fitted(
+                  tags: visibleTags,
+                  maxRows: maxTagRows!,
+                  baseFontSize: tagChipBaseFontSizeFor(maxTagRows),
                 ),
               ),
             ],

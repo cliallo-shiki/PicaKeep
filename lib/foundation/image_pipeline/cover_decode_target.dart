@@ -2,8 +2,10 @@ import 'dart:math' as math;
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'cover_target_provider.dart';
+import '../image_loader/stream_image_provider.dart';
 
 /// Decode density follows both physical frame axes and the encoded aspect.
 class CoverDecodeTarget extends ImageProvider<CoverDecodeKey> {
@@ -54,6 +56,26 @@ class CoverDecodeTarget extends ImageProvider<CoverDecodeKey> {
       provider is BoundedCoverProvider &&
       maximumEdge >= _boundedMaximumEdge &&
       maximumPixels >= _boundedMaximumPixels;
+
+  /// Returns this provider's exact cache key only when the underlying provider
+  /// has a known synchronous key. This is a read-only cache probe; it never
+  /// resolves or loads the image.
+  Object? synchronousCacheKeyForStatus(ImageConfiguration configuration) {
+    if (imageProvider is CoverTargetProvider) return null;
+    final provider = imageProvider;
+    if (_usesBoundedPixels(provider)) {
+      return cacheKeyForBoundedProvider(provider,
+          maximumEdge: maximumEdge, maximumPixels: maximumPixels);
+    }
+    if (provider is! StreamImageProvider) return null;
+    final future = provider.obtainKey(configuration);
+    if (future is! SynchronousFuture) return null;
+    Object? providerKey;
+    future.then<void>((key) => providerKey = key);
+    if (providerKey == null) return null;
+    return CoverDecodeKey(providerKey, frameWidth, frameHeight, fit,
+        maximumEdge, maximumPixels, provider);
+  }
 
   @override
   Future<CoverDecodeKey> obtainKey(ImageConfiguration configuration) async {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,9 @@ import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_spec.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 import 'package:picakeep/foundation/cover_identity.dart';
 import 'package:picakeep/foundation/cover_network_favorite_owners.dart';
 import 'package:picakeep/foundation/history.dart';
@@ -48,6 +52,7 @@ class _RealHttp extends HttpOverrides {
 }
 
 void main() {
+  setUp(CoverMotionPageHost.debugClearPlayedMemory);
   TestWidgetsFlutterBinding.ensureInitialized();
   final savedPaths = PathProviderPlatform.instance;
   final savedSettings = List<String>.of(appdata.settings);
@@ -58,6 +63,7 @@ void main() {
   late HttpServer server;
   late String base;
   final requests = <String, int>{};
+  final responseGates = <String, Completer<void>>{};
   final accountRequests = <String>[];
   final requestCookies = <String, List<String>>{};
   final imageBytes = img.encodePng(img.Image(width: 20, height: 40)
@@ -75,6 +81,8 @@ void main() {
     server.listen((request) async {
       requests.update(request.uri.path, (count) => count + 1,
           ifAbsent: () => 1);
+      final responseGate = responseGates[request.uri.path];
+      if (responseGate != null) await responseGate.future;
       requestCookies
           .putIfAbsent(request.uri.path, () => [])
           .add(request.headers.value('cookie') ?? '');
@@ -104,6 +112,7 @@ void main() {
     appdata.settings[illustWaterfallColumnsSettingIndex] = '2';
     appdata.settings[comicTileDisplayConfigSettingIndex] = '';
     requests.clear();
+    responseGates.clear();
     accountRequests.clear();
     requestCookies.clear();
     clearOnlineCoverProviderCache();
@@ -225,6 +234,260 @@ void main() {
     await waitFor(tester, () => hasPixels(tester, first));
     expect(requests, {'/missing-primary.png': 1, '/scroll-success.png': 1},
         reason: '解码和原始字节均已清空，磁盘命中仍不应重新请求失败主图或成功图');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('慢图真实首帧发生在 sliver 重建后仍播放 R1', (tester) async {
+    tester.view.physicalSize = const Size(420, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    const path = '/delayed-cover.png';
+    final responseGate = Completer<void>();
+    responseGates[path] = responseGate;
+    addTearDown(() {
+      responseGates.remove(path);
+      if (!responseGate.isCompleted) responseGate.complete();
+    });
+
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    final readyProviders = <ImageProvider<Object>>[];
+    const cardKey = ValueKey('delayed-motion-cover');
+    const settings = CoverMotionSettings(
+      waterfall: CoverMotionStyleSettings(
+        entrance: CoverMotionEntranceChoice.v1,
+        ready: LoadTransitionVariant.r1Fade,
+        durationMs: 1200,
+      ),
+    );
+
+    await tester.runAsync(() => tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: CoverMotionPageHost(
+              itemScopeKey: 'delayed-cover-reentry',
+              settings: settings,
+              suppressInitialEntrance: true,
+              child: CustomScrollView(
+                controller: scroll,
+                slivers: [
+                  SliverMasonryGrid.count(
+                    crossAxisCount: 2,
+                    childCount: 40,
+                    itemBuilder: (_, index) => OnlineWaterfallCard(
+                      key: index == 0 ? cardKey : ValueKey(index),
+                      coverIdentity: index == 0
+                          ? CoverIdentity.fromSource('pixiv', '990001')
+                          : null,
+                      title: '慢图$index',
+                      cover: index == 0 ? '$base$path' : '',
+                      imageHeaders: const {'Referer': 'https://www.pixiv.net/'},
+                      width: 20,
+                      height: 40,
+                      onCoverReady: readyProviders.add,
+                      onTap: () {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        )));
+
+    await waitFor(tester, () => (requests[path] ?? 0) > 0);
+    await tester.pump(const Duration(milliseconds: 240));
+    final card = find.byKey(cardKey);
+    expect(hasPixels(tester, card), isFalse, reason: '真实图片仍在服务端挂起');
+
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(card, findsNothing, reason: '首张卡片的 sliver element 已卸载');
+
+    scroll.jumpTo(0);
+    await tester.pump();
+    expect(card, findsOneWidget);
+    expect(find.descendant(of: card, matching: find.byType(RawImage)),
+        findsNothing,
+        reason: '重挂载时慢图仍未返回，尚无可复用帧');
+
+    responseGates.remove(path);
+    responseGate.complete();
+    await waitFor(tester, () => readyProviders.isNotEmpty);
+    expect(hasPixels(tester, card), isTrue);
+    await tester.pump(const Duration(milliseconds: 1));
+    final overlay = find.descendant(
+        of: card, matching: find.byType(CoverMotionReadyOverlay));
+    final imageOpacity =
+        find.descendant(of: overlay, matching: find.byType(Opacity));
+    expect(overlay, findsOneWidget);
+    expect(tester.widget<Opacity>(imageOpacity.first).opacity, lessThan(1),
+        reason: '作品此前只完成卡片入场，慢图首帧仍应播放 R1');
+    await tester.pump(const Duration(milliseconds: 100));
+    final progress = tester.widget<Opacity>(imageOpacity.first).opacity;
+    expect(progress, greaterThan(0));
+    expect(progress, lessThan(1));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('候选换源保留已显示帧，热缓存滚回不重播', (tester) async {
+    tester.view.physicalSize = const Size(420, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final scroll = ScrollController();
+    final revision = ValueNotifier<int>(0);
+    addTearDown(scroll.dispose);
+    addTearDown(revision.dispose);
+    final readyProviders = <ImageProvider<Object>>[];
+    const targetKey = ValueKey('downloaded-motion-target');
+    const neighborKey = ValueKey('downloaded-motion-neighbor');
+    final targetIdentity = CoverIdentity.fromSource('pixiv', '990002')!;
+    final neighborIdentity = CoverIdentity.fromSource('pixiv', '990003')!;
+    final oldUrl = '$base/download-before.png';
+    final downloadedUrl = '$base/download-after.png';
+    final neighborUrl = '$base/download-neighbor.png';
+    var downloaded = false;
+    final responseGate = Completer<void>();
+    responseGates['/download-after.png'] = responseGate;
+    addTearDown(() {
+      responseGates.remove('/download-after.png');
+      if (!responseGate.isCompleted) responseGate.complete();
+    });
+    const settings = CoverMotionSettings(
+      waterfall: CoverMotionStyleSettings(
+        entrance: CoverMotionEntranceChoice.v1,
+        ready: LoadTransitionVariant.r1Fade,
+        durationMs: 360,
+        v4DurationMs: 200,
+        v4StaggerStepMs: 20,
+        v4RiseDp: 8,
+      ),
+    );
+
+    await tester.runAsync(() => tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: CoverMotionPageHost(
+              itemScopeKey: 'download-cover-reentry',
+              settings: settings,
+              suppressInitialEntrance: false,
+              child: ValueListenableBuilder<int>(
+                valueListenable: revision,
+                builder: (context, _, __) => CustomScrollView(
+                  controller: scroll,
+                  slivers: [
+                    SliverMasonryGrid.count(
+                      crossAxisCount: 2,
+                      childCount: 40,
+                      itemBuilder: (_, index) {
+                        if (index == 0 || index == 1) {
+                          final isTarget = index == 0;
+                          final identity =
+                              isTarget ? targetIdentity : neighborIdentity;
+                          final url = isTarget ? oldUrl : neighborUrl;
+                          return OnlineWaterfallCard(
+                            key: isTarget ? targetKey : neighborKey,
+                            coverIdentity: identity,
+                            title: isTarget ? '下载作品' : '邻卡作品',
+                            cover: url,
+                            coverCandidatesBuilder: isTarget
+                                ? (_) => [downloaded ? downloadedUrl : oldUrl]
+                                : null,
+                            imageHeaders: const {
+                              'Referer': 'https://www.pixiv.net/'
+                            },
+                            width: 20,
+                            height: 40,
+                            onCoverReady: readyProviders.add,
+                            onTap: () {},
+                          );
+                        }
+                        return OnlineWaterfallCard(
+                          key: ValueKey('download-motion-$index'),
+                          title: '作品$index',
+                          cover: '',
+                          imageHeaders: const {},
+                          onTap: () {},
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        )));
+
+    await waitFor(tester, () => readyProviders.length >= 2);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
+    final target = find.byKey(targetKey);
+    final neighbor = find.byKey(neighborKey);
+    double readyOpacity(Finder card) {
+      final overlay = find.descendant(
+          of: card, matching: find.byType(CoverMotionReadyOverlay));
+      final opacity =
+          find.descendant(of: overlay, matching: find.byType(Opacity));
+      return tester.widget<Opacity>(opacity.first).opacity;
+    }
+
+    Object? decodedImage(Finder card) => tester
+        .widgetList<RawImage>(
+            find.descendant(of: card, matching: find.byType(RawImage)))
+        .map((raw) => raw.image)
+        .whereType<Object>()
+        .firstOrNull;
+    ImageProvider<Object> imageProvider(Finder card) => tester
+        .widgetList<Image>(
+            find.descendant(of: card, matching: find.byType(Image)))
+        .first
+        .image;
+
+    final originalTargetPixels = decodedImage(target);
+    final originalNeighborPixels = decodedImage(neighbor);
+    final originalTargetProvider = imageProvider(target);
+    expect(originalTargetPixels, isNotNull);
+    expect(originalNeighborPixels, isNotNull);
+    expect(readyOpacity(target), 1);
+    expect(readyOpacity(neighbor), 1);
+
+    downloaded = true;
+    App.invalidateOnlineCoverResolution(targetIdentity);
+    revision.value++;
+    await waitFor(tester, () => (requests['/download-after.png'] ?? 0) > 0);
+    await tester.pump();
+    expect(imageProvider(target), isNot(same(originalTargetProvider)));
+    expect(decodedImage(target), same(originalTargetPixels),
+        reason: '新候选尚未出帧时，真实旧 RawImage 仍连续显示');
+    expect(decodedImage(neighbor), same(originalNeighborPixels),
+        reason: '邻卡随页面重建保持原有已显示图片');
+    expect(readyOpacity(target), 1);
+    expect(readyOpacity(neighbor), 1);
+
+    responseGates.remove('/download-after.png');
+    responseGate.complete();
+    await waitFor(
+        tester,
+        () =>
+            decodedImage(target) != null &&
+            decodedImage(target) != originalTargetPixels);
+    expect(readyOpacity(target), 1, reason: '同作品的新候选直接替换，不重播 R1');
+
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(target, findsNothing);
+    expect(neighbor, findsNothing);
+    scroll.jumpTo(0);
+    await tester.pump();
+    await waitFor(tester,
+        () => decodedImage(target) != null && decodedImage(neighbor) != null);
+    await tester.pump();
+    expect(readyOpacity(target), 1, reason: '目标作品热缓存滚回不重播');
+    expect(readyOpacity(neighbor), 1, reason: '邻卡热缓存滚回不重播');
+    expect(requests['/download-before.png'], 1);
+    expect(requests['/download-after.png'], 1);
+    expect(requests['/download-neighbor.png'], 1);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

@@ -33,8 +33,10 @@ import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'online_common/online_comic_list_item.dart';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/comic_tile.dart';
@@ -81,6 +83,8 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
   final Map<String, ImageProvider<Object>?> _coverProviders =
       <String, ImageProvider<Object>?>{};
   final List<String> _sessionTaskIds = <String>[];
+  Map<String, History> _readingHistoryById = const <String, History>{};
+  bool _readingHistoryResolved = false;
 
   StreamSubscription<LostDownloadEntry>? _scanSubscription;
   VoidCallback? _downloadCompletionListener;
@@ -138,10 +142,14 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
       _scanning = true;
       _failedEntries.clear();
       _coverProviders.clear();
+      _readingHistoryById = const <String, History>{};
+      _readingHistoryResolved = false;
     });
 
     final override = widget.entriesOverride;
     if (override != null) {
+      await _loadReadingHistory(override, generation);
+      if (!mounted || generation != _scanGeneration) return;
       _applyOverrideEntries(override);
       return;
     }
@@ -177,6 +185,13 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
     if (!mounted || generation != _scanGeneration) {
       return;
     }
+    await _loadReadingHistoryForItems(
+      candidates.map((candidate) => candidate.item),
+      generation,
+    );
+    if (!mounted || generation != _scanGeneration) {
+      return;
+    }
     setState(() => _scanTotal = candidates.length);
     yield* scanLostDownloadCandidates(
       candidates: candidates,
@@ -184,6 +199,41 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
       useIsolate: !widget.disableIsolateForTesting,
       shouldStop: () => _disposed || generation != _scanGeneration,
     );
+  }
+
+  Future<void> _loadReadingHistory(
+      Iterable<LostDownloadEntry> entries, int generation) async {
+    await _loadReadingHistoryForItems(
+      entries.map((entry) => entry.item),
+      generation,
+    );
+  }
+
+  Future<void> _loadReadingHistoryForItems(
+      Iterable<DownloadedItem> items, int generation) async {
+    if (appdata.settings[73] != '1') {
+      if (mounted && generation == _scanGeneration) {
+        setState(() => _readingHistoryResolved = true);
+      }
+      return;
+    }
+    final ids = items
+        .map((item) => item.id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    final result = <String, History>{};
+    if (ids.isNotEmpty) {
+      final manager = HistoryManager();
+      if (!manager.isInitialized) {
+        await manager.init();
+      }
+      result.addAll(manager.findManySync(ids));
+    }
+    if (!mounted || generation != _scanGeneration) return;
+    setState(() {
+      _readingHistoryById = result;
+      _readingHistoryResolved = true;
+    });
   }
 
   void _applyOverrideEntries(List<LostDownloadEntry> override) {
@@ -243,11 +293,14 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
     // 只在卡片真正取图时解析，扫描不预取整页，也不在 build 探测磁盘。
     final provider = widget.entriesOverride == null
         ? StreamImageProvider.withProgress(
-            () async => loadWorkCoverProvider(await resolveLostDownloadCover(entry)),
+            () async =>
+                loadWorkCoverProvider(await resolveLostDownloadCover(entry)),
             'local_cover::lost::$key::${App.localDataVersion.value}')
         : remote == null
             ? null
-            : onlineCoverProvider(url: remote.url, headers: remote.headers ?? const {},
+            : onlineCoverProvider(
+                url: remote.url,
+                headers: remote.headers ?? const {},
                 identity: downloadedCoverIdentity(entry.item));
     _coverProviders[key] = provider;
     return provider;
@@ -589,8 +642,7 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
         for (final task in OnlineDownloadManager.instance.tasks)
           (
             id: task.id,
-            finished:
-                task.completed || task.cancelled || task.error != null,
+            finished: task.completed || task.cancelled || task.error != null,
           ),
       ];
       if (!areLostDownloadTasksFinished(watched, tasks)) {
@@ -858,15 +910,18 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
     if (_entries.isNotEmpty) {
       // 与已下载页同一套网格参数与屏边：左右 4（SliverPadding/GridView padding）
       // + selection frame margin 4 = 8。
-      return GridView.builder(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-        gridDelegate: SliverGridDelegateWithComics(
-          false,
-          null,
-          appdata.settings[44],
+      return CoverMotionPageHost(
+        itemScopeKey: Object.hashAll(_entries.map((entry) => entry.item.id)),
+        child: GridView.builder(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          gridDelegate: SliverGridDelegateWithComics(
+            false,
+            null,
+            appdata.settings[44],
+          ),
+          itemCount: _entries.length,
+          itemBuilder: (context, index) => _buildItem(context, index),
         ),
-        itemCount: _entries.length,
-        itemBuilder: (context, index) => _buildItem(context, index),
       );
     }
     if (_scanning) {
@@ -911,6 +966,8 @@ class _LostDownloadsPageState extends State<LostDownloadsPage> {
               // 085 A5-10：必须同时给 File('')，否则会走本地封面 5 秒失败重试。
               imagePath: File(''),
               imageProvider: _coverProviderFor(entry),
+              readingHistoryOverride: _readingHistoryById[entry.item.id],
+              readingHistoryResolved: _readingHistoryResolved,
               // 141 张卡不能各自订阅收藏流（085 A5-11）。
               isFavoriteOverride: false,
               type: entry.item.sourceDisplayName,
@@ -1052,6 +1109,8 @@ class _LostComicTile extends DownloadedComicTile {
     required super.author,
     required super.imagePath,
     super.imageProvider,
+    super.readingHistoryOverride,
+    super.readingHistoryResolved,
     super.isFavoriteOverride,
     required super.type,
     required super.tag,
@@ -1164,38 +1223,12 @@ String _sizeText(DownloadedItem item) {
 List<String> _displayTags(DownloadedItem item) {
   final result = <String>[];
   for (final raw in item.tags) {
-    final display = _translateDownloadedTag(raw);
+    final display = translatePrefixedTagLabel(raw);
     if (display.isNotEmpty) {
       result.add(display);
     }
   }
   return result;
-}
-
-/// 与 `download_page.dart:132-153` 的私有实现同口径。
-String _translateDownloadedTag(String tag) {
-  try {
-    var value = tag.trim();
-    final separator = value.indexOf(':');
-    final namespace = separator > 0 ? value.substring(0, separator) : 'tags';
-    if (separator > 0) {
-      value = value.substring(separator + 1).trim();
-    }
-    var suffix = '';
-    if (value.endsWith(' ♀')) {
-      suffix = '♀';
-      value = value.substring(0, value.length - 2).trim();
-    } else if (value.endsWith(' ♂')) {
-      suffix = '♂';
-      value = value.substring(0, value.length - 2).trim();
-    }
-    final result = lookupTagTranslation(value, namespace);
-    if (result.found) {
-      return '${result.displayText}$suffix';
-    }
-    return '$value$suffix';
-  } catch (_) {}
-  return tag;
 }
 
 String _formatSize(double sizeMb) {

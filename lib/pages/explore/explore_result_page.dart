@@ -9,6 +9,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/batch_download_controls.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/foundation/query_collections.dart';
@@ -20,7 +22,9 @@ import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 class ExploreResultPage extends StatefulWidget {
   const ExploreResultPage({
@@ -31,6 +35,7 @@ class ExploreResultPage extends StatefulWidget {
     this.category,
     this.categoryId,
     this.title,
+    @visibleForTesting this.batchDownloadEntryBuilder,
   });
 
   final String sourceKey;
@@ -41,6 +46,8 @@ class ExploreResultPage extends StatefulWidget {
 
   /// 页面标题；为空时用入口 label。
   final String? title;
+  @visibleForTesting
+  final OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder;
 
   @override
   State<ExploreResultPage> createState() => _ExploreResultPageState();
@@ -49,6 +56,10 @@ class ExploreResultPage extends StatefulWidget {
 class _ExploreResultPageState extends State<ExploreResultPage>
     with WidgetsBindingObserver, ExploreRouteRestoreMixin<ExploreResultPage> {
   final _scrollController = ScrollController();
+  final _batchDownloadSession = BatchDownloadSession();
+  final _pendingBatchKeys = <String>{};
+  final _batchRequestVersions = <String, int>{};
+  int _batchContextGeneration = 0;
   ExploreListController? _controller;
 
   late ExploreOptions _options = widget.options;
@@ -74,6 +85,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     _scrollController.dispose();
     _controller?.releaseSession();
     _controller?.dispose();
+    _batchDownloadSession.dispose();
     QueryCollections.changes.removeListener(_applyBlocking);
     tagTranslationChanges.removeListener(_applyBlocking);
     ComicSource.availabilityChanges.removeListener(_onAvailabilityChanged);
@@ -100,6 +112,11 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   @override
   void onExploreRouteRestored() {
     unawaited(_verifyContext());
+    if (_batchDownloadSession.isActive &&
+        _batchDownloadSession.selectedCount == 0 &&
+        _pendingBatchKeys.isEmpty) {
+      _clearBatchSelection();
+    }
   }
 
   /// 账号 / 站点变化时失效并重载；卡片与屏蔽设置变化只重算现有条目。
@@ -109,6 +126,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     final previousSession = _controller;
     final changed = bindings.refreshContext();
     if (changed.contains(widget.sourceKey)) {
+      _clearBatchSelection();
       previousSession?.releaseSession();
       previousSession?.dispose();
       _controller = null;
@@ -200,6 +218,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   Future<void> _changeOption(String optionId) async {
     final controller = _controller;
     if (controller == null || optionId == _options.first) return;
+    _clearBatchSelection();
     _options = ExploreOptions.single(optionId);
     _resetScrollToTop();
     await controller.load(
@@ -217,6 +236,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   }
 
   Future<void> _refresh() async {
+    _clearBatchSelection();
     _resetScrollToTop();
     ExploreBindings.instance?.refreshContext();
     // 刷新创建自己的新会话，兼容 TTL 过期，并保留当前榜期和分类/期号目标。
@@ -245,6 +265,12 @@ class _ExploreResultPageState extends State<ExploreResultPage>
         ],
       ),
       body: _buildBody(context, descriptor, entry, needsLogin),
+      bottomNavigationBar: BatchDownloadActionBar(
+        session: _batchDownloadSession,
+        onCancel: _clearBatchSelection,
+        onDownload: _enqueueBatchSelection,
+        disableDownloadWhileResolving: true,
+      ),
     );
   }
 
@@ -276,24 +302,32 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     final state = controller.state;
     final source = _source!;
 
-    return Column(
-      children: [
-        // 榜单选项、分类入口都放在列表**之前**（不能被无限列表压到底部）。
-        if (entry.options.isNotEmpty)
-          exploreOptionBar(
-            options: entry.options,
-            selectedId: state.optionId ?? entry.defaultOptionIdOrFirst,
-            onSelected: (id) => unawaited(_changeOption(id)),
+    return CoverMotionPageHost(
+      itemScopeKey: Object.hash(
+        widget.sourceKey,
+        widget.entryId,
+        _options,
+        Object.hashAll(state.items.map((item) => item.comic.id)),
+      ),
+      child: Column(
+        children: [
+          // 榜单选项、分类入口都放在列表**之前**（不能被无限列表压到底部）。
+          if (entry.options.isNotEmpty)
+            exploreOptionBar(
+              options: entry.options,
+              selectedId: state.optionId ?? entry.defaultOptionIdOrFirst,
+              onSelected: (id) => unawaited(_changeOption(id)),
+            ),
+          if (entry.description.isNotEmpty)
+            exploreHintBar(context, entry.description),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _refresh,
+              child: _buildList(context, source, state),
+            ),
           ),
-        if (entry.description.isNotEmpty)
-          exploreHintBar(context, entry.description),
-        Expanded(
-          child: RefreshIndicator(
-            onRefresh: _refresh,
-            child: _buildList(context, source, state),
-          ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -337,22 +371,206 @@ class _ExploreResultPageState extends State<ExploreResultPage>
           return const SizedBox.shrink();
         }
         if (item.isBlocked) return const BlockedComicPlaceholder();
+        final comic = item.comic;
+        final key = _batchKey(source, comic);
+        final card = OnlineComicListItem(
+          source: source,
+          comic: comic,
+          requestCategory: source.key == 'pixiv'
+              ? CoverOwnerKind.illustrationExplore
+              : CoverOwnerKind.comicExplore,
+          onTap: () {
+            if (_batchDownloadSession.isActive) {
+              _toggleBatchSelection(source, comic);
+            } else if (source.key == 'pixiv') {
+              _openComic(source, comic);
+            } else {
+              openOnlineComic(context, source, comic);
+            }
+          },
+          onLongPress: () => _toggleBatchSelection(source, comic),
+          onBatchDownload: () => _toggleBatchSelection(source, comic),
+          highlighted: item.isBlocked,
+          trailing: item.isBlocked ? Text('已屏蔽：${item.blockedBy}') : null,
+        );
+        // 探索结果列表：`OnlineComicListItem` 根即 `DownloadedComicTile`，
+        // 详细档框贴 `InkWell(12)`、简略档内缩贴 `Material(8)`；
+        // 档位判定与卡片同源（设置可随时切换，所以逐 build 计算）。
+        final coverGeometry = SelectionCoverGeometry.forListTile(
+          detailed: downloadedTileIsDetailedMode,
+        );
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          child: OnlineComicListItem(
-            source: source,
-            comic: item.comic,
-            requestCategory: source.key == 'pixiv'
-                ? CoverOwnerKind.illustrationExplore
-                : CoverOwnerKind.comicExplore,
-            onTap: source.key == 'pixiv'
-                ? () => _openComic(source, item.comic)
-                : null,
-            highlighted: item.isBlocked,
-            trailing: item.isBlocked ? Text('已屏蔽：${item.blockedBy}') : null,
+          child: AnimatedBuilder(
+            animation: _batchDownloadSession,
+            child: card,
+            builder: (context, child) => BatchDownloadSelectionMarker(
+              selected: _batchDownloadSession.contains(key),
+              inset: coverGeometry.inset,
+              radius: coverGeometry.radius,
+              coverKey: kBatchDownloadSelectionCoverKey,
+              child: child!,
+            ),
           ),
         );
       },
+    );
+  }
+
+  String _batchKey(ComicSource source, BaseComic comic) =>
+      '${source.key}:${comic.id}';
+
+  void _clearBatchSelection() {
+    _batchContextGeneration++;
+    for (final key in _pendingBatchKeys) {
+      _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+    }
+    _pendingBatchKeys.clear();
+    _batchDownloadSession.cancel();
+  }
+
+  bool _isBatchRequestCurrent({
+    required String key,
+    required int requestVersion,
+    required int contextGeneration,
+    required ExploreListController? controller,
+    required ComicSource source,
+    required int sourceGeneration,
+    required Object? account,
+    required ExploreOptions options,
+  }) =>
+      mounted &&
+      _batchDownloadSession.isActive &&
+      TickerMode.valuesOf(context).enabled &&
+      (ModalRoute.of(context)?.isCurrent ?? true) &&
+      _pendingBatchKeys.contains(key) &&
+      _batchRequestVersions[key] == requestVersion &&
+      _batchContextGeneration == contextGeneration &&
+      identical(controller, _controller) &&
+      identical(source, _source) &&
+      source.onlineGeneration == sourceGeneration &&
+      source.isEnabled &&
+      (!source.requiresLogin || source.isLoggedIn) &&
+      source.data['token'] == account &&
+      _options == options;
+
+  Future<void> _toggleBatchSelection(
+    ComicSource source,
+    BaseComic comic,
+  ) async {
+    if (_batchDownloadSession.isSubmitting) return;
+    final key = _batchKey(source, comic);
+    if (_batchDownloadSession.contains(key)) {
+      if (_pendingBatchKeys.remove(key)) {
+        _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+      }
+      _batchDownloadSession.remove(key);
+      return;
+    }
+
+    final controller = _controller;
+    final options = _options;
+    final contextGeneration = _batchContextGeneration;
+    final sourceGeneration = source.onlineGeneration;
+    final account = source.data['token'];
+    final requestVersion = (_batchRequestVersions[key] ?? 0) + 1;
+    _batchRequestVersions[key] = requestVersion;
+    _pendingBatchKeys.add(key);
+    final selectionContext = context;
+    final selected = _batchDownloadSession.select(
+      key: key,
+      title: comic.title,
+      prepare: (sessionIsCurrent) async {
+        bool isCurrent() =>
+            sessionIsCurrent() &&
+            _isBatchRequestCurrent(
+              key: key,
+              requestVersion: requestVersion,
+              contextGeneration: contextGeneration,
+              controller: controller,
+              source: source,
+              sourceGeneration: sourceGeneration,
+              account: account,
+              options: options,
+            );
+
+        void discardIfStale() {
+          if (sessionIsCurrent()) _batchDownloadSession.remove(key);
+        }
+
+        try {
+          if (!mounted || !isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          final builder = widget.batchDownloadEntryBuilder;
+          final plan = builder == null
+              ? await prepareOnlineBatchDownloadPlan(
+                  source: source,
+                  comic: comic,
+                  key: key,
+                  isCurrent: isCurrent,
+                )
+              // ignore: use_build_context_synchronously
+              : await builder(selectionContext, source, comic, key).then(
+                  (entry) =>
+                      entry == null ? null : readyBatchDownloadPlan(entry),
+                );
+          if (!isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          if (plan == null) {
+            return null;
+          }
+          return plan;
+        } catch (error) {
+          if (isCurrent()) {
+            _showBatchMessage('读取作品信息失败：$error');
+          } else {
+            discardIfStale();
+          }
+          rethrow;
+        } finally {
+          if (mounted && _batchRequestVersions[key] == requestVersion) {
+            setState(() => _pendingBatchKeys.remove(key));
+          }
+        }
+      },
+    );
+    if (!selected && mounted && _batchRequestVersions[key] == requestVersion) {
+      setState(() => _pendingBatchKeys.remove(key));
+    }
+  }
+
+  Future<void> _enqueueBatchSelection() async {
+    final results = await _batchDownloadSession.enqueueAll(context: context);
+    if (!mounted || results.isEmpty) return;
+    final added = results.where((result) => result.wasEnqueued).length;
+    final alreadyPresent =
+        results.where((result) => result.alreadyPresent).length;
+    final failed = results.where((result) => !result.succeeded).length;
+    final firstFailure = results
+        .where((result) => !result.succeeded)
+        .map((result) => result.result.errorMessageWithoutNull)
+        .firstOrNull;
+    if (alreadyPresent == 0) {
+      _showBatchMessage(failed == 0
+          ? '已加入下载队列 $added 项'
+          : '已加入 $added 项，失败 $failed 项：${firstFailure ?? '请重试'}');
+      return;
+    }
+    final summary = <String>[];
+    if (added > 0) summary.add('已加入下载队列 $added 项');
+    summary.add('已存在 $alreadyPresent 项，未重复添加');
+    if (failed > 0) summary.add('失败 $failed 项');
+    final detail = failed > 0 ? '：${firstFailure ?? '请重试'}' : '';
+    _showBatchMessage('${summary.join('，')}$detail');
+  }
+
+  void _showBatchMessage(String message) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
     );
   }
 

@@ -8,16 +8,14 @@
 /// 分类入口列表出现、未登录源不发**任何**请求且显示登录说明与账号管理入口、
 /// 概览分区错误隔离、切榜期换 option（请求 +1 且带新 id）、
 /// 以及满屏源页签 + 页签下窄屏大字号不溢出。四个源全部是 fake provider，
-/// 不构造任何真实网络单例（因此不触发 sqlite3）。
+/// 不构造真实网络单例；卡片的封面属主发布仍会触达共享 SQLite 账本，teardown 会排空并关闭它。
 ///
 /// **B. ExploreBindings 未初始化时的降级 UI** —— `ExploreBindings.instance == null`
 /// 时显示 '探索能力尚未初始化'、不崩、不渲染源条/页签；保留它是因为这是真实的
 /// 启动早期状态（`install()` 尚未执行）。
 ///
-/// 注意：页面级覆盖**不能**用 `ExploreBindings.install()` —— 它会构造 `EhNetwork()`
-/// → `CookieJarSql` → `sqlite3.open`，而 `flutter test` 下加载 `sqlite3.dll` 失败
-/// （实测：`Invalid argument(s): Failed to load dynamic library 'sqlite3.dll'`），
-/// 因此走 `forTesting` 接缝注入纯 fake 注册表。
+/// 页面级覆盖走 `forTesting` 接缝注入纯 fake 注册表，避免构造 `EhNetwork()` 和
+/// `CookieJarSql`；封面账本所需的 SQLite DLL 由共享测试 fixture 指向仓库随附版本。
 library;
 
 import 'dart:async';
@@ -33,6 +31,9 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart'
+    show CoverMotionPageHost;
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
@@ -43,10 +44,15 @@ import 'package:picakeep/foundation/explore/explore_provider.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
 import 'package:picakeep/pages/explore/explore_page.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show OnlineBatchDownloadEntryBuilder;
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../support/cover_lifecycle_fixture.dart';
 
 /// 让 `App.init()` 在测试里拿到临时目录（与仓库内其它 widget 测试同款接缝）。
 class _Paths extends PathProviderPlatform {
@@ -227,6 +233,16 @@ ExploreSourceDescriptor _descriptorFor(String key, String name) {
   );
 }
 
+PixivComicBrief _pixivComic(String id, String title) => PixivComicBrief(
+      id: id,
+      title: title,
+      cover: '',
+      author: '测试作者',
+      tags: const <String>[],
+      illustType: 0,
+      pageCount: 1,
+    );
+
 /// 默认概览：一个成功分区 + 两个条目。
 List<ExploreSection> _okSections() => const <ExploreSection>[
       ExploreSection(
@@ -252,8 +268,12 @@ Widget _exploreApp({
   double textScale = 1.0,
   GlobalKey? captureKey,
   bool withShell = false,
+  bool withScaffold = false,
   Brightness brightness = Brightness.light,
+  OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
+  Widget Function(Widget page)? pageWrapper,
 }) {
+  Widget wrapPage(Widget page) => pageWrapper?.call(page) ?? page;
   final observer = NaviObserver();
   return MaterialApp(
     theme: ThemeData(
@@ -284,12 +304,25 @@ Widget _exploreApp({
                   isRootRoute: true,
                   preventRebuild: false,
                   builder: (_) => ExploreRouteScope(
-                      observer: observer, child: const ExplorePage()),
+                      observer: observer,
+                      child: wrapPage(ExplorePage(
+                          batchDownloadEntryBuilder:
+                              batchDownloadEntryBuilder))),
                 ),
               ),
             ),
           )
-        : const ExplorePage(),
+        : withScaffold
+            ? Scaffold(
+                body: wrapPage(
+                  ExplorePage(
+                      batchDownloadEntryBuilder: batchDownloadEntryBuilder),
+                ),
+              )
+            : wrapPage(
+                ExplorePage(
+                    batchDownloadEntryBuilder: batchDownloadEntryBuilder),
+              ),
     builder: (context, child) => MediaQuery(
       data: MediaQuery.of(context).copyWith(
         textScaler: TextScaler.linear(textScale),
@@ -308,12 +341,14 @@ void main() {
   final PathProviderPlatform originalPaths = PathProviderPlatform.instance;
 
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     workspace = await Directory.systemTemp.createTemp('picakeep_explore_page_');
     PathProviderPlatform.instance = _Paths(workspace.path);
     await App.init(dataPathOverride: '${workspace.path}/data');
   });
 
   tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     PathProviderPlatform.instance = originalPaths;
     if (await workspace.exists()) {
       await workspace.delete(recursive: true);
@@ -444,13 +479,15 @@ void main() {
       bool Function(String key)? sourceEnabled,
       List<ExploreSourceDescriptor> Function(List<ExploreSourceDescriptor>)?
           orderSources,
+      bool includePixiv = false,
     }) {
-      const specs = <(String, String, bool)>[
+      final specs = <(String, String, bool)>[
         ('jm', '禁漫', true),
         ('picacg', '哔咔', true),
         ('ehentai', 'E-Hentai', false),
         ('nhentai', 'Nhentai', false),
       ];
+      if (includePixiv) specs.add(('pixiv', 'Pixiv', true));
       final registry = ExploreRegistry(
         sourceEnabled: sourceEnabled,
         orderSources: orderSources,
@@ -472,9 +509,17 @@ void main() {
       WidgetTester tester, {
       Size? size,
       double textScale = 1.0,
+      OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
+      bool withScaffold = false,
+      Widget Function(Widget page)? pageWrapper,
     }) async {
       if (size != null) useScreen(tester, size);
-      await tester.pumpWidget(_exploreApp(textScale: textScale));
+      await tester.pumpWidget(_exploreApp(
+        textScale: textScale,
+        batchDownloadEntryBuilder: batchDownloadEntryBuilder,
+        withScaffold: withScaffold,
+        pageWrapper: pageWrapper,
+      ));
       await tester.pumpAndSettle();
     }
 
@@ -827,6 +872,123 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('列表长按进入多选，当前作品取消不清除其他选择，下载统一入队', (tester) async {
+      final providers = installFakeBindings(overviewSections: [
+        const ExploreSection(
+          id: 'selection',
+          title: '多选条目',
+          entryId: 'jm.home',
+          items: [
+            _FakeComic('batch-a', '选择 A'),
+            _FakeComic('batch-cancel', '选择取消项'),
+            _FakeComic('batch-b', '选择 B'),
+          ],
+        ),
+      ]);
+      final resolved = <String>[];
+      final enqueued = <String>[];
+      await pumpExplorePage(
+        tester,
+        size: const Size(800, 1000),
+        withScaffold: true,
+        batchDownloadEntryBuilder: (context, source, comic, key) async {
+          resolved.add(comic.id);
+          if (comic.id == 'batch-cancel') return null;
+          return BatchDownloadEntry(
+            key: key,
+            title: comic.title,
+            enqueue: () async {
+              enqueued.add(comic.id);
+              return const Res<bool>(true);
+            },
+          );
+        },
+      );
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      expect(providers['jm']!.overviewRequests, isNotEmpty);
+
+      await tester.longPress(find.text('选择 A'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await tester.longPress(find.text('选择取消项'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsOneWidget, reason: '章节选择取消只影响当前作品');
+      await tester.tap(find.text('选择 B'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 2 项'), findsOneWidget);
+      expect(resolved, ['batch-a', 'batch-cancel', 'batch-b']);
+      expect(enqueued, isEmpty, reason: '长按/点选仅暂存');
+
+      await tester.tap(find.widgetWithText(FilledButton, '下载'));
+      await tester.pumpAndSettle();
+      expect(enqueued, ['batch-a', 'batch-b']);
+      expect(find.text('已选 2 项'), findsNothing);
+
+      await tester.longPress(find.text('选择 A'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 项'), findsOneWidget);
+      await tapSourceTab(tester, '哔咔');
+      expect(find.text('已选 1 项'), findsNothing, reason: '切换探索来源必须丢弃旧来源暂存');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('切出探索主 tab 会丢弃迟到的批量选章结果', (tester) async {
+      installFakeBindings(overviewSections: [
+        const ExploreSection(
+          id: 'selection',
+          title: '多选条目',
+          entryId: 'jm.home',
+          items: [_FakeComic('batch-late', '迟到选择')],
+        ),
+      ]);
+      final active = ValueNotifier(true);
+      addTearDown(active.dispose);
+      final selection = Completer<BatchDownloadEntry?>();
+      var resolverStarted = false;
+      var enqueued = false;
+      await pumpExplorePage(
+        tester,
+        withScaffold: true,
+        pageWrapper: (page) => ValueListenableBuilder<bool>(
+          valueListenable: active,
+          builder: (context, enabled, _) =>
+              TickerMode(enabled: enabled, child: page),
+        ),
+        batchDownloadEntryBuilder: (context, source, comic, key) {
+          resolverStarted = true;
+          return selection.future;
+        },
+      );
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+
+      await tester.longPress(find.text('迟到选择'));
+      await tester.pump();
+      expect(resolverStarted, isTrue);
+      expect(find.text('已选 1 项'), findsOneWidget, reason: '后台详情未完成时也应立即登记选择');
+
+      active.value = false;
+      await tester.pump();
+      expect(find.text('已选 1 项'), findsNothing,
+          reason: '离开探索 pane 应清空已立即登记的选择');
+      selection.complete(BatchDownloadEntry(
+        key: 'jm:batch-late',
+        title: '迟到选择',
+        enqueue: () async {
+          enqueued = true;
+          return const Res<bool>(true);
+        },
+      ));
+      await tester.pumpAndSettle();
+
+      active.value = true;
+      await tester.pumpAndSettle();
+      expect(find.text('已选 0 项'), findsNothing);
+      expect(enqueued, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('注入 registry 后窄屏 360x640 + 字号 1.5：满屏源页签+页签不溢出', (tester) async {
       final providers = installFakeBindings();
       await pumpExplorePage(
@@ -947,6 +1109,9 @@ void main() {
         await tapChip(tester, '推荐');
         final jm = providers['jm']!;
         final before = jm.overviewRequests.length;
+        final hostFinder = find.byType(CoverMotionPageHost);
+        final revisionBefore =
+            tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
         if (empty) expect(find.text('没有推荐内容'), findsOneWidget);
         jm.overviewSections = const [
           ExploreSection(
@@ -959,6 +1124,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(jm.overviewRequests, hasLength(before + 1));
         expect(find.text('刷新后'), findsOneWidget);
+        expect(
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+          isNot(revisionBefore),
+          reason: 'Overview 手动刷新成功后推进展示周期',
+        );
         expect(tester.takeException(), isNull);
       });
 
@@ -973,15 +1143,125 @@ void main() {
         await tapChip(tester, '推荐');
         final pica = providers['picacg']!;
         final before = pica.comicsRequests.length;
+        final hostFinder = find.byType(CoverMotionPageHost);
+        final revisionBefore =
+            tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
         if (empty) expect(find.text('没有内容'), findsOneWidget);
         pica.comics = const [_FakeComic('fresh', '刷新后')];
         await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
         await tester.pumpAndSettle();
         expect(pica.comicsRequests, hasLength(before + 1));
         expect(find.text('刷新后'), findsOneWidget);
+        expect(
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+          isNot(revisionBefore),
+          reason: '列表手动刷新成功后推进展示周期',
+        );
         expect(tester.takeException(), isNull);
       });
     }
+
+    testWidgets('Pixiv 探索瀑布流下拉刷新成功推进展示周期', (tester) async {
+      ComicSource.sources.add(ComicSource.named(
+        key: 'pixiv',
+        name: 'Pixiv',
+        data: <String, dynamic>{'token': 'token-pixiv'},
+      ));
+      final providers = installFakeBindings(includePixiv: true);
+      final pixiv = providers['pixiv']!;
+      pixiv.overviewSections = [
+        ExploreSection(
+          id: 'pixiv-recommendations',
+          title: '推荐',
+          entryId: 'pixiv.home',
+          items: [_pixivComic('same-work', '刷新前作品')],
+        ),
+      ];
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, 'Pixiv');
+      await tapChip(tester, '推荐');
+
+      final before = pixiv.overviewRequests.length;
+      final hostFinder = find.byType(CoverMotionPageHost);
+      final revisionBefore =
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
+      expect(find.text('刷新前作品'), findsOneWidget);
+
+      pixiv.overviewSections = [
+        ExploreSection(
+          id: 'pixiv-recommendations',
+          title: '推荐',
+          entryId: 'pixiv.home',
+          items: [_pixivComic('same-work', '刷新后作品')],
+        ),
+      ];
+      await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+      await tester.pumpAndSettle();
+
+      expect(pixiv.overviewRequests, hasLength(before + 1));
+      expect(find.text('刷新后作品'), findsOneWidget);
+      expect(
+        tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+        isNot(revisionBefore),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('普通列表「从头刷新」成功推进展示周期', (tester) async {
+      final providers = installFakeBindings();
+      for (final provider in providers.values) {
+        provider.overviewUnsupported = true;
+        provider.comics = const [_FakeComic('same-work', '刷新前作品')];
+      }
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '哔咔');
+      await tapChip(tester, '推荐');
+
+      final pica = providers['picacg']!;
+      final before = pica.comicsRequests.length;
+      final hostFinder = find.byType(CoverMotionPageHost);
+      final revisionBefore =
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
+      expect(find.text('从头刷新'), findsOneWidget);
+
+      pica.comics = const [_FakeComic('same-work', '刷新后作品')];
+      await tester.tap(find.text('从头刷新'));
+      await tester.pumpAndSettle();
+
+      expect(pica.comicsRequests, hasLength(before + 1));
+      expect(find.text('刷新后作品'), findsOneWidget);
+      expect(
+        tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+        isNot(revisionBefore),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('下拉刷新失败不推进展示周期', (tester) async {
+      final providers = installFakeBindings();
+      await pumpExplorePage(tester, size: const Size(430, 800));
+      await tapSourceTab(tester, '禁漫');
+      await tapChip(tester, '推荐');
+      final hostFinder = find.byType(CoverMotionPageHost);
+      final revisionBefore =
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
+      final pending = Completer<ExploreResult<ExploreOverview>>();
+      providers['jm']!.pendingOverview = pending;
+
+      await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+      await tester.pump();
+      pending.complete(const ExploreFailure<ExploreOverview>(
+        ExploreError(ExploreErrorCode.network, '刷新请求失败'),
+      ));
+      await tester.pumpAndSettle();
+
+      expect(find.text('刷新请求失败'), findsOneWidget);
+      expect(
+        tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+        revisionBefore,
+      );
+      expect(tester.takeException(), isNull);
+    });
 
     testWidgets('慢请求期间切源，迟到结果只更新原源', (tester) async {
       final providers = installFakeBindings();

@@ -7,6 +7,7 @@ import 'app_page_route.dart';
 import 'log.dart';
 import 'state_controller.dart';
 import '../base.dart';
+import 'cover_identity.dart';
 
 export 'state_controller.dart';
 export 'widget_utils.dart';
@@ -49,6 +50,30 @@ class App {
 
   static final ValueNotifier<int> localDataVersion = ValueNotifier(0);
 
+  static int _onlineCoverResolutionGeneration = 0;
+  static final Map<String, int> _onlineCoverIdentityGenerations =
+      <String, int>{};
+
+  /// Image resolution invalidation is broader than UI data notification: most
+  /// local mutations invalidate all covers, while a completed download can
+  /// invalidate only the work it added.
+  static String onlineCoverResolutionKey(CoverIdentity? identity) =>
+      '$_onlineCoverResolutionGeneration:'
+      '${identity == null ? 0 : _onlineCoverIdentityGenerations[identity.key] ?? 0}';
+
+  static void invalidateOnlineCoverResolution([CoverIdentity? identity]) {
+    if (identity == null) {
+      _onlineCoverResolutionGeneration++;
+      _onlineCoverIdentityGenerations.clear();
+      return;
+    }
+    _onlineCoverIdentityGenerations.update(
+      identity.key,
+      (revision) => revision + 1,
+      ifAbsent: () => 1,
+    );
+  }
+
   static final ValueNotifier<int> serviceConfigVersion = ValueNotifier(0);
 
   static final ValueNotifier<int> serviceRuntimeVersion = ValueNotifier(0);
@@ -76,9 +101,16 @@ class App {
 
   static final ValueNotifier<bool> isReadingActive = ValueNotifier(false);
 
-  static void notifyLocalDataChanged() {
+  static void notifyLocalDataChanged({
+    bool refreshApp = true,
+    bool invalidateCoverResolution = true,
+    CoverIdentity? coverIdentity,
+  }) {
+    if (invalidateCoverResolution) {
+      invalidateOnlineCoverResolution(coverIdentity);
+    }
     localDataVersion.value++;
-    updater?.call();
+    if (refreshApp) updater?.call();
     Future.microtask(
       () => StateController.findOrNull<SimpleController>(tag: 'me_page')
           ?.update(),

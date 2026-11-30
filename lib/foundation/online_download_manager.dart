@@ -667,6 +667,75 @@ class OnlineDownloadManager {
   bool isDownloading(String id) => _tasks.values.any(
       (t) => (t.id == id || t.taskId == id) && !t.completed && !t.cancelled);
 
+  /// Returns the existing receipt when the selected single-work download is
+  /// already queued or present in the current local-library indexes.
+  ///
+  /// This is intentionally used by batch selection only. Ordinary detail-page
+  /// enqueue behavior remains unchanged.
+  Future<DownloadEnqueueReceipt?> existingBatchSingleWorkReceipt({
+    required String sourceKey,
+    required List<String> candidateIds,
+  }) async {
+    final source = sourceKey.toLowerCase();
+    final candidates = candidateIds.where((id) => id.trim().isNotEmpty).toSet();
+    if (candidates.isEmpty) throw const FormatException('缺少作品下载标识');
+    if (!_queueLoaded) await loadQueue(strict: true);
+
+    if (source == 'pixiv') {
+      final library = PixivLibrary(effectivePixivDownloadRoot());
+      final target = library.registered ? library.defaultFolder : null;
+      final taskId = candidates.firstWhere(
+        (id) => id.startsWith('pixiv'),
+        orElse: () => '',
+      );
+      if (taskId.isEmpty) throw const FormatException('Pixiv 下载标识无效');
+      if (target != null &&
+          _tasks.values.any((task) =>
+              task.sourceKey.toLowerCase() == source &&
+              task.taskId == taskId &&
+              !task.completed &&
+              !task.cancelled &&
+              task.pixivTarget?['libraryId'] == target.libraryId &&
+              task.pixivTarget?['folderId'] == target.id)) {
+        return const DownloadEnqueueReceipt(DownloadEnqueueStatus.existing);
+      }
+      if (target != null &&
+          _pixivRecordExists(library.find(target.id, taskId))) {
+        return const DownloadEnqueueReceipt(DownloadEnqueueStatus.existing);
+      }
+      return null;
+    }
+
+    if (_tasks.values.any((task) =>
+        task.sourceKey.toLowerCase() == source &&
+        candidates.contains(task.taskId))) {
+      return const DownloadEnqueueReceipt(DownloadEnqueueStatus.existing);
+    }
+    if (await _hasDownloadedSingleWork(candidates)) {
+      return const DownloadEnqueueReceipt(DownloadEnqueueStatus.existing);
+    }
+    return null;
+  }
+
+  Future<bool> _hasDownloadedSingleWork(Iterable<String> candidateIds) async {
+    final local = LocalLibraryManager().findCachedByCandidates(candidateIds);
+    if (local?.localStorageExists == true) return true;
+
+    final manager = DownloadManager();
+    await manager.init();
+    return manager.resolveExistingId(candidateIds) != null;
+  }
+
+  bool _pixivRecordExists(PixivRecord? record) {
+    if (record == null) return false;
+    try {
+      return File(record.path).existsSync() ||
+          Directory(record.path).existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<List<DownloadedItem>> loadCompletedDownloads() async {
     final roots = await _effectiveDownloadRoots();
     final items = <DownloadedItem>[];
@@ -763,7 +832,7 @@ class OnlineDownloadManager {
   ///
   /// 同一个 id 可能同时出现在多个下载根里（用户改过下载目录、或把 Pixiv 专属
   /// 目录指到已有数据时，**旧根里的 db 不会被清理**）。而根集合的插入顺序是
-  /// `{默认根, settings[22], settings[152]}` —— **默认根永远排在最前**，
+  /// `{默认根, settings[22], settings[pixivDownloadDirSettingIndex]}` —— **默认根永远排在最前**，
   /// 于是"保留先出现的"会**稳定地选中坏的那一条**。
   ///
   /// 真机实证（41 号）：`jm1476671` 在内部默认根里的记录拼出的路径
@@ -1376,6 +1445,14 @@ class OnlineDownloadManager {
     return _enqueueSingleGallery(task);
   }
 
+  Future<Res<bool>> enqueueEhentaiForBatch(Gallery gallery) async {
+    await loadQueue(strict: true);
+    final task = OnlineDownloadTask.ehentai(gallery: gallery)
+      ..totalEps = 1
+      ..totalPages = int.tryParse(gallery.maxPage) ?? 0;
+    return _enqueueSingleGallery(task, completedCandidates: [task.taskId]);
+  }
+
   /// 入队一个 nhentai 画廊（单画廊多图、无章节）。供详情页下载按钮调用。
   ///
   /// 去重：同 `nhentai{id}` 标识不重复入队。totalEps 恒为 1（无章节）；
@@ -1387,13 +1464,27 @@ class OnlineDownloadManager {
     return _enqueueSingleGallery(task);
   }
 
-  Future<Res<bool>> _enqueueSingleGallery(OnlineDownloadTask task) {
+  Future<Res<bool>> enqueueNhentaiForBatch(NhentaiComic comic) async {
+    await loadQueue(strict: true);
+    final task = OnlineDownloadTask.nhentai(nhentaiComic: comic)
+      ..totalEps = 1
+      ..totalPages = comic.thumbnails.length;
+    return _enqueueSingleGallery(task, completedCandidates: [task.taskId]);
+  }
+
+  Future<Res<bool>> _enqueueSingleGallery(OnlineDownloadTask task,
+      {List<String>? completedCandidates}) {
     if (_downloadMigrationLocked) return _migrationEnqueueRejected();
     final next = _chapterEnqueueTail.then((_) async {
       if (_downloadMigrationLocked) {
         return const Res<bool>.error('下载目录迁移正在进行，请完成后再添加下载');
       }
       if (_tasks.containsKey(task.id)) {
+        return const Res(true,
+            subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
+      }
+      if (completedCandidates != null &&
+          await _hasDownloadedSingleWork(completedCandidates)) {
         return const Res(true,
             subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
       }
@@ -1431,11 +1522,22 @@ class OnlineDownloadManager {
     return next;
   }
 
+  Future<Res<bool>> enqueuePixivForBatch(PixivComicInfo comic) async {
+    await loadQueue(strict: true);
+    if (_downloadMigrationLocked) return _migrationEnqueueRejected();
+    final next = _chapterEnqueueTail.then((_) {
+      if (_downloadMigrationLocked) return _migrationEnqueueRejected();
+      return _enqueuePixiv(comic, checkTargetAlreadyPresent: true);
+    });
+    _chapterEnqueueTail = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
   Future<Res<bool>> _migrationEnqueueRejected() =>
       Future.value(const Res<bool>.error('下载目录迁移正在进行，请完成后再添加下载'));
 
   Future<Res<bool>> _enqueuePixiv(PixivComicInfo comic,
-      {PixivFolder? target}) async {
+      {PixivFolder? target, bool checkTargetAlreadyPresent = false}) async {
     final library = PixivLibrary(target?.root ?? effectivePixivDownloadRoot());
     await library.initialize();
     target ??= library.defaultFolder;
@@ -1458,6 +1560,11 @@ class OnlineDownloadManager {
         !t.cancelled &&
         t.pixivTarget?['libraryId'] == task.pixivTarget?['libraryId'] &&
         t.pixivTarget?['folderId'] == task.pixivTarget?['folderId'])) {
+      return const Res(true,
+          subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
+    }
+    if (checkTargetAlreadyPresent &&
+        _pixivRecordExists(library.find(target.id, task.taskId))) {
       return const Res(true,
           subData: DownloadEnqueueReceipt(DownloadEnqueueStatus.existing));
     }
@@ -1792,11 +1899,14 @@ class OnlineDownloadManager {
     final wasPreserved = task._chapterPreserved.contains(index);
     final wasPending = task._chapterVerificationPending.contains(index);
     final oldRevision = task._chapterCommitRevisions[index];
+    var recordCommitted = false;
+    var localDataNotified = false;
     task.completedChapters.add(index);
     task._chapterPreserved.add(index);
     task._chapterBytes[index] = bytes;
     try {
       await _persistChapter(task, root);
+      recordCommitted = true;
       trace('record_committed');
       // Other lifecycle saves may run while the DB write awaits. They can
       // serialize only the old verified set until this chapter's DB succeeds.
@@ -1810,7 +1920,14 @@ class OnlineDownloadManager {
       await _saveQueue(requireSuccess: true);
       trace('queue_committed');
       ImageBackgroundNotifications.committed(p.join(root.path, '${index + 1}'));
-      App.notifyLocalDataChanged();
+      final coverIdentity = task.coverIdentity;
+      // Publish each committed chapter to local-data listeners; task status uses
+      // the download manager's version notifier.
+      App.notifyLocalDataChanged(
+        refreshApp: false,
+        coverIdentity: coverIdentity,
+      );
+      localDataNotified = true;
     } catch (_) {
       trace('commit_failed');
       if (!wasVerified) {
@@ -1829,6 +1946,15 @@ class OnlineDownloadManager {
         task._chapterCommitRevisions.remove(index);
       } else {
         task._chapterCommitRevisions[index] = oldRevision;
+      }
+      if (recordCommitted && !localDataNotified) {
+        final coverIdentity = task.coverIdentity;
+        ImageBackgroundNotifications.committed(
+            p.join(root.path, '${index + 1}'));
+        App.notifyLocalDataChanged(
+          refreshApp: false,
+          coverIdentity: coverIdentity,
+        );
       }
       rethrow;
     } finally {
@@ -2283,7 +2409,10 @@ class OnlineDownloadManager {
         task.completed = true;
         ImageBackgroundNotifications.committed(
             p.join(downloadRoot, safeDirectory));
-        App.notifyLocalDataChanged();
+        App.notifyLocalDataChanged(
+          refreshApp: false,
+          coverIdentity: task.coverIdentity,
+        );
       } else {
         // ── 归档模式（type 1=Original / 2=Resample）───────────────────────
         final archiveUrl = gallery.auth?['archiveDownload'];
@@ -2402,7 +2531,10 @@ class OnlineDownloadManager {
         task.completed = true;
         ImageBackgroundNotifications.committed(
             p.join(downloadRoot, safeDirectory));
-        App.notifyLocalDataChanged();
+        App.notifyLocalDataChanged(
+          refreshApp: false,
+          coverIdentity: task.coverIdentity,
+        );
       }
     } on _OnlineDownloadCancelled {
       _settleTaskInterruption(task, runPauseEpoch);
@@ -2523,7 +2655,10 @@ class OnlineDownloadManager {
       task.completed = true;
       ImageBackgroundNotifications.committed(
           p.join(downloadRoot, safeDirectory));
-      App.notifyLocalDataChanged();
+      App.notifyLocalDataChanged(
+        refreshApp: false,
+        coverIdentity: task.coverIdentity,
+      );
     } on _OnlineDownloadCancelled {
       _settleTaskInterruption(task, runPauseEpoch);
     } catch (error, stackTrace) {
@@ -2581,7 +2716,10 @@ class OnlineDownloadManager {
       if (reusable != null) {
         await library.transfer(reusable, folder.id, move: false);
         task.completed = true;
-        App.notifyLocalDataChanged();
+        App.notifyLocalDataChanged(
+          refreshApp: false,
+          coverIdentity: task.coverIdentity,
+        );
         return;
       }
       lease = library.acquireLease(folder.id);
@@ -2662,7 +2800,7 @@ class OnlineDownloadManager {
             errors.isNotEmpty ? errors.first : 'No page downloaded');
       }
 
-      // ── 产物形态（`settings[154]`，默认关）─────────────────────────────
+      // ── 产物形态（`settings[pixivMultiPageZipSettingIndex]`，默认关）─────────────────────────────
       //
       // 开着时：多图 → 根目录下一个 **store 模式 zip**（仅存储不加密），
       // 单图 → 根目录下一个图片文件。关着时**什么都不做**，产物与改动前逐字节一致。
@@ -2724,14 +2862,20 @@ class OnlineDownloadManager {
         directory: artifactDirectory,
       );
       final coverIdentity = task.coverIdentity;
-      if (coverIdentity != null) {
-        await removeLocalCoverSource(coverIdentity, root.path);
+      final committedPath = p.join(downloadRoot, artifactDirectory);
+      try {
+        if (coverIdentity != null) {
+          await removeLocalCoverSource(coverIdentity, root.path);
+        }
+        await _deletePixivSourceDir(root);
+      } finally {
+        ImageBackgroundNotifications.committed(committedPath);
+        App.notifyLocalDataChanged(
+          refreshApp: false,
+          coverIdentity: coverIdentity,
+        );
       }
-      await _deletePixivSourceDir(root);
       task.completed = true;
-      ImageBackgroundNotifications.committed(
-          p.join(downloadRoot, artifactDirectory));
-      App.notifyLocalDataChanged();
     } on _OnlineDownloadCancelled {
       _settleTaskInterruption(task, runPauseEpoch);
     } catch (error, stackTrace) {
@@ -3871,7 +4015,7 @@ class OnlineDownloadManager {
   /// 解析在线下载根。
   ///
   /// [overrideRoot] 非空时**优先**尝试它，探活失败再回退到常规候选 —— Pixiv 用它接
-  /// `settings[152]`（专属下载目录）。选择"回退"而不是"直接抛错"，是为了让
+  /// `settings[pixivDownloadDirSettingIndex]`（专属下载目录）。选择"回退"而不是"直接抛错"，是为了让
   /// "用户填了一个当前不可写的路径"不至于把下载整个卡死：会落到主根并在日志留痕。
   Future<String> _resolveOnlineDownloadRoot({String? overrideRoot}) async {
     if (_testDownloadRoot != null) {
@@ -3919,10 +4063,10 @@ class OnlineDownloadManager {
   /// 所有参与"已下载"读取的在线下载根。
   ///
   /// 之前这里是**两处各自内联**拼 `{_defaultOnlineDownloadRoot(), settings[22]}`；
-  /// 加入 Pixiv 专属目录（`settings[152]`）后必须集中到一处 —— 否则下次再添一个根
+  /// 加入 Pixiv 专属目录（`settings[pixivDownloadDirSettingIndex]`）后必须集中到一处 —— 否则下次再添一个根
   /// 还会漏，而"漏"的表现是**下载成功、但列表里一条都看不到**，不报错、最难排查。
   ///
-  /// `settings[152]` 为空时**不再**让 Pixiv 跟随默认根：36 号起它有自己的默认位置
+  /// `settings[pixivDownloadDirSettingIndex]` 为空时**不再**让 Pixiv 跟随默认根：36 号起它有自己的默认位置
   /// （`<数据目录>/download_pixiv`），见 `effectivePixivDownloadRoot()`。
   Future<Set<String>> _effectiveDownloadRoots() async {
     return {
@@ -3938,7 +4082,7 @@ class OnlineDownloadManager {
   /// [_effectiveDownloadRoots] 的**纯函数内核**：把"读设置"与"算集合"分开，
   /// 让根集合的取舍规则可以直接单测，不必构造 path_provider 与真实目录。
   ///
-  /// 规则：默认根**恒在**；`settings[22]` 与 `settings[152]` 非空（去空白后）才加入；
+  /// 规则：默认根**恒在**；`settings[22]` 与 `settings[pixivDownloadDirSettingIndex]` 非空（去空白后）才加入；
   /// 重复值由 Set 天然合并（三个根指向同一目录是合法配置，不该产生重复条目）。
   static Set<String> effectiveDownloadRootsFrom({
     required String defaultRoot,
@@ -4207,7 +4351,7 @@ class OnlineDownloadManager {
             // 源目录不存在时**必须确认目标目录真的在**才允许改 DB。
             //
             // 这一层保护的场景：产物是**一个文件**（Pixiv 打包开关
-            // `settings[154]`：zip / 单图，`directory` 列里存的是文件名）。
+            // `settings[pixivMultiPageZipSettingIndex]`：zip / 单图，`directory` 列里存的是文件名）。
             // 文件不是目录，`Directory(文件).existsSync()` 恒为 false，
             // 于是会掉进这里；若照旧直接改 DB，记录就被指到一个**不存在的路径**上 ——
             // 而文件产物不会被目录扫描补录回来，等于那个包**永久从库里消失**
@@ -4699,7 +4843,7 @@ class OnlineDownloadedNhentai extends NhentaiDownloadedComic {
 /// 1. 它的 `loadEpNetwork` 直接列目录，**不剔除 `cover.jpg`**，而 `_imageIndex`
 ///    把非数字文件名当 0 —— 封面会排到第 1 页、整本后移一页。Pixiv 的目录形态
 ///    产物恰好把 `cover.jpg` 与页图**平铺在同一个目录**里（见 `_runPixivTask`）。
-/// 2. 它**不认文件产物**：Pixiv 的 zip / 单图形态（`settings[154]`）在这里会拿到
+/// 2. 它**不认文件产物**：Pixiv 的 zip / 单图形态（`settings[pixivMultiPageZipSettingIndex]`）在这里会拿到
 ///    一个 `Directory(zip 路径)`，不存在 → 空列表 → 又变成打不开。
 ///
 /// [LocalPathReadingData] 走的是 `_buildDownloadedEpisodeFilesForEp` —— 28 号计划

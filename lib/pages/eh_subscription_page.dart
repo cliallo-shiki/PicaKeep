@@ -10,6 +10,7 @@ import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/eh_login_page.dart';
 import 'package:picakeep/tools/translations.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 class EhSubscriptionPage extends StatelessWidget {
   const EhSubscriptionPage({super.key});
@@ -288,7 +289,9 @@ class _EhSubscriptionComicsState extends State<EhSubscriptionComics> {
   Widget _buildList() {
     return RefreshIndicator(
       onRefresh: _refresh,
-      child: ListView.builder(
+      child: CoverMotionPageHost(
+        itemScopeKey: Object.hashAll(_items.map((item) => item.id)),
+        child: ListView.builder(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.symmetric(vertical: 8),
@@ -318,6 +321,7 @@ class _EhSubscriptionComicsState extends State<EhSubscriptionComics> {
             ),
           );
         },
+      ),
       ),
     );
   }

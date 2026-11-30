@@ -10,6 +10,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/components.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/pixiv_bookmark_state.dart';
@@ -22,8 +23,11 @@ import 'package:picakeep/foundation/explore/explore_selection_state.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/explore/explore_page.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show OnlineBatchDownloadEntryBuilder;
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
@@ -308,7 +312,11 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pump(WidgetTester tester, {_Provider? initialSource}) async {
+  Future<void> pump(
+    WidgetTester tester, {
+    _Provider? initialSource,
+    OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
+  }) async {
     tester.view.physicalSize = const Size(430, 950);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -316,7 +324,10 @@ void main() {
     await tester.pumpWidget(MaterialApp(
         navigatorObservers: [observer],
         home: ExploreRouteScope(
-            observer: observer, child: const Scaffold(body: ExplorePage()))));
+            observer: observer,
+            child: Scaffold(
+                body: ExplorePage(
+                    batchDownloadEntryBuilder: batchDownloadEntryBuilder)))));
     await tester.pumpAndSettle();
     if (initialSource != null) await selectSource(tester, initialSource);
     await selectTab(tester, '推荐');
@@ -340,6 +351,36 @@ void main() {
     }
     expect(tester.takeException(), isNull);
   }
+
+  testWidgets('探索推荐瀑布流长按多选并由操作栏统一提交', (tester) async {
+    final enqueued = <String>[];
+    await pump(
+      tester,
+      batchDownloadEntryBuilder: (context, source, comic, key) async =>
+          BatchDownloadEntry(
+        key: key,
+        title: comic.title,
+        enqueue: () async {
+          enqueued.add(comic.id);
+          return const Res<bool>(true);
+        },
+      ),
+    );
+
+    await tester.longPress(find.text('作品0'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    await tester.tap(find.text('作品1'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 项'), findsOneWidget);
+    expect(enqueued, isEmpty, reason: '暂存不得提前触发下载');
+
+    await tester.tap(find.widgetWithText(FilledButton, '下载'));
+    await tester.pumpAndSettle();
+    expect(enqueued, ['0', '1']);
+    expect(find.text('已选 2 项'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
       'overview sections stay isolated and blocked hiding creates no holes',

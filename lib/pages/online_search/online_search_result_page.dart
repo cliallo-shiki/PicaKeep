@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+import 'package:picakeep/components/batch_download_controls.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/components/comics_page_selector.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/comics_list_mode.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/pages/illust_scroll_anchor.dart';
 import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 import 'package:picakeep/pages/online_common/waterfall_columns.dart';
 import 'package:picakeep/base.dart';
@@ -26,6 +29,7 @@ import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/nhentai_network/models.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/tools/tags_translation.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 import 'online_search_logic.dart';
 
@@ -172,12 +176,15 @@ class OnlineSearchResultPage extends StatefulWidget {
     required this.keyword,
     required this.option,
     this.query,
+    @visibleForTesting this.batchDownloadEntryBuilder,
   });
 
   final ComicSource source;
   final String keyword;
   final String option;
   final SearchQuery? query;
+  @visibleForTesting
+  final OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder;
 
   @override
   State<OnlineSearchResultPage> createState() => _OnlineSearchResultPageState();
@@ -190,14 +197,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
   final _logic = OnlineSearchLogic();
   final _scrollController = ScrollController();
+  final _batchDownloadSession = BatchDownloadSession();
+  final _pendingBatchKeys = <String>{};
+  final _batchRequestVersions = <String, int>{};
 
   /// 真实边界锚（067）：只服务 Pixiv 瀑布流分支。
   ///
   /// 注入页面的 `_scrollController` 而不是自建 —— 本页的触底续页、
   /// 悬浮按钮显隐都挂在那一个 controller 上，自建一个永远不会滚动的
   /// controller 会让 `capture` 恒返回 null（`IllustScrollAnchor` 已支持注入）。
-  late final _illustAnchor =
-      IllustScrollAnchor(controller: _scrollController);
+  late final _illustAnchor = IllustScrollAnchor(controller: _scrollController);
 
   /// 瀑布流滚动视图的 Key：`capture` 需要滚动视图**自己的** RenderBox 算视口。
   ///
@@ -317,8 +326,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             inputKeyword: _keyword,
             option: _option,
             // query 为空的兜底路径也跟随持久化开关（正常路径由 widget.query 注入）。
-            bypassSiteFilters:
-                _source.key == 'ehentai' && readEhSiteFilterBypass(source: _source));
+            bypassSiteFilters: _source.key == 'ehentai' &&
+                readEhSiteFilterBypass(source: _source));
     _identity = _sourceIdentity(_source);
     _scrollController.addListener(_handleScroll);
     _scrollController.addListener(_handleFabVisibility);
@@ -344,6 +353,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     // `shared()` 共享的只是 `PixivBookmarkStateStore`，controller 本身是新实例
     // 且构造时 addListener，不释放会留监听与状态条目（探索页/作者页都显式释放）。
     _bookmarks.dispose();
+    _batchDownloadSession.dispose();
     _scrollController.dispose();
     _keywordController.dispose();
     super.dispose();
@@ -414,6 +424,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           bypassSiteFilters: readEhSiteFilterBypass(source: _source));
     }
     if (_identity == _sourceIdentity(_source)) return;
+    _clearBatchSelection();
     _searchGeneration++;
     final registered = ComicSource.find(_source.key);
     if (registered == null ||
@@ -485,8 +496,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     final position = _scrollController.position;
     final atEdge = position.pixels <= position.minScrollExtent + 4 ||
         position.pixels >= position.maxScrollExtent - 4;
-    final newShow = atEdge ||
-        position.userScrollDirection != ScrollDirection.reverse;
+    final newShow =
+        atEdge || position.userScrollDirection != ScrollDirection.reverse;
     // 必须早退:滚动通知每帧都来,不早退就是每帧 setState。
     if (newShow == _showFab) return;
     setState(() => _showFab = newShow);
@@ -529,6 +540,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     final source = _source;
     final identity = _sourceIdentity(source);
     final oldPage = _page;
+    if (!loadMore && identity != _identity) _clearBatchSelection();
     if (loadMore && identity != _identity) {
       await _search();
       return;
@@ -802,6 +814,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       return;
     }
     if (!force && query == _query) return;
+    _clearBatchSelection();
     try {
       await _logic.addSearchHistory(query.inputKeyword);
     } catch (_) {
@@ -871,6 +884,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       }
       if (target.key == _source.key) return;
 
+      _clearBatchSelection();
       setState(() {
         _source = target;
         _query = _logic.initialQuery(target, keyword: _keyword);
@@ -906,8 +920,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                       // 内容撑到「屏宽 - 80」。
                       insetPadding: const EdgeInsets.symmetric(
                           horizontal: 24, vertical: 24),
-                      constraints: const BoxConstraints(
-                          minWidth: 280, maxWidth: 600),
+                      constraints:
+                          const BoxConstraints(minWidth: 280, maxWidth: 600),
                       content: SizedBox(
                           key: const ValueKey('search-options-content'),
                           width: double.maxFinite,
@@ -965,8 +979,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       }
       // 先落盘、后 setState、后重搜。写入用 notify: false，避免源可用性广播
       // 触发一次多余的并发首屏请求（本页监听 availabilityChanges）。
-      if (picked.bypassSiteFilters !=
-          readEhSiteFilterBypass(source: _source)) {
+      if (picked.bypassSiteFilters != readEhSiteFilterBypass(source: _source)) {
         try {
           await writeEhSiteFilterBypass(_source, picked.bypassSiteFilters,
               notify: false);
@@ -975,6 +988,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           return;
         }
       }
+      _clearBatchSelection();
       setState(() {
         _query = picked;
         _option = picked.option;
@@ -989,6 +1003,150 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
+  }
+
+  String _batchKey(ComicSource source, BaseComic comic) =>
+      '${source.key}:${comic.id}';
+
+  void _clearBatchSelection() {
+    for (final key in _pendingBatchKeys) {
+      _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+    }
+    _pendingBatchKeys.clear();
+    _batchDownloadSession.cancel();
+  }
+
+  bool _isBatchRequestCurrent({
+    required String key,
+    required int requestVersion,
+    required ComicSource source,
+    required int sourceGeneration,
+    required Object? account,
+    required SearchQuery query,
+    required int searchGeneration,
+  }) =>
+      mounted &&
+      _batchDownloadSession.isActive &&
+      TickerMode.valuesOf(context).enabled &&
+      (ModalRoute.of(context)?.isCurrent ?? true) &&
+      _pendingBatchKeys.contains(key) &&
+      _batchRequestVersions[key] == requestVersion &&
+      identical(source, _source) &&
+      source.onlineGeneration == sourceGeneration &&
+      source.isEnabled &&
+      (!source.requiresLogin || source.isLoggedIn) &&
+      source.data['token'] == account &&
+      _query == query &&
+      _searchGeneration == searchGeneration;
+
+  Future<void> _toggleBatchSelection(BaseComic comic) async {
+    if (_batchDownloadSession.isSubmitting) return;
+    final source = _source;
+    final key = _batchKey(source, comic);
+    if (_batchDownloadSession.contains(key)) {
+      if (_pendingBatchKeys.remove(key)) {
+        _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+      }
+      _batchDownloadSession.remove(key);
+      return;
+    }
+
+    final query = _query;
+    final searchGeneration = _searchGeneration;
+    final sourceGeneration = source.onlineGeneration;
+    final account = source.data['token'];
+    final requestVersion = (_batchRequestVersions[key] ?? 0) + 1;
+    _batchRequestVersions[key] = requestVersion;
+    _pendingBatchKeys.add(key);
+    final selectionContext = context;
+    final selected = _batchDownloadSession.select(
+      key: key,
+      title: comic.title,
+      prepare: (sessionIsCurrent) async {
+        bool isCurrent() =>
+            sessionIsCurrent() &&
+            _isBatchRequestCurrent(
+              key: key,
+              requestVersion: requestVersion,
+              source: source,
+              sourceGeneration: sourceGeneration,
+              account: account,
+              query: query,
+              searchGeneration: searchGeneration,
+            );
+
+        void discardIfStale() {
+          if (sessionIsCurrent()) _batchDownloadSession.remove(key);
+        }
+
+        try {
+          if (!mounted || !isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          final builder = widget.batchDownloadEntryBuilder;
+          final plan = builder == null
+              ? await prepareOnlineBatchDownloadPlan(
+                  source: source,
+                  comic: comic,
+                  key: key,
+                  isCurrent: isCurrent,
+                )
+              // ignore: use_build_context_synchronously
+              : await builder(selectionContext, source, comic, key).then(
+                  (entry) =>
+                      entry == null ? null : readyBatchDownloadPlan(entry),
+                );
+          if (!isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          if (plan == null) {
+            return null;
+          }
+          return plan;
+        } catch (error) {
+          if (isCurrent()) {
+            _showMessage('读取作品信息失败：$error');
+          } else {
+            discardIfStale();
+          }
+          rethrow;
+        } finally {
+          if (mounted && _batchRequestVersions[key] == requestVersion) {
+            setState(() => _pendingBatchKeys.remove(key));
+          }
+        }
+      },
+    );
+    if (!selected && mounted && _batchRequestVersions[key] == requestVersion) {
+      setState(() => _pendingBatchKeys.remove(key));
+    }
+  }
+
+  Future<void> _enqueueBatchSelection() async {
+    final results = await _batchDownloadSession.enqueueAll(context: context);
+    if (!mounted || results.isEmpty) return;
+    final added = results.where((result) => result.wasEnqueued).length;
+    final alreadyPresent =
+        results.where((result) => result.alreadyPresent).length;
+    final failed = results.where((result) => !result.succeeded).length;
+    final firstFailure = results
+        .where((result) => !result.succeeded)
+        .map((result) => result.result.errorMessageWithoutNull)
+        .firstOrNull;
+    if (alreadyPresent == 0) {
+      _showMessage(failed == 0
+          ? '已加入下载队列 $added 项'
+          : '已加入 $added 项，失败 $failed 项：${firstFailure ?? '请重试'}');
+      return;
+    }
+    final summary = <String>[];
+    if (added > 0) summary.add('已加入下载队列 $added 项');
+    summary.add('已存在 $alreadyPresent 项，未重复添加');
+    if (failed > 0) summary.add('失败 $failed 项');
+    final detail = failed > 0 ? '：${firstFailure ?? '请重试'}' : '';
+    _showMessage('${summary.join('，')}$detail');
   }
 
   /// 顶栏入口:宽屏两个图标(切源 + 选项),窄屏折叠为"更多"菜单。
@@ -1104,8 +1262,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
               gridDelegate: SliverSimpleGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: columns),
               delegate: SliverChildBuilderDelegate(
-                (context, index) => _pixivWaterfallItem(source, items[index],
-                    itemKeyOf(index), anchorKeyAt[index]),
+                (context, index) => _pixivWaterfallItem(
+                    source, items[index], itemKeyOf(index), anchorKeyAt[index]),
                 childCount: items.length,
                 // `SliverMasonryGrid.count` 没有 findChildIndexCallback
                 // （0.7.0 源码 39-53 行），所以这里用主构造 + 显式回调；
@@ -1147,13 +1305,34 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             blockedBy: _blocking(comic),
             actionsEnabled: !_loading,
             feedbackCurrent: true,
-            onOpenDetail: () => _openComic(comic),
+            onOpenDetail: () => _batchDownloadSession.isActive
+                ? _toggleBatchSelection(comic)
+                : _openComic(comic),
+            onLongPress: () => _toggleBatchSelection(comic),
+            onBatchDownload: () => _toggleBatchSelection(comic),
             // 不传 detailSessionBuilder：本页 `_openComic` 已构造 search
             // 作用域的 session。
           );
+    final batchKey = _batchKey(source, comic);
+    // Pixiv 搜索结果瀑布流：卡片根有 `Padding(all: 3)`，覆盖层同量内缩才
+    // 贴住卡片内容矩形（封面圆角 8）；不分档。几何表见 26 号计划 §7 E2。
+    final coverGeometry = SelectionCoverGeometry.forWaterfallCard();
+    final markedContent = AnimatedBuilder(
+      animation: _batchDownloadSession,
+      child: content,
+      builder: (context, child) => BatchDownloadSelectionMarker(
+        selected: _batchDownloadSession.contains(batchKey),
+        inset: coverGeometry.inset,
+        radius: coverGeometry.radius,
+        coverKey: kBatchDownloadSelectionCoverKey,
+        child: child!,
+      ),
+    );
     return KeyedSubtree(
       key: ValueKey(itemKey),
-      child: anchorKey == null ? content : KeyedSubtree(key: anchorKey, child: content),
+      child: anchorKey == null
+          ? markedContent
+          : KeyedSubtree(key: anchorKey, child: markedContent),
     );
   }
 
@@ -1214,6 +1393,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             ),
             actions: _buildActions(wideLayout),
           ),
+          bottomNavigationBar: BatchDownloadActionBar(
+            session: _batchDownloadSession,
+            onCancel: _clearBatchSelection,
+            onDownload: _enqueueBatchSelection,
+            disableDownloadWhileResolving: true,
+          ),
           // 主行动(提交/重跑搜索)。视觉与「在线搜索」页的提交 FAB 一致:
           // 不写 backgroundColor/foregroundColor,主行动靠主题默认色区分于
           // 次级动作;不写 floatingActionButtonLocation,用默认 endFloat。
@@ -1272,65 +1457,108 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                     padding: const EdgeInsets.all(8),
                     child: Text('当前连续内容从第 $_segmentStart 页开始')),
               Expanded(
-                // 只有 Pixiv 分支包宿主；非 Pixiv 原样返回 Row，避免改变既有语义。
-                child: _wrapPixivFeedback(Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(
-                          child: visibleItems.isEmpty &&
-                                  !_loading &&
-                                  _error == null
-                              ? Center(
-                                  child: Text(
-                                      _items.isNotEmpty ? '本页结果已被屏蔽' : '无结果'))
-                              : _isPixivWaterfall
-                                  ? _buildPixivWaterfall(visibleItems)
-                                  : ListView.builder(
-                                      controller: _scrollController,
-                                      padding: const EdgeInsets.symmetric(
-                                          vertical: 8),
-                                      itemCount: visibleItems.length +
-                                          (_loading ? 1 : 0),
-                                      itemBuilder: (context, index) {
-                                        if (index >= visibleItems.length) {
-                                          return const Padding(
-                                            padding: EdgeInsets.all(16),
-                                            child: Center(
-                                                child:
-                                                    CircularProgressIndicator()),
-                                          );
-                                        }
-                                        final comic = visibleItems[index];
-                                        if (_blocking(comic) != null) {
-                                          return BlockedComicPlaceholder(
-                                              height: _itemHeight(comic));
-                                        }
-                                        // 卡片由公共组件渲染：它内部按当前源取配置
-                                        // （readSearchComicTileDisplayConfig(source.key)），
-                                        // 切源后当前 build 立即用新值，无需额外监听
-                                        // （_source 变化一定伴随 setState）。
-                                        return OnlineComicListItem(
-                                          source: _source,
-                                          comic: comic,
-                                          onTap: () => _openComic(comic),
-                                        );
-                                      },
-                                    )),
-                      if (_paginated && readSidePageSelectorEnabled())
-                        SizedBox(
-                            width: 72,
-                            child: ComicsPageSelector(
-                                currentPage: _page,
-                                maxPage: _maxPage,
-                                supportsRandomAccess: _source.searchPageData
-                                        ?.supportsRandomAccess ??
-                                    false,
-                                loading: _loading,
-                                side: true,
-                                onPrevious: () => _goPage(_page - 1),
-                                onNext: () => _goPage(_page + 1),
-                                onJump: _goPage)),
-                    ])),
+                // 普通列表和 Pixiv 瀑布流共用查询级入场历史。
+                child: CoverMotionPageHost(
+                    // 续页属于同一查询。条目增多不能清空已播放记录，否则旧卡片
+                    // 离屏后再滚回会重复入场；新查询由 generation 建立新范围。
+                    itemScopeKey: Object.hash(_source.key, _searchGeneration),
+                    child: _wrapPixivFeedback(Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                              child: visibleItems.isEmpty &&
+                                      !_loading &&
+                                      _error == null
+                                  ? Center(
+                                      child: Text(_items.isNotEmpty
+                                          ? '本页结果已被屏蔽'
+                                          : '无结果'))
+                                  : _isPixivWaterfall
+                                      ? _buildPixivWaterfall(visibleItems)
+                                      : ListView.builder(
+                                          controller: _scrollController,
+                                          padding: const EdgeInsets.symmetric(
+                                              vertical: 8),
+                                          itemCount: visibleItems.length +
+                                              (_loading ? 1 : 0),
+                                          itemBuilder: (context, index) {
+                                            if (index >= visibleItems.length) {
+                                              return const Padding(
+                                                padding: EdgeInsets.all(16),
+                                                child: Center(
+                                                    child:
+                                                        CircularProgressIndicator()),
+                                              );
+                                            }
+                                            final comic = visibleItems[index];
+                                            final itemKey = ValueKey(
+                                                'online-search-${_source.key}-${comic.id}');
+                                            if (_blocking(comic) != null) {
+                                              return BlockedComicPlaceholder(
+                                                key: itemKey,
+                                                height: _itemHeight(comic),
+                                              );
+                                            }
+                                            // 卡片由公共组件渲染：它内部按当前源取配置
+                                            // （readSearchComicTileDisplayConfig(source.key)），
+                                            // 切源后当前 build 立即用新值，无需额外监听
+                                            // （_source 变化一定伴随 setState）。
+                                            final key =
+                                                _batchKey(_source, comic);
+                                            // 普通列表：详细档框贴
+                                            // `InkWell(12)`，简略档按卡片根
+                                            // `Padding(6,8)` 内缩贴
+                                            // `Material(8)`；档位与卡片同源。
+                                            final coverGeometry =
+                                                SelectionCoverGeometry
+                                                    .forListTile(
+                                              detailed:
+                                                  downloadedTileIsDetailedMode,
+                                            );
+                                            final card = OnlineComicListItem(
+                                              key: itemKey,
+                                              source: _source,
+                                              comic: comic,
+                                              onTap: () => _batchDownloadSession
+                                                      .isActive
+                                                  ? _toggleBatchSelection(comic)
+                                                  : _openComic(comic),
+                                              onLongPress: () =>
+                                                  _toggleBatchSelection(comic),
+                                              onBatchDownload: () =>
+                                                  _toggleBatchSelection(comic),
+                                            );
+                                            return AnimatedBuilder(
+                                              animation: _batchDownloadSession,
+                                              child: card,
+                                              builder: (context, child) =>
+                                                  BatchDownloadSelectionMarker(
+                                                selected: _batchDownloadSession
+                                                    .contains(key),
+                                                inset: coverGeometry.inset,
+                                                radius: coverGeometry.radius,
+                                                coverKey:
+                                                    kBatchDownloadSelectionCoverKey,
+                                                child: child!,
+                                              ),
+                                            );
+                                          },
+                                        )),
+                          if (_paginated && readSidePageSelectorEnabled())
+                            SizedBox(
+                                width: 72,
+                                child: ComicsPageSelector(
+                                    currentPage: _page,
+                                    maxPage: _maxPage,
+                                    supportsRandomAccess: _source.searchPageData
+                                            ?.supportsRandomAccess ??
+                                        false,
+                                    loading: _loading,
+                                    side: true,
+                                    onPrevious: () => _goPage(_page - 1),
+                                    onNext: () => _goPage(_page + 1),
+                                    onJump: _goPage)),
+                        ]))),
               ),
               if (_paginated && !readSidePageSelectorEnabled())
                 ComicsPageSelector(

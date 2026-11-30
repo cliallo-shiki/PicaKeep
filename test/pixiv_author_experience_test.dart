@@ -9,6 +9,8 @@ import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_network.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_comic/pixiv_author_link.dart';
@@ -72,6 +74,7 @@ CustomDownloadedItem _download({String? uid, String source = 'pixiv'}) =>
     );
 
 void main() {
+  setUp(CoverMotionPageHost.debugClearPlayedMemory);
   TestWidgetsFlutterBinding.ensureInitialized();
   late List<ComicSource> sources;
   late List<String> settings;
@@ -283,6 +286,204 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('作品3'), findsOneWidget);
     expect(find.text('作品2'), findsNothing);
+  });
+
+  testWidgets('同作者刷新时旧作品保持终态，新作品入场', (tester) async {
+    tester.view.physicalSize = const Size(420, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    appdata.settings[coverMotionEnabledSettingIndex] = '1';
+    appdata.settings[coverMotionWaterfallSettingIndex] = '{}';
+
+    final initialPage = Completer<Res<List<PixivComicBrief>>>();
+    var firstPageLoads = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: PixivAuthorPageV2(
+        '42',
+        loadAuthor: (_) async => Res(_author('画师')),
+        loadWorks: (_, page) async {
+          expect(page, 1);
+          firstPageLoads++;
+          if (firstPageLoads == 1) return initialPage.future;
+          return Res([_work('1'), _work('3')], subData: 1);
+        },
+      ),
+    ));
+    await tester.pump();
+    final hostFinder = find.byType(CoverMotionPageHost);
+    final emptyScopeKey =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    initialPage.complete(Res([_work('1'), _work('2')], subData: 1));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey,
+        emptyScopeKey,
+        reason: '首次空列表变成数据只新增卡片，不应更换播放范围');
+    final firstHostState = tester.state<State<CoverMotionPageHost>>(hostFinder);
+    final firstEntranceFinder = find.ancestor(
+        of: find.text('作品1'), matching: find.byType(CoverMotionEntrance));
+    final firstEntranceState =
+        tester.state<State<CoverMotionEntrance>>(firstEntranceFinder);
+    final firstScopeKey =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    final firstCardEntrance =
+        tester.widget<CoverMotionEntrance>(firstEntranceFinder);
+    final firstCardScope =
+        CoverMotionScope.maybeOf(tester.element(find.text('作品1')))!;
+    expect(firstCardScope.playedIds, contains(firstCardEntrance.itemId),
+        reason: '首屏完成后应由作品身份写入宿主已播集合');
+    double translationFor(String title) {
+      final cardText = find.text(title);
+      final entrance = find.ancestor(
+          of: cardText, matching: find.byType(CoverMotionEntrance));
+      if (entrance.evaluate().isEmpty) return 0;
+      final transforms = tester.widgetList<Transform>(find.descendant(
+          of: entrance.first, matching: find.byType(Transform)));
+      for (final transform in transforms) {
+        final dy = transform.transform.storage[13];
+        if (dy.abs() > .001) return dy;
+      }
+      return 0;
+    }
+
+    expect(find.text('作品1'), findsOneWidget);
+    expect(translationFor('作品1'), 0);
+
+    await tester.tap(find.byTooltip('刷新作者页'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    expect(find.text('作品3'), findsOneWidget);
+    expect(tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey,
+        firstScopeKey,
+        reason: '同作者同账号的刷新不应重置作品播放历史');
+    expect(tester.state<State<CoverMotionPageHost>>(hostFinder),
+        same(firstHostState),
+        reason: '刷新期间宿主必须保持挂载');
+    final refreshedEntranceFinder = find.ancestor(
+        of: find.text('作品1'), matching: find.byType(CoverMotionEntrance));
+    expect(tester.state<State<CoverMotionEntrance>>(refreshedEntranceFinder),
+        same(firstEntranceState),
+        reason: '同一作品卡片状态应由稳定 key 保留');
+    final refreshedEntrance =
+        tester.widget<CoverMotionEntrance>(refreshedEntranceFinder);
+    final refreshedScope =
+        CoverMotionScope.maybeOf(tester.element(find.text('作品1')))!;
+    expect(refreshedEntrance.itemId, firstCardEntrance.itemId,
+        reason: '刷新后的相同作品必须继续使用同一作品 ID');
+    expect(refreshedEntrance.variant, firstCardEntrance.variant);
+    expect(refreshedEntrance.isList, firstCardEntrance.isList);
+    expect(refreshedEntrance.v4Tuning, firstCardEntrance.v4Tuning);
+    expect(
+        refreshedEntrance.entranceEnabled, firstCardEntrance.entranceEnabled);
+    expect(refreshedEntrance.playOnce, firstCardEntrance.playOnce);
+    expect(refreshedScope.playedIds, contains(firstCardEntrance.itemId),
+        reason: '刷新重建卡片时宿主仍须持有旧作品的已播记录');
+    expect(translationFor('作品1'), 0, reason: '已入场且刷新后仍存在的作品不得重播');
+    expect(translationFor('作品3'), greaterThan(0),
+        reason: '刷新（未滚动，首屏入场窗口仍开）新出现的作品播放入场');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('作者墙触底续页新增作品不再播整卡入场', (tester) async {
+    tester.view.physicalSize = const Size(420, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    appdata.settings[coverMotionEnabledSettingIndex] = '1';
+    appdata.settings[coverMotionWaterfallSettingIndex] = '{}';
+
+    final nextPage = Completer<Res<List<PixivComicBrief>>>();
+    var nextPageRequested = false;
+    await tester.pumpWidget(MaterialApp(
+      home: PixivAuthorPageV2(
+        '42',
+        loadAuthor: (_) async => Res(_author('画师')),
+        loadWorks: (_, page) async {
+          if (page == 1) {
+            return Res(List.generate(12, (index) => _work('${index + 1}')),
+                subData: 2);
+          }
+          expect(page, 2);
+          nextPageRequested = true;
+          return nextPage.future;
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final hostFinder = find.byType(CoverMotionPageHost);
+    final scopeKey =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    final firstEntrance = tester.widget<CoverMotionEntrance>(find.ancestor(
+        of: find.text('作品1'), matching: find.byType(CoverMotionEntrance)));
+    final firstItemId = firstEntrance.itemId;
+    final scroll = tester
+        .widget<CustomScrollView>(find.byType(CustomScrollView))
+        .controller!;
+    expect(scroll.position.maxScrollExtent, greaterThan(0));
+
+    // 真实触底由用户拖拽触发；先产生一次用户滚动关闭入场窗口，
+    // 续页新增作品才会按「滚动后」语义直接终态。
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -20));
+    await tester.pump();
+
+    final scrollToEnd = scroll.animateTo(
+      scroll.position.maxScrollExtent,
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.linear,
+    );
+    for (var frame = 0; frame < 8; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await scrollToEnd;
+    expect(nextPageRequested, isTrue, reason: '真实触底滚动应启动作品续页');
+
+    nextPage.complete(Res([_work('13')], subData: 2));
+    await tester.pump();
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    expect(find.text('作品13'), findsOneWidget);
+    expect(
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey, scopeKey);
+    expect(
+      CoverMotionScope.maybeOf(tester.element(find.text('作品13')))?.playedIds,
+      contains(firstItemId),
+      reason: '续页新增作品时宿主必须保留旧卡播放记录',
+    );
+    double translationFor(String title) {
+      final text = find.text(title);
+      final entrance =
+          find.ancestor(of: text, matching: find.byType(CoverMotionEntrance));
+      if (entrance.evaluate().isEmpty) return 0;
+      final transforms =
+          find.descendant(of: entrance.first, matching: find.byType(Transform));
+      for (final transform in tester.widgetList<Transform>(transforms)) {
+        final dy = transform.transform.storage[13];
+        if (dy.abs() > .001) return dy;
+      }
+      return 0;
+    }
+
+    expect(translationFor('作品13'), closeTo(0, 0.01),
+        reason: '首屏入场窗口关闭后，续页新作品不再播整卡入场');
+    scroll.jumpTo(0);
+    await tester.pump();
+    await tester.pump();
+    final returnedContext = tester.element(find.text('作品1'));
+    final returnedScope = CoverMotionScope.maybeOf(returnedContext)!;
+    expect(returnedScope.playedIds, contains(firstItemId));
+    expect(
+      CoverMotionCardActivity.maybeOf(returnedContext)?.previouslySeen,
+      isTrue,
+      reason: '离屏后重建的旧卡必须读到自己的已播身份',
+    );
+    expect(translationFor('作品1'), 0, reason: '返回首屏时旧作品必须保持终态');
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(

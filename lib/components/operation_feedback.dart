@@ -41,10 +41,12 @@ OperationFeedbackTicket beginOperationFeedback(
     {OperationFeedbackKind kind = OperationFeedbackKind.favorite,
     String? identity,
     bool Function()? identityIsCurrent,
-    bool? favoriteTarget}) {
+    bool? favoriteTarget,
+    bool rootOverlay = false}) {
   final route = ModalRoute.of(context);
-  final overlay = Overlay.of(context);
-  final host = _hosts[route] ??= _FeedbackHost(context, overlay, route);
+  final key = _FeedbackHostKey(route, rootOverlay);
+  final overlay = Overlay.of(context, rootOverlay: rootOverlay);
+  final host = _hosts[key] ??= _FeedbackHost(context, overlay, route, key);
   final id = ++_nextOperation;
   final ticket = OperationFeedbackTicket._(host, id, identityIsCurrent);
   host.add(_FeedbackItem(id, waiting, kind, OperationFeedbackStatus.waiting,
@@ -62,8 +64,24 @@ void showOperationFeedback(BuildContext context, String text,
   ticket.finish(text, status: status);
 }
 
-final _hosts = <ModalRoute<dynamic>?, _FeedbackHost>{};
+final _hosts = <_FeedbackHostKey, _FeedbackHost>{};
 int _nextOperation = 0;
+
+class _FeedbackHostKey {
+  const _FeedbackHostKey(this.route, this.rootOverlay);
+
+  final ModalRoute<dynamic>? route;
+  final bool rootOverlay;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _FeedbackHostKey &&
+      identical(other.route, route) &&
+      other.rootOverlay == rootOverlay;
+
+  @override
+  int get hashCode => Object.hash(identityHashCode(route), rootOverlay);
+}
 
 class _FeedbackItem {
   _FeedbackItem(this.id, this.text, this.kind, this.status,
@@ -83,7 +101,7 @@ class _FeedbackItem {
 }
 
 class _FeedbackHost {
-  _FeedbackHost(this.context, this.overlay, this.route) {
+  _FeedbackHost(this.context, this.overlay, this.route, this.key) {
     entry = OverlayEntry(builder: (context) => _FeedbackLifetime(host: this));
     overlay.insert(entry);
     lifecycle = Timer.periodic(const Duration(milliseconds: 100), (_) {
@@ -93,6 +111,7 @@ class _FeedbackHost {
   final BuildContext context;
   final OverlayState overlay;
   final ModalRoute<dynamic>? route;
+  final _FeedbackHostKey key;
   late final OverlayEntry entry;
   late final Timer lifecycle;
   final items = <_FeedbackItem>[];
@@ -200,7 +219,7 @@ class _FeedbackHost {
     items.clear();
     entry.remove();
     entry.dispose();
-    if (_hosts[route] == this) _hosts.remove(route);
+    if (_hosts[key] == this) _hosts.remove(key);
   }
 
   Widget _build(BuildContext context) {
@@ -239,10 +258,9 @@ class _FeedbackHost {
             filledIcon: glyph.filled,
             favoriteTarget: item.favoriteTarget,
             // 042：两种收藏用各自的实心色，在线玫红 / 本地珊瑚橙。
-            glyphFillColor:
-                item.kind == OperationFeedbackKind.localFavorite
-                    ? localFavoriteFillColor
-                    : favoriteFillColor,
+            glyphFillColor: item.kind == OperationFeedbackKind.localFavorite
+                ? localFavoriteFillColor
+                : favoriteFillColor,
             failed: item.status == OperationFeedbackStatus.failed,
             reducedMotion: _reducedMotion,
             exiting: item.exiting,
@@ -251,6 +269,7 @@ class _FeedbackHost {
 
   double mathBottom(MediaQueryData media) =>
       media.viewInsets.bottom > 0 ? media.viewInsets.bottom + 12 : 92;
+
   /// 041：图标呈现。`filled == null` 的老路径与 041 之前逐字一致；
   /// 收藏语义返回"空心态 + 实心态"的图标对，交给 [FavoriteFillGlyph] 交叉淡入。
   ({IconData empty, IconData? filled}) _glyph(_FeedbackItem item) {
@@ -274,12 +293,18 @@ class _FeedbackHost {
           : (empty: Icons.info_outline, filled: null);
     }
     return switch (item.kind) {
-      OperationFeedbackKind.download =>
-        (empty: Icons.download_done, filled: null),
-      OperationFeedbackKind.localFavorite =>
-        (empty: Icons.folder_outlined, filled: Icons.folder),
-      OperationFeedbackKind.favorite =>
-        (empty: Icons.bookmark_border, filled: Icons.bookmark),
+      OperationFeedbackKind.download => (
+          empty: Icons.download_done,
+          filled: null
+        ),
+      OperationFeedbackKind.localFavorite => (
+          empty: Icons.folder_outlined,
+          filled: Icons.folder
+        ),
+      OperationFeedbackKind.favorite => (
+          empty: Icons.bookmark_border,
+          filled: Icons.bookmark
+        ),
       OperationFeedbackKind.tag => (empty: Icons.label_outline, filled: null),
       OperationFeedbackKind.exit => (empty: Icons.exit_to_app, filled: null),
     };
@@ -503,7 +528,8 @@ class _FeedbackCapsuleState extends State<_FeedbackCapsule>
                     decoration: ShapeDecoration(
                       shadows: [
                         BoxShadow(
-                          color: Colors.black.withValues(alpha: dark ? .18 : .10),
+                          color:
+                              Colors.black.withValues(alpha: dark ? .18 : .10),
                           blurRadius: 18,
                           offset: const Offset(0, 6),
                         ),

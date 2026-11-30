@@ -19,6 +19,8 @@ Future<void> showPanel(
   VoidCallback? success,
   VoidCallback? cancel,
   Listenable? changes,
+  Map<int, ChapterDownloadStatus>? initialStatuses,
+  bool Function()? initialStatusesAreCurrent,
   TextDirection direction = TextDirection.ltr,
   double scale = 1,
   double width = 320,
@@ -42,6 +44,8 @@ Future<void> showPanel(
                 onSuccess: success ?? () {},
                 onCancel: cancel ?? () {},
                 statusChanges: changes,
+                initialStatuses: initialStatuses,
+                initialStatusesAreCurrent: initialStatusesAreCurrent,
               )),
         )),
   ))));
@@ -211,6 +215,84 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
     changes.dispose();
+  });
+
+  testWidgets('deferred 模式返回可下载章节并显示暂存动作', (tester) async {
+    var submittedIndexes = <int>[];
+    var selectedIndexes = <int>[];
+    Future<bool>? selection;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: Builder(
+                builder: (context) => TextButton(
+                      onPressed: () {
+                        selection = showChapterDownloadSelection(
+                          context,
+                          title: '暂存作品',
+                          chapterNames: const ['第一章', '第二章', '第三章'],
+                          loadStatuses: () async => {
+                            1: ChapterDownloadStatus.downloaded,
+                          },
+                          deferEnqueue: true,
+                          onSubmit: (indexes) async {
+                            submittedIndexes = indexes;
+                            return const Res(true);
+                          },
+                          onSelection: (indexes) => selectedIndexes = indexes,
+                        );
+                      },
+                      child: const Text('打开暂存选择'),
+                    )))));
+    await tester.tap(find.text('打开暂存选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(chapter(0));
+    await tester.tap(chapter(1));
+    await tester.tap(chapter(2));
+    await tester.pump();
+
+    expect(find.text('暂存所选（2）'), findsOneWidget);
+    await tester.tap(find.text('暂存所选（2）'));
+    await tester.pumpAndSettle();
+
+    expect(submittedIndexes, [0, 2]);
+    expect(selectedIndexes, [0, 2]);
+    expect(await selection, isTrue);
+    expect(find.byType(ChapterDownloadSelection), findsNothing);
+    expect(find.textContaining('正在加入下载队列'), findsNothing);
+  });
+
+  testWidgets('复用预检章节快照；过期快照只触发一次刷新', (tester) async {
+    var loadCount = 0;
+    await showPanel(
+      tester,
+      count: 2,
+      initialStatuses: const {1: ChapterDownloadStatus.downloaded},
+      initialStatusesAreCurrent: () => true,
+      load: () async {
+        loadCount++;
+        return const {};
+      },
+    );
+    expect(loadCount, 0);
+    await tester.tap(chapter(1));
+    await tester.pump();
+    expect(selected(tester, 1), isFalse);
+    await tester.pumpWidget(const SizedBox());
+
+    await showPanel(
+      tester,
+      count: 2,
+      initialStatuses: const {0: ChapterDownloadStatus.downloaded},
+      initialStatusesAreCurrent: () => false,
+      load: () async {
+        loadCount++;
+        return const {};
+      },
+    );
+    expect(loadCount, 1);
+    await tester.tap(chapter(0));
+    await tester.pump();
+    expect(selected(tester, 0), isTrue);
   });
 
   testWidgets('长按滑选跳过已下载，回退恢复范围，已选起点滑动取消', (tester) async {

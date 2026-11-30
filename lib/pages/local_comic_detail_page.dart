@@ -21,6 +21,7 @@ import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_export/download_export_page.dart';
+import 'package:picakeep/foundation/download_export/download_export_preferences.dart';
 import 'package:picakeep/foundation/download_export/download_export_sources.dart';
 import 'package:picakeep/foundation/download_export/download_export_models.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
@@ -32,6 +33,7 @@ import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/cover_local_owners.dart';
 import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/foundation/local_detail_recommendation.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
@@ -1012,7 +1014,7 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
         if (pixivLocalFavoriteFolders(target).contains(folder)) {
           throw StateError('收藏关系未能移除');
         }
-        App.notifyLocalDataChanged();
+        App.notifyLocalDataChanged(invalidateCoverResolution: false);
         if (!mounted) return;
         showOperationFeedback(context, '已取消此收藏夹中的本地收藏',
             kind: OperationFeedbackKind.localFavorite, favoriteTarget: false);
@@ -1020,11 +1022,15 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       } else {
         final result = await showLocalFavoriteFolders(context, favorite,
             identityAliases: identity.aliases(target));
-        if (mounted && result != null) {
-          showLocalFavoriteResultFeedback(context, result);
+        if (result != null) {
+          if (mounted) showLocalFavoriteResultFeedback(context, result);
+          if (result.addedRelations > 0 ||
+              result.removedRelations > 0 ||
+              result.createdFolders.isNotEmpty) {
+            App.notifyLocalDataChanged(invalidateCoverResolution: false);
+          }
         }
       }
-      App.notifyLocalDataChanged();
     } catch (error) {
       if (mounted) {
         showOperationFeedback(context, '本地收藏操作失败，请重试',
@@ -1043,13 +1049,20 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
       final request = await DownloadExportRequestFactory.fromItem(_comic,
           fallbackPath: _comic.directory);
       if (!mounted) return;
+      // 导出偏好（默认字段 + 样式）走 SharedPreferences，不占 settings 227 槽。
+      final prefs = await readDownloadExportPreferences();
+      if (!mounted) return;
       await Navigator.of(context).push<void>(MaterialPageRoute(
           builder: (_) => manifestOnly
-              ? DownloadExportFieldConfigPage(requests: [request])
+              ? DownloadExportFieldConfigPage(
+                  requests: [request],
+                  initialFields: prefs.defaultFields,
+                  style: prefs.style)
               : DownloadExportProgressPage(
                   requests: [request],
                   fields: DownloadExportFieldConfiguration.compact(),
-                  includeContent: true)));
+                  includeContent: true,
+                  style: prefs.style)));
     } catch (error) {
       if (mounted) _showMessage('无法准备导出：$error');
     } finally {
@@ -1252,104 +1265,113 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     final folders = pixivLocalFavoriteFolders(_comic);
     final isFavorite =
         folder == null ? folders.isNotEmpty : folders.contains(folder);
-    Widget result = PixivDetailShell(
-      title: _comic.name,
-      author: _recommendationAuthor(_comic),
-      images: _pixivImages,
-      imagesLoading: _pixivImagesLoading,
-      imageError: _pixivImageError,
-      onRetryImages: _loadPixivPages,
-      actionLabel: '导出',
-      actionIcon: Icons.ios_share_outlined,
-      actionBusy: _pixivExportBusy,
-      onAction: _exportPixiv,
-      onActionLongPress: () => _exportPixiv(manifestOnly: true),
-      isFavorited: isFavorite,
-      favoriteBusy: _pixivFavoriteBusy,
-      favoriteLabel: identity.workId == null
-          ? '缺少作品 ID，无法本地收藏'
-          : isFavorite
-              ? '取消本地收藏'
-              : '加入本地收藏',
-      onFavorite: () => _pixivFavorite(),
-      onFavoriteLongPress: () => _pixivFavorite(manage: true),
-      onShare: () => _copyText(_comic.name),
-      menuItems: [
-        const PopupMenuItem(value: 'copy_title', child: Text('复制标题')),
-        const PopupMenuItem(value: 'copy_id', child: Text('复制 ID')),
-        if (history != null)
-          const PopupMenuItem(value: 'continue', child: Text('继续阅读')),
-        const PopupMenuItem(value: 'read', child: Text('从头开始')),
-        const PopupMenuItem(value: 'pages', child: Text('全部图片')),
-        const PopupMenuItem(value: 'manifest', child: Text('导出清单')),
-        if (supportsVisitOnline(_comic))
-          const PopupMenuItem(value: 'online', child: Text('在线详情')),
-        if (_comic is LocalLibraryComicItem &&
-            (_comic as LocalLibraryComicItem).isArchiveItem &&
-            (_comic as LocalLibraryComicItem).archivePasswordMatched)
-          const PopupMenuItem(value: 'forget', child: Text('忘记压缩包密码')),
-        if (_canDeleteComic)
-          const PopupMenuItem(value: 'delete', child: Text('删除下载')),
-      ],
-      onMenu: (action) {
-        switch (action) {
-          case 'copy_title':
-            _copyText(_comic.name);
-          case 'copy_id':
-            _copyText(identity.workId ?? resolveOnlineRawId(_comic));
-          case 'continue':
-            if (history != null) {
-              _onRead(ep: history.ep, page: history.page);
-            }
-          case 'read':
-            if (_pixivPages.isNotEmpty) {
-              _onRead(ep: _pixivPages.first.ep, page: 1);
-            }
-          case 'pages':
-            _showPixivPageList();
-          case 'manifest':
-            _exportPixiv(manifestOnly: true);
-          case 'online':
-            _onVisitOnline();
-          case 'delete':
-            _onDelete();
-          case 'forget':
-            _onForgetArchivePassword(_comic as LocalLibraryComicItem);
-        }
-      },
-      sliversBuilder: (context) => [
-        SliverToBoxAdapter(
-            child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: Wrap(spacing: 12, runSpacing: 8, children: [
-                  Text('${_pixivPages.isEmpty ? '未知' : _pixivPages.length} 张图'),
-                  Text(_formatSize(_comic.comicSize)),
-                  if (_comic.time != null) Text(_formatTime(_comic.time)),
-                ]))),
-        SliverToBoxAdapter(
-            child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Wrap(children: [
-                  for (final group in info) ...[
-                    _infoCard(group.name, title: true),
-                    for (final value in group.values)
-                      _infoCard(value.displayText,
-                          rawSearchValue:
-                              group.isTagGroup ? value.effectiveRawValue : null,
-                          rawNamespace:
-                              group.isTagGroup ? value.rawNamespace : ''),
-                  ]
-                ]))),
-        ..._buildIntroduction(_getDescription()),
-        const PixivDetailFavoriteBoundary(),
-        SliverToBoxAdapter(child: _buildPixivLocalAuthor(identity)),
-        if (identity.workId != null)
-          PixivCommentsSection(
-              key: ValueKey('local-comment-${_comic.id}'),
-              illustId: identity.workId!,
-              autoLoad: false),
-        ..._buildPixivLocalRelated(page, recommendations.length),
-      ],
+    Widget result = CoverMotionPageHost(
+      itemScopeKey: Object.hash(
+        _comic.id,
+        identity.workId,
+        Object.hashAll(page.map((item) => item.item.id)),
+      ),
+      child: PixivDetailShell(
+        title: _comic.name,
+        author: _recommendationAuthor(_comic),
+        images: _pixivImages,
+        imagesLoading: _pixivImagesLoading,
+        imageError: _pixivImageError,
+        onRetryImages: _loadPixivPages,
+        actionLabel: '导出',
+        actionIcon: Icons.ios_share_outlined,
+        actionBusy: _pixivExportBusy,
+        onAction: _exportPixiv,
+        onActionLongPress: () => _exportPixiv(manifestOnly: true),
+        isFavorited: isFavorite,
+        favoriteBusy: _pixivFavoriteBusy,
+        favoriteLabel: identity.workId == null
+            ? '缺少作品 ID，无法本地收藏'
+            : isFavorite
+                ? '取消本地收藏'
+                : '加入本地收藏',
+        onFavorite: () => _pixivFavorite(),
+        onFavoriteLongPress: () => _pixivFavorite(manage: true),
+        onShare: () => _copyText(_comic.name),
+        menuItems: [
+          const PopupMenuItem(value: 'copy_title', child: Text('复制标题')),
+          const PopupMenuItem(value: 'copy_id', child: Text('复制 ID')),
+          if (history != null)
+            const PopupMenuItem(value: 'continue', child: Text('继续阅读')),
+          const PopupMenuItem(value: 'read', child: Text('从头开始')),
+          const PopupMenuItem(value: 'pages', child: Text('全部图片')),
+          const PopupMenuItem(value: 'manifest', child: Text('导出清单')),
+          if (supportsVisitOnline(_comic))
+            const PopupMenuItem(value: 'online', child: Text('在线详情')),
+          if (_comic is LocalLibraryComicItem &&
+              (_comic as LocalLibraryComicItem).isArchiveItem &&
+              (_comic as LocalLibraryComicItem).archivePasswordMatched)
+            const PopupMenuItem(value: 'forget', child: Text('忘记压缩包密码')),
+          if (_canDeleteComic)
+            const PopupMenuItem(value: 'delete', child: Text('删除下载')),
+        ],
+        onMenu: (action) {
+          switch (action) {
+            case 'copy_title':
+              _copyText(_comic.name);
+            case 'copy_id':
+              _copyText(identity.workId ?? resolveOnlineRawId(_comic));
+            case 'continue':
+              if (history != null) {
+                _onRead(ep: history.ep, page: history.page);
+              }
+            case 'read':
+              if (_pixivPages.isNotEmpty) {
+                _onRead(ep: _pixivPages.first.ep, page: 1);
+              }
+            case 'pages':
+              _showPixivPageList();
+            case 'manifest':
+              _exportPixiv(manifestOnly: true);
+            case 'online':
+              _onVisitOnline();
+            case 'delete':
+              _onDelete();
+            case 'forget':
+              _onForgetArchivePassword(_comic as LocalLibraryComicItem);
+          }
+        },
+        sliversBuilder: (context) => [
+          SliverToBoxAdapter(
+              child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                  child: Wrap(spacing: 12, runSpacing: 8, children: [
+                    Text(
+                        '${_pixivPages.isEmpty ? '未知' : _pixivPages.length} 张图'),
+                    Text(_formatSize(_comic.comicSize)),
+                    if (_comic.time != null) Text(_formatTime(_comic.time)),
+                  ]))),
+          SliverToBoxAdapter(
+              child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Wrap(children: [
+                    for (final group in info) ...[
+                      _infoCard(group.name, title: true),
+                      for (final value in group.values)
+                        _infoCard(value.displayText,
+                            rawSearchValue: group.isTagGroup
+                                ? value.effectiveRawValue
+                                : null,
+                            rawNamespace:
+                                group.isTagGroup ? value.rawNamespace : ''),
+                    ]
+                  ]))),
+          ..._buildIntroduction(_getDescription()),
+          const PixivDetailFavoriteBoundary(),
+          SliverToBoxAdapter(child: _buildPixivLocalAuthor(identity)),
+          if (identity.workId != null)
+            PixivCommentsSection(
+                key: ValueKey('local-comment-${_comic.id}'),
+                illustId: identity.workId!,
+                autoLoad: false),
+          ..._buildPixivLocalRelated(page, recommendations.length),
+        ],
+      ),
     );
     result = NotificationListener<OverscrollNotification>(
         onNotification: (notification) => _handleRecommendationOverscroll(

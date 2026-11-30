@@ -43,6 +43,7 @@ import 'support/cover_lifecycle_fixture.dart';
 import 'support/image_disk_quota_fixture.dart';
 
 part 'download_return_cover_continuity_11.dart';
+part 'download_preview_cover_continuity_11.dart';
 part 'download_return_me_host_11_cases.dart';
 
 const _colors = <String, List<int>>{
@@ -622,8 +623,10 @@ void main() {
   // 冷详情必须先于共享 LocalLibraryManager 的任何初始化。
   _registerDownloadReturnMeHost11Cases();
 
-  Future<_Probe> open(WidgetTester tester, GlobalKey boundary) async {
-    await _mountDownloadFixture(tester, boundary, suppressTapInk: true);
+  Future<_Probe> open(WidgetTester tester, GlobalKey boundary,
+      {Size? viewport}) async {
+    await _mountDownloadFixture(tester, boundary,
+        suppressTapInk: true, viewport: viewport);
     // 下载页的卡是 `_DownloadedPageComicTile`（`DownloadedComicTile` 的子类），
     // 而 `find.byType` 只匹配 `runtimeType == widgetType`。原先写
     // `find.byType(DownloadedComicTile)` 恒为空，这个"等两卡出帧"的循环一次都
@@ -748,6 +751,13 @@ void main() {
     await probe.tester.pumpWidget(const SizedBox.shrink());
     await probe.tester.pumpAndSettle();
   }
+
+  _registerPreviewContinuity11Tests(
+    testDownloadFixture: _testDownloadFixture,
+    open: open,
+    openSheet: openSheet,
+    present: present,
+  );
 
   _testDownloadFixture('路径A：已下载→底弹层→查看详情→返回，逐卡贯穿首pump', (tester) async {
     final probe = await open(tester, GlobalKey());

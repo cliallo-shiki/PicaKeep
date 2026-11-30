@@ -58,3 +58,7 @@
 - 收藏与分组的数据层契约见 [favorites.md](favorites.md)。
 - 封面与探索归属的耦合边界见 [covers.md](covers.md)。
 - 本轮计划与验证窗口见 [06-计划-统一缓存体验优化与收藏分组.md](../计划/round-01/06-计划-统一缓存体验优化与收藏分组.md)。
+
+## 9. 手动刷新与封面展示周期（2026-11-27）
+
+Explore Overview 与列表下拉刷新、支持“从头刷新”的瀑布流入口均复用 `_load(manualRefresh: true)`；仅请求成功后推进 `presentationScopeKey`。这只让已显示封面的 ready overlay 重播 R1，host 的 `playedIds` 和数据集 `itemScopeKey` 保持不变，因此旧卡不重播整卡入场；新 ID 首次进入视口仍走正常入场。失败、错误重试、分页、收藏/下载通知与滚回不推进展示周期。当前仅有静态代码及测试断言核对，本轮页面回归等待共享文件编译修复，设备/profile 未验。详见 [16 号计划 §26](../计划/round-01/16-计划-封面显示动效落地.md)。

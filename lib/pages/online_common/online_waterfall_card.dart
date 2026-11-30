@@ -15,6 +15,7 @@ library;
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/pixiv_bookmark_button.dart';
@@ -22,6 +23,8 @@ import 'package:picakeep/components/comic_tag_wrap.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
 
 import 'package:picakeep/foundation/illust_card_info_config.dart'
     show illustCardInfoPageText;
@@ -92,6 +95,7 @@ class OnlineWaterfallCard extends StatelessWidget {
     required this.imageHeaders,
     required this.onTap,
     this.onLongPress,
+    this.onSecondaryTap,
     this.author = '',
     this.pageCount = 0,
     this.width,
@@ -141,6 +145,7 @@ class OnlineWaterfallCard extends StatelessWidget {
 
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final ValueChanged<Offset>? onSecondaryTap;
   final String author;
 
   /// 页数；`<= 1` 或 `0` 时**不显示**（与图集页卡片同一规则）。
@@ -173,13 +178,16 @@ class OnlineWaterfallCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final pagesText = illustCardInfoPageText(pageCount);
-    return Padding(
+    final card = Padding(
       padding: const EdgeInsets.all(illustCardGap),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         onLongPress: onLongPress,
-        onSecondaryTap: onLongPress,
+        onSecondaryTap: onSecondaryTap == null ? onLongPress : null,
+        onSecondaryTapUp: onSecondaryTap == null
+            ? null
+            : (details) => onSecondaryTap!(details.globalPosition),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -238,6 +246,27 @@ class OnlineWaterfallCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+    return _withCoverMotion(context, card);
+  }
+
+  Widget _withCoverMotion(BuildContext context, Widget child) {
+    final scope = CoverMotionScope.maybeOf(context);
+    if (scope == null || !scope.enabled) return child;
+    final style =
+        scope.settings?.waterfall ?? CoverMotionStyleSettings.waterfallDefaults;
+    // 回退串不要包含封面 URL：同一作品的封面会随 probe/换档变化，
+    // 换档不应改变入场身份（否则已播卡会重播 V4 整卡入场）。
+    final itemId = coverIdentity?.key ?? 'waterfall|$title|$author';
+    return CoverMotionEntrance(
+      itemId: itemId,
+      variant: style.entrance.variant,
+      isList: false,
+      v4Tuning: style.v4Tuning,
+      entranceEnabled: scope.enabled && style.entranceEnabled,
+      playOnce: true,
+      entranceMotionOnly: true,
+      child: child,
     );
   }
 
@@ -446,6 +475,7 @@ class OnlineWaterfallCard extends StatelessWidget {
           coverRenditions,
           _renditionIdentity([cover], imageHeaders, null),
           requestCategory,
+          favoriteIdentity,
           App.serviceConfigVersion.value,
           App.serviceRuntimeVersion.value,
           ComicSource.availabilityChanges.value,
@@ -453,39 +483,44 @@ class OnlineWaterfallCard extends StatelessWidget {
         );
         final ready = records[identity];
         if (ready != null && urls.remove(ready)) urls.insert(0, ready);
-        Widget imageFor(int index) {
+        ImageProvider<Object> providerFor(String url) {
           final provider = onlineCoverProvider(
-              url: urls[index],
+              url: url,
               headers: imageHeaders,
               identity: coverIdentity,
               requestCategory: requestCategory);
-          final displayProvider = cacheWidth == null
+          return cacheWidth == null
               ? provider
               : ResizeImage.resizeIfNeeded(cacheWidth, null, provider);
-          return _WaterfallCoverImage(
-            key: ValueKey((displayScope, index)),
-            provider: displayProvider,
-            observationId: CoverObservation.enabled ? coverIdentity?.key : null,
-            onReady: () {
-              if (urls[index] != primary) {
-                _rememberReadyRendition(records, identity, urls[index]);
-              }
-              onCoverReady?.call(displayProvider);
-            },
-            placeholderBuilder: (context) =>
-                _placeholder(context, loading: true),
-            errorBuilder: (context) {
-              if (records[identity] == urls[index]) {
-                records.remove(identity);
-              }
-              return index + 1 < urls.length
-                  ? imageFor(index + 1)
-                  : _placeholder(context);
-            },
-          );
         }
 
-        return imageFor(0);
+        final scope = CoverMotionScope.maybeOf(context);
+        final style = scope == null || !scope.enabled
+            ? null
+            : scope.settings?.waterfall ??
+                CoverMotionStyleSettings.waterfallDefaults;
+        return _WaterfallCoverImage(
+          key: ValueKey(displayScope),
+          urls: urls,
+          providerFor: providerFor,
+          primaryUrl: primary,
+          renditionIdentity: identity,
+          displayScope: displayScope,
+          records: records,
+          observationId: CoverObservation.enabled ? coverIdentity?.key : null,
+          contentIdentity: (coverIdentity?.key ?? cover, displayScope),
+          presentationEpoch: scope?.presentationEpoch ?? 0,
+          lateEntranceClosed: scope?.lateEntranceClosed ?? false,
+          motionStyle: style,
+          onReady: onCoverReady,
+          onRenditionReady: (url) {
+            if (url != primary) {
+              _rememberReadyRendition(records, identity, url);
+            }
+          },
+          loadingBuilder: (context) => _placeholder(context, loading: true),
+          errorBuilder: _placeholder,
+        );
       },
     );
   }
@@ -510,63 +545,194 @@ class OnlineWaterfallCard extends StatelessWidget {
 class _WaterfallCoverImage extends StatefulWidget {
   const _WaterfallCoverImage({
     super.key,
-    required this.provider,
+    required this.urls,
+    required this.providerFor,
+    required this.primaryUrl,
+    required this.renditionIdentity,
+    required this.displayScope,
+    required this.records,
     this.observationId,
+    required this.contentIdentity,
+    required this.presentationEpoch,
+    required this.lateEntranceClosed,
+    required this.motionStyle,
     required this.onReady,
-    required this.placeholderBuilder,
+    required this.onRenditionReady,
+    required this.loadingBuilder,
     required this.errorBuilder,
   });
 
-  final ImageProvider<Object> provider;
+  final List<String> urls;
+  final ImageProvider<Object> Function(String url) providerFor;
+  final String primaryUrl;
+  final String renditionIdentity;
+  final Object displayScope;
+  final Map<String, String> records;
   final String? observationId;
-  final VoidCallback onReady;
-  final WidgetBuilder placeholderBuilder, errorBuilder;
+  final Object contentIdentity;
+  final int presentationEpoch;
+
+  /// 首屏入场窗口是否已关闭（用户已滚动或超时）。false 表示用户还没开始
+  /// 滚动，此时首次展示的卡即使图片来自同步缓存也播封面过渡。
+  final bool lateEntranceClosed;
+  final CoverMotionStyleSettings? motionStyle;
+  final ValueChanged<ImageProvider<Object>>? onReady;
+  final ValueChanged<String> onRenditionReady;
+  final WidgetBuilder loadingBuilder, errorBuilder;
 
   @override
   State<_WaterfallCoverImage> createState() => _WaterfallCoverImageState();
 }
 
 class _WaterfallCoverImageState extends State<_WaterfallCoverImage> {
+  int _activeIndex = 0;
   bool _hasFrame = false;
+  bool _allFailed = false;
+  bool _failureUpdateScheduled = false;
+  int _providerRevision = 0;
+  int _failureCallbackToken = 0;
+  Widget? _lastFrameChild;
 
-  void _observe(String phase, {String? detail, int? count}) {
-    if (!CoverObservation.enabled) return;
-    CoverObservation.observeProvider(context, widget.provider,
-        action: 'online-waterfall',
-        phase: phase,
-        canonicalId: widget.observationId,
-        detail: detail,
-        count: count);
+  String get _url => widget.urls[_activeIndex];
+  ImageProvider<Object> get _provider => widget.providerFor(_url);
+
+  @override
+  void didUpdateWidget(covariant _WaterfallCoverImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.displayScope != widget.displayScope) {
+      _activeIndex = 0;
+      _hasFrame = false;
+      _lastFrameChild = null;
+      _allFailed = false;
+      _failureUpdateScheduled = false;
+      _providerRevision++;
+      _failureCallbackToken++;
+      return;
+    }
+    final previousIndex = _activeIndex;
+    final previousUrl = previousIndex < oldWidget.urls.length
+        ? oldWidget.urls[previousIndex]
+        : null;
+    final nextIndex =
+        previousUrl == null ? -1 : widget.urls.indexOf(previousUrl);
+    if (nextIndex < 0) {
+      _activeIndex = 0;
+    } else {
+      _activeIndex = nextIndex;
+    }
+    if (!listEquals(oldWidget.urls, widget.urls)) {
+      _allFailed = false;
+    }
+    final previousProvider = previousIndex < oldWidget.urls.length
+        ? oldWidget.providerFor(oldWidget.urls[previousIndex])
+        : null;
+    if (previousProvider != _provider ||
+        !listEquals(oldWidget.urls, widget.urls)) {
+      _providerRevision++;
+      _failureCallbackToken++;
+      _failureUpdateScheduled = false;
+      if (_allFailed && previousProvider != _provider) {
+        _activeIndex = 0;
+        _allFailed = false;
+      }
+    }
+  }
+
+  void _advanceAfterFailure(String failedUrl, int providerRevision) {
+    if (_failureUpdateScheduled) return;
+    _failureUpdateScheduled = true;
+    final callbackToken = ++_failureCallbackToken;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (callbackToken != _failureCallbackToken) return;
+      _failureUpdateScheduled = false;
+      if (!mounted ||
+          _providerRevision != providerRevision ||
+          _url != failedUrl) {
+        return;
+      }
+      if (_activeIndex + 1 < widget.urls.length) {
+        if (widget.records[widget.renditionIdentity] == failedUrl) {
+          widget.records.remove(widget.renditionIdentity);
+        }
+        setState(() => _activeIndex++);
+      } else {
+        setState(() => _allFailed = true);
+      }
+    });
+  }
+
+  Widget _buildImage(ValueChanged<bool>? onFirstFrame) {
+    final imageProvider = _provider;
+    final imageUrl = _url;
+    final providerRevision = _providerRevision;
+    return Image(
+      key: ValueKey('waterfall-active-image:$imageUrl'),
+      image: imageProvider,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+      filterQuality: FilterQuality.medium,
+      frameBuilder: (context, child, frame, synchronous) {
+        if (frame != null || synchronous) {
+          if (CoverObservation.enabled) {
+            CoverObservation.observeFrame(context, imageProvider,
+                action: 'online-waterfall',
+                frame: frame,
+                canonicalId: widget.observationId);
+          }
+          onFirstFrame?.call(synchronous);
+          _hasFrame = true;
+          _lastFrameChild = child;
+          if (imageUrl != widget.primaryUrl) widget.onRenditionReady(imageUrl);
+          widget.onReady?.call(imageProvider);
+        }
+        // Keep the last decoded frame across same-scope provider changes.
+        if (!_hasFrame) return widget.loadingBuilder(context);
+        return frame != null || synchronous ? child : _lastFrameChild ?? child;
+      },
+      errorBuilder: (context, error, stackTrace) {
+        if (CoverObservation.enabled) {
+          CoverObservation.observeProvider(context, imageProvider,
+              action: 'online-waterfall',
+              phase: 'error',
+              canonicalId: widget.observationId,
+              detail: CoverObservation.digest(error.runtimeType));
+        }
+        _advanceAfterFailure(imageUrl, providerRevision);
+        if (_activeIndex + 1 >= widget.urls.length) {
+          return widget.errorBuilder(context);
+        }
+        return _hasFrame && _lastFrameChild != null
+            ? _lastFrameChild!
+            : widget.loadingBuilder(context);
+      },
+    );
   }
 
   @override
-  Widget build(BuildContext context) => Image(
-        image: widget.provider,
-        fit: BoxFit.contain,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.medium,
-        frameBuilder: (context, child, frame, synchronous) {
-          if (frame != null || synchronous) {
-            if (CoverObservation.enabled) {
-              CoverObservation.observeFrame(context, widget.provider,
-                  action: 'online-waterfall',
-                  frame: frame,
-                  canonicalId: widget.observationId);
-            }
-            _hasFrame = true;
-            widget.onReady();
-          }
-          // 切换 stream 时 frame 暂时归零，child 仍持有 gaplessPlayback
-          // 保留的旧图；首次加载才需要用占位覆盖它。
-          return _hasFrame ? child : widget.placeholderBuilder(context);
-        },
-        errorBuilder: (context, error, stackTrace) {
-          _hasFrame = false;
-          if (CoverObservation.enabled) {
-            _observe('error',
-                detail: CoverObservation.digest(error.runtimeType));
-          }
-          return widget.errorBuilder(context);
-        },
-      );
+  Widget build(BuildContext context) {
+    if (_allFailed) {
+      return widget.errorBuilder(context);
+    }
+    final style = widget.motionStyle;
+    if (style == null) return _buildImage(null);
+    final provider = _provider;
+    return CoverMotionReadyOverlay(
+      // 刷新周期变化时重建图片层，复用「首挂 epoch>0 → 重播 R1」路径；
+      // 不依赖参数更新的传递顺序。
+      key: ValueKey<int>(widget.presentationEpoch),
+      imageProvider: provider,
+      imageBuilderWithSyncInfo: (_, onFirstFrame) => _buildImage(onFirstFrame),
+      contentIdentity: widget.contentIdentity,
+      presentationEpoch: widget.presentationEpoch,
+      placeholder: widget.loadingBuilder(context),
+      variant: style.ready,
+      tuning: style.readyTuning,
+      radius: onlineWaterfallImageRadius,
+      fit: BoxFit.contain,
+      replayOnProviderChange: false,
+      // 首次进入且用户还没滚动时同步热帧也播 R1（否则第一次进页面没有封面
+      // 过渡）；页面刷新后（epoch>0）同样播；滚动后新出现的卡保持直接终态。
+      animateSynchronousFrame: widget.presentationEpoch > 0 || !widget.lateEntranceClosed,
+    );
+  }
 }

@@ -22,6 +22,7 @@ import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/online_comic/pixiv_author_page_v2.dart';
 import 'online_comic_list_item.dart';
+import 'online_comic_context_menu.dart';
 import 'online_waterfall_card.dart';
 import 'blocked_comic_placeholder.dart';
 
@@ -346,6 +347,9 @@ class OnlineRecommendationCard extends StatefulWidget {
     this.loadBookmarkState,
     this.manageAccounts,
     this.onOpenDetail,
+    this.onLongPress,
+    this.onBatchDownload,
+    this.batchSelectionActive,
     this.onOpenAuthor,
     this.detailSessionBuilder,
     this.isAuthorPage = false,
@@ -372,6 +376,9 @@ class OnlineRecommendationCard extends StatefulWidget {
   final Future<Res<PixivBookmarkState>> Function(String id)? loadBookmarkState;
   final Future<void> Function(BuildContext)? manageAccounts;
   final VoidCallback? onOpenDetail;
+  final VoidCallback? onLongPress;
+  final VoidCallback? onBatchDownload;
+  final bool Function()? batchSelectionActive;
   final ValueChanged<String>? onOpenAuthor;
   final PixivDetailSession Function()? detailSessionBuilder;
   final bool isAuthorPage;
@@ -666,8 +673,24 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
               );
             },
       imageHeaders: headers,
-      onTap: _openDetail,
-      onLongPress: () => showComicBlocking(context, comic),
+      onTap: () {
+        if (widget.batchSelectionActive?.call() == true &&
+            widget.onLongPress != null) {
+          widget.onLongPress!.call();
+        } else {
+          _openDetail();
+        }
+      },
+      onLongPress:
+          widget.onLongPress ?? () => showComicBlocking(context, comic),
+      onSecondaryTap: widget.onBatchDownload == null
+          ? null
+          : (position) => showOnlineComicContextMenu(
+                context: context,
+                comic: comic,
+                globalPosition: position,
+                onBatchDownload: widget.onBatchDownload,
+              ),
       author: widget.isAuthorPage ? '' : author,
       authorAvatarUrl: widget.isAuthorPage ? '' : pixiv?.authorAvatar ?? '',
       showAuthorAvatar: !widget.isAuthorPage,
@@ -807,8 +830,11 @@ class _OnlineRecommendationCardState extends State<OnlineRecommendationCard> {
               ? (constraints.maxWidth * ratio * 1.35).round()
               : null;
       Widget imageFor(String url, {bool allowFallback = false}) {
-        final provider = onlineCoverProvider(url: url, headers: headers,
-            identity: CoverIdentity.fromSource(widget.source.key, widget.comic.id),
+        final provider = onlineCoverProvider(
+            url: url,
+            headers: headers,
+            identity:
+                CoverIdentity.fromSource(widget.source.key, widget.comic.id),
             requestCategory: widget.requestCategory);
         return Image(
           key: ValueKey(('compact-preview-cover', url)),

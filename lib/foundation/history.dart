@@ -741,24 +741,46 @@ class HistoryManager {
     if (!_initialized) {
       return const <String, History>{};
     }
-    final remaining = <String>{
+    final normalizedTargets = <String>{
       for (final target in targets)
         if (target.trim().isNotEmpty) target.trim(),
     };
-    if (remaining.isEmpty) {
+    if (normalizedTargets.isEmpty) {
       return const <String, History>{};
     }
+
+    final requested = normalizedTargets
+        .where(_shouldExposeHistoryTarget)
+        .toList(growable: false);
+    if (requested.isEmpty) {
+      return const <String, History>{};
+    }
+
+    // Keep getAll()'s cross-database merge semantics without reading unrelated
+    // history rows. Chunk below SQLite's common bind-parameter limit.
+    const batchSize = 500;
     final result = <String, History>{};
-    for (final item in getAll()) {
-      if (!remaining.remove(item.target)) {
-        continue;
-      }
-      result[item.target] = item;
-      if (remaining.isEmpty) {
-        break;
+    for (final db in databases) {
+      for (var offset = 0; offset < requested.length; offset += batchSize) {
+        final end = offset + batchSize < requested.length
+            ? offset + batchSize
+            : requested.length;
+        final batch = requested.sublist(offset, end);
+        final placeholders = List<String>.filled(batch.length, '?').join(',');
+        final sql = 'select * from history where target in ($placeholders);';
+        onLookupForTesting?.call(sql, batch.cast<Object?>());
+        for (final row in db.select(sql, batch)) {
+          final item = History.fromRow(row);
+          final existing = result[item.target];
+          if (existing == null || item.time.isAfter(existing.time)) {
+            result[item.target] = item;
+          }
+        }
       }
     }
-    return result;
+    final ordered = result.values.toList()
+      ..sort((a, b) => b.time.compareTo(a.time));
+    return {for (final item in ordered) item.target: item};
   }
 
   List<History> getAll() {

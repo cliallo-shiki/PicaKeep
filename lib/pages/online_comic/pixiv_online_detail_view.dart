@@ -23,6 +23,7 @@ import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/pages/online_common/waterfall_columns.dart';
 import 'pixiv_author_page_v2.dart';
 import 'pixiv_comments_section.dart';
@@ -1263,7 +1264,14 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
     return NotificationListener<ScrollNotification>(
       key: ValueKey('pixiv-related-pull-${data.id}'),
       onNotification: _onRecommendationScroll,
-      child: PixivDetailShell(
+      child: CoverMotionPageHost(
+        itemScopeKey: Object.hash(
+          data.id,
+          _account,
+          _generation,
+          Object.hashAll(_recommendations?.items.map((work) => work.id) ?? const <String>[]),
+        ),
+        child: PixivDetailShell(
         title: data.title.trim().isEmpty ? '作品 ${data.id}' : data.title,
         author: _authorName,
         galleryCollapsible: data.pageCount > 1,
@@ -1386,6 +1394,7 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
           if (source != null && _galleryExpanded)
             ..._recommendationSlivers(context, source, active, feedbackCurrent),
         ],
+        ),
       ),
     );
   }

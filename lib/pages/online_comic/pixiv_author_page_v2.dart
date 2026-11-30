@@ -46,6 +46,7 @@ import 'package:picakeep/pages/online_common/online_comic_list_item.dart'
         onlinePixivDetailEntry,
         pixivDetailAccountIdentity;
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/pages/settings/settings_page.dart'
     show showWaterfallTagSettings;
 
@@ -408,29 +409,37 @@ class _PixivAuthorPageV2State extends State<PixivAuthorPageV2> {
         avoidViewInsets: true,
         child: RefreshIndicator(
           onRefresh: _refresh,
-          child: CustomScrollView(
-            controller: _scrollController,
-            // 内容不足一屏时也要能下拉刷新。
-            physics: const AlwaysScrollableScrollPhysics(),
-            slivers: <Widget>[
-              // 头部（作者资料 + 区块标题）与尾部（加载中/错误/到底）都是 sliver，
-              // 中间的作品墙才是瀑布流本身。
-              SliverToBoxAdapter(child: _buildHeader(context)),
-              SliverPadding(
-                // 与图集页插画瀑布流同样的左右各 2dp：卡片自带 3dp 外边距，
-                // 两者相加才是视觉上的块间距。
-                padding: const EdgeInsets.fromLTRB(2, 0, 2, 24),
-                sliver: SliverMasonryGrid.count(
-                  crossAxisCount: _columns,
-                  mainAxisSpacing: 0,
-                  crossAxisSpacing: 0,
-                  childCount: _items.length,
-                  itemBuilder: (context, index) =>
-                      _buildWorkCard(context, _items[index]),
+          child: CoverMotionPageHost(
+            // 刷新和续页只改变内容；只有作者或账号变化才开启新的播放范围。
+            itemScopeKey: Object.hash(
+              widget.uid,
+              widget.accountIdentity?.call() ??
+                  (_source == null ? '' : pixivDetailAccountIdentity(_source!)),
+            ),
+            child: CustomScrollView(
+              controller: _scrollController,
+              // 内容不足一屏时也要能下拉刷新。
+              physics: const AlwaysScrollableScrollPhysics(),
+              slivers: <Widget>[
+                // 头部（作者资料 + 区块标题）与尾部（加载中/错误/到底）都是 sliver，
+                // 中间的作品墙才是瀑布流本身。
+                SliverToBoxAdapter(child: _buildHeader(context)),
+                SliverPadding(
+                  // 与图集页插画瀑布流同样的左右各 2dp：卡片自带 3dp 外边距，
+                  // 两者相加才是视觉上的块间距。
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 24),
+                  sliver: SliverMasonryGrid.count(
+                    crossAxisCount: _columns,
+                    mainAxisSpacing: 0,
+                    crossAxisSpacing: 0,
+                    childCount: _items.length,
+                    itemBuilder: (context, index) =>
+                        _buildWorkCard(context, _items[index]),
+                  ),
                 ),
-              ),
-              SliverToBoxAdapter(child: _buildFooter(context)),
-            ],
+                SliverToBoxAdapter(child: _buildFooter(context)),
+              ],
+            ),
           ),
         ),
       ),

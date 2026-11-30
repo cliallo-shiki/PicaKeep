@@ -5,12 +5,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_provider.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/explore/explore_result_page.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show OnlineBatchDownloadEntryBuilder;
+import '../support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -47,6 +52,7 @@ class _Provider implements ExploreProvider {
   bool fail = false;
   bool failMore = false;
   bool paged = false;
+  List<BaseComic>? comics;
 
   @override
   bool get isLoggedIn => true;
@@ -94,7 +100,7 @@ class _Provider implements ExploreProvider {
     return ExploreSuccess(ExploreComicPage(
       sourceKey: 'sample',
       entryId: request.entryId,
-      items: empty ? [] : [_Comic('${requests.length}')],
+      items: empty ? [] : comics ?? [_Comic('${requests.length}')],
       nextToken: paged ? 'page-${requests.length + 1}' : null,
     ));
   }
@@ -120,12 +126,14 @@ void main() {
   late DateTime now;
 
   setUpAll(() async {
+    configureCoverLifecycleSqlite();
     temp = await Directory.systemTemp.createTemp('picakeep_result_refresh_');
     PathProviderPlatform.instance = _Paths(temp.path);
     await App.init(dataPathOverride: '${temp.path}/data');
   });
 
   tearDownAll(() async {
+    await closeCoverLifecycleFixture();
     PathProviderPlatform.instance = originalPaths;
     await temp.delete(recursive: true);
   });
@@ -134,7 +142,11 @@ void main() {
     originalSources = List.of(ComicSource.sources);
     ComicSource.sources
       ..clear()
-      ..add(ComicSource.named(key: 'sample', name: 'Sample source'));
+      ..add(ComicSource.named(
+        key: 'sample',
+        name: 'Sample source',
+        data: const {'token': 'fixture'},
+      ));
     provider = _Provider();
     now = DateTime.utc(2026, 1, 1);
     registry = ExploreRegistry(clock: () => now)..register(provider);
@@ -151,8 +163,12 @@ void main() {
       ..addAll(originalSources);
   });
 
-  Future<void> pumpPage(WidgetTester tester,
-      {String entry = 'latest', ExploreCategoryTarget? category}) async {
+  Future<void> pumpPage(
+    WidgetTester tester, {
+    String entry = 'latest',
+    ExploreCategoryTarget? category,
+    OnlineBatchDownloadEntryBuilder? batchDownloadEntryBuilder,
+  }) async {
     tester.view.physicalSize = const Size(400, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -161,6 +177,7 @@ void main() {
         sourceKey: 'sample',
         entryId: entry,
         category: category,
+        batchDownloadEntryBuilder: batchDownloadEntryBuilder,
       ),
     ));
     await tester.pumpAndSettle();
@@ -170,6 +187,37 @@ void main() {
     await tester.drag(find.byType(RefreshIndicator), const Offset(0, 360));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('探索结果长按和点选同源作品，底栏统一提交', (tester) async {
+    provider.comics = const [_Comic('a'), _Comic('b')];
+    final enqueued = <String>[];
+    await pumpPage(
+      tester,
+      batchDownloadEntryBuilder: (context, source, comic, key) async =>
+          BatchDownloadEntry(
+        key: key,
+        title: comic.title,
+        enqueue: () async {
+          enqueued.add(comic.id);
+          return const Res<bool>(true);
+        },
+      ),
+    );
+
+    await tester.longPress(find.text('Sample a'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+    await tester.tap(find.text('Sample b'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 项'), findsOneWidget);
+    expect(enqueued, isEmpty);
+
+    await tester.tap(find.widgetWithText(FilledButton, '下载'));
+    await tester.pumpAndSettle();
+    expect(enqueued, ['a', 'b']);
+    expect(find.text('已选 2 项'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('无选项短列表可下拉刷新，替换内容且不发送空字符串选项', (tester) async {
     await pumpPage(tester);

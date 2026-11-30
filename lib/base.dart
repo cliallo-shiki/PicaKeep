@@ -12,6 +12,7 @@ import 'foundation/ai/ai_prompt_tags.dart';
 import 'foundation/ai/ai_settings.dart';
 import 'foundation/app.dart';
 import 'foundation/comic_source_settings.dart';
+import 'foundation/cover_motion_settings.dart';
 import 'foundation/jm_download_image_encoding.dart';
 import 'foundation/jm_recombine_memory.dart';
 import 'foundation/favorite_query_display.dart';
@@ -32,6 +33,12 @@ import 'foundation/history.dart';
 import 'foundation/history_open_mode.dart';
 import 'foundation/local_favorite_group_service.dart';
 import 'foundation/settings_commit_coordinator.dart';
+import 'foundation/settings_layout_map.dart';
+import 'foundation/settings_layout_migration.dart';
+// JM API 域名清单默认值：与 `JmNetwork._domains` fallback 共用同一常量，
+// 避免两处各写一份再次漂移（30 计划 P0-1）。该常量是纯字符串 const，
+// 不会把网络栈依赖带进启动期。
+import 'network/jm_network/jm_headers.dart';
 import 'tools/io_tools.dart' as io_tools;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -136,7 +143,7 @@ class Appdata {
     "111111", //82
     "1", //83
     "0", //84
-    "www.cdntwice.org,www.cdnsha.org,www.cdnaspa.cc,www.cdnntr.cc", //85
+    kDefaultJmApiDomains, //85 JM API 域名清单（逗号分隔，默认值单一来源见 jm_headers.dart；索引冻结，勿动顺序）
     "https://cdn-msp.jmapiproxy3.cc", //86
     "gold-usergeneratedcontent.net", //87
     "0", //88
@@ -146,92 +153,138 @@ class Appdata {
     "0", //92 本地图集图片排序
     "time_desc", //93 本地图集列表排序
     "1", //94 本地图集页仅显示图集
-    "0", //95 本地详情页相关推荐模式
-    "0", //96 无论有无文件都按下载数据库显示
-    "client", //97 运行模式
-    "", //98 客户端服务端地址
-    "mdns", //99 局域网发现方式
-    "9527", //100 服务端后台端口（默认值应与 defaultServiceAdminPort 保持一致）
-    "0", //101 安卓 Root 浏览模式
-    "0", //102 安卓 Shizuku 浏览模式
-    "local", //103 已下载页来源视图
-    "local", //104 资源库页来源视图
-    "trash", //105 删除行为
-    '["service_info","local_files","app_capabilities","trash"]', //106 外显工具顺序
-    '["service_info","local_files","app_capabilities","trash"]', //107 外显工具显示
-    '[]', //108 压缩包默认密码列表
-    '1', //109 压缩包自动解密开关
-    '32', //110 压缩包阅读缓存上限 MB
-    '0', //111 压缩包章节使用序号
-    'local', //112 收藏页来源视图
-    'local', //113 图片收藏页来源视图
-    '6', //114 阅读时远程图片并发上限
-    '8', //115 浏览时远程图片并发上限
-    '980', //116 阅读最大显示宽度 px
-    '1', //117 mDNS 失败时自动网段扫描
-    '{}', //118 图集合集外壳目录识别
-    '2', //119 App 字号（0跟随系统/1小/2标准/3大/4特大）
-    '0', //120 showAiTab
-    '0', //121 aiCapabilitySearchOnline
-    '0', //122 aiCapabilityDownloadComic
-    '0', //123 aiCapabilitySearchLocal
-    '0', //124 aiCapabilityQueryLocalLibrary
-    '0', //125 aiCapabilityResolveLocalItems
-    '0', //126 aiCapabilityGetDownloadStatus
-    '', //127 aiProviderTemplate
-    '', //128 aiBaseUrl
-    '', //129 aiApiKey
-    '', //130 aiModelId
-    '{}', //131 aiModelParams
-    '[]', //132 aiPromptTemplates
-    '0', //133 aiCapabilityQueryRemoteLibrary
-    '0', //134 aiCapabilityDisplayResultList
-    '0', //135 aiCapabilityManageFavorites
-    '0', //136 aiPromptTagsLongTerm
-    '0', //137 aiPromptTemplatesInitialized
-    '5', //138 aiMaxToolRounds
-    '0', //139 aiCapabilityGetComicDetail
-    '[]', //140 服务发现自定义端口 JSON
-    '1', //141 aiIndexUserOnly 消息索引仅显示用户对话
-    '6', //142 aiIndexBarMaxTicks 迷你索引条刻度上限，'0'=不限制
-    '0', //143 aiModelSupportsVision 当前模型支持图片识别（视觉）
-    '{}', //144 aiOcrConfig OCR 接口配置 JSON
-    '0', //145 aiCapabilitySearchByImage 以图搜源
-    '1', //146 aiThinkingEnabled 开启思考（关=请求带 thinking:disabled）
-    '1', //147 aiShowReasoning 会话中显示思考过程（纯 UI，不影响接收与存档）
-    '0', //148 aiPersistentCardDismissed 已了解长期状态卡片（1=永久隐藏）
-    '0', //149 aiAutoDownloadEnabled AI自动下载（0=关闭=工具不暴露给AI；1=允许AI自行入队）
-    '{}', //150 comicTileDisplayConfig 卡片信息显示配置 JSON，结构 {"local":{...},"online":{...},"search":{"<源key>":{...}}}，每个节点 {"tagRows":2,"showTags":true,"showId":true}（tagRows 0=不限行）；读写见 foundation/comic_tile_display_config.dart
-    '0', //151 originalDirUsageMode 原应用下载目录的使用方式：0=直接使用（原地读取，默认，不占额外空间）；1=复制到本应用下载目录后再使用（摆脱对原目录与权限的依赖，但占用双倍空间）
-    '', //152 pixivDownloadDir Pixiv 专属下载目录；空=跟随「本应用下载目录」（settings[22]）。Pixiv 是单图作品，与漫画混在一个目录里不好翻，所以允许单独指定
-    kDefaultPixivDirNameTemplate, //153 pixivDirNameTemplate 默认标题 + 作品 ID；见 foundation/pixiv_download_naming.dart
-    '0', //154 pixivMultiPageZip Pixiv 多图打包：1=多图打成一个 zip（仅存储不加密）、单图直接放图片文件；0=一个作品一个目录（默认，与改动前逐字节一致）。读取侧必须同时认两种形态，见 local_library_static.dart
-    'album', //155 illustLibraryView 图集页当前视图：album=图集（默认，与改动前一致）／illust=Pixiv 插画瀑布流。与三档来源（settings[104]）**正交**，见 foundation/local_library_illust_view.dart
-    '3', //156 illustWaterfallColumns 插画瀑布流列数（2 或 3）
-    'right', //157 illustViewSwitcherPosition 视图切换悬浮按钮位置：right（默认，与既有 FAB 一致）／left
-    '{title}\n{author}', //158 illustCardInfo 插画卡片底部信息模板，支持 {title} / {author} / {pages} / {size}；默认 `{title}`+换行+`{author}`，与改动前"标题、作者各占一行"逐字一致（分隔符默认是换行，见 foundation/illust_card_info_config.dart）
-    '0', //159 readerHighQualityComic 漫画阅读高清模式：1=按图片自身分辨率解码（原图）；0=按屏幕宽度降采样（默认，省内存）。见 foundation/reader_image_quality.dart
-    '1', //160 readerHighQualityIllust 插画/图集阅读高清模式：1=原图（**默认开**）；0=降采样。与 159 分开是用户要求两类内容各自控制，默认值方向也相反
-    'ask', //161 pixivTransferPolicy
-    'ask', //162 pixivFolderDeletePolicy
-    '0', //163 illustSearchMatchTags 插画搜索关键词是否同时匹配作品标签：0=只匹配标题/作者（默认，与 56 号搜索面板行为一致）；1=标题/作者/标签任一命中。见 foundation/local_library_illust_view.dart
-    '{}', //164 exploreSelectionState Pixiv 探索页分区/入口/榜单范围选择状态 JSON
-    '', //165 readerImagePipelineSettings: versioned original-file reader policy
-    '0', //166 pixivBookmarkQueueCounts: 显示收藏队列数量（默认关闭）
-    '', //167 保留，不改变后续设置的固定索引
-    '5', //168 pixivAuthorPreviewCount: 详情作者横排作品数（1..30）
-    '5', //169 pixivRelatedBatchSize: 相关推荐自定义每轮数量（1..18），Pixiv 模式保留此值
-    pixivRelatedModePixiv, //170 pixivRelatedMode: 默认由 Pixiv 返回，custom 使用 169
-    '', //171 versioned comic source management
-    'jpeg-original100', //172 JM download image encoding; default = original project JPEG q100; task snapshots this value
-    'type-content-source', //173 favorite query display field order
-    '0', //174 request Chinese AI reasoning; independent of thinking/display
-    '0', //175 explore page cache policy: 0=off 1=session 2=persistent，见 foundation/explore/explore_cache_policy.dart
-    '0', //176 aiCapabilityReadAppLogs 读取应用日志（默认关闭；049 号计划）
-    '', //177 保留：048 衍生的「下载后自动刷新」计划（049 已预留，本计划不占号）
-    '0', //178 historyOpenMode 历史记录点击打开方式：0=详情页优先（默认，与 044 一致）/1=直接阅读/2=每次询问；见 foundation/history_open_mode.dart（052）
-    '128', //179 JM image recombine memory ceiling (MiB), default 128; 见 foundation/jm_recombine_memory.dart（056）
-    '0', //180 AI 默认提示词标签迁移版本：0=未处理，1=本机已完成「解id」等内置项补装；见 foundation/ai/ai_prompt_tags.dart（06 S1）
+    '0', //95 本地详情页相关推荐模式（原 95）
+    '0', //96 无文件也按下载数据库显示（原 96）
+    '0', //97 安卓 Root 浏览模式（原 101）
+    '0', //98 安卓 Shizuku 浏览模式（原 102）
+    'local', //99 已下载页来源视图（原 103）
+    'local', //100 资源库页来源视图（原 104）
+    'trash', //101 删除行为（trash/permanent；原 105）
+    '{}', //102 图集合集外壳目录识别 JSON（原 118）
+    '0', //103 originalDirUsageMode 原应用下载目录使用方式：0=直接使用（原地读取，默认，不占额外空间）；1=复制到本应用下载目录后再使用（摆脱对原目录与权限的依赖，但占用双倍空间）（原 151）
+    '', //104 预留：本地库与浏览段（阶段二预留，owner 见 057 登记表）
+    '', //105 预留：本地库与浏览段（阶段二预留，owner 见 057 登记表）
+    '', //106 预留：本地库与浏览段（阶段二预留，owner 见 057 登记表）
+    '', //107 预留：本地库与浏览段（阶段二预留，owner 见 057 登记表）
+    'jpeg-original100', //108 JM 下载图片编码；默认 = 原项目 JPEG q100，任务快照此值（原 172）
+    '', //109 预留：下载与迁移段（原 177 空占位转正：048「下载后自动刷新」书面预留；阶段二预留，owner 见 057 登记表）
+    '', //110 预留：下载与迁移段（阶段二预留，owner 见 057 登记表）
+    '', //111 预留：下载与迁移段（阶段二预留，owner 见 057 登记表）
+    '[]', //112 压缩包默认密码列表 JSON（原 108）
+    '1', //113 压缩包自动解密开关（原 109）
+    '32', //114 压缩包阅读缓存上限 MB（原 110）
+    '0', //115 压缩包章节使用序号（原 111）
+    '', //116 预留：压缩包段（阶段二预留，owner 见 057 登记表）
+    '', //117 预留：压缩包段（阶段二预留，owner 见 057 登记表）
+    'album', //118 illustLibraryView 图集页当前视图：album=图集（默认）/illust=Pixiv 插画瀑布流；与三档来源（settings[localLibraryViewSettingIndex]）正交，见 foundation/local_library_illust_view.dart（原 155）
+    '2', //119 illustWaterfallColumns 插画瀑布流列数（2 或 3）；默认 2 列（原 156）
+    'right', //120 illustViewSwitcherPosition 视图切换悬浮按钮位置：right（默认）/left（原 157）
+    '{title}_{author}_{pages}_{size}', //121 illustCardInfo 插画卡片底部信息模板，支持 {title}/{author}/{pages}/{size}；默认四字段全选 + 下划线分隔，见 foundation/illust_card_info_config.dart（原 158）
+    '0', //122 illustSearchMatchTags 插画搜索关键词是否同时匹配作品标签：0=只匹配标题/作者（默认）；1=标题/作者/标签任一命中，见 foundation/local_library_illust_view.dart（原 163）
+    '', //123 预留：图集与插画段（阶段二预留，owner 见 057 登记表）
+    '', //124 预留：图集与插画段（阶段二预留，owner 见 057 登记表）
+    '6', //125 阅读时远程图片并发上限（原 114）
+    '8', //126 浏览时远程图片并发上限（原 115）
+    '980', //127 阅读最大显示宽度 px（原 116）
+    '0', //128 readerHighQualityComic 漫画阅读高清模式（legacy 输入）：1=按图片自身分辨率解码（原图）；0=按屏幕宽度降采样（默认，省内存），见 foundation/reader_image_quality.dart（原 159）
+    '1', //129 readerHighQualityIllust 插画/图集阅读高清模式（legacy 输入）：1=原图（默认开）；0=降采样；与 128 分开是用户要求两类内容各自控制，默认方向相反（原 160）
+    '', //130 readerImagePipelineSettings 阅读器图像管线策略（版本化派生槽，由 128/129 派生）（原 165）
+    '128', //131 JM image recombine memory ceiling (MiB)，默认 128，见 foundation/jm_recombine_memory.dart（原 179）
+    '', //132 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
+    '', //133 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
+    '', //134 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
+    'local', //135 收藏页来源视图（原 112）
+    'local', //136 图片收藏页来源视图（原 113）
+    'type-content-source', //137 收藏查询显示字段顺序（favorite query display field order；原 173）
+    '', //138 预留：收藏与查询段（阶段二预留，owner 见 057 登记表）
+    '', //139 预留：收藏与查询段（阶段二预留，owner 见 057 登记表）
+    '0', //140 historyOpenMode 历史记录点击打开方式：0=详情页优先（默认）/1=直接阅读/2=每次询问，见 foundation/history_open_mode.dart（原 178）
+    '', //141 预留：历史与记录段（阶段二预留，owner 见 057 登记表）
+    '', //142 预留：历史与记录段（阶段二预留，owner 见 057 登记表）
+    '0', //143 探索页缓存策略：0=off 1=session 2=persistent，见 foundation/explore/explore_cache_policy.dart（原 175）
+    '', //144 预留：探索与搜索段（阶段二预留，owner 见 057 登记表）
+    '', //145 预留：探索与搜索段（阶段二预留，owner 见 057 登记表）
+    '', //146 pixivDownloadDir Pixiv 专属下载目录；空=跟随「本应用下载目录」（settings[22]）（原 152）
+    kDefaultPixivDirNameTemplate, //147 pixivDirNameTemplate 默认模板：作者+标题+作品ID+页数、下划线分隔，见 foundation/pixiv_download_naming.dart（原 153）
+    '0', //148 pixivMultiPageZip Pixiv 多图打包：1=多图打成一个 zip（仅存储不加密）；0=一个作品一个目录（默认），读取侧必须同时认两种形态，见 local_library_static.dart（原 154）
+    'ask', //149 pixivTransferPolicy（原 161）
+    'ask', //150 pixivFolderDeletePolicy（原 162）
+    '{}', //151 exploreSelectionState Pixiv 探索页分区/入口/榜单范围选择状态 JSON（原 164）
+    '0', //152 pixivBookmarkQueueCounts 显示收藏队列数量（默认关闭；原 166）
+    '5', //153 pixivAuthorPreviewCount 详情作者横排作品数（1..30；原 168）
+    '5', //154 pixivRelatedBatchSize 相关推荐自定义每轮数量（1..18），Pixiv 模式保留此值（原 169）
+    pixivRelatedModePixiv, //155 pixivRelatedMode 默认由 Pixiv 返回，custom 使用 154（原 170）
+    '', //156 预留：Pixiv 段（阶段二预留，owner 见 057 登记表）
+    '', //157 预留：Pixiv 段（阶段二预留，owner 见 057 登记表）
+    '', //158 预留：Pixiv 段（阶段二预留，owner 见 057 登记表）
+    '', //159 预留：Pixiv 段（阶段二预留，owner 见 057 登记表）
+    '0', //160 showAiTab（原 120）
+    '0', //161 aiCapabilitySearchOnline AI 能力：在线搜索（原 121）
+    '0', //162 aiCapabilityDownloadComic AI 能力：下载漫画（原 122）
+    '0', //163 aiCapabilitySearchLocal AI 能力：本地搜索（原 123）
+    '0', //164 aiCapabilityQueryLocalLibrary AI 能力：查询本地库（原 124）
+    '0', //165 aiCapabilityResolveLocalItems AI 能力：解析本地条目（原 125）
+    '0', //166 aiCapabilityGetDownloadStatus AI 能力：获取下载状态（原 126）
+    '0', //167 aiCapabilityQueryRemoteLibrary AI 能力：查询远程库（原 133）
+    '0', //168 aiCapabilityDisplayResultList AI 能力：展示结果列表（原 134）
+    '0', //169 aiCapabilityManageFavorites AI 能力：管理收藏（原 135）
+    '0', //170 aiCapabilityGetComicDetail AI 能力：获取漫画详情（原 139）
+    '0', //171 aiCapabilitySearchByImage AI 能力：以图搜源（原 145）
+    '0', //172 aiCapabilityReadAppLogs AI 能力：读取应用日志（默认关闭；049 号计划；原 176）
+    '', //173 aiProviderTemplate AI 服务商模板（原 127）
+    '', //174 aiBaseUrl AI Base URL（原 128）
+    '', //175 aiApiKey AI API Key（原 129）
+    '', //176 aiModelId AI Model ID（原 130）
+    '{}', //177 aiModelParams AI 模型参数 JSON（原 131）
+    '0', //178 aiModelSupportsVision 当前模型支持图片识别（视觉；原 143）
+    '{}', //179 aiOcrConfig OCR 接口配置 JSON（原 144）
+    '[]', //180 aiPromptTemplates AI 提示词模板（受保护槽；原 132）
+    '0', //181 aiPromptTagsLongTerm AI 长期提示词标签开关（族内普通槽；原 136）
+    '0', //182 aiPromptTemplatesInitialized AI 提示词模板一次性初始化标记（受保护槽；原 137）
+    '0', //183 AI 默认提示词标签迁移版本：0=未处理，1=本机已完成「解id」等内置项补装，见 foundation/ai/ai_prompt_tags.dart（受保护槽；原 180）
+    '5', //184 aiMaxToolRounds AI 最大工具轮数（原 138）
+    '1', //185 aiIndexUserOnly AI 消息索引仅显示用户对话（原 141）
+    '6', //186 aiIndexBarMaxTicks AI 迷你索引条刻度上限，'0'=不限制（原 142）
+    '1', //187 aiThinkingEnabled 开启 AI 思考（关=请求带 thinking:disabled；原 146）
+    '1', //188 aiShowReasoning 会话中显示思考过程（纯 UI，不影响接收与存档；原 147）
+    '0', //189 aiPersistentCardDismissed AI 长期状态卡片已了解（1=永久隐藏；原 148）
+    '0', //190 aiAutoDownloadEnabled AI 自动下载（0=关闭=工具不暴露给 AI；1=允许 AI 自行入队；原 149）
+    '0', //191 请求中文 AI 思考（request Chinese AI reasoning；独立于 thinking/display；原 174）
+    '', //192 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //193 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //194 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //195 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //196 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //197 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //198 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '', //199 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '1', //200 coverMotionEnabled 封面显示动效总开关（0/1；原 181）
+    '{}', //201 coverMotionList 列表卡片动效 JSON，空/损坏时读默认（原 182）
+    '{}', //202 coverMotionWaterfall 瀑布流卡片动效 JSON，空/损坏时读默认（原 183）
+    '25', //203 segmentedSpringFeel 分段控件弹簧手感（0–100，默认 25；原 184）
+    '', //204 预留：封面动效段（阶段二预留，owner 见 057 登记表）
+    '', //205 预留：封面动效段（阶段二预留，owner 见 057 登记表）
+    '', //206 预留：封面动效段（阶段二预留，owner 见 057 登记表）
+    '2', //207 App 字号（0 跟随系统/1 小/2 标准/3 大/4 特大；原 119）
+    '{}', //208 comicTileDisplayConfig 卡片信息显示配置 JSON，结构 {"local":{...},"online":{...},"search":{"<源key>":{...}}}，每个节点 {"tagRows":2,"showTags":true,"showId":true}（tagRows 0=不限行），读写见 foundation/comic_tile_display_config.dart（原 150）
+    '', //209 预留：外观与卡片段（阶段二预留，owner 见 057 登记表）
+    'client', //210 运行模式（client/server；原 97）
+    '', //211 客户端服务端地址（原 98）
+    'mdns', //212 局域网发现方式（mdns/…；原 99）
+    '9527', //213 服务端后台端口（默认值应与 defaultServiceAdminPort 一致；原 100）
+    '1', //214 mDNS 失败时自动网段扫描（原 117）
+    '[]', //215 服务发现自定义端口 JSON（原 140）
+    '', //216 预留：服务端与运行模式段（阶段二预留，owner 见 057 登记表）
+    '', //217 预留：服务端与运行模式段（阶段二预留，owner 见 057 登记表）
+    '', //218 预留：服务端与运行模式段（阶段二预留，owner 见 057 登记表）
+    '["service_info","local_files","app_capabilities","trash"]', //219 外显工具顺序 JSON（原 106）
+    '["service_info","local_files","app_capabilities","trash"]', //220 外显工具显示 JSON（原 107）
+    '', //221 versioned comic source management 版本化漫画源管理 JSON（派生槽；原 171）
+    '', //222 预留：其他/系统段（原 167 空占位转正：通用预留；阶段二预留，owner 见 057 登记表）
+    '', //223 预留：其他/系统段（18 计划 §6.5 约定为引导完成标记落点，owner=引导实现计划；阶段二预留，owner 见 057 登记表）
+    '', //224 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
+    '', //225 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
+    '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=最终重排布局
   ];
 
   /// 当前设置数组的默认值（长度即“本版本完整数组”的长度）。
@@ -332,13 +385,93 @@ class Appdata {
     SharedPreferences s, {
     SettingsCommitResetToken? resetToken,
   }) async {
-    _ensureCurrentSettingsLength();
-    Object? pendingRecoveryError;
+    // ── 设置布局迁移必须是第一行（18 计划 §6.7 / §6.1 步骤 1.3 第 7 条）────
+    //
+    // 为什么必须早于下面一切步骤：
+    // * `_ensureCurrentSettingsLength()` 会把短盘补齐到 227 项，补齐后的盘面在
+    //   结构上「看起来就是 227 项」，**原始长度**这个唯一可靠判据被永久掩盖；
+    // * `ensureSettingsReady()` 会恢复 pending 并可能写盘；
+    // * 下面的读盘 / 归一化 / `updateSettings` 会把归一化结果写回。
+    // 判读只允许看磁盘原始文件（依据见 `settings_layout_migration.dart` 顶部），
+    // 所以布局准备必须早于读盘、补齐、归一化与任何写回。
+    //
+    // 为什么必须采纳返回的 `settings`：返回值是迁移模块给出的 227 项最终数组，
+    // 全新安装时它的 226 已盖当前章。live 若不采纳，首次「缺盘」写盘会退回到
+    // live（226 = `''`）作为权威，落成「227 + 空章」——那正是下次启动会命中的
+    // 阻断态（计划 §6.2 表第 7 行 / S6 / A2③）。这不是可选的优化，是把过渡章
+    // 落到用户盘上的唯一路径。
+    //
+    // 为什么阻断时立即抛出、不继续读盘：阻断表示盘面布局无法证明（旧 / 新未知）。
+    // 继续执行会按错误的槽位语义解释数据，还可能把补齐 / 归一化结果写回，制造
+    // 不可恢复的混合布局。立即抛出把控制权交回 `readEssentialData` 的 catch，
+    // 沿用既有「冷读失败」语义——宁可卡住也不猜（计划 §6.7 失败阻断）。
+    //
+    // 18 计划步骤 1.4（M5）：抛出前必须先把阻断态落到协调器的 `state.blocked`
+    // （[SettingsCommitCoordinator.blockForLayoutMigration]）。只抛不落地的话，
+    // 本进程后续任何不经过 `readSettings` 的写入口（`updateSettings` / 直接
+    // `commitPatch` / 标签提交 / 导入）仍会按错误布局写盘；阻断态落地后这些入口
+    // 全部由 `_throwIfBlocked` 自动拦截。
+    final layoutPreparation = await prepareSettingsLayout(
+      s,
+      liveSettings: settings,
+    );
+    if (layoutPreparation.blocked) {
+      LogManager.addLog(
+        LogLevel.error,
+        'Appdata.readSettings',
+        '设置布局迁移阻断（${layoutPreparation.blockCode}）：'
+            '${layoutPreparation.blockReason ?? '未提供原因'}；'
+            '备份：${layoutPreparation.backupPath ?? '无'}。'
+            '不读盘、不归一化、不改 live（计划 §6.2 补充规则 ⑥ / §6.7）',
+      );
+      final blockException = layoutPreparation.toCommitException();
+      settingsCommit.blockForLayoutMigration(blockException);
+      throw blockException;
+    }
+    settings = layoutPreparation.settings;
+    // ── journal 布局升级（18 计划步骤 2.5 / M4）─────────────────────────────
+    //
+    // 为什么在这里：上一行已确认磁盘/内存的**设置数组**处于当前布局（判读完成，
+    // 旧盘已按真映射重排并盖章）；而 pending journal 的槽位键还可能是重排前的
+    // 旧家族索引（format=1）。升级必须早于 `ensureSettingsReady()`（它内部的
+    // `recoverPending` 只接受新布局 format=2，读到 format=1 会永久阻断）以及下面
+    // 的读盘 / 补齐，否则一次崩溃窗口就会让**每次启动**都恢复失败。
+    //
+    // 为什么无条件执行、不放进「本次刚迁移」分支：设置数组迁移与 journal 升级是
+    // 两次独立写盘，「设置已迁移、journal 未转换」的窗口无法消除；若只在刚迁移
+    // 时转换，下次启动会跳过设置迁移，也就永远不会转换 journal → 标签族长期不可
+    // 用。协调器按 journal 当前格式判断：format=2 直接 no-op，可重复执行。
+    //
+    // 为什么失败时不立即中断冷读：失败会由协调器置**永久阻断**并抛出；这里沿用
+    // 既有「pending 恢复失败」语义——冷读继续走到 readiness / 不写盘分支，不把一份
+    // 损坏的 journal 升级成整个冷读不可恢复。所有写盘入口已被阻断门全覆盖。
+    Object? journalUpgradeError;
     try {
-      await ensureSettingsReady(resetToken: resetToken);
+      await settingsCommit.upgradeJournalToNewLayout();
     } catch (error) {
-      pendingRecoveryError = error;
-      AppStartupTrace.log('appdata.readSettings.pendingRecoveryFailed: $error');
+      journalUpgradeError = error;
+      LogManager.addLog(
+        LogLevel.error,
+        'Appdata.readSettings',
+        '设置提交记录布局升级失败（永久阻断，冷读保持不写盘）：$error',
+      );
+    }
+    _ensureCurrentSettingsLength();
+    Object? pendingRecoveryError = journalUpgradeError;
+    if (journalUpgradeError == null) {
+      try {
+        await ensureSettingsReady(resetToken: resetToken);
+      } catch (error) {
+        pendingRecoveryError = error;
+        AppStartupTrace.log('appdata.readSettings.pendingRecoveryFailed: $error');
+      }
+    } else {
+      // journal 升级失败已把协调器置为永久阻断，`recoverPending` 会直接拒绝；
+      // 这里同步置 readiness，保证依赖 `settingsReady` 的 AI 标签初始化被门控
+      // （与「pending 恢复失败」同一门禁语义）。
+      settingsReadinessError = journalUpgradeError;
+      AppStartupTrace.log(
+          'appdata.readSettings.journalUpgradeFailed: $journalUpgradeError');
     }
     var settingsFile = File("${App.dataPath}/settings");
     List<String> st;
@@ -444,7 +577,7 @@ class Appdata {
     settings[externalToolVisibilitySettingIndex] =
         normalizeExternalToolVisibilitySetting(
             settings[externalToolVisibilitySettingIndex]);
-    // Pixiv 多图打包开关（`settings[154]`）：值不是 '1' 就落回 '0'（关）——
+    // Pixiv 多图打包开关（`settings[pixivMultiPageZipSettingIndex]`）：值不是 '1' 就落回 '0'（关）——
     // 产物形态是兼容性变更，默认保持现状最安全。
     settings[pixivMultiPageZipSettingIndex] =
         normalizePixivMultiPageZip(settings[pixivMultiPageZipSettingIndex]);
@@ -460,7 +593,7 @@ class Appdata {
         normalizeIllustViewSwitcherPosition(
             settings[illustViewSwitcherPositionSettingIndex]);
     // 插画卡片底部信息模板（settings[158]）：空白（含未设置）回落到默认
-    // `{title}\n{author}` —— 与改动前写死的"标题 + 作者"观感一致。
+    // `{title}_{author}_{pages}_{size}` —— 四字段全选、下划线分隔。
     settings[illustCardInfoSettingIndex] =
         normalizeIllustCardInfoTemplate(settings[illustCardInfoSettingIndex]);
     // 阅读清晰度两套开关（settings[159..160]）。归一化方向**刻意相反**：
@@ -508,20 +641,28 @@ class Appdata {
     settings[aiChineseReasoningSettingIndex] =
         normalizeAiChineseReasoningEnabled(
             st.elementAtOrNull(aiChineseReasoningSettingIndex));
-    // 探索页缓存策略（settings[175]）：三档 `'0'`/`'1'`/`'2'`，非法回落 `'0'`。
+    // 探索页缓存策略（settings[exploreCachePolicySettingIndex]）：三档 `'0'`/`'1'`/`'2'`，非法回落 `'0'`。
     // 与导入路径 `readDataFromJson` 共用同一个归一化函数 —— **两处都要接**。
     settings[exploreCachePolicySettingIndex] = normalizeExploreCachePolicy(
         st.elementAtOrNull(exploreCachePolicySettingIndex));
-    // 049：读取应用日志开关（settings[176]）同样走归一化，旧盘缺失/空串都落 `'0'`。
+    // 049：读取应用日志开关（settings[aiCapabilityReadAppLogsSettingIndex]）同样走归一化，旧盘缺失/空串都落 `'0'`。
     settings[aiCapabilityReadAppLogsSettingIndex] =
         normalizeAiCapabilityReadAppLogs(
             st.elementAtOrNull(aiCapabilityReadAppLogsSettingIndex));
-    // 052：历史点击打开方式（方案 A = settings[178]）三档归一化；与导入路径共用同一函数。
+    // 052：历史点击打开方式（方案 A = settings[historyOpenModeSettingIndex]）三档归一化；与导入路径共用同一函数。
     settings[historyOpenModeSettingIndex] = normalizeHistoryOpenMode(
         st.elementAtOrNull(historyOpenModeSettingIndex));
-    // 056：JM 图片重组内存上限（settings[179]）三档归一化；旧盘缺失/空串落 128。
+    // 056：JM 图片重组内存上限（settings[jmRecombineMemorySettingIndex]）三档归一化；旧盘缺失/空串落 128。
     settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
         st.elementAtOrNull(jmRecombineMemorySettingIndex));
+    settings[coverMotionEnabledSettingIndex] = normalizeCoverMotionEnabled(
+        st.elementAtOrNull(coverMotionEnabledSettingIndex));
+    settings[coverMotionListSettingIndex] = normalizeCoverMotionSlot(
+        st.elementAtOrNull(coverMotionListSettingIndex));
+    settings[coverMotionWaterfallSettingIndex] = normalizeCoverMotionSlot(
+        st.elementAtOrNull(coverMotionWaterfallSettingIndex));
+    settings[segmentedSpringFeelSettingIndex] = normalizeSegmentedSpringFeel(
+        st.elementAtOrNull(segmentedSpringFeelSettingIndex));
     // 059：阅读器背景色（settings[81]）五档归一化。旧 0/1 原样保留不迁移，
     // 只有缺失/空/非法值才落 '2'（跟随深色）。
     settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
@@ -592,6 +733,24 @@ class Appdata {
       _updateSettings(syncData);
 
   Future<void> _updateSettings(bool syncData) async {
+    // ── 布局迁移永久阻断门（18 计划步骤 1.4 / M5）────────────────────────────
+    //
+    // 为什么必须在 `captureSnapshotDelta` 与 `_ensureCurrentSettingsLength`
+    // **之前**：本方法会先把 live 补齐并归一化（改写多个槽）再提交。若等协调器
+    // 在 `commitCapturedSnapshot` 内部才因 blocked 抛错，live 已经被补长 / 改写，
+    // 调用方看到的是「设置已改动但保存失败」；而这些改动在布局阻断下永远不可能
+    // 按正确语义落盘。更糟的是 `captureSnapshotDelta` 会把归一化差异记进 pending
+    // delta，后续任何恢复路径都可能按错误布局写盘。
+    //
+    // 为什么必须在这里**同步置** `settingsReadinessError`：`updateSettings` 有大量
+    // fire-and-forget 调用方，异常可能被吞掉；只抛错不置 readiness，`settingsReady`
+    // 会继续为 true，依赖它做门控的 AI 标签等流程仍会启动。布局阻断是永久阻断
+    // （`retryable == false`），所以先置错误再抛，保证 readiness 与阻断态一致。
+    final blocked = settingsCommit.recoveryError;
+    if (blocked != null && !blocked.retryable) {
+      settingsReadinessError = blocked;
+      throw blocked;
+    }
     // 06 S1：**在第一次 await 之前**同步捕获“本次快照相对已发布基线的非保护槽
     // 变更”。捕获之后再入队：排队期间别的代码可能又改了 live，那部分属于下一次
     // 提交，不能算进这一次（否则会把“别人还没提交的新值”当成自己的写下去）。
@@ -641,9 +800,9 @@ class Appdata {
         normalizeAiChineseReasoningEnabled(
             settings[aiChineseReasoningSettingIndex]);
     // 写回也归一化：磁盘上的 settings 可能短于当前数组（老用户第一次导入），
-    // `_ensureCurrentSettingsLength` 补进来的是空串而不是 `'0'` —— 不在这里
-    // 归一化，那个空串会一直留在盘上（读的时候虽然也会被归一化，但"盘上值
-    // 与默认值不一致"是后续误判的来源）。
+    // `_ensureCurrentSettingsLength` 会按**当前默认值**补齐尾部；但部分槽的
+    // 默认值还要经业务归一化（JSON 结构、范围 clamp 等）才与内存权威一致。
+    // 不在这里归一化，盘上值会与内存不一致，成为后续误判的来源。
     settings[exploreCachePolicySettingIndex] =
         normalizeExploreCachePolicy(settings[exploreCachePolicySettingIndex]);
     settings[aiCapabilityReadAppLogsSettingIndex] =
@@ -725,6 +884,10 @@ class Appdata {
       return firstUse[3] == "1";
     } catch (e) {
       AppStartupTrace.log('appdata.readEssentialData.failed: $e');
+      // 18 计划步骤 1.4：本方法会吞掉异常并 `return false`，GUI `main.dart:176` /
+      // headless 入口又都忽略返回值。不显式把错误写进 readiness，就没有任何机制
+      // 保证 `settingsReady == false`，依赖它做门控的 AI 标签初始化会照常启动。
+      settingsReadinessError ??= e;
       return false;
     }
   }
@@ -768,12 +931,33 @@ class Appdata {
       };
 
   bool readDataFromJson(Map<String, dynamic> json) {
+    // ── 布局入口守卫（S6；计划 §6.1 步骤 1.3 第 6 条 / §6.3 步骤 2.4）─────
+    //
+    // 为什么只接受「227 项 + 226 == 当前版本章」：
+    // * 该路径在生产链路没有调用方（机制 §8.8，仅测试保留旧契约），本计划
+    //   **不为它接映射**。若放旧长度数组进来，下面的 `_ensureCurrentSettingsLength`
+    //   + 逐项覆盖会把旧 95..184 的值写进 227 数组的旧位置；一旦落盘就是
+    //   「227 + 空章」，下次冷启动直接命中阻断态（计划 §6.2 表第 7 行）。
+    // * 为什么不能在这里自动迁移：合法迁移只允许发生在 `readSettings` 第一行、
+    //   对**磁盘原始数组**按「原始长度 + 226 章」判读（依据见
+    //   `settings_layout_migration.dart` 顶部）。JSON 恢复路径的入参已经丢失
+    //   「原始长度 + 源章」语义（调用方可能已补齐 / 补章），在这里再判读等于
+    //   制造第二套判读逻辑。若未来启用该路径，必须走同一张映射表与同一套判读。
+    //
+    // 拒绝时：不改 live、不调 `writeData`、不写盘，只记 error 日志并返回 false。
+    final layoutRejection = _settingsLayoutInputRejection(json);
+    if (layoutRejection != null) {
+      LogManager.addLog(
+        LogLevel.error,
+        'Appdata.readDataFromJson',
+        '拒绝恢复配置：$layoutRejection（计划 §6.1 步骤 1.3 第 6 条 / S6）',
+      );
+      return false;
+    }
     try {
-      final rawSettings = json["settings"];
-      if (rawSettings is! List) {
-        return false;
-      }
-      final newSettings = rawSettings.map((value) => value.toString()).toList();
+      // 守卫已保证是 227 项、全 String、226 为当前章；这里不再做 toString
+      // 猜值（与迁移模块的磁盘判读口径一致）。
+      final newSettings = List<String>.from(json["settings"] as List);
       final existingReaderPolicy =
           settings.elementAtOrNull(readerImagePipelineSettingIndex);
       _ensureCurrentSettingsLength();
@@ -947,6 +1131,14 @@ class Appdata {
       // 056：导入按备份值覆盖；缺失（052 之前的包）或非法值回落 128。
       settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
           newSettings.elementAtOrNull(jmRecombineMemorySettingIndex));
+      settings[coverMotionEnabledSettingIndex] = normalizeCoverMotionEnabled(
+          newSettings.elementAtOrNull(coverMotionEnabledSettingIndex));
+      settings[coverMotionListSettingIndex] = normalizeCoverMotionSlot(
+          newSettings.elementAtOrNull(coverMotionListSettingIndex));
+      settings[coverMotionWaterfallSettingIndex] = normalizeCoverMotionSlot(
+          newSettings.elementAtOrNull(coverMotionWaterfallSettingIndex));
+      settings[segmentedSpringFeelSettingIndex] = normalizeSegmentedSpringFeel(
+          newSettings.elementAtOrNull(segmentedSpringFeelSettingIndex));
       // 059：阅读器背景色与 readSettings 共用同一归一化；81 属于导入前缀
       // 0..94，旧包会覆盖本机档位（既有前缀导入语义，不改白名单）。
       settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
@@ -977,6 +1169,41 @@ class Appdata {
   void save() {
     writeData();
   }
+}
+
+/// `readDataFromJson` 的布局入口守卫（S6，计划 §6.1 步骤 1.3 第 6 条）。
+///
+/// 返回 `null` 表示输入可用于**当前布局**；否则返回拒绝原因（调用方原样写进
+/// error 日志后 `return false`）。判定顺序与迁移模块的磁盘判读对齐：
+/// 顶层是 `List` → 长度 == [kSettingsSlotCount] → 元素全 `String`（不
+/// `toString()` 猜值）→ 226 是 [kCurrentSettingsLayoutVersion]。
+///
+/// **为什么不放宽旧长度 / 跨阶段章**：该路径不做映射（生产无调用方），放进来
+/// 就会把旧布局的值按旧位置写进 227 数组并落盘成「227 + 空章」；这正是计划
+/// 要求守住的阻断态。若未来要启用该路径，必须复用迁移模块的同一张映射表与
+/// 同一套判读，不得在这里另写一份（计划 §6.3 步骤 2.4 末段）。
+String? _settingsLayoutInputRejection(Map<String, dynamic> json) {
+  final rawSettings = json["settings"];
+  if (rawSettings is! List) {
+    return 'settings 字段不是数组（实际 ${rawSettings.runtimeType}）；'
+        '当前布局只接受 $kSettingsSlotCount 项字符串数组';
+  }
+  if (rawSettings.length != kSettingsSlotCount) {
+    return 'settings 长度为 ${rawSettings.length}，当前布局只接受 '
+        '$kSettingsSlotCount 项（旧布局必须经启动迁移；本路径不做映射）';
+  }
+  for (var i = 0; i < rawSettings.length; i++) {
+    if (rawSettings[i] is! String) {
+      return 'settings 第 $i 项不是字符串（实际 ${rawSettings[i].runtimeType}）；'
+          '拒绝 toString 猜值';
+    }
+  }
+  final version = rawSettings[kSettingsLayoutVersionSlot];
+  if (version != kCurrentSettingsLayoutVersion) {
+    return 'settings[$kSettingsLayoutVersionSlot] 为 "$version"，不是当前版本章 '
+        '"$kCurrentSettingsLayoutVersion"（旧章 / 空章 / 跨阶段章）';
+  }
+  return null;
 }
 
 Appdata _createAppdata() {

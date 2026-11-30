@@ -9,9 +9,11 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'base.dart';
 import 'comic_source/comic_source.dart';
+import 'components/animated_segmented_control.dart';
 import 'components/window_frame.dart';
 import 'foundation/app.dart';
 import 'foundation/appearance_settings.dart';
+import 'foundation/cover_motion_settings.dart';
 import 'foundation/download_migration_controller.dart';
 import 'foundation/archive/archive_registry.dart';
 import 'foundation/explore/explore_bindings.dart';
@@ -28,7 +30,7 @@ import 'foundation/verification_server_paths.dart';
 import 'network/cookie_jar.dart';
 import 'network/jm_network/jm_network.dart';
 import 'pages/auth_page.dart';
-import 'pages/main_page.dart';
+import 'pages/onboarding/onboarding_page.dart';
 import 'server/local_server_runtime.dart';
 import 'server/local_server_runtime_sync.dart';
 import 'tools/block_screenshot.dart';
@@ -585,7 +587,7 @@ class _PicaKeepAppState extends State<PicaKeepApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'PicaKeep',
+      title: 'Pica Keep',
       navigatorKey: App.navigatorKey,
       debugShowCheckedModeBanner: false,
       locale: App.locale,
@@ -610,13 +612,19 @@ class _PicaKeepAppState extends State<PicaKeepApp> with WidgetsBindingObserver {
         // 选「跟随系统」时返回 null，保持系统 textScaler 不变。
         final scale =
             resolveAppTextScale(appdata.settings[appTextScaleSettingIndex]);
-        if (scale == null) {
-          return framedChild;
-        }
-        return MediaQuery.withClampedTextScaling(
-          minScaleFactor: scale,
-          maxScaleFactor: scale,
-          child: framedChild,
+        final Widget scaledChild = scale == null
+            ? framedChild
+            : MediaQuery.withClampedTextScaling(
+                minScaleFactor: scale,
+                maxScaleFactor: scale,
+                child: framedChild,
+              );
+        // 分段控件手感全局生效：builder 位于 Navigator 之上，覆盖全部路由与弹窗；
+        // 动效页保留更近的本地 scope（拖动时实时预览），近者优先。手感值走内存
+        // 设置槽，保存后经 App.updater → setState 重建 MaterialApp 即可刷新。
+        return SegmentedSpringScope(
+          feel: readSegmentedSpringFeel(),
+          child: scaledChild,
         );
       },
       theme: ThemeData(
@@ -632,7 +640,18 @@ class _PicaKeepAppState extends State<PicaKeepApp> with WidgetsBindingObserver {
         useMaterial3: true,
       ),
       themeMode: _getThemeMode(),
-      home: appdata.settings[13] == '1' ? const AuthPage() : const MainPage(),
+      // 首启门（**锁在前**）：应用锁 → 未完成引导 → 主页。
+      //
+      // 为什么在这里而不是首帧后 `App.globalTo` 推入：`home:` 是全应用唯一的
+      // 首屏分流点，首帧就是正确页面，不会先闪主页再跳引导，也不会把引导页
+      // 盖在已挂载的主页之上（返回键 / 桌面窗口交互都要另处理）。
+      //
+      // 为什么必须走 `startupHome()` 而不是就地写判据：`AuthPage` 首次解锁后的
+      // 落点必须是同一道门（同样调用 `startupHome`），否则开了应用锁的用户解锁
+      // 后会直接进主页、永远看不到引导；两处各写一份判据会在以后改槽位时分叉。
+      //
+      // 该表达式含运行时 `appdata.settings` 读取，不能是 `const`。
+      home: startupHome(),
     );
   }
 }

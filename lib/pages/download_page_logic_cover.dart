@@ -25,6 +25,8 @@ extension DownloadPageLogicCover on DownloadPageLogic {
                 size: item.comicSize != null
                     ? '${item.comicSize!.toStringAsFixed(2)}MB'
                     : '未知大小'.tl,
+                // 远程项不会映射到本地阅读历史，空值在此处已知。
+                readingHistoryResolved: true,
               ),
             )));
       return;
@@ -50,6 +52,9 @@ extension DownloadPageLogicCover on DownloadPageLogic {
             size: _downloadedItemSizeText(item),
             readingHistoryOverride:
                 showReadingPosition ? readingHistoryById[item.id] : null,
+            // 开启时来自一次批量快照；关闭时卡片不会渲染阅读位置，
+            // 两种状态都不允许在 build 中回查数据库。
+            readingHistoryResolved: true,
             isFavoriteOverride:
                 showFavoriteBadge ? (favoriteById[item.id] ?? false) : null,
           ),
