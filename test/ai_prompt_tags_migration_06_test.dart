@@ -1,9 +1,10 @@
-/// 06 S1：普通标签默认项「解id」与一次性补装（settings[180]）的定向测试。
+/// 06 S1：普通标签默认项「解id」与一次性补装（新布局 settings[183]，旧 180）的
+/// 定向测试。
 ///
 /// 覆盖计划 §5.2 步骤 2～4 与 §6「普通标签」验收行：
 /// * 默认集合含精确 `解id`，其余 5 项原文/顺序不变；
 /// * 合法未处理列表只在**缺少同名项**时尾部追加；同名自定义原文与顺序不动；
-/// * 合法空表补装一次；已处理（180='1'）完全 no-op；
+/// * 合法空表补装一次；已处理（183='1'）完全 no-op；
 /// * 坏 JSON 保留原文与错误、**不**标迁移成功；
 /// * 迁移完成后删除/清空/重启不复活；
 /// * 提交失败不发布新列表、不标成功，重试可恢复；
@@ -11,7 +12,7 @@
 /// * `#解id` 合法边界与 JM/Pixiv/NH 数字文本携带精确提示词。
 ///
 /// 说明：本文件只验证标签模块与控制器契约。真实的 disk/prefs 原子提交、
-/// 崩溃恢复、导入与 180 默认槽位由 I/T 的协调器与 base 接线负责，另有其
+/// 崩溃恢复、导入与 183（旧 180）默认槽位由 I/T 的协调器与 base 接线负责，另有其
 /// 定向测试；这里用可注入的提交回调模拟「已发布 live」的协调器语义。
 library;
 
@@ -20,10 +21,12 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 
-const int _templatesSlot = 132;
-const int _longTermSlot = 136;
-const int _initializedSlot = 137;
-const int _migrationSlot = 180;
+// 18 计划真映射后的标签族新槽位（与生产 `ai_prompt_tags.dart` 的私有常量一致）：
+// 模板 180、长期开关 181、一次性初始化 182、默认项补装版本 183。
+const int _templatesSlot = 180;
+const int _longTermSlot = 181;
+const int _initializedSlot = 182;
+const int _migrationSlot = 183;
 
 List<String> _settings({
   String templates = '[]',
@@ -88,8 +91,8 @@ void main() {
       expect(aiDefaultPromptTags.every((tag) => tag.prompt.isNotEmpty), isTrue);
     });
 
-    test('180 槽常量与归一化：只有精确 1 算已处理', () {
-      expect(aiPromptTagDefaultsMigrationSettingIndex, 180);
+    test('183 槽常量与归一化：只有精确 1 算已处理', () {
+      expect(aiPromptTagDefaultsMigrationSettingIndex, 183);
       expect(normalizeAiPromptTagDefaultsMigrationVersion('1'), '1');
       for (final value in [null, '', '0', 'true', ' 1', '2', 'yes']) {
         expect(normalizeAiPromptTagDefaultsMigrationVersion(value), '0',
@@ -192,7 +195,7 @@ void main() {
       expect(second.appendedTagNames, isEmpty);
     });
 
-    test('已处理（180=1）完全 no-op：删除/清空都不复活', () {
+    test('已处理（183=1）完全 no-op：删除/清空都不复活', () {
       final deleted = migrateAiPromptTagDefaults(
         promptTemplatesJson: '[{"name":"甲","prompt":"一"}]',
         migrationVersionValue: '1',
@@ -254,7 +257,7 @@ void main() {
   });
 
   group('控制器：一次性补装与不复活', () {
-    test('新安装一次提交即得到 6 项并把 137/180 同时落定', () async {
+    test('新安装一次提交即得到 6 项并把 182/183 同时落定', () async {
       final settings = _settings();
       final coordinator = _FakeCoordinator(settings);
       final controller = AiPromptTagSettingsController.detached(
@@ -275,7 +278,7 @@ void main() {
       expect(settings[_migrationSlot], '1');
       expect(controller.hasProtectedCommit, isTrue);
       expect(controller.persistenceError, isNull);
-      expect(coordinator.commits, 1, reason: '137 初始化与 180 补装应合并为一次提交');
+      expect(coordinator.commits, 1, reason: '182 初始化与 183 补装应合并为一次提交');
       expect(decodeAiPromptTags(settings[_templatesSlot]).length, 6);
     });
 
@@ -655,17 +658,17 @@ void main() {
         throwsA(isA<StateError>()),
       );
       expect(settings[_templatesSlot], contains('并发成功'),
-          reason: '失败方不得把旧三槽写回，覆盖别人的成功提交');
+          reason: '失败方不得把标签族旧值写回，覆盖别人的成功提交');
       expect(controller.persistenceError, isNotNull);
     });
 
     test('标记槽缺失时不猜测、不写入，并暴露原因', () async {
-      // 需要从 181 项里真的截掉 180，所以这里要一份可增长的副本；
-      // `_settings()` 仍返回定长列表，不影响其它 15 个用例。
+      // 需要从 184 项里真的截掉 183，所以这里要一份可增长的副本；
+      // `_settings()` 仍返回定长列表，不影响其它用例。
       final settings = List<String>.of(_settings(initialized: '1'))
         ..removeRange(_migrationSlot, _migrationSlot + 1);
       expect(settings.length, _migrationSlot,
-          reason: '前置：必须真的截短到 180 项，否则测不到"标记槽缺失"');
+          reason: '前置：必须真的截短到 183 项，否则测不到"标记槽缺失"');
       final coordinator = _FakeCoordinator(settings);
       final controller = AiPromptTagSettingsController.detached(
         settings: settings,
@@ -715,7 +718,7 @@ void main() {
   });
 
   group('#解id 边界与数字文本', () {
-    // 普通标签必须由调用方提供当前集合（生产为 settings[132] 解码结果），
+    // 普通标签必须由调用方提供当前集合（生产为 settings[180] 解码结果），
     // 这里统一用默认集合，确保断言的是「真实链路可识别」而不是空集合巧合。
     const tags = aiDefaultPromptTags;
 

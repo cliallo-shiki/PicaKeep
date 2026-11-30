@@ -217,9 +217,15 @@ TagTranslationLookupResult lookupTagTranslationInTables(
 }
 
 /// Test-only injection keeps lookup tests independent from Flutter asset loading.
+///
+/// [tw] / [twReady] 用于把繁体表也注入成测试 fixture（不读 `assets/tags_tw.json`）。
+/// 与 [loadTagTranslationsTW] 一样，注入后清空显示缓存；**不广播**
+/// `tagTranslationChanges`，需要触发页面重放的用例自行递增（真实加载路径会广播）。
 void setTagTranslationsForTesting(
   Map<String, Map<String, String>> value, {
   bool ready = true,
+  Map<String, Map<String, String>>? tw,
+  bool twReady = true,
 }) {
   _tagTranslations = {
     for (final entry in value.entries)
@@ -228,6 +234,14 @@ void setTagTranslationsForTesting(
           tag.key.trim().toLowerCase(): tag.value,
       },
   };
+  _tagTranslationsTW = {
+    for (final entry in (tw ?? const <String, Map<String, String>>{}).entries)
+      entry.key: {
+        for (final tag in entry.value.entries)
+          tag.key.trim().toLowerCase(): tag.value,
+      },
+  };
+  _twReady = twReady;
   _tagTranslationLoadState =
       ready ? TagTranslationLoadState.ready : TagTranslationLoadState.notLoaded;
   _tableChanged();
@@ -315,23 +329,77 @@ const _tagCategoryZh = <String, String>{
 /// 本地 tag 的跨语言别名集合（不含自身；冒号前缀先剥离）。
 /// 正向：英文 key → 中文译名；反向：中文译名 → 英文 key。
 /// eh 的 "namespace:tag" 会额外产出纯 tag 别名。
+///
+/// 同时遍历简体（`assets/tags.json`）与繁体（`assets/tags_tw.json`）两张表：
+/// 中文标签名搜索既要能用简体译名反查，也要能用繁体译名反查。
+/// 繁体表尚未就绪时跳过它（不阻塞首帧），就绪后由调用方重放。
+///
+/// 保护：关键词 trim 后不足 2 字符直接返回空——单字（如「女」）几乎命中半张表，
+/// 会产生数百别名并让本地搜索把结果放得过宽；返回别名截断到 64 条控制
+/// `matchesLocalDownloadedItem` 的「条目 × 别名」开销。
 List<String> tagAliasesForTag(String tag) {
   final t = tag.trim().toLowerCase();
-  if (t.isEmpty) return const [];
+  if (t.length < 2) return const [];
   final postColon = t.contains(':') ? t.split(':').last.trim() : '';
   final aliases = <String>{};
   if (postColon.isNotEmpty && postColon != t) aliases.add(postColon);
-  for (final table in _tagTranslations.entries) {
-    for (final entry in table.value.entries) {
-      if (entry.key == t || (postColon.isNotEmpty && entry.key == postColon)) {
-        aliases.add(entry.value.trim());
-      } else {
-        final v = entry.value.toLowerCase();
-        if (v.contains(t) || (postColon.isNotEmpty && v.contains(postColon))) {
-          aliases.add(entry.key);
+  for (final table in _allTagTables()) {
+    for (final entry in table.entries) {
+      for (final tagEntry in entry.value.entries) {
+        if (tagEntry.key == t ||
+            (postColon.isNotEmpty && tagEntry.key == postColon)) {
+          aliases.add(tagEntry.value.trim());
+        } else {
+          final v = tagEntry.value.toLowerCase();
+          if (v.contains(t) ||
+              (postColon.isNotEmpty && v.contains(postColon))) {
+            aliases.add(tagEntry.key);
+          }
         }
       }
     }
   }
-  return aliases.toList(growable: false);
+  return aliases.take(64).toList(growable: false);
+}
+
+/// 简体 + 繁体标签表的统一迭代入口。
+///
+/// 繁体表未就绪时只产出简体表；调用方在 [tagTranslationChanges] 后重算即可。
+Iterable<Map<String, Map<String, String>>> _allTagTables() sync* {
+  yield _tagTranslations;
+  if (_twReady) yield _tagTranslationsTW;
+}
+
+/// 把 `namespace:value` 形式的已下载/收藏标签转换为展示文案。
+///
+/// 行为与旧私有实现（曾位于 `download_page.dart` / `lost_downloads_page.dart`）
+/// **逐字符等价**：trim → 第一个 `:` 前视为 namespace（无则 `tags`）→ 剥离尾部
+/// ` ♀` / ` ♂` 性别后缀 → 查表翻译 value → 命中则回填译名 + 后缀，未命中则
+/// 回填剥离前缀后的 value + 后缀；异常回退原始串。
+///
+/// 只做展示适配，**不改数据层 `tags` 原始值**：`resolveDownloadedAuthors`、
+/// 转存、标签编辑等仍按原串工作。调用方必须自行做来源/语言门控
+/// （EH/NH + 中文，见 `shouldTranslateLocalDetailTags`），JM/Picacg 的中文
+/// 标签不能被二次处理。
+String translatePrefixedTagLabel(String tag) {
+  try {
+    var value = tag.trim();
+    final separator = value.indexOf(':');
+    final namespace = separator > 0 ? value.substring(0, separator) : 'tags';
+    if (separator > 0) value = value.substring(separator + 1).trim();
+    var suffix = '';
+    if (value.endsWith(' ♀')) {
+      suffix = '♀';
+      value = value.substring(0, value.length - 2).trim();
+    } else if (value.endsWith(' ♂')) {
+      suffix = '♂';
+      value = value.substring(0, value.length - 2).trim();
+    }
+    final result = lookupTagTranslation(value, namespace);
+    if (result.found) {
+      return '${result.displayText}$suffix';
+    }
+    return '$value$suffix';
+  } catch (_) {}
+  return tag;
 }

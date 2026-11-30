@@ -40,7 +40,17 @@ class ComicTagWrap extends StatelessWidget {
     required this.maxRows,
     this.fontSize = _tagChipBaseFontSize,
     this.reserveRows = false,
-  });
+  }) : _fitFontSize = false;
+
+  /// 按实际宽高试算字号，直接使用所选字号下可见的标签前缀。
+  const ComicTagWrap.fitted({
+    super.key,
+    required this.tags,
+    required int this.maxRows,
+    required double baseFontSize,
+  })  : fontSize = baseFontSize,
+        reserveRows = false,
+        _fitFontSize = true;
 
   final List<String> tags;
 
@@ -52,6 +62,7 @@ class ComicTagWrap extends StatelessWidget {
 
   /// 瀑布流使用固定行预算；空标签也保留空间，不改变旧定高卡片布局。
   final bool reserveRows;
+  final bool _fitFontSize;
 
   @override
   Widget build(BuildContext context) {
@@ -85,25 +96,48 @@ class ComicTagWrap extends StatelessWidget {
       BuildContext context, TextStyle textStyle, StrutStyle? strut) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final visibleTags = maxRows == null
-            ? tags
-            : _visibleTagPrefix(
+        final maxChipWidth =
+            math.max(0.0, constraints.maxWidth - comicTagTrailingGap);
+        var visibleTags = tags;
+        var chipFontSize = fontSize;
+        final rows = maxRows;
+        if (rows != null) {
+          final textScaler = MediaQuery.textScalerOf(context);
+          final textDirection = Directionality.of(context);
+          final locale = Localizations.maybeLocaleOf(context);
+          List<String> measure(double size) => _visibleTagPrefix(
                 tags: tags,
-                maxRows: maxRows!,
+                maxRows: rows,
                 maxWidth: constraints.maxWidth,
                 maxHeight: constraints.maxHeight,
-                textStyle: textStyle,
-                textScaler: MediaQuery.textScalerOf(context),
-                textDirection: Directionality.of(context),
-                locale: Localizations.maybeLocaleOf(context),
+                textStyle: size == fontSize
+                    ? textStyle
+                    : textStyle.copyWith(fontSize: size),
+                textScaler: textScaler,
+                textDirection: textDirection,
+                locale: locale,
                 strutStyle: strut,
               );
+
+          visibleTags = measure(fontSize);
+          if (_fitFontSize && visibleTags.length < tags.length) {
+            // 只接受可见数不减少的字号，保留此次试算的前缀供绘制。
+            for (var size = fontSize - _tagChipFontStep;
+                size >= _tagChipMinFontSize - 0.001;
+                size -= _tagChipFontStep) {
+              final candidateTags = measure(size);
+              if (candidateTags.length < visibleTags.length) {
+                break;
+              }
+              chipFontSize = size;
+              visibleTags = candidateTags;
+            }
+          }
+        }
         if (visibleTags.isEmpty) {
           return const SizedBox.shrink();
         }
 
-        final maxChipWidth =
-            math.max(0.0, constraints.maxWidth - comicTagTrailingGap);
         return Wrap(
           runAlignment: WrapAlignment.start,
           crossAxisAlignment: WrapCrossAlignment.end,
@@ -112,7 +146,7 @@ class ComicTagWrap extends StatelessWidget {
               ComicTagChip(
                 tag: tag,
                 maxWidth: maxChipWidth,
-                fontSize: fontSize,
+                fontSize: chipFontSize,
                 strutStyle: strut,
               ),
           ],
@@ -170,72 +204,6 @@ class ComicTagChip extends StatelessWidget {
   }
 }
 
-/// 自适应标签字号："显示不全就把字号调小"。
-///
-/// 语义：
-/// - 先算基准字号下能显示多少标签（[baseCount]）；
-/// - 再逐步缩小字号，只要"可见标签数 **不少于** 基准"就继续缩 ——
-///   缩小后能塞进更多标签（数量可能超过基准，那是白赚的）；
-/// - 到达 [minFontSize] 下限即停；再小就难读，剩下的一律截断。
-///
-/// 只缩不放：不会出现"比默认字号还大"的情况。
-double fitComicTagFontSize({
-  required List<String> tags,
-  required double baseFontSize,
-  required int maxRows,
-  required double maxWidth,
-  required double maxHeight,
-  required double maxTagWidth,
-  required TextStyle tagStyle,
-  required TextScaler textScaler,
-  required TextDirection textDirection,
-  required Locale? locale,
-}) {
-  if (tags.isEmpty) {
-    return baseFontSize;
-  }
-  int visibleCount(double fontSize) {
-    return _visibleTagPrefix(
-      tags: tags,
-      maxRows: maxRows,
-      maxWidth: maxWidth,
-      maxHeight: maxHeight,
-      textStyle: tagStyle.merge(TextStyle(fontSize: fontSize)),
-      textScaler: textScaler,
-      textDirection: textDirection,
-      locale: locale,
-      maxChipWidthOverride: maxTagWidth,
-    ).length;
-  }
-
-  final baseCount = visibleCount(baseFontSize);
-  if (baseCount >= tags.length) {
-    return baseFontSize;
-  }
-  final candidates = <double>[];
-  for (var size = baseFontSize - _tagChipFontStep;
-      size >= _tagChipMinFontSize - 0.001;
-      size -= _tagChipFontStep) {
-    candidates.add(size);
-  }
-  if (candidates.isEmpty) {
-    return baseFontSize;
-  }
-  var best = baseFontSize;
-  var bestCount = baseCount;
-  // 从大到小试：优先保住可读性，只在"可见数不减少"时接受更小字号。
-  for (final size in candidates) {
-    final count = visibleCount(size);
-    if (count >= bestCount) {
-      best = size;
-      bestCount = count;
-    } else {
-      break;
-    }
-  }
-  return best;
-}
-
 List<String> _visibleTagPrefix({
   required List<String> tags,
   required int maxRows,
@@ -246,9 +214,6 @@ List<String> _visibleTagPrefix({
   required TextDirection textDirection,
   required Locale? locale,
   StrutStyle? strutStyle,
-
-  /// 覆盖芯片最大宽度（用于"按实际渲染宽度"复核；默认由 maxWidth 推导）。
-  double? maxChipWidthOverride,
 }) {
   if (maxRows <= 0 ||
       !maxWidth.isFinite ||
@@ -257,8 +222,7 @@ List<String> _visibleTagPrefix({
     return const <String>[];
   }
 
-  // 复核时用"实际渲染宽度"（chips 外面还有 trailingGap），避免低估占位。
-  final maxChipWidth = maxChipWidthOverride ?? (maxWidth - comicTagTrailingGap);
+  final maxChipWidth = maxWidth - comicTagTrailingGap;
   final maxTextWidth = math.max(
     0.0,
     maxChipWidth - _tagChipHorizontalPadding * 2,

@@ -2,6 +2,7 @@
 
 > 核实日期：2026-11-11（06 实施期）。**只覆盖本轮已读代码核实的两个入口**：底部拖条的直接定位路径，以及原尺寸页的 provider 安装路径。阅读器的翻页/章节/预载/缓存其余部分不在本页范围。
 > **本页不声明任何测试已通过、也不声明性能收益**：对应文件仅经 `dart analyze` 定向静态检查（reader 侧 0 error），真实 `flutter test` 与设备 profile **均未执行**。
+> 2026-11-29 补记：本页原有「拖条定位」「原尺寸 provider 安装」两个入口，另含 2026-11-29 补的「屏幕方向」小节（§十，只记录方向请求与 settings[76] 的当前事实，边界与来源见 [34 号诊断](../计划/round-01/34-诊断-屏幕方向与系统方向锁定.md)）。
 
 ## 何时读我
 
@@ -82,7 +83,20 @@
 - **未执行**：真实 `flutter test`（本轮 Flutter 动态整体未跑）、设备验证、3×30s profile 与 10 轮资源收敛。
 - 因此本页**只是已核契约的记录**，不代表拖条手感或首帧表现已达标；用户可见效果仍需真机验收。
 
-## 十、相关
+## 十、屏幕方向（2026-11-29 补）
+
+| 项 | 事实 | 锚点 |
+|---|---|---|
+| 设置槽 | `settings[76]`：`"0"` 禁用（默认，由工具栏按钮控制）、`"1"` 横屏、`"2"` 竖屏 | `base.dart:137`、`reading_settings.dart:249-271` |
+| 进入阅读器 | 76=1 → 横屏、76=2 → 竖屏；**76=0 不发方向请求**（继承上一次 Activity 请求） | `comic_reading_page.dart:360-368` |
+| 退出阅读器 | 无条件 `DeviceOrientation.values`（FULL_USER）；76≠0 时再设一次（重复） | `:392`、`:417-419` |
+| 工具栏三态 | 仅 `App.isAndroid && settings[76]=="0"` 显示；竖屏→横屏→FULL_USER；状态只在 `logic.rotation`，不入 settings | `tool_bar.dart:129-165`、`reading_logic.dart:524` |
+| 平台语义 | 只走 `Activity.setRequestedOrientation`：Activity 级、不持久、不写系统设置；Manifest 与安装包无 `WRITE_SETTINGS`/`WRITE_SECURE_SETTINGS`/`CHANGE_CONFIGURATION`，全仓无 `Settings.System` 写入 | [34 号诊断](../计划/round-01/34-诊断-屏幕方向与系统方向锁定.md) §2–§3 |
+| Android 16 | targetSdk 36 且大屏（官方口径 smallest width ≥600dp）时平台忽略方向请求；dev1（sw411dp）不受影响 | 34 号 §3.1 |
+
+> 2026-11-30 补充：系统侧 `adb shell monkey` 启动应用会触发写 `accelerometer_rotation=1`（方向锁定关闭）；普通 `am start`/亮屏/解锁不触发；与本页方向请求无关，证据见 [34 号诊断](../计划/round-01/34-诊断-屏幕方向与系统方向锁定.md) §8。
+
+## 十一、相关
 
 - 计划与证据：[06 计划](../计划/round-01/06-计划-统一缓存体验优化与收藏分组.md)（S6、§6 验收与 §6.1 性能门槛）。
 - 封面侧观察边界见 [covers.md](covers.md) 的「06 诊断观察」；模块总入口见 [00-总览.md](00-总览.md)。

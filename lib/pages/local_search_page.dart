@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
+import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/local_search_cover.dart';
+import 'package:picakeep/foundation/local_search_core.dart';
 import 'package:picakeep/foundation/local_search_data_source.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/foundation/pixiv_local_detail.dart';
@@ -11,6 +14,7 @@ import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/online_comic/pixiv_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -46,7 +50,13 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
   int _chipsRevision = 0;
   String? _searchError;
   String _lastSubmitted = '';
-  List<String> _lastAliases = const [];
+
+  /// 上一次搜索**调用方原始传入**的别名（null = 调用方要求自动推导）。
+  ///
+  /// 必须保留原始入参而不是 `effectiveAliases`：表晚到时重放要按“当前已加载的
+  /// 简体 + 繁体表”重新推导；存 effective 值会把「表未就绪时算出的空别名」固化，
+  /// 让繁体/中文标签名在冷启动或 initialKeyword 路径上仍然搜不到。
+  List<String>? _lastAliases;
   bool _editing = true;
   bool _hasSearched = false;
   bool _isSearching = false;
@@ -65,6 +75,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     App.serviceRuntimeVersion.addListener(_onCoverSourcesChanged);
     _scope = widget.searchType;
     _loadChips();
+    tagTranslationChanges.addListener(_onTagTableChanged);
     // 懒加载中文标签翻译表（对齐在线搜索页 _tagsReady 模式）；
     // 加载失败时静默保持 false，不影响英文直配与热门回退
     loadTagTranslations().then((_) {
@@ -72,6 +83,9 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       _tagTranslationsReady = true;
       if (_editing) _updateSuggestions(_controller.text);
     }).catchError((_) {});
+    // 繁体表用于「繁体译名反查」（tags_tw.json 约 1.26MB）：不阻塞首帧，
+    // 就绪后由 _onTagTableChanged 重放上次搜索。
+    unawaited(loadTagTranslationsTW().catchError((_) {}));
     final initialKeyword = widget.initialKeyword.trim();
     if (initialKeyword.isNotEmpty) {
       _controller.text = initialKeyword;
@@ -85,6 +99,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   @override
   void dispose() {
+    tagTranslationChanges.removeListener(_onTagTableChanged);
     App.localDataVersion.removeListener(_onCoverSourcesChanged);
     App.serviceConfigVersion.removeListener(_onCoverSourcesChanged);
     App.serviceRuntimeVersion.removeListener(_onCoverSourcesChanged);
@@ -96,6 +111,27 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
   void _onCoverSourcesChanged() {
     if (!mounted || _editing || _lastSubmitted.isEmpty) return;
     _search(_lastSubmitted, aliases: _lastAliases);
+  }
+
+  /// 标签表（简体 / 繁体）就绪或替换后：重画列表标签，并把上次搜索按当前表重放。
+  ///
+  /// 为什么必须重放：用户直接回车时别名是「表就绪时现算」的；TW 表晚到后，
+  /// 上次算出的别名不含繁体命中，只 setState 会留下「搜不到」的旧结果。
+  /// 为什么用可空 `_lastAliases`：null 表示上次是自动推导，重放才能按新表重算；
+  /// 显式空别名（作者路径）则保持空，不被自动推导吃掉。
+  ///
+  /// 为什么**不**再用 `_hasSearched` 门控：`initialKeyword` 冷启动时首查可能还在
+  /// 途（`_hasSearched == false`），此时 CN/TW 大表就绪的广播若被丢弃不会再补发，
+  /// 用户用中文/繁体关键词进页仍有搜不到的风险。在途时重放是安全的：`_search`
+  /// 用 `_searchRevision` 取消旧请求，旧响应回来后会被丢弃。
+  void _onTagTableChanged() {
+    if (!mounted) return;
+    // 表可能先于 `loadTagTranslations().then` 就绪（notifier 在置 ready 后同步
+    // 广播）；先同步页面标记，避免重放时按“表未就绪”算出空别名。
+    _tagTranslationsReady = _tagTranslationsReady || tagTranslationsReady;
+    setState(() {});
+    if (_editing || _lastSubmitted.isEmpty) return;
+    unawaited(_search(_lastSubmitted, aliases: _lastAliases));
   }
 
   Future<void> _loadChips() async {
@@ -120,7 +156,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   void _changeScope(LocalSearchType scope) {
     if (_scope == scope) return;
-    final query = _controller.text.trim();
+    // 与 `_search` 的 `_lastSubmitted` 对齐：输入框可能仍是带引号的原始串。
+    final query = normalizeLocalSearchKeyword(_controller.text).trim();
     final aliases = query == _lastSubmitted ? _lastAliases : const <String>[];
     ++_searchRevision;
     _covers.cancelPending();
@@ -154,9 +191,19 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     _updateSuggestions(value);
   }
 
-  Future<void> _search(String keyword,
-      {List<String> aliases = const []}) async {
-    final normalizedKeyword = keyword.trim();
+  /// 执行搜索。
+  ///
+  /// [aliases] 为 `null` 表示「未指定」：中文输入且翻译表就绪时自动按标签表
+  /// 反查别名（简体 + 繁体）；显式传值（含 `const []`）表示调用方已决定别名，
+  /// 不再自动推导——作者名没有翻译层，必须显式传空抑制自动反查。
+  /// [keyword] 入口即做 [normalizeLocalSearchKeyword]：详情页点标签会带入
+  /// 在线语法的引号/`$`，自动别名反查也必须基于剥壳后的词。
+  Future<void> _search(String keyword, {List<String>? aliases}) async {
+    final normalizedKeyword = normalizeLocalSearchKeyword(keyword).trim();
+    final effectiveAliases = aliases ??
+        (_tagTranslationsReady && _isChineseText(normalizedKeyword)
+            ? tagAliasesForTag(normalizedKeyword)
+            : const <String>[]);
     final revision = ++_searchRevision;
     _covers.cancelPending();
     if (normalizedKeyword.isEmpty) {
@@ -167,7 +214,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     setState(() {
       _editing = false;
       _lastSubmitted = normalizedKeyword;
-      _lastAliases = List.of(aliases);
+      // 存原始入参：null 才能表示“下次重放要按最新表重新推导”。
+      _lastAliases = aliases == null ? null : List.of(aliases);
       _suggestions = [];
       _searchError = null;
       _isSearching = true;
@@ -176,7 +224,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       final results = await widget.dataSource.search(
         normalizedKeyword,
         _scope,
-        aliases: aliases,
+        aliases: effectiveAliases,
       );
       if (!mounted || revision != _searchRevision) return;
       setState(() {
@@ -200,6 +248,32 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     return '${size.toStringAsFixed(1)}MB';
   }
 
+  /// 列表标签的展示适配（注入点翻译：渲染层 `ComicTagChip` 保持纯展示）。
+  ///
+  /// 门控与本地详情页一致：只在 EH/NH 源 + 中文环境翻译，其它来源逐字原样——
+  /// 否则 JM/Picacg 自带的中文标签会被二次处理（071 已论证的边界）。
+  /// 不修改数据层 `tags` 原始值；不翻译时直接返回入参列表。
+  List<String> _displayTags(List<String> tags, DownloadType source) {
+    if (tags.isEmpty ||
+        !shouldTranslateLocalDetailTags(
+          source,
+          Localizations.localeOf(context).languageCode,
+        )) {
+      return tags;
+    }
+    return <String>[
+      for (final tag in tags) translatePrefixedTagLabel(tag),
+    ];
+  }
+
+  /// 收藏条目类型是 [FavoriteType]（非下载枚举）；只有 EH/NH 需要标签翻译，
+  /// 其余统一映射为 `other`，交给 [_displayTags] 的门控排除。
+  DownloadType _downloadTypeForFavorite(FavoriteType type) {
+    if (type == FavoriteType.ehentai) return DownloadType.ehentai;
+    if (type == FavoriteType.nhentai) return DownloadType.nhentai;
+    return DownloadType.other;
+  }
+
   Widget _buildGridTile(LocalSearchResult result) {
     if (result.downloadItem != null) {
       final item = result.downloadItem!;
@@ -213,7 +287,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
           imageProvider: _covers.providerFor(result),
           optimizeCoverDecode: true,
           type: result.sourceLabel,
-          tag: item.tags,
+          tag: _displayTags(item.tags, item.type),
           onTap: () {
             _openResult(result);
           },
@@ -244,7 +318,10 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
           imageProvider: _covers.providerFor(result),
           optimizeCoverDecode: true,
           type: result.sourceLabel,
-          tag: comic.tags,
+          tag: _displayTags(
+            comic.tags,
+            _downloadTypeForFavorite(comic.type),
+          ),
           onTap: () {
             if (localItem != null) {
               _openResult(result);
@@ -335,7 +412,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
   void _updateSuggestions(String input) {
     // chips（建议数据源）尚未加载完成前不提供建议
     if (!_chipsReady) return;
-    final normalizedInput = input.trim();
+    // 引号/`$` 是详情页带入的在线搜索语法；建议匹配与翻译逆查都按剥壳后的词。
+    final normalizedInput = normalizeLocalSearchKeyword(input).trim();
     if (normalizedInput.isEmpty) {
       if (_suggestions.isNotEmpty) setState(() => _suggestions = []);
       return;
@@ -403,8 +481,10 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
   /// 构建占满内容区的建议列表（在线搜索样式）。
   ///
   /// 顶栏为「建议」标题 + 关闭按钮，下方 Divider 分隔后是建议 ListView；
-  /// 作者条目显示完整条目（含 '作者: ' 前缀），subtitle 标注「作者 / 标签」；
-  /// 点击条目：作者条目去掉 '作者: ' 前缀后填入搜索框并立即搜索。
+  /// 作者条目保持完整条目（含 '作者: ' 前缀）、subtitle「作者」；标签条目标题只
+  /// 显示值，subtitle 为译文（有则显示）+ `namespace · 分类标题` 两行。
+  /// 点击条目：作者条目去掉 '作者: ' 前缀后填入搜索框并立即搜索；标签条目按
+  /// 完整 `namespace:value` 搜索（与旧行为一致）。
   Widget _buildSuggestionList() {
     final colorScheme = Theme.of(context).colorScheme;
     return Column(
@@ -439,34 +519,76 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
             itemBuilder: (context, index) {
               final label = _suggestions[index];
               final isAuthor = label.startsWith('作者: ');
+              if (isAuthor) {
+                return ListTile(
+                  dense: true,
+                  title: Text(label),
+                  subtitle: Text(
+                    '作者',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  onTap: () {
+                    // 作者条目去掉 "作者: " 前缀，填入原始作者名以匹配 _matches() 逻辑
+                    final query = label.substring('作者: '.length).trim();
+                    _controller.text = query;
+                    _controller.selection = TextSelection.fromPosition(
+                      TextPosition(offset: query.length),
+                    );
+                    setState(() => _suggestions = []);
+                    // 作者名无翻译层，显式传空别名抑制
+                    _search(query, aliases: const []);
+                  },
+                );
+              }
+              // 标签建议与在线搜索保持同一三行结构：值 / 译文（有则显示）/
+              // `namespace · 分类标题`。第一个 `:` 前视为 namespace（无则 tags，
+              // 与 `translatePrefixedTagLabel` 的拆前缀规则一致）。
+              final separator = label.indexOf(':');
+              final namespace =
+                  separator > 0 ? label.substring(0, separator).trim() : 'tags';
+              final value =
+                  separator > 0 ? label.substring(separator + 1).trim() : label;
+              final cn = tagTranslateWithNs(value, namespace);
               return ListTile(
                 dense: true,
-                title: Text(label),
-                subtitle: Text(
-                  isAuthor ? '作者' : '标签',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
+                title: Text(value),
+                subtitle: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (cn.isNotEmpty && cn != value)
+                      Text(
+                        cn,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    Text(
+                      '$namespace · ${tagTranslateCategory(namespace)}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colorScheme.outline.withValues(alpha: 0.7),
+                      ),
+                    ),
+                  ],
                 ),
                 onTap: () {
-                  // 作者条目去掉 "作者: " 前缀，填入原始作者名以匹配 _matches() 逻辑
-                  final query =
-                      isAuthor ? label.substring('作者: '.length).trim() : label;
-                  _controller.text = query;
+                  // 点击仍按完整 `namespace:value` 搜索（与旧行为一致）；
+                  // 标签建议附带翻译表别名（跨语言命中：如 milf ↔ 熟女）。
+                  _controller.text = label;
                   _controller.selection = TextSelection.fromPosition(
-                    TextPosition(offset: query.length),
+                    TextPosition(offset: label.length),
                   );
                   setState(() => _suggestions = []);
-                  // tag 建议附带翻译表别名（跨语言命中：如 milf ↔ 熟女）；
-                  // 作者名无翻译层，显式传空别名抑制
                   _search(
-                    query,
-                    aliases: isAuthor
-                        ? const []
-                        : (_tagTranslationsReady
-                            ? tagAliasesForTag(query)
-                            : const []),
+                    label,
+                    aliases: _tagTranslationsReady
+                        ? tagAliasesForTag(label)
+                        : const [],
                   );
                 },
               );
@@ -628,15 +750,27 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
                               )
                             : _results.isEmpty
                                 ? const Center(child: Text('未找到匹配的漫画'))
-                                : GridView.builder(
-                                    key: ValueKey(
-                                        'local-search-results-${_scope.name}'),
-                                    padding: const EdgeInsets.all(4),
-                                    gridDelegate:
-                                        SliverGridDelegateWithComics(),
-                                    itemCount: _results.length,
-                                    itemBuilder: (ctx, i) =>
-                                        _buildGridTile(_results[i]),
+                                : CoverMotionPageHost(
+                                    itemScopeKey: Object.hash(
+                                      _scope,
+                                      Object.hashAll(_results.map(
+                                        (result) =>
+                                            result.downloadItem?.id ??
+                                            result.localItem?.id ??
+                                            result.favoriteItem?.comic.target ??
+                                            result.title,
+                                      )),
+                                    ),
+                                    child: GridView.builder(
+                                      key: ValueKey(
+                                          'local-search-results-${_scope.name}'),
+                                      padding: const EdgeInsets.all(4),
+                                      gridDelegate:
+                                          SliverGridDelegateWithComics(),
+                                      itemCount: _results.length,
+                                      itemBuilder: (ctx, i) =>
+                                          _buildGridTile(_results[i]),
+                                    ),
                                   ),
           ),
         ],

@@ -3,6 +3,61 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/components/comic_tag_wrap.dart';
 
 void main() {
+  testWidgets('自适应标签沿用选定字号的前缀和位置', (tester) async {
+    final longTags = List.generate(5, (i) => 'tag $i is long enough to wrap');
+    final layouts = [
+      (tags: ['短'], rows: 2, fontSize: 12.0, expectedCount: 1),
+      (tags: longTags, rows: 2, fontSize: 10.5, expectedCount: 2),
+      (tags: longTags, rows: 3, fontSize: 10.5, expectedCount: 2),
+    ];
+    Future<List<(String, double, Rect)>> snapshot(ComicTagWrap wrap) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.linear(1.6)),
+            child: Directionality(
+              textDirection: TextDirection.rtl,
+              child: Align(
+                alignment: Alignment.topRight,
+                child: ConstrainedBox(
+                  constraints:
+                      const BoxConstraints(maxWidth: 100, maxHeight: 90),
+                  child: wrap,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+      final chips = find.byType(ComicTagChip);
+      return [
+        for (var i = 0; i < chips.evaluate().length; i++)
+          (
+            tester.widget<ComicTagChip>(chips.at(i)).tag,
+            tester.widget<ComicTagChip>(chips.at(i)).fontSize,
+            tester.getRect(chips.at(i)),
+          ),
+      ];
+    }
+
+    for (final layout in layouts) {
+      final fixed = await snapshot(ComicTagWrap(
+        tags: layout.tags,
+        maxRows: layout.rows,
+        fontSize: layout.fontSize,
+      ));
+      final fitted = await snapshot(ComicTagWrap.fitted(
+        tags: layout.tags,
+        maxRows: layout.rows,
+        baseFontSize: tagChipBaseFontSizeFor(layout.rows),
+      ));
+      expect(fitted.map((chip) => chip.$1),
+          orderedEquals(layout.tags.take(layout.expectedCount)));
+      expect(fitted, orderedEquals(fixed));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('不限时全部标签自然换行，不预留固定行预算', (tester) async {
     Future<void> show(List<String> tags) => tester.pumpWidget(MaterialApp(
           home: Scaffold(

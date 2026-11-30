@@ -6,14 +6,15 @@ import 'package:flutter/foundation.dart';
 import '../settings_commit_coordinator.dart'
     show settingsPromptDefaultsMigrationSlot;
 
-const _promptTemplatesSettingIndex = 132;
-const _promptTagsLongTermSettingIndex = 136;
-const _promptTemplatesInitializedSettingIndex = 137;
+// 18 计划 §6.3 步骤 2.3：以下槽位常量已迁移到新布局（原旧 132/136/137）。
+const _promptTemplatesSettingIndex = 180;
+const _promptTagsLongTermSettingIndex = 181;
+const _promptTemplatesInitializedSettingIndex = 182;
 
-/// 06 S1：默认普通标签「一次性补装」的迁移版本槽（settings[180]）。
+/// 06 S1：默认普通标签「一次性补装」的迁移版本槽（[settingsPromptDefaultsMigrationSlot]，新布局 183；旧布局 180）。
 ///
 /// 语义只有两档：`'0'`（或缺失/脏值）= 尚未完成补装；`'1'` = 已完成。
-/// 与 137 分工不同：137 仍只表示「原一次初始化是否做过」，**不**借用它表达
+/// 与 182（旧布局 137）分工不同：182 仍只表示「原一次初始化是否做过」，**不**借用它表达
 /// 默认项集合演进，否则老用户升级时会被误判成「已初始化所以不再补装」。
 ///
 /// 数值取自 [settingsPromptDefaultsMigrationSlot]（协调器里的单一定义），
@@ -341,8 +342,8 @@ AiPromptTagInitializationResult initializeAiPromptTagSettings({
 
 /// 06 S1 纯逻辑：默认普通标签的一次性补装决策。
 ///
-/// 与 [initializeAiPromptTagSettings]（137 的「一次初始化」）分工：
-/// * 137 只管「首次安装要不要装整套默认集合」；
+/// 与 [initializeAiPromptTagSettings]（182 的「一次初始化」；原旧 137）分工：
+/// * 182（原旧 137）只管「首次安装要不要装整套默认集合」；
 /// * 本函数只管「集合后来新增的内置项，对**已初始化**的老安装补装一次」。
 /// 两者都不使用 [AiPromptTagSettingsController.restoreDefaults]——那是整体替换，
 /// 会把用户自定义项抹掉。
@@ -578,7 +579,7 @@ class _PromptTagMatch {
   final String name;
 }
 
-/// 06 S1：把受保护槽位（132/136/137/180）交给共享提交协调器的回调签名。
+/// 06 S1：把受保护槽位（新布局 180/181/182/183，原旧 132/136/137/180）交给共享提交协调器的回调签名。
 ///
 /// 生产由 `base.dart` 注入 `SettingsCommitCoordinator`；本模块仅引用槽位常量，
 /// 不依赖具体提交实现，便于隔离测试。
@@ -615,7 +616,7 @@ class AiPromptTagSettingsController extends ChangeNotifier {
   /// 默认标签补装被跳过时的原因（标记槽缺席等）；正常情况下应为 null。
   String? _defaultsMigrationBlockedReason;
 
-  /// 180 补装决策里发现的坏 JSON 错误（保留原文、不标成功）。
+  /// 183（默认项补装槽，原旧 180）补装决策里发现的坏 JSON 错误（保留原文、不标成功）。
   String? _defaultsDecodeError;
 
   /// 绑定应用的 settings 存储。`base.dart` 在创建/重建 Appdata 时调用。
@@ -685,7 +686,7 @@ class AiPromptTagSettingsController extends ChangeNotifier {
   /// 用户操作的保存失败；调用方仍通过抛出的异常显示本次操作反馈。
   String? get saveError => _saveError;
 
-  /// 默认标签补装无法进行的原因（例如 180 标记槽缺失）；null 表示正常。
+  /// 默认标签补装无法进行的原因（例如 183 标记槽缺失）；null 表示正常。
   String? get defaultsMigrationBlockedReason => _defaultsMigrationBlockedReason;
 
   /// 生产环境是否接了受保护提交入口（false 只应出现在隔离测试）。
@@ -724,22 +725,22 @@ class AiPromptTagSettingsController extends ChangeNotifier {
     final storedJson = settings[_promptTemplatesSettingIndex];
     final storedInitialized = settings[_promptTemplatesInitializedSettingIndex];
 
-    // 1) 137：首次安装的一次性初始化（既有语义，不改）。合法空表才装整套默认。
+    // 1) 182（原旧 137）：首次安装的一次性初始化（既有语义，不改）。合法空表才装整套默认。
     final initialization = initializeAiPromptTagSettings(
       promptTemplatesJson: storedJson,
       initializedValue: storedInitialized,
     );
 
-    // 2) 180：默认项补装（只做一次；已处理则完全 no-op）。
+    // 2) 183（原旧 180）：默认项补装（只做一次；已处理则完全 no-op）。
     //    坏 JSON 一律不补装、不标成功：保留原文，交由用户显式“恢复默认”。
     //    标记槽本身缺失时**不做任何补装决策**（不猜测、不写入），否则会替下游
-    //    凭空创建槽位，把“默认数组尚未追加 180”这种部署错误伪装成已处理。
+    //    凭空创建槽位，把“默认数组尚未追加 183”这种部署错误伪装成已处理。
     final hasMigrationSlot =
         settings.length > aiPromptTagDefaultsMigrationSettingIndex;
     final AiPromptTagDefaultsMigrationResult? migration;
     if (!hasMigrationSlot) {
       migration = null;
-      // 槽位缺失（例如下游尚未追加 180 默认项）：只把原因暴露给设置页；
+      // 槽位缺失（例如下游尚未追加 183 默认项）：只把原因暴露给设置页；
       // 等默认数组补齐后下次 initialize 自然补装。
       _defaultsMigrationBlockedReason =
           '默认标签迁移标记槽（settings[$aiPromptTagDefaultsMigrationSettingIndex]）缺失，'
@@ -756,10 +757,10 @@ class AiPromptTagSettingsController extends ChangeNotifier {
     }
     _defaultsDecodeError = initialization.decodeError ?? migration?.decodeError;
 
-    // 3) 把 137 初始化与 180 补装合并成**一次**受保护提交：要么都成立，要么都
+    // 3) 把 182 初始化与 183 补装合并成**一次**受保护提交：要么都成立，要么都
     //    不成立，避免出现「已初始化但没补装且标记仍为 0」的中间态。
     //
-    //    补丁里只放**真的会变**的槽：一次 132 的“相同值写入”也会让协调器多写
+    //    补丁里只放**真的会变**的槽：一次 180 的“相同值写入”也会让协调器多写
     //    一次盘，属于无意义 IO；空补丁直接跳过提交。
     final patch = <int, String>{};
     if (initialization.promptTemplatesJson != storedJson) {
@@ -772,7 +773,7 @@ class AiPromptTagSettingsController extends ChangeNotifier {
     if (migration != null &&
         !migration.hasDecodeError &&
         migration.valuesChanged) {
-      // 只有真的追加了内置项才改写 132；仅有版本推进时不动用户标签原文。
+      // 只有真的追加了内置项才改写 180；仅有版本推进时不动用户标签原文。
       if (migration.appendedTagNames.isNotEmpty) {
         patch[_promptTemplatesSettingIndex] = migration.promptTemplatesJson;
       }
@@ -914,7 +915,7 @@ class AiPromptTagSettingsController extends ChangeNotifier {
   /// 提交受保护槽位。成功路径由协调器发布最新合并 live；这里只读回、不改写。
   ///
   /// 未注入 [AiPromptTagSettingsCommit] 时退回全量 [persistSettings]（隔离测试
-  /// 专用）。失败时**不**把旧的 132/137/180 快照写回 live —— 那会覆盖其他已经
+  /// 专用）。失败时**不**把旧的 180/182/183 快照写回 live —— 那会覆盖其他已经
   /// 成功的标签提交；只记录可观察错误并抛出。
   Future<void> _commitPromptTagSlots(
     Map<int, String> changes, {

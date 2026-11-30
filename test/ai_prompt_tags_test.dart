@@ -1,12 +1,14 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 
-const aiPromptTemplatesSettingIndex = 132;
-const aiPromptTagsLongTermSettingIndex = 136;
-const aiPromptTemplatesInitializedSettingIndex = 137;
-const aiPromptTagDefaultsMigrationSettingIndex = 180;
+// 18 计划真映射后的标签族新槽位（生产侧常量见 `ai_prompt_tags.dart` 私有常量）：
+// AI 提示词模板 180、长期开关 181、一次性初始化 182、默认项补装版本 183。
+const aiPromptTemplatesSettingIndex = 180;
+const aiPromptTagsLongTermSettingIndex = 181;
+const aiPromptTemplatesInitializedSettingIndex = 182;
+const aiPromptTagDefaultsMigrationSettingIndex = 183;
 
-/// 06 S1：settings 至少含 180 迁移标记槽，与生产默认数组形状一致。
+/// 06 S1：settings 至少含 183 迁移标记槽，与生产默认数组形状一致。
 ///
 /// 默认 `migration: '1'`（模拟「本机已完成默认项补装」的老安装），这样既有
 /// 用例仍只观察它们各自关心的写入次数；需要验证补装本身的用例显式传 `'0'`。

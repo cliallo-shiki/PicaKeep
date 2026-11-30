@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/network/res.dart';
@@ -24,7 +25,7 @@ class _Paths extends PathProviderPlatform {
   Future<String?> getApplicationSupportPath() async => '$root/support';
 }
 
-typedef _ModeSelector = SegmentedButton<AccountStorageMode>;
+typedef _ModeSelector = AnimatedSegmentedControl<AccountStorageMode>;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -91,9 +92,7 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 10)),
       );
       await tester.pump();
-      if (tester
-              .widget<_ModeSelector>(find.byType(_ModeSelector))
-              .onSelectionChanged !=
+      if (tester.widget<_ModeSelector>(find.byType(_ModeSelector)).onChanged !=
           null) {
         return;
       }
@@ -205,7 +204,7 @@ void main() {
         expect(mode.mode, AccountStorageMode.local);
         expect(
           tester.widget<_ModeSelector>(find.byType(_ModeSelector)).selected,
-          {AccountStorageMode.local},
+          AccountStorageMode.local,
         );
         final after = await tester.runAsync(modeFile.readAsBytes);
         expect(after, orderedEquals(before));
@@ -225,7 +224,7 @@ void main() {
         // callback to cover its save/error path without changing production UI.
         tester
             .widget<_ModeSelector>(find.byType(_ModeSelector))
-            .onSelectionChanged!({AccountStorageMode.local});
+            .onChanged!(AccountStorageMode.local);
         await waitForModeReady(tester);
         await tester.pumpAndSettle();
 
@@ -240,7 +239,7 @@ void main() {
         expect(mode.mode, before);
         expect(
           tester.widget<_ModeSelector>(find.byType(_ModeSelector)).selected,
-          {before},
+          before,
         );
         expect(tester.takeException(), isNull);
       });
