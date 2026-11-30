@@ -305,7 +305,6 @@ class _MainPageState extends State<MainPage> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = _pages;
     final paneItems = _paneItems;
     return NaviPane(
       key: ValueKey((_showServiceInfoTab, _showAiTab)),

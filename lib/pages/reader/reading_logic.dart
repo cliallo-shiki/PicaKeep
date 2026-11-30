@@ -637,7 +637,9 @@ class ComicReadingPageLogic extends StateController {
     final position = pageController.position;
     if (!position.hasPixels ||
         !position.hasContentDimensions ||
-        position.isScrollingNotifier.value) return false;
+        position.isScrollingNotifier.value) {
+      return false;
+    }
     final page = pageController.page;
     // round() 会把半页拖动当成已到位，并让旧 drag/ballistic 接着滚走。
     return page != null && (page - slot).abs() <= 1e-6;
@@ -650,7 +652,9 @@ class ComicReadingPageLogic extends StateController {
     final position = scrollController.position;
     if (!position.hasPixels ||
         !position.hasContentDimensions ||
-        position.isScrollingNotifier.value) return false;
+        position.isScrollingNotifier.value) {
+      return false;
+    }
     // 同一张长图内手滚后 index 仍相同；只有页首实际对齐且滚动停稳才算在位。
     return itemScrollListener.itemPositions.value.any((item) =>
         item.index == page - 1 &&

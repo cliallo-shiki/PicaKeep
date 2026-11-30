@@ -1305,7 +1305,9 @@ Future<bool> mergeSqliteDatabase({
       for (final row in sourceTables) {
         final table = row['name'] as String? ?? '';
         if (table.isEmpty ||
-            asciiLowerFavoriteGroupName(table).startsWith('sqlite_')) continue;
+            asciiLowerFavoriteGroupName(table).startsWith('sqlite_')) {
+          continue;
+        }
         final createSql = (row['sql'] as String? ?? '').trim();
 
         final sourceColumns = _columnsOf(db, 'src', table);

@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/file_copy_progress.dart';
@@ -44,7 +43,7 @@ void main() {
         }
       }
       // ignore: avoid_print
-      print('STRESS corrupted=$corrupted alloc=${debugCopyBufferAllocCount}');
+      print('STRESS corrupted=$corrupted alloc=$debugCopyBufferAllocCount');
       expect(corrupted, 0, reason: '复用 buffer 在 8 并发下不得串写');
     } finally {
       await src.delete(recursive: true);

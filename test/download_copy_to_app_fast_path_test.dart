@@ -351,7 +351,9 @@ void main() {
         if (first.existsSync() &&
             second.existsSync() &&
             first.lengthSync() == textBytes('IMG0').length &&
-            second.lengthSync() == textBytes('IMG0-2').length) stop = true;
+            second.lengthSync() == textBytes('IMG0-2').length) {
+          stop = true;
+        }
       },
       shouldStop: () => stop,
     );

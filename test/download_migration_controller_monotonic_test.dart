@@ -108,13 +108,13 @@ void main() {
     }) async {
       onProgress?.call(frame(processedMb: 400, inFlightMb: 9));
       onProgress?.call(frame(processedMb: 400, inFlightMb: 0)); // 回退帧
-      return DownloadMigrationResult(
+      return const DownloadMigrationResult(
         movedEntries: 0,
         skippedEntries: 0,
-        failures: const <String>[],
+        failures: <String>[],
         stopped: false,
-        failedNames: const <String>[],
-        cleanupPendingNames: const <String>[],
+        failedNames: <String>[],
+        cleanupPendingNames: <String>[],
         allowCopyFallback: true,
       );
     };

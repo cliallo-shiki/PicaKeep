@@ -377,7 +377,7 @@ void main() {
   /// 加载（连续两轮为空，避免刚好落在新加载启动的间隙上），或帧/真实事件轮次
   /// 用尽。它不新增 sleep、不放宽任何业务断言；用尽后仍未收敛会在调用处的
   /// `allUnsettledLoads` 断言里以页号失败。
-  Future<void> _drainOwnedLoads(WidgetTester tester, {int frames = 120}) async {
+  Future<void> drainOwnedLoads(WidgetTester tester, {int frames = 120}) async {
     var quiet = 0;
     for (var i = 0; i < frames; i++) {
       if (_ScrubReadingData.allUnsettledLoads.isEmpty) {
@@ -478,7 +478,9 @@ void main() {
           .where((item) => item.index == page - 1);
       if (positions.length == 1 &&
           positions.single.itemLeadingEdge.abs() <= 1e-6 &&
-          !logic.scrollController.position.isScrollingNotifier.value) return;
+          !logic.scrollController.position.isScrollingNotifier.value) {
+        return;
+      }
     }
     final position = logic.itemScrollListener.itemPositions.value
         .singleWhere((item) => item.index == page - 1);
@@ -583,7 +585,7 @@ void main() {
       // 取消不是"忽略"：本 fixture 发出的每个加载都必须由 owner 监听器收敛。
       // 这里只给已经发出的取消一个有界收敛窗口，不新增 sleep、也不无限排空；
       // 先结算这笔账，避免"有人还挂着"被后面的预算断言先报成另一个症状。
-      await _drainOwnedLoads(tester);
+      await drainOwnedLoads(tester);
       expect(_ScrubReadingData.allUnsettledLoads, isEmpty,
           reason: '退出后不得留下无人认领的进行中加载（已由 owner 消费的真实取消：'
               '${_ScrubReadingData.allConsumedCancellations} 次）；'

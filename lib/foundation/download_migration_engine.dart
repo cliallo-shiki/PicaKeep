@@ -132,7 +132,7 @@ Future<Map<String, double>?> readDownloadDirectorySizes(String dbPath) async {
 /// 只读打开：迁移期间活动库可能正握着同一个文件，创建式打开会改写 / 建表。
 Future<int?> downloadDatabaseRowCount(String rootPath) async {
   final probe = await _probeDatabase(rootPath);
-  return probe == null ? null : probe.rows;
+  return probe?.rows;
 }
 
 /// 判定目标根下的库是否已经跟上 [expectedRows]。

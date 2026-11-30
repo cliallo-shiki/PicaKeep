@@ -205,7 +205,7 @@ void main() {
       const total = 632 * 1024 * 1024;
       const mb = 1024 * 1024;
       // 完成前最后一刻：processed=400, inFlight=69
-      final before = DownloadMigrationProgress(
+      final before = const DownloadMigrationProgress(
         completed: 20,
         total: 52,
         currentEntry: 'big',
@@ -216,7 +216,7 @@ void main() {
         currentEntryTotalBytes: 69 * mb,
       ).fraction;
       // 完成后：processed=469, inFlight=0
-      final after = DownloadMigrationProgress(
+      final after = const DownloadMigrationProgress(
         completed: 21,
         total: 52,
         currentEntry: 'next',
@@ -230,7 +230,7 @@ void main() {
     });
 
     test('在飞字节不会把 fraction 顶过 0.9（复制段上限）', () {
-      final p = DownloadMigrationProgress(
+      const p = DownloadMigrationProgress(
         completed: 51,
         total: 52,
         currentEntry: 'last',
@@ -269,7 +269,7 @@ void main() {
     });
 
     test('monotonicFloor 为 null 时不钳制（默认行为不变）', () {
-      final p = DownloadMigrationProgress(
+      const p = DownloadMigrationProgress(
         completed: 20,
         total: 52,
         currentEntry: 'x',
@@ -281,7 +281,7 @@ void main() {
     });
 
     test('copyWithMonotonicFraction 只改 floor，其它字段全部保留', () {
-      final base = DownloadMigrationProgress(
+      const base = DownloadMigrationProgress(
         completed: 7,
         total: 52,
         currentEntry: 'comic',

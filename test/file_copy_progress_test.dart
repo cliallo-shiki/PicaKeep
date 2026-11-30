@@ -658,7 +658,7 @@ void main() {
     for (final sizeMb in <int>[1, 2, 3]) {
       final bytes =
           List<int>.generate(sizeMb * 1024 * 1024, (i) => (i * 7) % 251);
-      final src = File(p.join(workspace.path, 'pre${sizeMb}.bin'));
+      final src = File(p.join(workspace.path, 'pre$sizeMb.bin'));
       await src.writeAsBytes(bytes);
       final out = p.join(workspace.path, 'pre${sizeMb}_o.bin');
       await copyFileWithProgress(src, out, onBytes: (_, __) {});

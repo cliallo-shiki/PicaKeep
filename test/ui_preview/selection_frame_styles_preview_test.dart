@@ -549,10 +549,10 @@ class _ManagerRow extends StatelessWidget {
                   style: _t(8.2, color: _ink2),
                 ),
                 const SizedBox(height: 3),
-                LinearProgressIndicator(
+                const LinearProgressIndicator(
                   value: 0.68,
                   minHeight: 3,
-                  backgroundColor: const Color(0xFFE7E0EC),
+                  backgroundColor: Color(0xFFE7E0EC),
                   color: _primary,
                 ),
               ],
@@ -631,8 +631,8 @@ class _PairStage extends StatelessWidget {
             top: gapTop,
             width: 2,
             height: gapBottom - gapTop,
-            child: CustomPaint(
-              painter: const _GapBracketPainter(color: _ink3),
+            child: const CustomPaint(
+              painter: _GapBracketPainter(color: _ink3),
             ),
           ),
           Positioned(
@@ -1282,11 +1282,11 @@ Widget _buildPreview() {
   const proposedBg = _primary;
   const proposedFg = Colors.white;
 
-  return Column(
+  return const Column(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const _Header(),
+      _Header(),
       _Group(
         index: 1,
         title: '收藏夹 · 基准（现状即目标）',
@@ -1296,11 +1296,11 @@ Widget _buildPreview() {
             status: '基准',
             statusBackground: baselineBg,
             statusForeground: baselineFg,
-            params: const [
+            params: [
               'margin 2/4（框外） · radius 12 · border 1.2 @75%',
               'fill primary .14 · 框间距 4 · 无渐变/投影',
             ],
-            stage: const _FavoritesPair(),
+            stage: _FavoritesPair(),
             stageHeight: _comicStageHeight,
             note: '两张相邻选中卡：框间距 4dp（margin 2+2），与真机收藏夹一致；'
                 '收藏夹与已下载同源（DownloadedComicTile 详细档），都没有白卡面，'
@@ -1317,26 +1317,26 @@ Widget _buildPreview() {
             status: '现状',
             statusBackground: currentBg,
             statusForeground: currentFg,
-            params: const [
+            params: [
               'gap 3（内缩） · radius 13 · border 1.6 · fill .22',
               '框间距 10（3+2+2+3） · gradient .14→.28',
             ],
-            stage: const _DownloadedCurrentPair(),
+            stage: _DownloadedCurrentPair(),
             stageHeight: _comicStageHeight,
             note: '3px 内缩 + 2px 列表内边距：两框相距 10dp，框外还留 3dp 未着色边；'
                 '1.6 全色描边 + .22 填充 + 未裁剪渐变在 13 圆角外溢出方角，四角发脏——'
                 '这就是“多出来的阴影”。',
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
           _CompareRow(
             status: '拟改',
             statusBackground: proposedBg,
             statusForeground: proposedFg,
-            params: const [
+            params: [
               '外边距 2/4 · 框贴卡边 · radius 16 · border 1.2 @75%',
               '框间距 4 · 卡间距 4 · fill .14 · 无阴影/渐变',
             ],
-            stage: const _DownloadedProposedPair(),
+            stage: _DownloadedProposedPair(),
             stageHeight: _comicStageHeight,
             note: '框直接贴卡片外沿，与收藏夹一致（不再留 2/4 内缝）；2/4 是框外的外边距，'
                 '所以两框相距 4、两卡也相距 4，卡片不再被框线切到。',
@@ -1352,32 +1352,32 @@ Widget _buildPreview() {
             status: '现状',
             statusBackground: currentBg,
             statusForeground: currentFg,
-            params: const [
+            params: [
               'gap 0（整卡） · radius 16 · border 1.6 · fill .22',
               '框间距 16（列表边距 8+8） · gradient .14→.28',
             ],
-            stage: const _ManagerCurrentPair(),
+            stage: _ManagerCurrentPair(),
             stageHeight: _managerStageHeight,
             note: '0 内缩：框线与卡片外轮廓逐像素重合，封面左/上/下与底部进度条都被 1.6px '
                 '框线压住、框内零留白；渐变方角被外层 16 圆角裁掉，填充一直铺到圆角切口。',
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: 12),
           _CompareRow(
             status: '拟改',
             statusBackground: proposedBg,
             statusForeground: proposedFg,
-            params: const [
+            params: [
               '外边距 2/4 · 框贴卡边 · radius 16 · border 1.2 @75%',
               '框间距 4 · fill .14 · 复用 DownloadedComicTile',
             ],
-            stage: const _ManagerProposedPair(),
+            stage: _ManagerProposedPair(),
             stageHeight: _managerProposedStageHeight,
             note: '框贴卡边、外边距 2/4，框间距 16 → 4，与收藏夹一致；卡片复用同源详细档，'
                 '底部进度条为「文案 + 4dp 两端全圆角」，显示进度按指数平滑追赶真实值、ease-out 收尾。',
           ),
         ],
       ),
-      const _Footer(),
+      _Footer(),
     ],
   );
 }

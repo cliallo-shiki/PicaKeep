@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/file_copy_progress.dart';
@@ -42,7 +41,7 @@ void main() {
             reason: '文件 $i 内容必须与源一致（串写会在这里失败）');
       }
       // ignore: avoid_print
-      print('ALLOC_COUNT=${debugCopyBufferAllocCount}');
+      print('ALLOC_COUNT=$debugCopyBufferAllocCount');
     } finally {
       await src.delete(recursive: true);
       await dst.delete(recursive: true);

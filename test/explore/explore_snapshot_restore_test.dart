@@ -63,9 +63,6 @@ class _Provider implements ExploreProvider {
   _Provider({
     required this.sourceKey,
     required this.title,
-    this.continuationTitle = '续页内容',
-    this.nextCursor,
-    this.overviewSupported = false,
   });
 
   final String sourceKey;
@@ -74,14 +71,14 @@ class _Provider implements ExploreProvider {
   final String title;
 
   /// 带 `continuation` 的那次请求返回的标题（用来断言"续页真的发生"）。
-  final String continuationTitle;
+  final String continuationTitle = '续页内容';
 
   /// 非空时首屏响应的 `nextToken` 就是它，让 `toSnapshot()` 能写出真实 `nextHandle`。
   String? nextCursor;
 
   /// 概览是否可用。默认 `unsupported`：让推荐入口回落到列表路径（本文件的既有
   /// 假环境）。另有一例把它置真，断言**概览入口在持久档下也不读快照**（缺陷 D）。
-  bool overviewSupported;
+  bool overviewSupported = false;
 
   int overviewCalls = 0;
 
@@ -336,7 +333,7 @@ void main() {
   /// 三个 accepted 终态（都以**榜单**为准）：①榜单这一轮走了网络（`comicEntryIds`
   /// 里出现 `pixiv.ranking`）；②榜单已经渲染出恢复出来的条目；③榜单已给出显式
   /// 出口（「加载更多」或「从头刷新」）。②③ 都不会在"还在转圈"时出现。
-  bool _rankingSettled() =>
+  bool rankingSettled() =>
       provider.comicEntryIds.contains('pixiv.ranking') ||
       find.text('快照内容').evaluate().isNotEmpty ||
       find.text('加载更多').evaluate().isNotEmpty ||
@@ -387,7 +384,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.byKey(const ValueKey('explore-tab-榜单')));
     await tester.pump(const Duration(milliseconds: 800));
-    await pumpUntil(tester, until ?? _rankingSettled, maxRounds: maxRounds);
+    await pumpUntil(tester, until ?? rankingSettled, maxRounds: maxRounds);
     // 判据成立 ≠ 已经画完：再空转几轮让响应上屏（见 [settleRounds]）。
     await settleRounds(tester);
   }

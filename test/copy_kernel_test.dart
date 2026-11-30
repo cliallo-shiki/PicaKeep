@@ -557,7 +557,7 @@ void main() {
     test('P5 · 构建期 PICA_COPY_KERNEL 契约：effective 与真实分派一致', () async {
       const define =
           String.fromEnvironment('PICA_COPY_KERNEL', defaultValue: 'legacy');
-      final expectKernel = define == 'kernel';
+      const expectKernel = define == 'kernel';
       expect(effectiveCopyKernelEnabled(), expectKernel);
       expect(
           copyKernelExperimentSuffix, expectKernel ? ' copyKernel=kernel' : '');

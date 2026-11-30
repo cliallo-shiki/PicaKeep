@@ -1,7 +1,6 @@
 // 06 S0b：观察器自身契约。frameBuilder 只证明可画帧，上屏由链路测试另采。
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -251,8 +250,8 @@ void main() {
     final provider = MemoryImage(_png);
     final source = ComicSource.named(
         key: 'pixiv', name: 'fixture', imageProviderBuilder: (_) => provider);
-    final comic = CustomComic('fixture', '', 'https://private.invalid/a',
-        '1234', const [], '', 'pixiv');
+    const comic = CustomComic('fixture', '', 'https://private.invalid/a',
+        '1234', [], '', 'pixiv');
     Future<void> build() => tester.pumpWidget(MaterialApp(
         home: Scaffold(
             body: OnlineComicListItem(
@@ -315,7 +314,7 @@ void main() {
     expect(unknownA, isNot(unknownB));
     expect(CoverObservation.sourceDigest(unknownA), 'unknown');
     expect(
-        CoverObservation.displayDigest(CoverDecodeTarget(unknownB,
+        CoverObservation.displayDigest(const CoverDecodeTarget(unknownB,
             frameWidth: 12, frameHeight: 16, fit: BoxFit.cover)),
         'unknown');
     expect(CoverObservation.providerVersions(unknownA), isNull);
@@ -365,7 +364,7 @@ void main() {
     }
     await unmount(tester);
     CoverObservation.clear();
-    final void Function(String, String) record = CoverObservation.record;
+    const void Function(String, String) record = CoverObservation.record;
     for (var i = 0; i < CoverObservation.capacity + 50; i++) {
       CoverObservation.record('unit', 'phase', count: i);
     }
@@ -405,8 +404,8 @@ void main() {
               buildZones.add(Zone.current);
               return display;
             });
-        final comic = CustomComic(
-            'fixture', '', 'fixture-cover', 'fixture', const [], '', 'fixture');
+        const comic = CustomComic(
+            'fixture', '', 'fixture-cover', 'fixture', [], '', 'fixture');
         Future<void> build() => tester.pumpWidget(MaterialApp(
             home: Scaffold(
                 body: OnlineComicListItem(
@@ -470,8 +469,8 @@ void main() {
             buildZones.add(Zone.current);
             return asset;
           });
-      final comic = CustomComic(
-          'fixture', '', 'fixture-cover', 'fixture', const [], '', 'fixture');
+      const comic = CustomComic(
+          'fixture', '', 'fixture-cover', 'fixture', [], '', 'fixture');
       Future<void> build() => tester.pumpWidget(MaterialApp(
           home: Scaffold(
               body: OnlineComicListItem(
