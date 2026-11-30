@@ -98,8 +98,9 @@ class _IllustCardInfoTileState extends State<_IllustCardInfoTile> {
 
   /// 单行展示用的模板文案：把换行分隔符显示成 `↵`。
   ///
-  /// 不显示的话默认值看起来就是 `{title}{author}` —— 用户会以为"两个字段粘在一起
-  /// 了"，而实际渲染是两行。用一个可见符号表达"这里有个换行"最省解释。
+  /// 不显示的话，用户选了「换行」时看起来就是 `{title}{author}` —— 会以为
+  /// "字段粘在一起了"，而实际渲染是多行。用一个可见符号表达"这里有个换行"
+  /// 最省解释。（默认分隔符已是下划线，但换行仍是候选之一。）
   String _templateDisplay(List<String> fields, String separator) {
     return buildIllustCardInfoTemplate(fields, separator)
         .replaceAll('\n', ' ↵ ');

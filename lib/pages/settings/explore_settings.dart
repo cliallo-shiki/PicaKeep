@@ -59,6 +59,10 @@ Widget buildExploreSettings(double width, BuildContext context) {
       title: "卡片信息显示".tl,
       page: const ComicCardDisplaySetting(),
     ),
+    NewPageSetting(
+      title: "动效设置".tl,
+      page: const CoverMotionSettingsPage(),
+    ),
     // 瀑布流（`settings[156]`）现在同时作用于：本地插画的瀑布流视图、Pixiv
     // 搜索结果、相关作品/相关推荐、以及 Pixiv 平台收藏。标题只写"插画列表"
     // 会让用户在搜索页看到列数变化时找不到对应的设置项，故改为覆盖全部分支。
@@ -562,8 +566,7 @@ class _HistoryOpenModeTileState extends State<_HistoryOpenModeTile> {
       case HistoryOpenMode.detailFirst:
         return '先进详情页，阅读由详情页发起；与旧版本行为一致'.tl;
       case HistoryOpenMode.directRead:
-        return '本地/已下载条目直接打开阅读器并定位上次进度；在线条目、仍需解锁或未能匹配本地文件的条目会先进详情页'
-            .tl;
+        return '本地/已下载条目直接打开阅读器并定位上次进度；在线条目、仍需解锁或未能匹配本地文件的条目会先进详情页'.tl;
       case HistoryOpenMode.ask:
         return '每次点击先弹菜单：进入详情页 / 继续阅读 / 取消'.tl;
     }

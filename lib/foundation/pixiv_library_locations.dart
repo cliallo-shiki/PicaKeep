@@ -653,7 +653,7 @@ Future<bool> _matchesSnapshotAllowingRootMarker(
 class PixivRootMoveCheckpoint implements MigrationCheckpoint {
   const PixivRootMoveCheckpoint({this.applySettings, this.resumeOverride});
 
-  /// settings[152] 的写入回调；由 composition root 注入，避免本文件直接
+  /// settings[146] 的写入回调；由 composition root 注入，避免本文件直接
   /// import `base.dart`（已有传递环，Dart 允许但不新增直接依赖）。
   final Future<void> Function(String to)? applySettings;
 

@@ -16,6 +16,8 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -48,9 +50,14 @@ void main() {
   setUp(() async {
     SharedPreferences.resetStatic();
     SharedPreferences.setMockInitialValues({});
+    SettingsCommitCoordinator.debugResetAllPathState();
     final settingsFile = File('${App.dataPath}/settings');
     if (await settingsFile.exists()) await settingsFile.delete();
     appdata = Appdata();
+    // 18 计划：live 的版本章必须与当前布局一致；否则设置页保存把 226 的空串写
+    // 回盘（「227 + 空章」阻断态），紧接着的 readData 会失败并读到默认值。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
   });
 
   File settingsFile() => File('${App.dataPath}/settings');

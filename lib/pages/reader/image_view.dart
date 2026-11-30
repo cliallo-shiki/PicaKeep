@@ -24,7 +24,7 @@ const Set<PointerDeviceKind> _kTouchLikeDeviceTypes = <PointerDeviceKind>{
 extension ImageExt on ComicReadingPage {
   bool _isReaderImageWidthLimited() => appdata.settings[43] == "1";
   double _maxReaderImageWidth() =>
-      (double.tryParse(appdata.settings[116]) ?? 980)
+      (double.tryParse(appdata.settings[readerMaxDisplayWidthSettingIndex]) ?? 980)
           .clamp(600, 1600)
           .toDouble();
   double _clampReaderImageWidth(double width) => _isReaderImageWidthLimited()

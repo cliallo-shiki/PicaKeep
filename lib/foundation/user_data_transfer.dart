@@ -35,11 +35,19 @@
 ///    本应用与旧版 PicaKeep 导出的 `appdata` 是按索引存值的**数组**，前 95 项
 ///    与原项目 PicaComic 曾是同一份数组，所以数组格式导入只覆盖 `0..94` 的前缀
 ///    外加下表的高号白名单，**保留 PicaKeep 自己新增的那些**。
+///    包内数组可能是**任意历史布局**（旧长度 ≤186 / `227+'a1'` 过渡盘 /
+///    `227+'1'` 新盘）：取值一律先转成新布局视图再读，**「包内是否真有某一项」
+///    一律用原始包长度 + 索引查表判断**（18 计划 §6.3 步骤 2.4 / 审查 M3；
+///    绝不能用补齐后的视图长度——那会让白名单与短包保护全部失真）。
 ///    原项目包里的 `settings` 位于 appdata **对象**内
 ///    （`{settings, firstUse, blockingKeywords, favoriteTags}`）；对象格式的
 ///    设置**不导入**（槽位含义不完全对应），只导入同一对象里的屏蔽词/收藏标签。
-///    前缀里的 22（下载目录）与 13（强制登录）始终保留本机值，见
-///    `kUserDataImportProtectedSettings`。
+///    前缀里的 22（本应用下载目录）、13（强制登录）、90（原应用下载目录）、
+///    91（本地漫画路径列表）始终保留本机值，见
+///    `kUserDataImportProtectedSettings`；146（Pixiv 专属下载目录，旧 152）在
+///    前缀之外且不在导入白名单里，结构上不会被写。
+///    导出侧不做转换：直接把磁盘 `settings` 原样改名打包，因此产物永远是当前
+///    布局的 227 项（含版本章 226）；226 在导入侧永远不写。
 ///
 /// 4. **不含下载**
 ///    按需求不打包 `download.db` 与漫画文件。导入时若包里意外带了下载数据，
@@ -79,17 +87,32 @@ import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorite_group_models.dart'
     show asciiLowerFavoriteGroupName, localFavoriteReservedFolderNames;
 import 'package:picakeep/foundation/local_favorite_groups_transfer.dart';
+import 'package:picakeep/foundation/local_library_settings.dart'
+    show originalDownloadDirSettingIndex, localComicPathsSettingIndex;
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart'
+    show
+        kSettingsLayoutPrefixLength,
+        kSettingsLayoutVersionSlot,
+        kSettingsLayoutVersionV1,
+        kSettingsSlotCount,
+        settingsPackageCoversNewSlot;
+import 'package:picakeep/foundation/settings_layout_migration.dart';
 import 'package:picakeep/foundation/user_data_transfer_sqlite.dart';
 
-/// 原项目 settings 数组里与 PicaKeep **含义一致**的前缀长度。
+/// 原项目 settings 数组里与 PicaKeep **含义一致**的前缀长度（冻结区 0..94）。
 ///
-/// 实测依据：原项目 settings 默认 95 项且带含义注释，PicaKeep 121 项；
+/// 实测依据：原项目 settings 默认 95 项且带含义注释，PicaKeep 121 项（重排前）；
 /// 抽查 index 8（代理）、22（下载目录）、27（颜色）、32（深色模式）、
 /// 45/46（webdav）、50（语言）用法完全一致，说明是纯追加关系。
 /// 导入时只覆盖这个前缀，PicaKeep 新增的设置项保持不动。
-const int kPicacomicSettingsPrefixLength = 95;
+///
+/// 18 计划 §6.3 步骤 2.4：布局侧的**唯一真相**是
+/// [kSettingsLayoutPrefixLength]（= 95）；这里保留旧公开名作为同值别名，避免
+/// 导入/测试/文档里再写第二份字面量 95。
+const int kPicacomicSettingsPrefixLength = kSettingsLayoutPrefixLength;
 
 /// 导出包名（与原项目一致）。
 const String kUserDataFileExtension = 'picadata';
@@ -98,14 +121,14 @@ const String kUserDataDefaultFileName = 'userData.$kUserDataFileExtension';
 /// 备份范围内唯一的收藏物理库文件名。
 const String kFavoriteDatabaseFileName = 'local_favorite.db';
 
-/// 高号设置里**允许被导入**的槽位。
+/// 高号设置里**允许被导入**的槽位（**新布局索引**）。
 ///
 /// 这些是"同版本显式字段"：包里真有这一项才覆盖，旧包没有就保留本机值。
-/// 不在表里的高号槽（含 132/137/180 三个 AI 标签槽、133/134/…、175/176/178/179）
-/// 一律**只保留本机值**：
+/// 不在表里的高号槽（含 180/182/183 三个 AI 标签槽，以及 167/168、143/172/
+/// 140/131 等）一律**只保留本机值**：
 ///
-/// - 132/137/180 是标签专用受保护 patch，导入不得取得写权限（§5.2.5）；
-///   这也自然满足"不能只恢复 180 却不恢复 132" —— 三个槽一起保本机。
+/// - 180/182/183（旧 132/137/180）是标签专用受保护 patch，导入不得取得写权限
+///   （§5.2.5）；这也自然满足"不能只恢复 183 却不恢复 180" —— 三个槽一起保本机。
 /// - 其余高号槽是各功能的私有状态（缓存策略、日志开关、打开方式、内存上限…），
 ///   旧备份没有权威，跨设备搬运还可能把不合适的值抄过去。
 const Map<int, String> kUserDataImportableHighSettings = <int, String>{
@@ -132,15 +155,27 @@ const int requireAuthOnResumeSettingIndex = 13;
 
 /// 永久保留在本机、导入时**绝不写**的设置槽。
 ///
+/// 键均为**新布局索引**：AI 提示词模板 180、初始化标记 182、默认标签迁移版本
+/// 183（旧 132/137/180）；22/13/90/91 属冻结前缀、索引不变。
+///
 /// 与 [kUserDataImportableHighSettings] 互补：这里列的是"明确禁止"，注释说明原因，
 /// 便于以后有人想顺手加回来时先看到理由。
+///
+/// **不要把 146（旧 152，Pixiv 专属下载目录）加进来**：它 > [kPicacomicSettingsPrefixLength]
+/// 且不在 [kUserDataImportableHighSettings]，导入循环结构上根本不会写它；加进来只是
+/// 改变 details 的受保护槽计数（行为空操作）。它的保障来自"前缀上限 + 白名单"这两个
+/// 结构本身，测试「导入后冷启动重读」也锁了"它不在任一集合里"。
 const Map<int, String> kUserDataImportProtectedSettings = <int, String>{
   aiPromptTemplatesSettingIndex: 'AI 提示词标签（受保护 patch，导入不取得写权限）',
   aiPromptTemplatesInitializedSettingIndex: 'AI 标签一次性初始化标记（同上）',
-  180: 'AI 默认标签迁移版本（同上）',
+  settingsPromptDefaultsMigrationSlot: 'AI 默认标签迁移版本（同上）',
   downloadDirectorySettingIndex:
       '下载目录：换机导入会把备份机路径写进本机，导致下载失败（对齐原项目保留本机）',
   requireAuthOnResumeSettingIndex: '回到前台强制登录开关：对齐原项目保留本机',
+  originalDownloadDirSettingIndex:
+      '原应用下载目录：导入会把备份机路径写进本机，导致扫描/读取失败（保留本机）',
+  localComicPathsSettingIndex:
+      '本地漫画路径列表：导入只合并数据，不接管本机扫描路径（保留本机）',
 };
 
 /// 导入 / 导出的结果。
@@ -636,7 +671,7 @@ class UserDataTransfer {
             '${groupsSnapshot.folders.length} 夹）');
       }
 
-      await _importSettings(entries, details);
+      await _importSettings(entries, details, warnings);
       // 原项目对象格式 appdata 里的屏蔽词/收藏标签（数组格式没有这两项，内部直接返回）。
       await _importOriginalProjectCollections(entries, details, warnings);
       if (entries['query_collections.json'] case final Uint8List bytes) {
@@ -851,11 +886,29 @@ class UserDataTransfer {
   /// "看起来生效、实际不准"的值，产品上决定只提示、不覆盖；同一份 appdata 里的
   /// 屏蔽词 / 收藏标签由 [_importOriginalProjectCollections] 单独导入。
   ///
+  /// ## 布局兼容（18 计划 §6.2 / §6.3 步骤 2.4，审查 M3）
+  ///
+  /// 包内 `settings` 可能是任意历史布局，取值/判覆盖分两条**互不混用**的轨道：
+  /// * **取值视图 `mapped`**：227 项新布局视图，由
+  ///   [mapImportedSettingsToCurrentLayout] 统一生成（旧布局/186/`'a1'` 包按
+  ///   90 条真映射搬值；`227+'1'` 包原样）；只能用来**取值/提交**；
+  /// * **原始长度 `importedRawLen`**：「包里到底有没有这一项」的唯一依据，全部
+  ///   交给 [settingsPackageCoversNewSlot] 查表判断。
+  ///
+  /// **绝不能用 `mapped.length` 判覆盖**：映射会把 95/181 等旧包补成 227 项，
+  /// 用它比长度会恒真——白名单高槽被默认值覆盖本机、短包保护全部失效（M3）。
+  /// 重排前这里直接用 `imported.length` 与新索引常量比较，重排后常量已经是
+  /// 新索引（108/137/191/221），必须改为「原始长度 + 索引查表」。
+  ///
+  /// 判读失败（损坏 / `227+''` / 未知章 / 187..226 / 元素非 String）→ **该包
+  /// 设置不导入并告警，保留本机**，不中断其它数据的导入（§6.2 补充规则 ⑤）。
+  ///
   /// 本文件只表达需要变化的槽位；实际持久化统一交给
   /// [Appdata.settingsCommit] 的共享提交协调器。
   static Future<void> _importSettings(
     Map<String, Uint8List> entries,
     List<String> details,
+    List<String> warnings,
   ) async {
     // 原项目打包时把 settings 改名为 appdata；两种名字都认。
     final raw = entries['appdata'] ?? entries['settings'];
@@ -863,7 +916,16 @@ class UserDataTransfer {
       details.add('跳过 设置（包里没有 appdata/settings）');
       return;
     }
-    final decoded = jsonDecode(utf8.decode(raw));
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(raw));
+    } catch (error) {
+      // 损坏设置包只跳过设置，不拖垮收藏/历史/cookie 等其它数据。
+      warnings.add('跳过 设置（appdata/settings 不是合法 JSON：$error；'
+          '保留本机设置，其它数据照常导入）');
+      return;
+    }
     if (decoded is! List) {
       // 原项目导出的是对象 {settings, firstUse, blockingKeywords, favoriteTags}
       // （上游 `PicaComic/lib/base.dart:243-248`）。本项目设置数组是"原项目纯追加"
@@ -871,50 +933,94 @@ class UserDataTransfer {
       // 导入对象格式的设置会写入"看起来生效、实际不准"的值，因此产品上决定
       // **不导入设置**；同一份 appdata 里的屏蔽词/收藏标签仍由
       // `_importOriginalProjectCollections` 导入。
-      //
-      // 非数组、也非对象的内容维持原来的提示（数组分支一字未动）。
       details.add(decoded is Map
           ? '跳过 设置（原项目设置与本项目槽位不完全对应，不导入；'
               '收藏、历史、屏蔽词、收藏标签仍会导入）'
           : '跳过 设置（内容不是数组）');
       return;
     }
-    final imported = decoded.map((e) => e?.toString() ?? '').toList();
 
-    // 只取前缀长度内的项；包比前缀短就取包的整个长度。
-    final take = imported.length < kPicacomicSettingsPrefixLength
-        ? imported.length
+    // 元素必须是字符串：与磁盘判读一致，**拒绝 `toString()` 猜值**（§6.2 S1）。
+    // 旧实现用 `e?.toString() ?? ''`，会把数字/对象猜成看似合法的设置值。
+    final values = <String>[];
+    for (var i = 0; i < decoded.length; i++) {
+      final item = decoded[i];
+      if (item is! String) {
+        warnings.add('跳过 设置（appdata/settings 第 $i 项不是字符串'
+            '（实际 ${item.runtimeType}）；拒绝 toString 猜值，保留本机设置）');
+        return;
+      }
+      values.add(item);
+    }
+
+    // 判读只认「原始长度 + 226 版本章」（§6.2 判读表；与磁盘迁移共用）。
+    final importedRawLen = values.length;
+    final layout = inspectSettingsPackageLayout(values);
+    if (layout == null) {
+      final chapter = importedRawLen == kSettingsSlotCount
+          ? '、版本章 "${values[kSettingsLayoutVersionSlot]}"'
+          : '';
+      warnings.add('跳过 设置（包内 settings 原始长度 $importedRawLen$chapter 不是'
+          '已知布局：既非旧布局（≤186）也非 227 + "$kSettingsLayoutVersionV1"；'
+          '保留本机设置）');
+      return;
+    }
+    final isFinalNewLayout = layout == SettingsPackageLayout.finalNewLayout;
+
+    // 取值视图：以当前 227 默认数组为基座，只搬包内真有的旧值；**不含版本章
+    // 写入**（226 只有迁移模块能写，导入 patch 结构上也不会包含它）。
+    final mapped = mapImportedSettingsToCurrentLayout(
+      raw: values,
+      layout: layout,
+      base: Appdata.defaultSettingsValues,
+    );
+
+    // **唯一覆盖判据 = 原始长度 + 索引查表**（M3；绝不使用 `mapped.length`）。
+    bool covers(int newIndex) => settingsPackageCoversNewSlot(
+          newIndex,
+          importedRawLen,
+          isFinalNewLayout: isFinalNewLayout,
+        );
+
+    // 前缀 0..94 恒等：包内长度与「新布局前缀」同值，保持原有 `min` 语义。
+    final take = importedRawLen < kPicacomicSettingsPrefixLength
+        ? importedRawLen
         : kPicacomicSettingsPrefixLength;
 
     final patch = <int, String>{};
     for (var i = 0; i < take; i++) {
-      // 受保护槽不参与导入：下载目录（22）与强制登录（13）对齐原项目保留本机值；
-      // 其余受保护槽（132/137/180）本就不在前缀内，这里一并防住。
+      // 受保护槽不参与导入：22（本应用下载目录）、13（强制登录）、90（原应用
+      // 下载目录）、91（本地漫画路径列表）都在前 95 项内，必须保留本机值；
+      // 其余受保护槽（新 180/182/183，即旧 132/137/180）本就不在前缀内，
+      // 这里一并防住。
       // 必须在这里跳过，否则下方"受保护槽不应进入 patch"的断言会直接抛错。
       if (kUserDataImportProtectedSettings.containsKey(i)) continue;
-      patch[i] = imported[i];
+      // 前缀恒等，取新布局视图与取原始包内值等价；统一走 mapped，避免两套读法。
+      patch[i] = mapped[i];
     }
 
-    // **171 不进 patch**（口径见下方 `_normalizeImportedHighSlots`）。
-    // 172/173/174 才显式取包内 raw 值 + 归一化。
-    if (imported.length > jmDownloadImageEncodingSettingIndex) {
+    // 高号白名单三槽：**包内真有旧/新索引对应项**才取包值 + 归一化。
+    // 221（漫画源派生 JSON，旧 171）不进 patch：它必须基于合并后的完整来源
+    // 配置重新编码，见下方 `_normalizeImportedHighSlots`；108/137/191 才显式取
+    // 包内 raw 值（旧 172/173/174；新包则是新索引）再归一化。
+    if (covers(jmDownloadImageEncodingSettingIndex)) {
       patch[jmDownloadImageEncodingSettingIndex] =
           normalizeJmDownloadImageEncoding(
-              imported[jmDownloadImageEncodingSettingIndex]);
+              mapped[jmDownloadImageEncodingSettingIndex]);
     }
-    if (imported.length > favoriteQueryDisplayOrderSettingIndex) {
+    if (covers(favoriteQueryDisplayOrderSettingIndex)) {
       patch[favoriteQueryDisplayOrderSettingIndex] =
           FavoriteQueryDisplayOrder.fromValue(
-                  imported[favoriteQueryDisplayOrderSettingIndex])
+                  mapped[favoriteQueryDisplayOrderSettingIndex])
               .value;
     }
-    if (imported.length > aiChineseReasoningSettingIndex) {
+    if (covers(aiChineseReasoningSettingIndex)) {
       patch[aiChineseReasoningSettingIndex] =
           normalizeAiChineseReasoningEnabled(
-              imported[aiChineseReasoningSettingIndex]);
+              mapped[aiChineseReasoningSettingIndex]);
     }
 
-    // 132/137/180 与其余高号槽一律不出现于 patch —— 见常量注释。
+    // 180/182/183（旧 132/137/180）与其余高号槽一律不出现于 patch —— 见常量注释。
     for (final index in kUserDataImportProtectedSettings.keys) {
       if (patch.containsKey(index)) {
         throw StateError('内部错误：受保护设置槽 $index 不应进入导入 patch');
@@ -924,24 +1030,28 @@ class UserDataTransfer {
     await _commitSettingsPatch(
       patch,
       reason: 'userDataImport',
-      imported: imported,
+      imported: mapped,
+      importedRawLen: importedRawLen,
+      isFinalNewLayout: isFinalNewLayout,
       targetMode: patch.containsKey(managedDataSourceModeSettingIndex)
           ? normalizeManagedDataSourceMode(
               patch[managedDataSourceModeSettingIndex])
           : null,
     );
 
-    // 前缀里被保护跳过的槽数：22/13 都在前 95 项内，所以实际覆盖项数要减去它们，
-    // details 必须报"真正写下去"的项数，不能还按 take 说。
+    // 覆盖项数按**原始包长度**计算（不能用 `mapped.length`）：22/13/90/91 都在
+    // 前 95 项内，实际覆盖项数要先减去被保护跳过的前缀槽；高号项数则是 patch
+    // 里除前缀外的部分。details 必须报"真正写下去"的项数，不能按补齐后的长度说。
     final protectedInPrefix = kUserDataImportProtectedSettings.keys
         .where((index) => index < take)
         .length;
     final coveredPrefix = take - protectedInPrefix;
+    final coveredHigh = patch.length - coveredPrefix;
     final protectedKept = kUserDataImportProtectedSettings.keys.length;
-    details.add('设置（覆盖前 $coveredPrefix 项与 '
-        '${patch.length - coveredPrefix} 个同版本高号项，'
+    details.add('设置（覆盖前 $coveredPrefix 项与 $coveredHigh 个同版本高号项，'
         '保留本机 $protectedKept 个受保护槽及其余新增项；'
-        '下载目录与强制登录保留本机值）');
+        '下载目录、原应用下载目录、本地漫画路径与强制登录保留本机值；'
+        '包内 settings 原始长度 $importedRawLen，覆盖判据按原始长度 + 索引查表）');
   }
 
   /// 原项目对象格式 `appdata` 里的屏蔽词与收藏标签并入 `QueryCollections`。
@@ -1116,14 +1226,29 @@ class UserDataTransfer {
   /// 4. F2 在租约内应用 runtime（切 mode/override、重开句柄），然后返回。
   ///
   /// 不改 mode 时直接 commitPatch，不走租约（不无谓冻结组结构）。
+  ///
+  /// ## 入参区分（18 计划 §6.3 步骤 2.4，M3）
+  ///
+  /// * [imported]：包内 settings 的**新布局取值视图**（227 项，只用于取值/重算）；
+  /// * [importedRawLen]：包的**原始长度**，是「包内是否真有某项」的唯一判据依据；
+  /// * [isFinalNewLayout]：包是否为 `227+'1'` 最终新布局（`'a1'` 过渡包必须传
+  ///   false，否则新布局新增预留槽会被误判成「包内已有」）。
+  ///
+  /// **两者不得混用**：视图只取值，判覆盖一律用原始长度 + 索引查表。
   static Future<void> _commitSettingsPatch(
     Map<int, String> patch, {
     required String reason,
     required List<String> imported,
+    required int importedRawLen,
+    required bool isFinalNewLayout,
     String? targetMode,
   }) async {
-    void normalize(List<String> merged) =>
-        _normalizeImportedHighSlots(merged, imported: imported);
+    void normalize(List<String> merged) => _normalizeImportedHighSlots(
+          merged,
+          imported: imported,
+          importedRawLen: importedRawLen,
+          isFinalNewLayout: isFinalNewLayout,
+        );
 
     if (targetMode == null) {
       await appdata.settingsCommit.commitPatch(
@@ -1152,28 +1277,49 @@ class UserDataTransfer {
 
   /// 合并后的**纯值归一化**：只重算派生槽，不碰文件、不 await、不持锁回调。
   ///
-  /// ## 171 的口径（按 B 对 HEAD 原实现的逐项核对）
+  /// ## 221（漫画源派生 JSON，旧 171）的口径
   ///
-  /// 原实现里 171 **从来不是**"包内 raw 值直接覆盖"的槽：
-  /// `sourceConfig.writeTo(current)` 是把**派生结果**写回 171。派生输入有两路：
-  /// - 包内长包（≥172）走 `ComicSourceSettings.fromSettings(imported)`，即包内 171
-  ///   本身可以参与解析 —— 这条**现代长包兼容分支必须保留**；
-  /// - 包内短包则按缺失字段回落到 `previous`（本机既有配置）：enabled（含 82 的四个
-  ///   旧源特殊处理）、defaultSearchSource（63）、三个 section 的 pageOrder/
-  ///   pageVisibility（67/68/77）、以及不足 95 时的 automaticCheckIn。
+  /// 221 **从来不是**"包内 raw 值直接覆盖"的槽：`sourceConfig.encode()` 是把
+  /// **派生结果**写回。派生输入有两路：
+  /// - 包内真有该派生值（旧 `rawLen > 171`，即 `covers(221)`）时，走
+  ///   `ComicSourceSettings.fromSettings(imported)`，即包内 221（旧 171）本身
+  ///   可以参与解析 —— 这条**现代长包兼容分支必须保留**；
+  /// - 包内没有该派生值（短包）则按缺失字段回落到 `previous`（本机既有配置）：
+  ///   enabled（含 82 的四个旧源特殊处理）、defaultSearchSource（63）、三个
+  ///   section 的 pageOrder/pageVisibility（67/68/77）、以及不足 95 时的
+  ///   automaticCheckIn。
+  ///
+  /// ## 为什么「包内有没有」必须用**原始包长度**
+  ///
+  /// 这里收到的是 `imported` = 新布局取值视图（227 项），它的长度恒为 227。
+  /// 旧实现直接比 `imported.length <= comicSourceSettingsIndex`（旧常量 171）——
+  /// 那在"包内数组"语义下等价于"包内没有派生槽"；重排后常量变成新 221，再比
+  /// 视图长度会恒假，短包保护全部失效。因此：
+  /// * 分支入口与 `preferLegacy` 一律用
+  ///   `!settingsPackageCoversNewSlot(comicSourceSettingsIndex, importedRawLen)`
+  ///   （等价于 HEAD 的 `原始长度 <= 旧 171`）；
+  /// * 内部短包阈值 `importedRawLen <= 82/63/67/68/77` 与
+  ///   `importedRawLen < 95` **保持原阈值与原运算符**不变——它们描述的是包内
+  ///   旧布局字段的边界，跟新布局常量无关，只把比较对象换成原始长度。
+  ///
+  /// 派生输入里对 221 的读取因此是安全的：`fromSettings` 只在 covers 成立时才
+  /// 读 `imported[221]`，否则 `preferLegacy: true` 完全不读它。
   ///
   /// 关键差别在**基线**：原实现拿的是函数开头那次 `readAuthoritative`（早快照），
   /// 而现在这段跑在协调器队列内、`merged` 是**最新权威 + 本次 patch** 的结果。
   /// 所以这里用 `merged` 当 previous，才能保证并发提交的成功字段不被回滚
   /// —— 这正是"patch/normalize 在共同队列最新权威基础上保短包未授权字段"。
   ///
-  /// 172/173/174 只做值域归一化（它们的 raw 值已由 patch 带进来）。
+  /// 108/137/191（旧 172/173/174）只做值域归一化（它们的 raw 值已由 patch 带进来）。
   ///
-  /// **受保护三槽（132/137/180）在这里一字节都不动**；协调器另外保证普通补丁
-  /// 拿不到这三槽的写权限。这里再断言一次，是为了防止有人往 patch 里偷偷加。
+  /// **受保护三槽（新布局 180/182/183，旧 132/137/180）在这里一字节都不动**；
+  /// 协调器另外保证普通补丁拿不到这三槽的写权限。这里再断言一次，是为了防止
+  /// 有人往 patch 里偷偷加。
   static void _normalizeImportedHighSlots(
     List<String> merged, {
     required List<String> imported,
+    required int importedRawLen,
+    required bool isFinalNewLayout,
   }) {
     void ensureLength(int index) {
       while (merged.length <= index) {
@@ -1181,26 +1327,36 @@ class UserDataTransfer {
       }
     }
 
+    // 覆盖判据：只认原始包长度 + 索引查表（M3）。`imported` 只用于取值。
+    bool covers(int newIndex) => settingsPackageCoversNewSlot(
+          newIndex,
+          importedRawLen,
+          isFinalNewLayout: isFinalNewLayout,
+        );
+
     // previous = 合并后（= 最新权威 + 本次前缀 patch）的数组。
     final previousSourceConfig = ComicSourceSettings.fromSettings(merged);
+    final coversComicSource = covers(comicSourceSettingsIndex);
     final sourceConfig = ComicSourceSettings.fromSettings(imported,
-        preferLegacy: imported.length <= comicSourceSettingsIndex);
-    if (imported.length <= comicSourceSettingsIndex) {
+        preferLegacy: !coversComicSource);
+    if (!coversComicSource) {
       // 短包对"它根本没有的字段"没有权威：一律保合并后的本机值。
       // 即使是完整旧包也不能重新启用后来才有的 custom/Pixiv/Komiic 源。
+      // 阈值 82/63/67/68/77 与 95 是**旧布局字段边界**，保持原值原运算符；
+      // 只把 `imported.length` 换成 `importedRawLen`（M3）。
       for (final entry in previousSourceConfig.enabled.entries) {
-        if (imported.length <= 82 ||
+        if (importedRawLen <= 82 ||
             !{'picacg', 'ehentai', 'jm', 'nhentai'}.contains(entry.key)) {
           sourceConfig.enabled[entry.key] = entry.value;
         }
       }
-      if (imported.length <= 63) {
+      if (importedRawLen <= 63) {
         sourceConfig.defaultSearchSource =
             previousSourceConfig.defaultSearchSource;
       }
       for (final section
           in {'category': 67, 'favorites': 68, 'explore': 77}.entries) {
-        if (imported.length <= section.value) {
+        if (importedRawLen <= section.value) {
           if (previousSourceConfig.pageOrder[section.key] != null) {
             sourceConfig.pageOrder[section.key] =
                 List.of(previousSourceConfig.pageOrder[section.key]!);
@@ -1210,7 +1366,7 @@ class UserDataTransfer {
               .where((entry) => entry.key.startsWith('${section.key}/')));
         }
       }
-      if (imported.length < kPicacomicSettingsPrefixLength) {
+      if (importedRawLen < kPicacomicSettingsPrefixLength) {
         sourceConfig.automaticCheckIn
             .addAll(previousSourceConfig.automaticCheckIn);
       }

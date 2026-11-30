@@ -133,7 +133,7 @@ Future<void> ensureHistoryBeforeRead(DownloadedItem comic,
   if (cover.isEmpty) {
     cover = resolveLocalComicCoverPath(comic, legacyTargets: legacyTargets);
   }
-  // 压缩包产物（Pixiv 打包开关 `settings[154]`）的封面**不在磁盘上**，而在包里：
+  // 压缩包产物（Pixiv 打包开关 `settings[148]`）的封面**不在磁盘上**，而在包里：
   // 上面那条链是**同步**的，只认磁盘路径（`File(...).existsSync()`），
   // 对 `archive://` 与包内的 `cover.jpg` 都看不见。
   //

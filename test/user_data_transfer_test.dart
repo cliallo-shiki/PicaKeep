@@ -24,20 +24,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/cover_local_owners.dart';
 import 'package:picakeep/foundation/cover_owner_bindings.dart';
+import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
+import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorite_groups_transfer.dart';
+import 'package:picakeep/foundation/local_library_settings.dart'
+    show
+        originalDownloadDirSettingIndex,
+        localComicPathsSettingIndex,
+        decodeLocalComicPathList;
+import 'package:picakeep/foundation/pixiv_download_naming.dart'
+    show pixivDownloadDirSettingIndex;
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:picakeep/foundation/user_data_transfer_sqlite.dart';
 import 'package:picakeep/foundation/work_cover_resolver.dart';
@@ -145,6 +158,29 @@ const String folderTableSql = 'CREATE TABLE "%s"('
 
 String folderTable(String name) => folderTableSql.replaceFirst('%s', name);
 
+/// 当前布局默认数组夹具：227 项 + 226 盖当前版本章 `'1'`。
+///
+/// 18 计划后**不能**直接把 `Appdata().settings` 写盘：它的 226 是空串，冷读 / 协调
+/// 器判读会命中「227 + 空章」阻断态（计划 §6.2 表第 7 行），而且一次永久阻断会
+/// 通过进程级 PathState 波及同文件后续用例。
+List<String> currentLayoutDefaults() {
+  final values = List<String>.of(Appdata().settings);
+  values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+  return values;
+}
+
+/// 本机当前布局夹具：227 项（可增长），前 181 项填 [fill]、其余空串。
+///
+/// **必须 growable**：`ComicSourceSettings.writeTo` 会写新 221 槽；`filled(181)`
+/// 这种固定长度列表会抛 `Cannot add to a fixed-length list`。
+List<String> localLayoutFixture(String fill) {
+  final values = List<String>.filled(kSettingsSlotCount, '', growable: true);
+  for (var i = 0; i < 181; i++) {
+    values[i] = fill;
+  }
+  return values;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   open.overrideFor(
@@ -246,6 +282,10 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    // 18 计划：布局迁移的永久阻断是**进程级**状态（按 PathState 缓存），一个用例
+    // 踩到「227 + 空章」等阻断后，后续用例的所有提交都会继承 notRetryable 阻断。
+    // 每个用例都从干净协调器状态开始，失败只留在失败的那一例。
+    SettingsCommitCoordinator.debugResetAllPathState();
     appdata.favoriteTags = {};
     appdata.blockingKeyword = [];
     UserDataTransfer.resetIntegrationHooks();
@@ -611,8 +651,9 @@ void main() {
             sourceBytes:
                 buildDb((db) => db.execute('CREATE TABLE t (id integer)')),
             debugIoHook: (path, actualPoint) async {
-              if (actualPoint == point)
+              if (actualPoint == point) {
                 throw FileSystemException('injected $point', path);
+              }
             },
           ),
           throwsA(isA<FileSystemException>()),
@@ -1557,8 +1598,9 @@ void main() {
           sourceBytes: bytes,
           batchSize: 1,
           onProgress: (copied, table) {
-            if (copied == 2)
+            if (copied == 2) {
               throw StateError('interrupt after negative rowids');
+            }
           },
         ),
         throwsA(isA<StateError>()),
@@ -1609,7 +1651,7 @@ void main() {
   // ── 导出 ────────────────────────────────────────────────────────────────
 
   test('查询收藏和屏蔽词备份导入后重读且不覆盖既有查询', () async {
-    final displaySettings = Appdata().settings;
+    final displaySettings = currentLayoutDefaults();
     displaySettings[favoriteQueryDisplayOrderSettingIndex] =
         FavoriteQueryDisplayOrder.sourceTypeContent.value;
     await writeFile('settings', displaySettings);
@@ -1694,8 +1736,9 @@ void main() {
   test(
       'source settings explicit imports round-trip new values and re-migrate legacy',
       () async {
-    final unknownIndex = Appdata().settings.length;
-    final exported = List<String>.filled(unknownIndex + 1, '');
+    // 本机 / 导出包都必须是当前布局（227 + '1'）：旧长度盘会被先迁移，或导出时
+    // 被协调器补齐成「227 + 空章」包（再导入会被判成未知布局拒绝）。
+    final exported = currentLayoutDefaults();
     final config = ComicSourceSettings(defaultSearchSource: 'jm', enabled: {
       'ehentai': false
     }, pageOrder: {
@@ -1707,13 +1750,17 @@ void main() {
     await writeFile('settings', exported);
     final package = p.join(workspace.path, 'roundtrip.picadata');
     expect((await UserDataTransfer.export(outFile: package)).ok, isTrue);
-    await writeFile('settings', List<String>.filled(unknownIndex + 1, 'keep'));
+    await writeFile('settings', currentLayoutDefaults());
     expect((await UserDataTransfer.import(package)).ok, isTrue);
     var restored = ComicSourceSettings.fromSettings(readSettings());
     expect(restored.defaultSearchSource, 'jm');
     expect(restored.isEnabled('ehentai'), isFalse);
     expect(restored.automaticCheckIn['jm'], isTrue);
-    expect(readSettings()[unknownIndex], 'keep');
+    // 226 是版本章：导入 patch 结构上永远不含它，round-trip 后必须保持 '1'
+    // （旧用例用「超出数组长度的哨兵」验证同一意图，新布局里它就是 226）。
+    expect(readSettings()[kSettingsLayoutVersionSlot],
+        kCurrentSettingsLayoutVersion,
+        reason: '版本章不得随导入改变');
     final legacy = List<String>.filled(95, '');
     legacy[82] = '111110';
     legacy[63] = 'picacg';
@@ -1732,7 +1779,7 @@ void main() {
   test(
       'same-version JM encoding round-trip restores mode while legacy import preserves it',
       () async {
-    final current = List<String>.filled(173, '');
+    final current = currentLayoutDefaults();
     current[jmDownloadImageEncodingSettingIndex] =
         JmDownloadImageEncoding.legacyJpeg.value;
     await writeFile('settings', current);
@@ -1760,14 +1807,14 @@ void main() {
     final shortPackage = p.join(workspace.path, 'jm-legacy.picadata');
     await File(shortPackage)
         .writeAsBytes(buildPackage(settings: List<String>.filled(95, '')));
-    final targetPng = List<String>.from(Appdata().settings);
+    final targetPng = currentLayoutDefaults();
     targetPng[jmDownloadImageEncodingSettingIndex] =
         JmDownloadImageEncoding.losslessPng.value;
     await writeFile('settings', targetPng);
     expect((await UserDataTransfer.import(shortPackage)).ok, isTrue);
     expect(readSettings()[jmDownloadImageEncodingSettingIndex],
         JmDownloadImageEncoding.losslessPng.value);
-    final targetJpeg = List<String>.from(Appdata().settings);
+    final targetJpeg = currentLayoutDefaults();
     targetJpeg[jmDownloadImageEncodingSettingIndex] =
         JmDownloadImageEncoding.legacyJpeg.value;
     await writeFile('settings', targetJpeg);
@@ -1779,7 +1826,9 @@ void main() {
   test(
       'short legacy backup preserves missing source fields and later disabled sources',
       () async {
-    final current = List<String>.filled(172, '');
+    // 本机当前布局夹具（227 + '1'）：旧长度盘会被先迁移，或导出时被补齐成
+    // 「227 + 空章」包（再导入会被判成未知布局拒绝）。
+    final current = currentLayoutDefaults();
     ComicSourceSettings(defaultSearchSource: 'jm', enabled: {
       'ehentai': false,
       'custom_sample': false,
@@ -1816,9 +1865,11 @@ void main() {
 
   group('导入 settings', () {
     test('只覆盖原项目含义一致的前 95 项，保留本应用新增项', () async {
-      final current = List<String>.filled(121, 'old');
-      current[120] = 'KEEP-121';
-      current[100] = 'KEEP-101';
+      // 本机当前布局盘（227 + '1'）：95/100/120 都是导入不会触碰的高号槽。
+      final current = currentLayoutDefaults()
+        ..[95] = 'old'
+        ..[100] = 'KEEP-101'
+        ..[120] = 'KEEP-121';
       await writeFile('settings', current);
 
       final imported = List<String>.filled(95, 'new');
@@ -1829,7 +1880,7 @@ void main() {
 
       expect(result.ok, isTrue, reason: result.message);
       final settings = readSettings();
-      expect(settings.length, Appdata().settings.length);
+      expect(settings.length, kSettingsSlotCount);
       expect(settings[0], 'new');
       expect(settings[94], 'new');
       expect(settings[95], 'old');
@@ -1838,7 +1889,8 @@ void main() {
     });
 
     test('包里有更多项时也只取前 95 项', () async {
-      await writeFile('settings', List<String>.filled(121, 'old'));
+      final local = currentLayoutDefaults()..[95] = 'old';
+      await writeFile('settings', local);
       final imported = List<String>.generate(121, (i) => 'v$i');
       final pkg = p.join(workspace.path, 's2.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
@@ -1850,29 +1902,31 @@ void main() {
       expect(settings[95], 'old', reason: '第 96 项起应保持本应用原值');
     });
 
-    test('132/137/180 与其它高号槽一律保本机，174 按包恢复', () async {
-      final current = List<String>.filled(181, 'local');
-      // 本机 AI 标签三槽与几个私有高号槽。
+    test('受保护 180/182/183 与其它高号槽一律保本机，白名单 191 按包恢复', () async {
+      // 本机：当前布局 227 项；受保护三槽与新私有高号槽写本机值。
+      final current = localLayoutFixture('local');
       current[aiPromptTemplatesSettingIndex] =
           '[{"name":"本机标签","prompt":"本机提示词"}]';
       current[aiPromptTemplatesInitializedSettingIndex] = '1';
-      current[180] = '1';
-      current[175] = '2';
-      current[176] = '1';
-      current[178] = '1';
-      current[179] = '64';
+      current[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+      current[exploreCachePolicySettingIndex] = '2';
+      current[aiCapabilityReadAppLogsSettingIndex] = '1';
+      current[historyOpenModeSettingIndex] = '1';
+      current[jmRecombineMemorySettingIndex] =
+          JmRecombineMemoryLimit.mib192.value;
       current[aiChineseReasoningSettingIndex] = '0';
       await writeFile('settings', current);
 
+      // 旧布局 181 项包：值写在旧索引位置，导入侧按真映射生成新布局视图。
       final imported = List<String>.filled(181, 'pkg');
-      imported[aiPromptTemplatesSettingIndex] = '[{"name":"包内标签"}]';
-      imported[aiPromptTemplatesInitializedSettingIndex] = '0';
-      imported[180] = '0';
-      imported[175] = '1';
-      imported[176] = '0';
-      imported[178] = '0';
-      imported[179] = '256';
-      imported[aiChineseReasoningSettingIndex] = '1';
+      imported[132] = '[{"name":"包内标签"}]'; // 旧 132 → 新 180（受保护）
+      imported[137] = '0'; // 旧 137 → 新 182（受保护）
+      imported[180] = '0'; // 旧 180 → 新 183（受保护）
+      imported[175] = '1'; // 旧 175 → 新 143（保本机）
+      imported[176] = '0'; // 旧 176 → 新 172（保本机）
+      imported[178] = '0'; // 旧 178 → 新 140（保本机）
+      imported[179] = JmRecombineMemoryLimit.mib256.value; // 旧 179 → 新 131
+      imported[174] = '1'; // 旧 174 → 新 191（白名单，按包恢复）
       final pkg = p.join(workspace.path, 'protected.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
 
@@ -1884,21 +1938,23 @@ void main() {
       expect(settings[aiPromptTemplatesSettingIndex],
           '[{"name":"本机标签","prompt":"本机提示词"}]');
       expect(settings[aiPromptTemplatesInitializedSettingIndex], '1');
-      expect(settings[180], '1', reason: '不能只恢复 180 而不恢复 132，也不能单独覆盖 180');
+      expect(settings[aiPromptTagDefaultsMigrationSettingIndex], '1',
+          reason: '标签族三槽是一个整体，不能只恢复其一');
       // 其余高号槽保持本机。
-      expect(settings[175], '2');
-      expect(settings[176], '1');
-      expect(settings[178], '1');
-      expect(settings[179], '64');
-      // 白名单里的 174 按包恢复。
+      expect(settings[exploreCachePolicySettingIndex], '2');
+      expect(settings[aiCapabilityReadAppLogsSettingIndex], '1');
+      expect(settings[historyOpenModeSettingIndex], '1');
+      expect(settings[jmRecombineMemorySettingIndex],
+          JmRecombineMemoryLimit.mib192.value);
+      // 白名单新 191（旧 174）按包恢复。
       expect(settings[aiChineseReasoningSettingIndex], '1');
       // 前缀仍按包覆盖。
       expect(settings[0], 'pkg');
     });
 
-    test('旧包没有 174 时保留本机值', () async {
-      final current = List<String>.filled(181, 'local');
-      current[aiChineseReasoningSettingIndex] = '1';
+    test('旧包没有白名单 191（旧 174）时保留本机值', () async {
+      final current = currentLayoutDefaults()
+        ..[aiChineseReasoningSettingIndex] = '1';
       await writeFile('settings', current);
       final pkg = p.join(workspace.path, 'no174.picadata');
       await File(pkg)
@@ -1907,11 +1963,11 @@ void main() {
       expect(readSettings()[aiChineseReasoningSettingIndex], '1');
     });
 
-    test('包内 174 为非法值时归一化而不是照抄', () async {
-      final current = List<String>.filled(181, '');
-      await writeFile('settings', current);
+    test('包内白名单 191（旧 174）为非法值时归一化而不是照抄', () async {
+      await writeFile('settings', currentLayoutDefaults());
+      // 旧布局 181 项包：旧 174 → 新 191。
       final imported = List<String>.filled(181, '');
-      imported[aiChineseReasoningSettingIndex] = 'not-a-bool';
+      imported[174] = 'not-a-bool';
       final pkg = p.join(workspace.path, 'bad174.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
       expect((await UserDataTransfer.import(pkg)).ok, isTrue);
@@ -1920,25 +1976,28 @@ void main() {
     });
 
     test('导入设置走真实 appdata.settingsCommit：前缀覆盖，受保护三槽不动', () async {
-      final local = List<String>.filled(181, 'local');
+      final local = localLayoutFixture('local')
+        ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
       local[aiPromptTemplatesSettingIndex] =
           '[{"name":"本机标签","prompt":"本机提示词"}]';
       local[aiPromptTemplatesInitializedSettingIndex] = '1';
-      local[180] = '1';
-      local[175] = '2';
-      local[176] = '1';
+      local[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+      local[exploreCachePolicySettingIndex] = '2';
+      local[aiCapabilityReadAppLogsSettingIndex] = '1';
       local[aiChineseReasoningSettingIndex] = '0';
       await writeFile('settings', local);
       // 真实协调器：冷读基线要与盘面一致，否则它会按"本次改动"重写整份数组。
+      // （本机盘已是 227 + '1'，冷读不会再迁移。）
       await appdata.readSettings(await SharedPreferences.getInstance());
 
+      // 旧布局 181 项包：旧 132/137/180/175/176/174 由真映射落到新布局。
       final imported = List<String>.filled(181, 'pkg');
-      imported[aiPromptTemplatesSettingIndex] = '[{"name":"包内标签"}]';
-      imported[aiPromptTemplatesInitializedSettingIndex] = '0';
+      imported[132] = '[{"name":"包内标签"}]';
+      imported[137] = '0';
       imported[180] = '0';
       imported[175] = '1';
       imported[176] = '0';
-      imported[aiChineseReasoningSettingIndex] = '1';
+      imported[174] = '1';
       final pkg = p.join(workspace.path, 'protected.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
 
@@ -1950,22 +2009,24 @@ void main() {
       expect(settings[aiPromptTemplatesSettingIndex],
           '[{"name":"本机标签","prompt":"本机提示词"}]');
       expect(settings[aiPromptTemplatesInitializedSettingIndex], '1');
-      expect(settings[180], '1', reason: '不能只恢复 180 却不恢复 132，也不能单独覆盖 180');
+      expect(settings[aiPromptTagDefaultsMigrationSettingIndex], '1',
+          reason: '标签族三槽是一个整体，不能只恢复其一');
       // 其余高号槽保本机。
-      expect(settings[175], '2');
-      expect(settings[176], '1');
-      // 白名单 174 按包恢复。
+      expect(settings[exploreCachePolicySettingIndex], '2');
+      expect(settings[aiCapabilityReadAppLogsSettingIndex], '1');
+      // 白名单新 191（旧 174）按包恢复。
       expect(settings[aiChineseReasoningSettingIndex], '1');
       // 前缀按包覆盖。
       expect(settings[0], 'pkg');
-      // 171 不是 raw 导入：它必须是合法的派生 JSON。
+      // 新 221（旧 171）不是 raw 导入：它必须是合法的派生 JSON。
       expect(settings[comicSourceSettingsIndex], isNotEmpty);
       expect(() => jsonDecode(settings[comicSourceSettingsIndex]),
           returnsNormally);
     });
 
     test('旧短包（2 项）对 63/67/68/77/82/95 全无权威，全部保本机', () async {
-      final local = List<String>.filled(181, '');
+      // 本机：当前布局 227 项，221（旧 171）写入完整来源配置。
+      final local = currentLayoutDefaults();
       ComicSourceSettings(
         defaultSearchSource: 'jm',
         enabled: {'ehentai': false, 'custom_sample': false, 'pixiv': false},
@@ -1995,7 +2056,8 @@ void main() {
     });
 
     test('完整旧包（95 项）：前缀有权威，后来源仍保本机', () async {
-      final local = List<String>.filled(181, '');
+      // 本机：当前布局 227 项，221（旧 171）写入完整来源配置。
+      final local = currentLayoutDefaults();
       ComicSourceSettings(
         defaultSearchSource: 'jm',
         // 后来源（不在 82 位掩码的 4 个有效位里）显式设为 false：若旧包导入
@@ -2045,8 +2107,8 @@ void main() {
       expect(restored.automaticCheckIn, isEmpty);
     });
 
-    test('现代长包：包内 171 参与解析，172/173/174 raw 值生效', () async {
-      final local = List<String>.filled(181, '');
+    test('现代长包：包内旧 171 参与解析，旧 172/173/174 raw 值生效', () async {
+      final local = currentLayoutDefaults();
       local[jmDownloadImageEncodingSettingIndex] =
           JmDownloadImageEncoding.legacyJpeg.value;
       local[favoriteQueryDisplayOrderSettingIndex] =
@@ -2055,20 +2117,24 @@ void main() {
       await writeFile('settings', local);
       await appdata.readSettings(await SharedPreferences.getInstance());
 
+      // 旧布局 181 项长包：旧 171 是漫画源派生槽（真映射 → 新 221），旧
+      // 172/173/174 映射到新 108/137/191。旧索引用反向表取，不在夹具里手写
+      // 第二份映射真相。
+      final legacyComicSourceSlot =
+          oldIndexOfNewSettingSlot(comicSourceSettingsIndex)!;
+      expect(legacyComicSourceSlot, 171);
       final package = List<String>.filled(181, '');
-      ComicSourceSettings(
+      package[legacyComicSourceSlot] = ComicSourceSettings(
         defaultSearchSource: 'jm',
         enabled: {'ehentai': false},
         pageOrder: {
           'favorites': ['jm', 'ehentai'],
         },
         automaticCheckIn: {'jm': true},
-      ).writeTo(package);
-      package[jmDownloadImageEncodingSettingIndex] =
-          JmDownloadImageEncoding.losslessPng.value;
-      package[favoriteQueryDisplayOrderSettingIndex] =
-          FavoriteQueryDisplayOrder.sourceTypeContent.value;
-      package[aiChineseReasoningSettingIndex] = '1';
+      ).encode();
+      package[172] = JmDownloadImageEncoding.losslessPng.value;
+      package[173] = FavoriteQueryDisplayOrder.sourceTypeContent.value;
+      package[174] = '1';
       final pkg = p.join(workspace.path, 'modern_long.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: package));
       final result = await UserDataTransfer.import(pkg);
@@ -2087,11 +2153,14 @@ void main() {
       expect(settings[aiChineseReasoningSettingIndex], '1');
     });
 
-    test('数组格式包：下载目录(22)与强制登录(13)保留本机，其它前缀照常覆盖', () async {
-      final local = List<String>.filled(121, 'local');
-      local[0] = 'local-0';
-      local[downloadDirectorySettingIndex] = '/local/download';
-      local[requireAuthOnResumeSettingIndex] = '0';
+    test('数组格式包：22/13/90/91 保留本机，其它前缀照常覆盖', () async {
+      // 本机：当前布局 227 + '1'（旧长度的本机盘会先被迁移，断言对象变成迁移产物）。
+      final local = currentLayoutDefaults()
+        ..[0] = 'local-0'
+        ..[downloadDirectorySettingIndex] = '/local/download'
+        ..[requireAuthOnResumeSettingIndex] = '0'
+        ..[originalDownloadDirSettingIndex] = '/local/original'
+        ..[localComicPathsSettingIndex] = '["/local/comics"]';
       await writeFile('settings', local);
       // 真实协调器：冷读基线要与盘面一致，否则它会按"本次改动"重写整份数组。
       await appdata.readSettings(await SharedPreferences.getInstance());
@@ -2100,6 +2169,8 @@ void main() {
       imported[0] = 'pkg-0';
       imported[downloadDirectorySettingIndex] = '/backup/download';
       imported[requireAuthOnResumeSettingIndex] = '1';
+      imported[originalDownloadDirSettingIndex] = '';
+      imported[localComicPathsSettingIndex] = '[]';
       final pkg = p.join(workspace.path, 'array_protected.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
 
@@ -2113,11 +2184,94 @@ void main() {
       // 受保护槽保留本机值（对齐原项目 readDataFromJson 的"还原本机值"动作）。
       expect(settings[downloadDirectorySettingIndex], '/local/download');
       expect(settings[requireAuthOnResumeSettingIndex], '0');
-      // 数组分支文案仍以原文开头，并明确提示这两个槽保本机。
+      expect(settings[originalDownloadDirSettingIndex], '/local/original',
+          reason: '90 原应用下载目录：包内旧空值不得覆盖本机选择');
+      expect(decodeLocalComicPathList(settings[localComicPathsSettingIndex]),
+          ['/local/comics'],
+          reason: '91 本地漫画路径列表：导入只合并数据，不接管本机扫描路径');
+      // 数组分支文案仍以原文开头，并明确提示受保护槽保本机。
       expect(result.details.any((line) => line.contains('设置（覆盖前')), isTrue);
       expect(
-          result.details.any((line) => line.contains('下载目录与强制登录保留本机值')),
+          result.details.any((line) =>
+              line.contains('下载目录、原应用下载目录、本地漫画路径与强制登录保留本机值')),
           isTrue);
+    });
+
+    test('导入后冷启动重读：22/90/91 仍是本机值，146 未被导入', () async {
+      // 本机：当前布局 227 + '1'；146 是新布局的 Pixiv 下载目录槽（旧 152）。
+      final local = currentLayoutDefaults()
+        ..[downloadDirectorySettingIndex] = '/local/download'
+        ..[originalDownloadDirSettingIndex] = '/local/original'
+        ..[localComicPathsSettingIndex] = '["/local/comics"]'
+        ..[pixivDownloadDirSettingIndex] = '/local/pixiv';
+      await writeFile('settings', local);
+      await appdata.readSettings(await SharedPreferences.getInstance());
+
+      // 95 项包放不下高号白名单槽：结构上 146 不会被导入。
+      final imported = List<String>.filled(95, 'pkg');
+      imported[downloadDirectorySettingIndex] = '/backup/download';
+      imported[originalDownloadDirSettingIndex] = '';
+      imported[localComicPathsSettingIndex] = '[]';
+      final pkg = p.join(workspace.path, 'cold_reload.picadata');
+      await File(pkg).writeAsBytes(buildPackage(settings: imported));
+
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+
+      // ① 直接读盘：22/90/91 保持本机，152 也没被写。
+      final settings = readSettings();
+      expect(settings[downloadDirectorySettingIndex], '/local/download');
+      expect(settings[originalDownloadDirSettingIndex], '/local/original');
+      expect(decodeLocalComicPathList(settings[localComicPathsSettingIndex]),
+          ['/local/comics']);
+      expect(settings[pixivDownloadDirSettingIndex], '/local/pixiv');
+
+      // ② 模拟进程冷启动：丢掉协调器的队列/基线记忆，再从盘面重读。
+      //    只断言内存不算过 —— 冷读以盘面为准（base.dart 的 readSettings）。
+      SettingsCommitCoordinator.debugResetAllPathState();
+      await appdata.readSettings(await SharedPreferences.getInstance());
+      expect(appdata.settings[downloadDirectorySettingIndex],
+          '/local/download');
+      expect(
+          appdata.settings[originalDownloadDirSettingIndex], '/local/original');
+      expect(
+          decodeLocalComicPathList(
+              appdata.settings[localComicPathsSettingIndex]),
+          ['/local/comics']);
+      expect(appdata.settings[pixivDownloadDirSettingIndex], '/local/pixiv');
+
+      // 负向锁：146 由 ">前 95 项" 的结构保证不导入，不得再被塞进白名单/保护集合。
+      expect(
+          kUserDataImportableHighSettings
+              .containsKey(pixivDownloadDirSettingIndex),
+          isFalse,
+          reason: '146 不在导入前缀内，收进白名单会变成"导入可写"');
+      expect(
+          kUserDataImportProtectedSettings
+              .containsKey(pixivDownloadDirSettingIndex),
+          isFalse,
+          reason: '146 结构上不导入，加入保护集合只是计数噪音');
+    });
+
+    test('短包（2 项）不含 90/91：导入后 22/90/91 保持本机', () async {
+      final local = currentLayoutDefaults()
+        ..[downloadDirectorySettingIndex] = '/local/download'
+        ..[originalDownloadDirSettingIndex] = '/local/original'
+        ..[localComicPathsSettingIndex] = '["/local/comics"]';
+      await writeFile('settings', local);
+      await appdata.readSettings(await SharedPreferences.getInstance());
+
+      final pkg = p.join(workspace.path, 'short_paths.picadata');
+      await File(pkg).writeAsBytes(buildPackage(settings: ['1', 'dd']));
+      final result = await UserDataTransfer.import(pkg);
+      expect(result.ok, isTrue, reason: result.message);
+
+      // 包内根本没有这些下标：保护逻辑不得顺手把缺失槽写成默认值。
+      final settings = readSettings();
+      expect(settings[downloadDirectorySettingIndex], '/local/download');
+      expect(settings[originalDownloadDirSettingIndex], '/local/original');
+      expect(decodeLocalComicPathList(settings[localComicPathsSettingIndex]),
+          ['/local/comics']);
     });
   });
 
@@ -2798,7 +2952,11 @@ void main() {
       );
     });
 
-    test('prepare 后设置解析失败且未交 F2 时清理 T 输入', () async {
+    test('prepare 后导入失败且未交 F2 时清理 T 输入', () async {
+      // 18 计划 §6.2 ⑤ 起，「设置内容损坏」只跳过设置并告警、不再中断导入，
+      // 所以这里改用 prepare 之后、交给 F2 之前的另一条真实失败路径：
+      // `query_collections.json` 版本非法会抛 FormatException（查询收藏导入在
+      // `_commitGroups` 之前）。用例意图不变：未被 F2 接管的 T 输入必须清理。
       final importDir = p.join(workspace.path, 'input_vault_before_handoff');
       UserDataTransfer.favoriteGroupsImportDirectoryOverride = importDir;
       var called = false;
@@ -2811,18 +2969,19 @@ void main() {
         called = true;
         return const FavoriteGroupsCommitOutcome();
       };
-      final pkg = p.join(workspace.path, 'bad_settings_after_prepare.picadata');
+      final pkg = p.join(workspace.path, 'bad_query_after_prepare.picadata');
       await File(pkg).writeAsBytes(buildPackage(
-        appdataBytes: utf8.encode('{broken'),
         extraFiles: <String, List<int>>{
           'local_favorite.db': favDb(<String>['包内夹']),
           kFavoriteGroupsPortableEntryName: emptyGroups().encode(),
+          'query_collections.json':
+              utf8.encode(jsonEncode(<String, Object?>{'version': 9})),
         },
       ));
 
       final result = await UserDataTransfer.import(pkg);
       expect(result.ok, isFalse);
-      expect(called, isFalse, reason: '设置解析失败时尚未把输入交给 F2');
+      expect(called, isFalse, reason: '导入失败时尚未把输入交给 F2');
       expect(result.details.any((line) => line.contains('已保存不可变输入')), isTrue,
           reason: '必须实际经过 prepare，才能验证其后失败清理');
       expect(Directory(importDir).existsSync(), isTrue);

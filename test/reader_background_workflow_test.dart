@@ -24,6 +24,8 @@ import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/pair.dart';
 import 'package:picakeep/foundation/reader_background.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
 import 'package:picakeep/pages/reader/reader_photo_view_owner.dart';
 import 'package:picakeep/pages/settings/settings_page.dart' as settings;
@@ -151,7 +153,12 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    SettingsCommitCoordinator.debugResetAllPathState();
     savedSettings = List.of(appdata.settings);
+    // 18 计划：live 的版本章必须与当前布局一致；否则设置页普通保存把 226 的
+    // 空串写回盘（「227 + 空章」阻断态）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     savedLogging = LogManager.recordingEnabled;
     LogManager.recordingEnabled = false;
     reader.TapController.reset();

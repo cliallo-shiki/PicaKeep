@@ -58,7 +58,7 @@ void main() {
       );
     });
 
-    test('空模板等同于标题加 ID 的默认模板', () {
+    test('空模板回落到默认模板（2026-11-28 用户要求：四字段 + 下划线）', () {
       final withEmpty = renderPixivDirectoryName(
         template: '',
         title: '标题',
@@ -74,7 +74,13 @@ void main() {
         pages: null,
       );
       expect(withEmpty, withDefault);
-      expect(withEmpty, '标题-9');
+      // 新默认是「作者_标题_ID_页数」；页数未知时 {pages} 连同它前面的分隔符
+      // 一起被吃掉，所以这里只剩前三段。
+      expect(
+        withEmpty,
+        '作者$kDefaultPixivDirNameSeparator标题'
+        '${kDefaultPixivDirNameSeparator}9',
+      );
     });
 
     test('全空白模板也回落到默认模板', () {
@@ -86,7 +92,8 @@ void main() {
           id: '9',
           pages: null,
         ),
-        '标题-9',
+        '作者$kDefaultPixivDirNameSeparator标题'
+        '${kDefaultPixivDirNameSeparator}9',
       );
     });
   });
@@ -302,23 +309,31 @@ void main() {
       expect(normalizePixivDirNameTemplate('  {title}-{id}  '), '{title}-{id}');
     });
 
-    test('新设置与解析默认值都勾选标题和 ID', () {
-      expect(kDefaultPixivDirNameTemplate, '{title}-{id}');
-      expect(appdata.settings[pixivDirNameTemplateSettingIndex],
-          kDefaultPixivDirNameTemplate);
+    test('新设置默认四字段、下划线分隔（2026-11-28 用户要求）', () {
+      // 下面的字面量就是「用户要求的默认串」：保留它才能锁住字段顺序与分隔符，
+      // 若改写成引用常量本身，断言会变成自证。
+      expect(kDefaultPixivDirNameTemplate, '{author}_{title}_{id}_{pages}');
+      expect(kDefaultPixivDirNameSeparator, '_');
+      expect(
+        appdata.settings[pixivDirNameTemplateSettingIndex],
+        kDefaultPixivDirNameTemplate,
+      );
       final spec = parsePixivDirNameTemplate(kDefaultPixivDirNameTemplate);
-      expect(spec.fields, <String>['title', 'id']);
+      expect(spec.fields, kPixivDirNameFieldKeys);
       expect(spec.separator, kDefaultPixivDirNameSeparator);
-      expect(normalizePixivDirNameTemplate('{title}'), '{title}',
-          reason: '已经保存的单标题模板不强制改写');
+      expect(
+        normalizePixivDirNameTemplate('{title}'),
+        '{title}',
+        reason: '已经保存的单标题模板不强制改写',
+      );
     });
   });
 
   group('设置下标常量', () {
-    test('下标固定为 152 / 153 / 154（shift 会让设置错位）', () {
-      expect(pixivDownloadDirSettingIndex, 152);
-      expect(pixivDirNameTemplateSettingIndex, 153);
-      expect(pixivMultiPageZipSettingIndex, 154);
+    test('新布局下标固定为 146 / 147 / 148（旧 152/153/154；shift 会让设置错位）', () {
+      expect(pixivDownloadDirSettingIndex, 146);
+      expect(pixivDirNameTemplateSettingIndex, 147);
+      expect(pixivMultiPageZipSettingIndex, 148);
     });
 
     test('多图打包开关默认关（产物形态是兼容性变更）', () {
@@ -499,13 +514,17 @@ void main() {
       expect(spec.separator, kDefaultPixivDirNameSeparator);
     });
 
-    test('空模板退回标题和 ID 的默认规格', () {
-      expect(parsePixivDirNameTemplate('').fields, <String>['title', 'id']);
+    test('空模板退回默认四字段规格（作者、标题、ID、页数）', () {
+      final spec = parsePixivDirNameTemplate('');
+      expect(spec.fields, kPixivDirNameFieldKeys);
+      expect(spec.separator, kDefaultPixivDirNameSeparator);
     });
 
     test('解析不出任何已知字段时退回默认，不抛错', () {
-      expect(parsePixivDirNameTemplate('{foo}-{bar}').fields,
-          <String>['title', 'id']);
+      expect(
+        parsePixivDirNameTemplate('{foo}-{bar}').fields,
+        kPixivDirNameFieldKeys,
+      );
     });
 
     test('混有未知占位符时，已知字段仍按出现顺序还原', () {
@@ -532,7 +551,7 @@ void main() {
       expect(spec.separator, '_');
     });
 
-    test('{pages} 单独出现时也能被识别（不再退化成只含 title 的默认值）', () {
+    test('{pages} 单独出现时也能被识别（不退回默认四字段）', () {
       expect(parsePixivDirNameTemplate('{pages}').fields, <String>['pages']);
     });
 
@@ -621,10 +640,15 @@ void main() {
       }
     });
 
-    test('默认分隔符在候选表内', () {
+    test('默认分隔符排在候选表第一位（候选表第一项即默认项）', () {
       expect(
         kPixivDirNameSeparators.contains(kDefaultPixivDirNameSeparator),
         isTrue,
+      );
+      expect(
+        kPixivDirNameSeparators.first,
+        kDefaultPixivDirNameSeparator,
+        reason: '2026-11-28 用户要求默认改为下划线，候选表随之前移',
       );
     });
   });

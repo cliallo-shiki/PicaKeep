@@ -34,15 +34,23 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'package:picakeep/components/select.dart' hide AnimatedContainer;
+import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/reader_large_image_policy_setting.dart';
 import 'package:picakeep/components/reader_background_setting.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/onboarding_settings.dart';
+import 'package:picakeep/pages/onboarding/onboarding_page.dart';
 import 'package:picakeep/foundation/app_update.dart';
 import 'package:picakeep/foundation/app_update_service.dart';
+import 'package:picakeep/foundation/changelog_service.dart';
 import 'package:picakeep/pages/settings/about_update_section.dart';
+import 'package:picakeep/pages/settings/changelog_page.dart';
 import 'package:picakeep/foundation/appearance_settings.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/cover_motion_settings.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_spec.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_directory_migration.dart';
 import 'package:picakeep/foundation/illust_card_info_config.dart';
@@ -51,6 +59,8 @@ import 'package:picakeep/foundation/download_migration_controller.dart';
 import 'package:picakeep/foundation/download_media_visibility.dart';
 import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
+import 'package:picakeep/foundation/download_export/download_export_models.dart';
+import 'package:picakeep/foundation/download_export/download_export_preferences.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
@@ -104,6 +114,7 @@ part 'local_favorite_settings.dart';
 part 'download_settings.dart';
 part 'illust_card_info_settings.dart';
 part 'waterfall_tag_settings.dart';
+part 'cover_motion_settings_page.dart';
 part 'network_settings.dart';
 part 'ai_settings_page.dart';
 
@@ -178,6 +189,7 @@ class SettingsPage extends StatefulWidget {
     this.packageInfoLoader,
     this.aboutUrlLauncher,
     this.updateLoader,
+    this.changelogLoader,
     super.key,
   });
 
@@ -185,6 +197,10 @@ class SettingsPage extends StatefulWidget {
   final PackageInfoLoader? packageInfoLoader;
   final AboutUrlLauncher? aboutUrlLauncher;
   final AppUpdateLoader? updateLoader;
+
+  /// 「更新日志」页的数据 loader（测试注入）；为空时由页面自行读取
+  /// 内置 asset（[ChangelogService]，**离线，不联网**）。
+  final ChangelogLoader? changelogLoader;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -237,9 +253,9 @@ class _SettingsPageState extends State<SettingsPage> {
   late final Future<PackageInfo> _packageInfoFuture;
 
   static final Uri _projectUrl =
-      Uri.parse('https://github.com/tanadiejiang/PicaKeep');
+      Uri.parse('https://github.com/cliallo-shiki/PicaKeep');
   static final Uri _issuesUrl =
-      Uri.parse('https://github.com/tanadiejiang/PicaKeep/issues');
+      Uri.parse('https://github.com/cliallo-shiki/PicaKeep/issues');
 
   void _openPage(int id) {
     if (enableTwoViews) {
@@ -770,6 +786,31 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  /// 「重新进入引导」：清完成标记 → 落盘成功 → 整栈重置进引导页。
+  ///
+  /// * **为什么用 `commitOnboardingSettings` 而不是先改 live 再 `updateSettings`**：
+  ///   前者在协调器队列内与磁盘权威合并、只写本次槽，成功才发布 live；失败时
+  ///   磁盘与 live 都不会留下「标记已被清掉」的脏状态（用户下次启动仍在主页）。
+  /// * **为什么落盘失败要留在关于页**：清标记没成功却仍然进引导，用户走完一次
+  ///   后标记仍是旧值，重看等于无效——必须先确认落盘再导航。
+  /// * **为什么 `App.offAll` 而不是 push**：引导完成后要回主页，不能回到
+  ///   「设置 → 关于」的旧栈；`offAll` 清栈后由引导页的完成动作决定落点。
+  Future<void> _restartOnboarding() async {
+    try {
+      await commitOnboardingSettings(<int, String>{
+        kOnboardingCompletedSettingIndex: '0',
+      });
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法重新进入引导：$error')),
+      );
+      return;
+    }
+    if (!mounted) return;
+    App.offAll(() => const OnboardingPage());
+  }
+
   Widget buildAbout(double width) => buildTwoColumnLayout(
         width,
         [
@@ -809,6 +850,24 @@ class _SettingsPageState extends State<SettingsPage> {
             loadLatest: widget.updateLoader ?? loadLatestAppUpdate,
             urlLauncher: widget.aboutUrlLauncher,
           ),
+          // 更新日志：单独一页按版本分节展示各 GitHub Release 的正文。
+          // 与「检查更新」并列放在更新区块之后、项目地址之前（调研 §2 定位）。
+          // 页面自身只在打开时请求一次并带缓存降级，这里不做任何预取。
+          ListTile(
+            minTileHeight: 48,
+            key: const ValueKey('about-changelog'),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+            leading: const Icon(Icons.history),
+            title: Text('更新日志'.tl),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => ChangelogPage(loader: widget.changelogLoader),
+                ),
+              );
+            },
+          ),
           ListTile(
             contentPadding: const EdgeInsets.symmetric(horizontal: 24),
             leading: const Icon(Icons.link),
@@ -822,6 +881,16 @@ class _SettingsPageState extends State<SettingsPage> {
             title: Text('问题反馈 (GitHub)'.tl),
             trailing: const Icon(Icons.open_in_new),
             onTap: () => _openAboutUrl(_issuesUrl, '无法打开问题反馈页面'),
+          ),
+          // 「重新进入引导」（调研 01 §4.2 / 决策 A4）：入口只放关于页。
+          // 动作 = 清标记 → 落盘成功 → 整栈重置进引导页；不在当前页内直接
+          // 切换，避免导航栈混乱（清标记失败时留在关于页并提示）。
+          ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 24),
+            leading: const Icon(Icons.restart_alt),
+            title: Text('重新查看引导'.tl),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _restartOnboarding,
           ),
           Padding(
             padding:

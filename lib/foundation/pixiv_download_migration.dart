@@ -783,7 +783,7 @@ Future<int> _entityByteSize(String path) async {
 
 /// 入口清理本批条目的 staging 残留（**不做全根盲扫**）。
 ///
-/// Pixiv 根可能就是默认下载根（`settings[152]` 为空时等于 `settings[22]`），
+/// Pixiv 根可能就是默认下载根（`settings[146]` 为空时等于 `settings[22]`），
 /// M4 的 staging 也落在同一个目录里 —— 全根扫描会删掉 M4 正在写的 staging，
 /// 等于破坏 066/M4 的在飞任务（074 §4 P0-4 / §8 R1）。
 ///

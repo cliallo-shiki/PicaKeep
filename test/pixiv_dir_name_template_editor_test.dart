@@ -222,10 +222,15 @@ void main() {
   });
 
   group('PixivDirNameTemplateEditor · 勾选与预览', () {
-    testWidgets('默认作者在首行，只勾标题和 ID，预览包含两项', (tester) async {
+    // 2026-11-28 用户要求默认模板改为「作者 + 标题 + 作品 ID + 页数、下划线分隔」。
+    // 本用例的规格取自 settings 的**默认值**（不是硬编码夹具），所以它锁的就是
+    // 新默认本身：四个字段全勾、作者在首行、预览作者_标题_ID_p3。
+    testWidgets('默认四字段全勾（作者在首行），预览为作者_标题_ID_p3', (tester) async {
       final spec = parsePixivDirNameTemplate(
         appdata.settings[pixivDirNameTemplateSettingIndex],
       );
+      expect(spec.fields, kPixivDirNameFieldKeys);
+      expect(spec.separator, kDefaultPixivDirNameSeparator);
       List<String>? reported;
       await tester.pumpWidget(_hostWithDialog(
         initialFields: spec.fields,
@@ -246,14 +251,31 @@ void main() {
           of: row,
           matching: find.byType(Checkbox),
         ));
-        expect(checkbox.value, key == 'title' || key == 'id');
+        expect(checkbox.value, isTrue, reason: '默认应勾选 $key');
       }
-      expect(find.text('夜の海-150033282'), findsOneWidget);
+      // 默认预览 = 久蒼穹_夜の海_150033282_p3
+      expect(
+        find.text(<String>[
+          kPixivDirNamePreviewAuthor,
+          kPixivDirNamePreviewTitle,
+          kPixivDirNamePreviewId,
+          'p$kPixivDirNamePreviewPages',
+        ].join(kDefaultPixivDirNameSeparator)),
+        findsOneWidget,
+      );
 
       await tester.tap(find.text('作者'));
       await tester.pumpAndSettle();
-      expect(reported, <String>['author', 'title', 'id']);
-      expect(find.text('久蒼穹-夜の海-150033282'), findsOneWidget);
+      expect(reported, <String>['title', 'id', 'pages']);
+      // 取消勾选作者后 = 夜の海_150033282_p3
+      expect(
+        find.text(<String>[
+          kPixivDirNamePreviewTitle,
+          kPixivDirNamePreviewId,
+          'p$kPixivDirNamePreviewPages',
+        ].join(kDefaultPixivDirNameSeparator)),
+        findsOneWidget,
+      );
     });
 
     testWidgets('已有单标题模板仍只勾 title，预览为示例标题', (tester) async {

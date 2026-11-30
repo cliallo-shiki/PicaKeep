@@ -8,7 +8,7 @@
 /// 构造它，而不是把 `AlertDialog` 直接塞进树里。
 ///
 /// 覆盖 32 号计划「验收标准 2」的"信息配置"一条：
-/// - 默认值 = 标题 + 作者（与改动前观感一致）；
+/// - 默认值 = 标题 + 作者 + 页数 + 尺寸、下划线分隔（2026-11-28 用户要求）；
 /// - 勾选/取消勾选、拖动排序都会经 `onChanged` 报出**当前顺序**；
 /// - 一个字段都不勾时 `onChanged` 报空列表（宿主据此禁用「确定」）；
 /// - 预览与真实渲染走同一条取值路径。
@@ -160,28 +160,29 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('默认配置：标题 + 作者勾上，页数 / 尺寸没勾', (tester) async {
+    testWidgets('默认配置：标题 / 作者 / 页数 / 尺寸四项都勾上', (tester) async {
       await tester.pumpWidget(_hostWithDialog(onChanged: (_, __) {}));
       await _openDialog(tester);
 
       expect(_isChecked(tester, 'title'), isTrue);
       expect(_isChecked(tester, 'author'), isTrue);
-      expect(_isChecked(tester, 'pages'), isFalse);
-      expect(_isChecked(tester, 'size'), isFalse);
+      expect(_isChecked(tester, 'pages'), isTrue);
+      expect(_isChecked(tester, 'size'), isTrue);
     });
 
-    testWidgets('默认预览显示"标题 + 换行 + 作者"（样例是真实形态的值）',
+    testWidgets('默认预览显示"标题 + 下划线 + 作者 + 下划线 + 页数 + 下划线 + 尺寸"（样例是真实形态的值）',
         (tester) async {
       await tester.pumpWidget(_hostWithDialog(onChanged: (_, __) {}));
       await _openDialog(tester);
       expect(
-        find.text('$kPixivDirNamePreviewTitle\n'
-            '$kPixivDirNamePreviewAuthor'),
+        find.text('${kPixivDirNamePreviewTitle}_'
+            '${kPixivDirNamePreviewAuthor}_'
+            'p${kPixivDirNamePreviewPages}_$kIllustCardInfoPreviewSize'),
         findsOneWidget,
       );
     });
 
-    testWidgets('分隔符候选里"换行"默认选中，且带可读标签', (tester) async {
+    testWidgets('分隔符候选里"_"默认选中，空格 / 换行 / 无带可读标签', (tester) async {
       await tester.pumpWidget(_hostWithDialog(onChanged: (_, __) {}));
       await _openDialog(tester);
       // 空串 / 空格 / 换行都看不出差别，所以必须给可读标签
@@ -191,7 +192,7 @@ void main() {
       final chips = tester.widgetList<ChoiceChip>(find.byType(ChoiceChip));
       final selected = chips.where((c) => c.selected).toList();
       expect(selected.length, 1);
-      expect((selected.single.label as Text).data, '换行');
+      expect((selected.single.label as Text).data, '_');
     });
   });
 
@@ -199,6 +200,9 @@ void main() {
     testWidgets('勾上「尺寸」→ 报出 [title, author, size]', (tester) async {
       final reported = <List<String>>[];
       await tester.pumpWidget(_hostWithDialog(
+        // 从"标题 + 作者"开始，单独验证勾上尺寸这条交互；
+        // 默认值已是四项全勾，不能再用它当起点。
+        initialFields: <String>['title', 'author'],
         onChanged: (fields, _) => reported.add(fields),
       ));
       await _openDialog(tester);
@@ -206,10 +210,10 @@ void main() {
 
       expect(reported.last, <String>['title', 'author', 'size']);
       expect(_isChecked(tester, 'size'), isTrue);
-      // 预览跟着更新：勾了尺寸就能看到尺寸样例（预览是含换行的整段文本，
+      // 预览跟着更新：勾了尺寸就能看到尺寸样例（预览是含分隔符的整段文本，
       // 所以要按整段断相等，不能用 find.text('1200×1600')）
       expect(
-        find.text('$kPixivDirNamePreviewTitle\n$kPixivDirNamePreviewAuthor\n'
+        find.text('${kPixivDirNamePreviewTitle}_${kPixivDirNamePreviewAuthor}_'
             '$kIllustCardInfoPreviewSize'),
         findsOneWidget,
       );
@@ -219,6 +223,8 @@ void main() {
         (tester) async {
       final reported = <List<String>>[];
       await tester.pumpWidget(_hostWithDialog(
+        // 显式从"标题 + 作者"起步，避免依赖默认四项全勾。
+        initialFields: <String>['title', 'author'],
         onChanged: (fields, _) => reported.add(fields),
       ));
       await _openDialog(tester);
@@ -235,6 +241,8 @@ void main() {
         (tester) async {
       final reported = <List<String>>[];
       await tester.pumpWidget(_hostWithDialog(
+        // 只勾了两项起步，取消这两项即可覆盖"空选择"。
+        initialFields: <String>['title', 'author'],
         onChanged: (fields, _) => reported.add(fields),
       ));
       await _openDialog(tester);
@@ -250,6 +258,7 @@ void main() {
         (tester) async {
       final reported = <List<String>>[];
       await tester.pumpWidget(_hostWithDialog(
+        initialFields: <String>['title', 'author'],
         onChanged: (fields, _) => reported.add(fields),
       ));
       await _openDialog(tester);
@@ -265,6 +274,7 @@ void main() {
     testWidgets('分隔符切换 → 报出的字段不变、分隔符变', (tester) async {
       final separators = <String>[];
       await tester.pumpWidget(_hostWithDialog(
+        initialFields: <String>['title', 'author'],
         onChanged: (fields, separator) => separators.add(separator),
       ));
       await _openDialog(tester);
@@ -327,11 +337,11 @@ void main() {
       await _openDialog(tester);
       await _longPressDragDownOneRow(tester, '标题');
       expect(reported.last, <String>['author', 'title', 'pages', 'size']);
-      // 预览按新顺序渲染：作者在第一行。
+      // 预览按新顺序渲染：作者排最前，默认下划线连接。
       // 页数样例是 `p3`（33 号起与下载命名同口径，见 `pixivPagesSuffix`）。
       expect(
-        find.text('$kPixivDirNamePreviewAuthor\n$kPixivDirNamePreviewTitle\n'
-            'p$kPixivDirNamePreviewPages\n$kIllustCardInfoPreviewSize'),
+        find.text('${kPixivDirNamePreviewAuthor}_${kPixivDirNamePreviewTitle}_'
+            'p${kPixivDirNamePreviewPages}_$kIllustCardInfoPreviewSize'),
         findsOneWidget,
       );
     });
@@ -437,7 +447,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('用户路径：点入口 → 勾字段 → 确定 → 写入设置并发出刷新通知',
+    testWidgets('用户路径：点入口 → 改字段勾选 → 确定 → 写入设置并发出刷新通知',
         (tester) async {
       await setTallScreen(tester);
       appdata.settings[illustCardInfoSettingIndex] =
@@ -457,14 +467,15 @@ void main() {
       await tester.tap(find.text('卡片底部信息'));
       await tester.pumpAndSettle();
 
-      // 2. 弹窗打开，默认勾的是标题 + 作者
+      // 2. 弹窗打开，默认四项全勾（2026-11-28 用户要求）
       expect(find.text('插画卡片底部信息'), findsWidgets);
       expect(_isChecked(tester, 'title'), isTrue);
       expect(_isChecked(tester, 'author'), isTrue);
-      expect(_isChecked(tester, 'size'), isFalse);
+      expect(_isChecked(tester, 'pages'), isTrue);
+      expect(_isChecked(tester, 'size'), isTrue);
 
-      // 3. 勾上「尺寸」
-      await _toggle(tester, 'size');
+      // 3. 取消勾选「页数」（只留标题 + 作者 + 尺寸）
+      await _toggle(tester, 'pages');
 
       // 4. 确定
       await tester.tap(find.text('确定'));
@@ -521,6 +532,8 @@ void main() {
 
       await _toggle(tester, 'title');
       await _toggle(tester, 'author');
+      await _toggle(tester, 'pages');
+      await _toggle(tester, 'size');
 
       final confirm = tester.widget<FilledButton>(
         find.widgetWithText(FilledButton, '确定'),

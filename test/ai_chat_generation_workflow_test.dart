@@ -21,11 +21,16 @@ import 'package:picakeep/foundation/ai/ai_attachments.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/pages/ai/ai_chat_page.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/cover_lifecycle_fixture.dart';
+
+// 18 计划真映射后的标签族新槽位（与 `ai_prompt_tags.dart` 的私有常量一致）：
+// 模板 180、长期开关 181、一次性初始化 182、默认项补装版本 183。
+const int _promptTagsLongTermSlot = 181;
 
 Future<void> _frames(WidgetTester tester, [int count = 20]) async {
   for (var i = 0; i < count; i++) {
@@ -330,6 +335,10 @@ void main() {
     await directory.create(recursive: true);
     SharedPreferences.setMockInitialValues({});
     appdata = Appdata();
+    // 18 计划：live 的版本章必须与盘面一致，否则普通提交把 226 的空串写回盘
+    // （「227 + 空章」阻断态，冷读/导入会直接永久阻断）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     appdata.settings[aiShowReasoningSettingIndex] = '1';
     appdata.settings[aiChineseReasoningSettingIndex] = '0';
     await File('${App.dataPath}/settings')
@@ -998,7 +1007,7 @@ void main() {
     await _tap(tester, setting);
     await _wait(tester, () => isAiChineseReasoningEnabled);
     expect(
-        (await SharedPreferences.getInstance()).getStringList('settings')![174],
+        (await SharedPreferences.getInstance()).getStringList('settings')![aiChineseReasoningSettingIndex],
         '1');
     final loaded = Appdata();
     await _drainSettingsQueue(tester, appdata,
@@ -1024,8 +1033,8 @@ void main() {
     // 本用例只验证“空列表”文案：三槽显式落在“已初始化、已补装、列表为空”，
     // 否则真实 initialize() 会按一次性初始化装上整套默认标签，空列表分支根本
     // 不会出现（那是另一条业务路径，不能靠它来测文案）。
-    appdata.settings[132] = '[]';
-    appdata.settings[137] = '1';
+    appdata.settings[aiPromptTemplatesSettingIndex] = '[]';
+    appdata.settings[aiPromptTemplatesInitializedSettingIndex] = '1';
     appdata.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(
@@ -1053,8 +1062,8 @@ void main() {
   testWidgets('prompt tag marker-only retry removes settings error row',
       (tester) async {
     _cleanUpSettingsAfterTest(tester);
-    const templatesSlot = 132;
-    const initializedSlot = 137;
+    const templatesSlot = aiPromptTemplatesSettingIndex;
+    const initializedSlot = aiPromptTemplatesInitializedSettingIndex;
     const raw = '[{"name":"#解id","prompt":"用户原文"},'
         '{"name":"甲","prompt":"一"}]';
     final settings = appdata.settings;
@@ -1164,9 +1173,9 @@ void main() {
     _cleanUpSettingsAfterTest(tester);
     final data = appdata;
     const raw = '[{"name":"解id","prompt":"自定义提示"}]';
-    data.settings[132] = raw;
-    data.settings[136] = '0';
-    data.settings[137] = '1';
+    data.settings[aiPromptTemplatesSettingIndex] = raw;
+    data.settings[_promptTagsLongTermSlot] = '0';
+    data.settings[aiPromptTemplatesInitializedSettingIndex] = '1';
     data.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
     var attempts = 0;
     var commits = 0;
@@ -1209,8 +1218,8 @@ void main() {
       findsOneWidget,
     );
     expect(tester.widget<SwitchListTile>(setting).value, isFalse);
-    expect(data.settings[136], '0');
-    expect(data.settings[132], raw);
+    expect(data.settings[_promptTagsLongTermSlot], '0');
+    expect(data.settings[aiPromptTemplatesSettingIndex], raw);
     expect(attempts, 1);
     expect(commits, 0);
     expect(notifications, 2);
@@ -1225,8 +1234,8 @@ void main() {
     expect(commits, 1);
     expect(notifications, 3);
     expect(patches, <Map<int, String>>[
-      <int, String>{136: '1'},
-      <int, String>{136: '1'},
+      <int, String>{_promptTagsLongTermSlot: '1'},
+      <int, String>{_promptTagsLongTermSlot: '1'},
     ]);
     await tester.pumpWidget(const SizedBox.shrink());
     await _frames(tester, 5);
@@ -1239,9 +1248,9 @@ void main() {
     final data = appdata;
     const raw = '[{"name":"不可确认","prompt":"半提交值不得发布"}]';
     const brokenJournal = '{broken pending journal';
-    data.settings[132] = raw;
-    data.settings[136] = '1';
-    data.settings[137] = '1';
+    data.settings[aiPromptTemplatesSettingIndex] = raw;
+    data.settings[_promptTagsLongTermSlot] = '1';
+    data.settings[aiPromptTemplatesInitializedSettingIndex] = '1';
     data.settings[aiPromptTagDefaultsMigrationSettingIndex] = '1';
     final diskBefore = jsonEncode(data.settings);
     final settingsFile = File('${App.dataPath}/settings');
@@ -1352,9 +1361,9 @@ void main() {
     const promptJson = '[{"name":"解id",'
         '"prompt":"提取数字，可能会是jm/pixiv/nh的id"}]';
     final diskSettings = List<String>.of(data.settings)
-      ..[132] = promptJson
-      ..[136] = '0'
-      ..[137] = '1'
+      ..[aiPromptTemplatesSettingIndex] = promptJson
+      ..[_promptTagsLongTermSlot] = '0'
+      ..[aiPromptTemplatesInitializedSettingIndex] = '1'
       ..[aiPromptTagDefaultsMigrationSettingIndex] = '1'
       ..[aiModelSupportsVisionSettingIndex] = '1';
     final settingsFile = File('${App.dataPath}/settings');

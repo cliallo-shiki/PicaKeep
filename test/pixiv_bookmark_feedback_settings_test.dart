@@ -13,6 +13,8 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/components/pixiv_bookmark_queue.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/pixiv_bookmark_feedback_settings.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
@@ -148,7 +150,12 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
-    appdata.settings = List.of(Appdata().settings);
+    SettingsCommitCoordinator.debugResetAllPathState();
+    appdata = Appdata();
+    // 18 计划：live 的版本章必须与当前布局一致；否则 UI 的普通保存会把 226 的
+    // 空串写回盘（「227 + 空章」阻断态，后续冷读直接失败）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     // readSettings prioritizes disk over prefs. Only this test's isolated file
     // is removed, so each case actually reads its intended fixture.
     if (await settingsFile.exists()) {
@@ -156,10 +163,17 @@ void main() {
           p.join(workspace.path, 'data'));
       await settingsFile.delete();
     }
+    // 旧布局迁移用例会写迁移备份；残留会被 §6.8 判成同名冲突而阻断下一例。
+    await for (final entry in Directory(App.dataPath).list()) {
+      if (entry is File && entry.path.contains('settings.pre-layout')) {
+        await entry.delete();
+      }
+    }
   });
 
   tearDown(() {
     appdata.settings = List.of(savedSettings);
+    SettingsCommitCoordinator.debugResetAllPathState();
   });
 
   tearDownAll(() async {
@@ -203,8 +217,8 @@ void main() {
     await tester.runAsync(() => waitForSave(raw));
   }
 
-  test('036 defaults are off; only exact 1 enables counts', () {
-    expect(_index, 166);
+  test('036 defaults are off; only exact 1 enables counts（新布局 152，旧 166）', () {
+    expect(_index, 152);
     expect(Appdata().settings, hasLength(Appdata().settings.length));
     expect(Appdata().settings[_index], '0');
     expect(showPixivBookmarkQueueCounts(Appdata().settings), isFalse);
@@ -231,7 +245,7 @@ void main() {
         showPixivBookmarkQueueCounts(
             List.of(Appdata().settings)..[_index] = '1'),
         isTrue);
-    for (final length in [0, 20, 151, 166]) {
+    for (final length in [0, 20, 100, 151, 152]) {
       expect(showPixivBookmarkQueueCounts(List.filled(length, '1')), isFalse);
     }
   });
@@ -280,23 +294,22 @@ void main() {
   });
 
   for (final length in [166, 151, 20]) {
-    test('legacy in-memory length $length updates to 167 preserving old values',
-        () async {
+    test('legacy disk length $length cold read appends defaults preserving old '
+        'prefix values', () async {
+      // 18 计划后不存在"正常启动后的短内存数组"：短数组只来自旧盘。旧用例直接
+      // 截短内存数组再 updateSettings 会写出「227 + 空章」；正确路径是冷读迁移。
+      final legacy = Appdata().settings.take(length).toList()
+        ..[0] = '036-custom-first'
+        ..[18] = '036-custom-existing';
+      await settingsFile.writeAsString(jsonEncode(legacy));
       final data = Appdata();
-      data.settings = data.settings.take(length).toList();
-      data.settings[0] = '036-custom-first';
-      data.settings[length > 148 ? 148 : 18] = '036-custom-existing';
-      // 165 already has a migration rule. Seed its canonical value before the
-      // snapshot so this test measures appending 166, not that older migration.
-      if (length == 166) {
-        await data.updateSettings();
-        data.settings = data.settings.take(length).toList();
-      }
-      final previous = List.of(data.settings);
+      await data.readSettings(await SharedPreferences.getInstance());
+      expect(data.settings, hasLength(kSettingsSlotCount));
+      expect(data.settings[0], '036-custom-first');
+      expect(data.settings[18], '036-custom-existing');
+      expect(data.settings[_index], '0',
+          reason: '源里没有旧 166 槽（新 152）→ 取当前默认 0');
       await data.updateSettings();
-      expect(data.settings, hasLength(Appdata().settings.length));
-      expect(data.settings.take(length), previous);
-      expect(data.settings[_index], '0');
       await expectPersisted('0');
     });
   }
@@ -306,7 +319,10 @@ void main() {
         () async {
       final prefs = await SharedPreferences.getInstance();
       for (final raw in ['1', 'true', ' 1', '', '0']) {
-        final stored = List.of(Appdata().settings)..[_index] = raw;
+        // 当前布局盘 / 镜像：227 项 + 当前章（不盖章会被判成阻断态）。
+        final stored = List.of(Appdata().settings)
+          ..[_index] = raw
+          ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
         if (source == 'prefs') {
           if (await settingsFile.exists()) await settingsFile.delete();
           await prefs.setStringList('settings', stored);
@@ -315,14 +331,15 @@ void main() {
               'settings', List.of(Appdata().settings)..[_index] = '1');
           await settingsFile.writeAsString(jsonEncode(stored));
         }
-        final data = Appdata()..settings[_index] = '1';
+        final data = Appdata();
         await data.readSettings(prefs);
         expect(data.settings[_index], raw == '1' ? '1' : '0');
         expect(showPixivBookmarkQueueCounts(data.settings), raw == '1');
       }
       for (final length in [166, 20]) {
-        final legacy = Appdata().settings.take(length).toList();
-        legacy[0] = '036-legacy-first';
+        // 旧布局短数组：旧 166（新 152）不在源里 → 新 152 取当前默认 0。
+        final legacy = Appdata().settings.take(length).toList()
+          ..[0] = '036-legacy-first';
         if (source == 'prefs') {
           if (await settingsFile.exists()) await settingsFile.delete();
           await prefs.setStringList('settings', legacy);
@@ -331,9 +348,9 @@ void main() {
               'settings', List.of(Appdata().settings)..[_index] = '1');
           await settingsFile.writeAsString(jsonEncode(legacy));
         }
-        final data = Appdata()..settings[_index] = '1';
+        final data = Appdata();
         await data.readSettings(prefs);
-        expect(data.settings, hasLength(Appdata().settings.length));
+        expect(data.settings, hasLength(kSettingsSlotCount));
         expect(data.settings[0], '036-legacy-first');
         expect(data.settings[_index], '0',
             reason: 'Missing old field overrides a previous on value.');
@@ -344,25 +361,32 @@ void main() {
 
   test('updateSettings normalizes an invalid value before both saves',
       () async {
-    final data = Appdata()..settings[_index] = 'true';
+    final data = Appdata();
+    data.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
+    data.settings[_index] = 'true';
     await data.updateSettings();
     expect(data.settings[_index], '0');
     await expectPersisted('0');
   });
 
   test(
-      'JSON import enables exact 1; old missing and invalid fields turn it off',
+      'JSON import enables exact 1, invalid turns it off; old lengths rejected',
       () async {
     final data = Appdata();
     for (final stored in [
-      List.of(Appdata().settings)..[_index] = '1',
-      Appdata().settings.take(166).toList(),
-      List.of(Appdata().settings)..[_index] = 'true',
-      Appdata().settings.take(20).toList(),
+      List.of(Appdata().settings)
+        ..[_index] = '1'
+        ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion,
+      List.of(Appdata().settings)
+        ..[_index] = 'true'
+        ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion,
     ]) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('settings');
       if (await settingsFile.exists()) await settingsFile.delete();
+      data.settings[kSettingsLayoutVersionSlot] =
+          kCurrentSettingsLayoutVersion;
       data.settings[_index] = '1';
       final expected = stored.elementAtOrNull(_index) == '1' ? '1' : '0';
       final imported = data.readDataFromJson(jsonDecode(jsonEncode({
@@ -376,11 +400,27 @@ void main() {
               .where((log) => log.title == 'Appdata.readDataFromJson')
               .map((log) => log.content)
               .join('\n'));
-      expect(data.settings, hasLength(Appdata().settings.length));
+      expect(data.settings, hasLength(kSettingsSlotCount));
       expect(data.settings[_index], expected);
       // Import launches its own writeData; verify that save without performing
       // another write that could conceal a missing import persistence call.
       await waitForSave(expected);
+    }
+
+    // 18 计划 S6：`readDataFromJson` 只接受「227 项 + 226 当前章」，旧长度
+    // （166 / 20）备份一律拒绝、不改 live —— 映射只发生在 readSettings 与导入。
+    for (final length in [166, 20]) {
+      final before = List.of(data.settings);
+      expect(
+          data.readDataFromJson(jsonDecode(jsonEncode({
+            'settings': Appdata().settings.take(length).toList(),
+            'firstUse': List.of(data.firstUse),
+            'blockingKeywords': <String>[],
+            'favoriteTags': <String>[],
+          })) as Map<String, dynamic>),
+          isFalse,
+          reason: 'S6：旧长度输入必须被拒绝');
+      expect(data.settings, before);
     }
   });
 

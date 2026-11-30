@@ -28,6 +28,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/pages/settings/settings_common_widgets.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 
@@ -268,12 +269,12 @@ void main() {
     testWidgets('修正完成后点确定只关闭弹窗，重复操作仍停留在当前设置页',
         (tester) async {
       final oldDownloadPath = appdata.settings[22];
-      final oldPixivPath = appdata.settings[152];
+      final oldPixivPath = appdata.settings[pixivDownloadDirSettingIndex];
       appdata.settings[22] = p.join(workspace.path, 'download');
-      appdata.settings[152] = p.join(workspace.path, 'pixiv');
+      appdata.settings[pixivDownloadDirSettingIndex] = p.join(workspace.path, 'pixiv');
       addTearDown(() {
         appdata.settings[22] = oldDownloadPath;
-        appdata.settings[152] = oldPixivPath;
+        appdata.settings[pixivDownloadDirSettingIndex] = oldPixivPath;
       });
       await tester.binding.setSurfaceSize(const Size(400, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -331,16 +332,18 @@ void main() {
       }
     });
 
-    testWidgets('两个分区 → 恰好 2 条线（原来手写在标题前的细线已删掉）',
+    testWidgets('三个分区 → 恰好 3 条线（原来手写在标题前的细线已删掉）',
         (tester) async {
       await tester.pumpWidget(_settingsPage(page: 8));
       await tester.pump();
 
       expect(find.text('禁漫 (jm) 网络'), findsOneWidget);
       expect(find.text('Pixiv'), findsOneWidget);
-      expect(find.byType(SettingsTitle), findsNWidgets(2));
+      // 26 号计划：下载页新增「导出清单」分组（默认勾选字段 + 清单样式）。
+      expect(find.text('导出清单'), findsOneWidget);
+      expect(find.byType(SettingsTitle), findsNWidgets(3));
       // 关键：不能是 4（原来那两条手写 Divider + 两条主分割线）
-      expect(find.byType(SettingsSectionDivider), findsNWidgets(2));
+      expect(find.byType(SettingsSectionDivider), findsNWidgets(3));
       expect(tester.takeException(), isNull);
     });
   });

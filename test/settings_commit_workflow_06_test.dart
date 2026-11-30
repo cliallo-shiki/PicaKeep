@@ -74,6 +74,7 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:sqlite3/open.dart';
@@ -316,6 +317,24 @@ void main() {
         .toList();
   }
 
+  /// 把夹具数组盖成**当前阶段布局**（227 项 + 226 当前版本章 `'a1'`）。
+  ///
+  /// 18 计划接线后 `readSettings` 第一行按「磁盘原始长度 + 226 章」判读：
+  /// * 227 项但 226 是空串 = 计划 §6.2 的「未盖章新布局」**阻断态**，冷读会
+  ///   直接抛 `SettingsCommitException`；
+  /// * 227 项 + 当前章才是"已完成布局迁移的正常盘"。
+  ///
+  /// 本文件验的是提交协调器 / 恢复 / 重置，不是布局迁移，所以夹具起点必须是
+  /// 合法当前布局；盖章由夹具显式完成，别让迁移模块替它盖（那会引入备份与
+  /// 写盘，断言对象就变成迁移产物）。
+  List<String> currentLayoutDisk(List<String> values) {
+    expect(values.length, kSettingsSlotCount,
+        reason: '当前布局夹具必须正好 227 项');
+    final disk = List<String>.of(values);
+    disk[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+    return disk;
+  }
+
   Future<void> writeDisk(List<String> values) async {
     await File(settingsPath).parent.create(recursive: true);
     await File(settingsPath).writeAsString(jsonEncode(values), flush: true);
@@ -437,6 +456,28 @@ void main() {
     SharedPreferencesStorePlatform.instance = prefsStore;
     bindFixtureAppdata();
     await File(settingsPath).parent.create(recursive: true);
+    // 上一个用例可能故意把 settings 路径换成**目录**来注入"磁盘不可读"
+    // （见「冷读与恢复」组）；它若在还原前失败，残留目录会让本用例的
+    // writeAsString 撞 errno 5，反而盖掉真正的失败原因。只清理本用例数据根
+    // 下的这一个残留，不碰别的路径。
+    if (await FileSystemEntity.type(settingsPath) ==
+        FileSystemEntityType.directory) {
+      await Directory(settingsPath).delete(recursive: true);
+    }
+    // 本文件的用例会故意制造 prepare 崩溃并留下 journal（pending.json）。若上一
+    // 例在断言前失败，残留记录会把本用例的冷读 / 提交带进永久阻断（那是上一例
+    // 的现场，不是本用例的起点）。这里把本用例数据根下的 journal 目录整体清掉，
+    // 每个用例都从"无 pending"起跑；用例内部要用时自己调 createPreparedCrash。
+    final journalDir = Directory(
+        '${File(settingsPath).parent.path}${Platform.pathSeparator}settings_commit');
+    if (await journalDir.exists()) {
+      await journalDir.delete(recursive: true);
+    }
+    // 夹具起点 = **已完成布局迁移的正常盘面**：live / disk / 冷读基线都是
+    // 「227 项 + 当前版本章」。227 + 空章是计划 §6.2 的未盖章阻断态，冷读用例
+    // 必须从合法盘面起跑（迁移分支由迁移/接线测试覆盖，不在这里重复）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     await writeDisk(appdata.settings);
     appdata.settingsCommit.registerColdReadBaseline(appdata.settings);
     // 先走真实归一化，后续断言比较稳定基线，不把首次补齐算成本次改动。
@@ -535,7 +576,7 @@ void main() {
     });
 
     test('受保护三槽不进普通快照：即使 live 里被就地改脏也不落盘', () async {
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["committed"]';
       disk[settingsPromptDefaultsMigrationSlot] = '1';
       await writeDisk(disk);
@@ -557,7 +598,7 @@ void main() {
     });
 
     test('归一化产生的变化也一并落盘（不是只写调用方改的槽）', () async {
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[aiChineseReasoningSettingIndex] = 'dirty-value';
       await writeDisk(disk);
       appdata.settingsCommit.registerColdReadBaseline(disk);
@@ -666,7 +707,7 @@ void main() {
 
   group('ComicSourcePreferences：纯持久段走同一队列', () {
     test('来源开关保存不触发标签提交，也不覆盖受保护槽', () async {
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["committed"]';
       disk[settingsPromptDefaultsMigrationSlot] = '1';
       await writeDisk(disk);
@@ -829,7 +870,7 @@ void main() {
 
   group('冷读与恢复', () {
     test('冷读前先恢复 pending：prepared 记录按旧三槽落盘', () async {
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["old"]';
       disk[settingsPromptDefaultsMigrationSlot] = '0';
       await createPreparedCrash(
@@ -861,7 +902,7 @@ void main() {
     });
 
     test('恢复失败时冷读仍能启动，但受保护提交被阻断且不发布半状态', () async {
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["old"]';
       disk[settingsPromptDefaultsMigrationSlot] = '0';
       await createPreparedCrash(
@@ -881,7 +922,19 @@ void main() {
       SettingsCommitCoordinator.debugResetAllPathState();
       bindFixtureAppdata();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('settings', await readDisk());
+      // 注入"磁盘 settings 不可读"：把 settings 文件换成同名目录。恢复路径要写
+      // 权威文件时必然失败，本用例才能验到"恢复失败但冷读仍能启动"。
+      //
+      // 镜像必须保持为空：18 计划接线后 `readSettings` 第一行先判读布局。
+      // 磁盘不可读 → 判读只看镜像；若镜像里是合法当前布局（227 + 'a1'），迁移
+      // 模块会按补充规则 ①「镜像为源必须写盘恢复磁盘权威」去写那个目录、失败后
+      // 按布局阻断直接抛错，就永远到不了本用例要验的 pending 恢复失败路径。
+      // 镜像为空 → 判读走全新安装（不写盘），随后才执行 pending 恢复。
+      // 半提交值不靠镜像提供：合法 prepared 记录的旧槽由
+      // `applyProvisionalProtectedSlots` 给出，与镜像内容无关。
+      //
+      // setUp 的归一化提交会把镜像写成当前布局，所以这里显式移除 `settings` 键。
+      await prefs.remove('settings');
       await File(settingsPath).delete();
       await Directory(settingsPath).create(recursive: true);
 
@@ -906,8 +959,9 @@ void main() {
       expect(await File(pendingPath).exists(), isFalse);
     });
 
-    test('坏 pending 冷读不发布标签槽、不补迁移并暴露可重试 readiness', () async {
-      final disk = List<String>.of(Appdata().settings);
+    test('坏 pending 冷读不发布标签槽、不补迁移；损坏 journal 永久阻断需重启恢复',
+        () async {
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["old"]';
       disk[settingsPromptTemplatesInitializedSlot] = '0';
       disk[settingsPromptDefaultsMigrationSlot] = '0';
@@ -933,10 +987,20 @@ void main() {
 
       expect(appdata.settingsReady, isFalse);
       expect(appdata.settingsReadinessError, isA<SettingsCommitException>());
+      // 18 计划接线后 `readSettings` **先采纳** `prepareSettingsLayout` 返回的
+      // 当前布局数组（当前布局盘 = 磁盘数组本身），然后才恢复 pending。所以
+      // 恢复失败时 live 的受保护槽等于盘上的半提交值——这是"采纳返回值"的必然
+      // 结果，不是本次又写了一次盘。「不把半提交状态当成功状态发布」的保证改由
+      // readiness 门禁 + 标签控制器拒绝初始化承担（下面两组断言）；恢复成功后
+      // live 会被恢复值覆盖（见本用例末尾新增的断言）。
       expect(appdata.settings[settingsPromptTemplatesSlot],
-          Appdata.defaultSettingsValues[settingsPromptTemplatesSlot]);
-      expect(appdata.settings[settingsPromptDefaultsMigrationSlot], '0');
-      expect(await readDisk(), halfDisk, reason: '未知 phase 不能被冷读写回为某个默认/迁移结果');
+          halfDisk[settingsPromptTemplatesSlot],
+          reason: '当前布局盘的值在恢复 pending 之前已被采纳为 live（接线语义）');
+      expect(appdata.settings[settingsPromptDefaultsMigrationSlot],
+          halfDisk[settingsPromptDefaultsMigrationSlot]);
+      // 盘上 / 镜像 / journal 一个字节都不许被"未知 phase"改写：不补迁移、不落盘。
+      expect(await readDisk(), halfDisk,
+          reason: '未知 phase 不能被冷读写回为某个默认/迁移结果');
       expect(await readPrefs(), prefsBefore);
       expect(await File(pendingPath).readAsString(), '{bad pending json');
       await expectLater(
@@ -963,6 +1027,13 @@ void main() {
       expect(await File(pendingPath).exists(), isTrue);
       expect(await readDisk(), halfDisk);
 
+      // 损坏的 journal 在计划 §6.2 / 步骤 1.4 里是 **retryable=false 的永久
+      // 阻断**：`recoverPending` 的永久守卫拒绝在同一进程里重试（这是 18 计划
+      // 接线新增的契约，旧测试的"同进程 ensureSettingsReady 重试"已不成立）。
+      // 生产允许的唯一放行方式是「人工修复磁盘后重启」——这里用
+      // `debugResetAllPathState` 模拟重启（同文件其它"模拟重启"处同一做法），
+      // 之后由新进程状态下的 ensureSettingsReady 走正常恢复路径。
+      SettingsCommitCoordinator.debugResetAllPathState();
       await appdata.ensureSettingsReady();
       expect(appdata.settingsReady, isTrue);
       expect(appdata.settingsReadinessError, isNull);
@@ -971,6 +1042,11 @@ void main() {
       expect(recovered[settingsPromptTemplatesSlot], '["old"]');
       expect(recovered[settingsPromptTemplatesInitializedSlot], '0');
       expect(recovered[settingsPromptDefaultsMigrationSlot], '0');
+      // 恢复成功必须把 live 里先前采纳的半提交值覆盖成可证明的旧值。
+      expect(appdata.settings[settingsPromptTemplatesSlot], '["old"]',
+          reason: '恢复成功后 live 必须被旧值覆盖，半提交值不得留存');
+      expect(appdata.settings[settingsPromptTemplatesInitializedSlot], '0');
+      expect(appdata.settings[settingsPromptDefaultsMigrationSlot], '0');
     });
 
     test('clearAppdata prefs.clear false 保持门禁，成功 retry 后才放开且不复活旧记录', () async {
@@ -1019,7 +1095,7 @@ void main() {
       final legacyPart = File(p.join(legacyArchiveRoot.path, 'adopted.part'));
       await legacyPart.writeAsString('legacy-in-flight', flush: true);
       final beforeResetAppdata = appdata;
-      final disk = List<String>.of(Appdata().settings);
+      final disk = currentLayoutDisk(Appdata.defaultSettingsValues);
       disk[settingsPromptTemplatesSlot] = '["old"]';
       disk[settingsPromptTemplatesInitializedSlot] = '0';
       disk[settingsPromptDefaultsMigrationSlot] = '0';

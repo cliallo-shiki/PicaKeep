@@ -3,10 +3,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:picakeep/foundation/changelog_service.dart';
+import 'package:picakeep/pages/settings/changelog_page.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:picakeep/foundation/app_update.dart';
 import 'package:picakeep/foundation/app_update_version.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import 'support/release_identity.dart';
 
 PackageInfo _packageInfo({
   String version = '1.9.54',
@@ -14,7 +18,7 @@ PackageInfo _packageInfo({
 }) {
   return PackageInfo(
     appName: 'PicaKeep',
-    packageName: 'io.github.tanadiejiang.picakeep',
+    packageName: kAndroidPackageName,
     version: version,
     buildNumber: buildNumber,
   );
@@ -24,6 +28,7 @@ Widget _aboutPage({
   required PackageInfoLoader packageInfoLoader,
   AboutUrlLauncher? aboutUrlLauncher,
   AppUpdateLoader? updateLoader,
+  ChangelogLoader? changelogLoader,
   Key? settingsPageKey,
   double textScale = 1,
 }) {
@@ -44,6 +49,7 @@ Widget _aboutPage({
               packageInfoLoader: packageInfoLoader,
               aboutUrlLauncher: aboutUrlLauncher,
               updateLoader: updateLoader,
+              changelogLoader: changelogLoader,
             ),
           ),
         ),
@@ -120,8 +126,8 @@ void main() {
     expect(
       openedUrls,
       orderedEquals([
-        Uri.parse('https://github.com/tanadiejiang/PicaKeep'),
-        Uri.parse('https://github.com/tanadiejiang/PicaKeep/issues'),
+        Uri.parse('https://github.com/cliallo-shiki/PicaKeep'),
+        Uri.parse('https://github.com/cliallo-shiki/PicaKeep/issues'),
       ]),
     );
     expect(
@@ -131,6 +137,27 @@ void main() {
         LaunchMode.externalApplication,
       ]),
     );
+  });
+
+  testWidgets('About exposes a changelog entry that opens the changelog page',
+      (tester) async {
+    await tester.pumpWidget(_aboutPage(
+      packageInfoLoader: () async => _packageInfo(),
+      changelogLoader: () async => const ChangelogLoadResult(entries: [
+        ChangelogEntry(version: '1.10.0', title: 'v1.10.0', body: '- ok'),
+      ]),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('更新日志'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const ValueKey('about-changelog')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('about-changelog')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ChangelogPage), findsOneWidget);
+    expect(find.text('V1.10.0'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(

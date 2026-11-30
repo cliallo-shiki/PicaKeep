@@ -238,7 +238,7 @@ void main() {
           fields: <String>['author', 'pages'],
           resolvePageCount: true,
         ),
-        '$_pixivAuthor\np3',
+        '$_pixivAuthor${kDefaultIllustCardInfoSeparator}p3',
         reason: '用户勾了「作者」却看不到 → 这里必须两段都出来：'
             '作者 = subTitle，页数 = p{N} 口径',
       );
@@ -264,7 +264,7 @@ void main() {
       expect(
         await cardInfoText(fields: <String>['title', 'author']),
         _pixivTitle,
-        reason: '空的作者不能变成占位文案，也不能在标题后留一个换行',
+        reason: '空的作者不能变成占位文案，也不能在标题后留一个多余的分隔符',
       );
     });
 

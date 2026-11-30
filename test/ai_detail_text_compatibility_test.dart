@@ -12,6 +12,7 @@ import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/tools/get_comic_detail_tool.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 
@@ -71,7 +72,7 @@ void main() {
       ComicSource.sources
         ..clear()
         ..add(builtin.ehentai);
-      appdata.settings[171] = '{}';
+      appdata.settings[comicSourceSettingsIndex] = '{}';
       appdata.settings[82] = '111111';
       appdata.settings[aiCapabilityGetComicDetailSettingIndex] = '1';
       EhNetwork().dioFactoryOverride =

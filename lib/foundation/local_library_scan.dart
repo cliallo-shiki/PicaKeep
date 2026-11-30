@@ -140,7 +140,7 @@ extension LocalLibraryScan on LocalLibraryManager {
             ? pendingRootMove.from
             : null;
 
-    // Pixiv 专属下载目录（`settings[152]`）作为**第二个"本应用下载"源**接入。
+    // Pixiv 专属下载目录（`settings[146]`）作为**第二个"本应用下载"源**接入。
     //
     // 为什么单独成源、而不是并进 `currentPath`：`resolveCurrentDownloadPath()` 是
     // **单值**语义，被多处当作"主下载根"使用，改成集合会波及很广；而"原应用下载目录"
@@ -275,7 +275,7 @@ extension LocalLibraryScan on LocalLibraryManager {
     final hiddenIndex = await LocalTrashStore.instance.hiddenIndex();
     // ⚠️ 收的是**根下直接子项的名字**（文件与目录都要），不是"目录名"。
     //
-    // Pixiv 的打包开关（settings[154]）会把一个作品落成**一个 zip 文件**，
+    // Pixiv 的打包开关（settings[148]）会把一个作品落成**一个 zip 文件**，
     // download.db 的 `directory` 列里存的就是那个**文件名**。这里只收目录的话，
     // 这类记录会被判成"本地已删除"而从列表里消失 —— 症状是
     // **"下载成功、但任何列表里都看不到"**，不报错、最难排查。
@@ -508,7 +508,7 @@ extension LocalLibraryScan on LocalLibraryManager {
     final cache = await _loadSourceCache(source);
     final hiddenIndex = await LocalTrashStore.instance.hiddenIndex();
     // 同 [_loadManagedDownloadSourceMetadata]：文件与目录都要收，
-    // 打包开关（settings[154]）产出的 zip 是一个**文件**，它的名字就在
+    // 打包开关（settings[148]）产出的 zip 是一个**文件**，它的名字就在
     // download.db 的 `directory` 列里。
     final sourceChildNames = (await _listDirectoryEntries(source.path))
         .where((entry) => entry.name != _localTrashDirectoryName)

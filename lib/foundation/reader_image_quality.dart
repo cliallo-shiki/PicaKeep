@@ -26,9 +26,10 @@ library;
 
 import 'dart:convert';
 
-/// Versioned reader policy. Legacy quality switches remain at 159/160 for
-/// backup compatibility; neither can cap the v2 reader's final resolution.
-const readerImagePipelineSettingIndex = 165;
+/// Versioned reader policy（新布局索引 130，原旧 165）。Legacy quality switches
+/// live at new 128/129 (old layout 159/160) for backup compatibility; neither can
+/// cap the v2 reader's final resolution.
+const readerImagePipelineSettingIndex = 130;
 
 enum ReaderDisplayMode {
   sharpFirst,
@@ -139,7 +140,8 @@ String normalizeReaderImagePipelineSettings(
   // stored policy is forced rather than parsed. A user upgrading from any
   // historical tier (safeWhole, or a legacy quality switch) lands here and is
   // moved to the original pipeline; the legacy pair is preserved verbatim as a
-  // record of what they had, since 159/160 remain restorable from a backup.
+  // record of what they had, since new 128/129 (old 159/160) remain restorable
+  // from a backup.
   final parsed = ReaderImagePipelineSettings.tryParse(
         value,
         missingLargeImagePolicy: missingLargeImagePolicy,
@@ -162,11 +164,19 @@ ReaderDisplayMode readerDisplayMode({
   return readerReadingIsComic(sourceKey) ? config.comic : config.illust;
 }
 
-/// `settings[]` 下标：**漫画**阅读高清模式（默认关）。
-const int readerHighQualityComicSettingIndex = 159;
+/// `settings[]` 下标：**阅读最大显示宽度（px）**，旧索引 116 → 新索引 127。
+///
+/// 仅在前缀冻结槽 43（「限制图片最大显示宽度」开关）为 `'1'` 时生效；取值
+/// 600..1600，默认 980。读写点见 `pages/reader/reading_settings.dart` 的滑块
+/// 与 `pages/reader/image_view.dart` 的宽度裁剪。
+const int readerMaxDisplayWidthSettingIndex = 127;
 
-/// `settings[]` 下标：**插画 / 图集**阅读高清模式（默认开）。
-const int readerHighQualityIllustSettingIndex = 160;
+/// `settings[]` 下标：**漫画**阅读高清模式（默认关；新布局 128；旧布局 159）。
+const int readerHighQualityComicSettingIndex = 128;
+
+/// `settings[]` 下标：**插画 / 图集**阅读高清模式（默认开；新布局 129；
+/// 旧布局 160）。
+const int readerHighQualityIllustSettingIndex = 129;
 
 /// 归一化：漫画开关只认 `'1'`，其余（含未设置 / 脏值）一律关。
 ///

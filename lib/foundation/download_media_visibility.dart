@@ -13,8 +13,9 @@
 /// ## 落点
 ///
 /// `SharedPreferences` 键 [kDownloadRootMediaVisiblePrefsKey]，默认 `false`
-/// （与 `download_migration_low_storage` 同款先例）。**不复用 settings[177]、
-/// 不新增 settings 索引**（0–179 已满，177 不可复用）。
+/// （与 `download_migration_low_storage` 同款先例）。**不复用 settings[109]、
+/// 不新增 settings 索引**（109 = 原 177 空占位，048 衍生「下载后自动刷新」计划的
+/// 书面预留；18 计划槽位重排后仍是预留槽，取消前不得被其他功能占用）。
 ///
 /// ## 失败处理
 ///

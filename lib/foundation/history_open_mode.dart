@@ -5,9 +5,10 @@
 /// - `pages/history_open.dart` 的 `decideHistoryOpenAction` 负责"怎么去"；
 /// - `pages/history_open.dart` 的 `openHistoryTarget` 是唯一入口。
 ///
-/// 索引裁决（方案 A，用户 2026-10-18 定稿）：
-/// `settings[177]` 保留为空占位（049 为 048 衍生下载刷新计划预留），
-/// 本项使用 `settings[178]`，数组长度 179。**不得**改回占用 177。
+/// 索引裁决（方案 A，用户 2026-10-18 定稿；18 计划槽位重排后落新布局 140）：
+/// 旧布局 177 是空占位（049 为 048 衍生下载刷新计划预留）、本项当时取旧
+/// `settings[178]`。重排后该空占位落到新布局 109（109 仍属 048 衍生计划的书面
+/// 预留，不得被本项或其他功能占用），本项使用新布局 140。
 library;
 
 import 'dart:math' as math;
@@ -16,8 +17,8 @@ import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_library.dart';
 
-/// 历史记录点击的打开方式（方案 A 已采用：`settings[178]`）。
-const int historyOpenModeSettingIndex = 178;
+/// 历史记录点击的打开方式（新布局 140；旧布局 178）。
+const int historyOpenModeSettingIndex = 140;
 
 /// 详情页优先（默认）：与 044 已交付行为逐字节一致。
 const String historyOpenModeDetailFirst = '0';

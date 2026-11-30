@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+// 18 计划 §6.3 步骤 2.3：本文件槽位常量已迁移到新布局，原旧索引经
+// kOldToNewSettingsSlot 映射（例如原旧 151 → 新 103）；注释以新索引为准。
+
 const originalDownloadDirSettingIndex = 90;
 
 /// 原应用下载目录的**使用方式**。
@@ -13,7 +16,8 @@ const originalDownloadDirSettingIndex = 90;
 /// 默认取"直接使用"，是因为它已经是既有行为（`PrivilegedStorageAccess`
 /// 原地读，见 local_library_static.dart），且用户的漫画库可能很大
 /// （实测某设备原应用下载目录 507 MB）。
-const originalDirUsageModeSettingIndex = 151;
+/// 18 计划 §6.3 步骤 2.3：新布局索引 103（原旧 151）。
+const originalDirUsageModeSettingIndex = 103;
 
 /// [originalDirUsageModeSettingIndex] 的取值。
 const String originalDirUsageModeDirect = '0';
@@ -24,32 +28,32 @@ const localLibraryListSortSettingIndex = 93;
 const localLibraryAlbumOnlySettingIndex = 94;
 const localDetailRecommendationSettingIndex = 95;
 const localLibraryShowAllDatabaseRecordsSettingIndex = 96;
-const downloadedLibraryViewSettingIndex = 103;
-const localLibraryViewSettingIndex = 104;
-const deleteBehaviorSettingIndex = 105;
-const externalToolOrderSettingIndex = 106;
-const externalToolVisibilitySettingIndex = 107;
-const archiveDefaultPasswordsSettingIndex = 108;
-const archiveAutoUnlockEnabledSettingIndex = 109;
-const archiveReadingCacheLimitMbSettingIndex = 110;
-const archiveUseChapterNumberSettingIndex = 111;
-const favoritesLibraryViewSettingIndex = 112;
-const imageFavoritesLibraryViewSettingIndex = 113;
-const localLibraryCollectionShellSettingIndex = 118;
-const androidRootModeSettingIndex = 101;
-const androidShizukuModeSettingIndex = 102;
+const downloadedLibraryViewSettingIndex = 99;
+const localLibraryViewSettingIndex = 100;
+const deleteBehaviorSettingIndex = 101;
+const externalToolOrderSettingIndex = 219;
+const externalToolVisibilitySettingIndex = 220;
+const archiveDefaultPasswordsSettingIndex = 112;
+const archiveAutoUnlockEnabledSettingIndex = 113;
+const archiveReadingCacheLimitMbSettingIndex = 114;
+const archiveUseChapterNumberSettingIndex = 115;
+const favoritesLibraryViewSettingIndex = 135;
+const imageFavoritesLibraryViewSettingIndex = 136;
+const localLibraryCollectionShellSettingIndex = 102;
+const androidRootModeSettingIndex = 97;
+const androidShizukuModeSettingIndex = 98;
 
 /// Max concurrent remote image downloads while reading (reader full-size
 /// pages / preload). Bounds the HttpClient connection pool so a reader that
 /// fans out dozens of precache requests cannot saturate it — the surplus would
 /// otherwise queue inside `getUrl` and fail with a 5s "couldn't get a
 /// connection" timeout, poison the singleton pool, and break every remote tab.
-const remoteReaderImageConcurrencySettingIndex = 114;
+const remoteReaderImageConcurrencySettingIndex = 125;
 
 /// Max concurrent remote cover/thumbnail downloads while browsing (favorites,
 /// image favorites, downloaded, albums grids). Separate from the reader limit
 /// because grids and the reader are never on screen together.
-const remoteBrowseImageConcurrencySettingIndex = 115;
+const remoteBrowseImageConcurrencySettingIndex = 126;
 
 int _clampConcurrency(String? raw, int fallback) {
   final value = int.tryParse(raw?.trim() ?? '') ?? fallback;

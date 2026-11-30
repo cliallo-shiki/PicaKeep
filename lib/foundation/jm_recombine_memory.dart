@@ -7,14 +7,14 @@
 /// - 阅读（`JmPageLoader` / `JmReadingData` / 本地补图）读取**当前**设置；
 ///   下载任务在入队时**快照**到 `OnlineDownloadTask.jmRecombineMemoryLimit`。
 ///
-/// 索引：052 方案 A 已固定 177 为空占位、178 为历史打开方式，本项使用
-/// `settings[179]`。数组长度以 `base.dart` 的默认设置表为唯一权威（当前 181：
-/// 180 是 06 的 AI 默认标签迁移版本槽），后续新槽只往后追加，
-/// **不得**改号或补占位。
+/// 索引：052 方案 A 曾把 177 固定为空占位、178 给历史打开方式，本项当时取旧
+/// `settings[179]`。18 计划槽位重排后本项落新布局 131（旧 179）；数组长度以
+/// `base.dart` 的默认设置表为唯一权威（227 项），新槽只能占用
+/// `settings_layout_map.dart` 中阅读器与图像段的预留位，不得改号或私开占位。
 library;
 
-/// 设置索引（固定号，不做条件取号）。
-const int jmRecombineMemorySettingIndex = 179;
+/// 设置索引（新布局 131；旧布局 179；固定号，不做条件取号）。
+const int jmRecombineMemorySettingIndex = 131;
 
 /// 默认档：128 MiB，与 053 之前的写死常量一致，升级零行为变化。
 const int defaultJmRecombineMemoryBytes = 128 << 20;

@@ -361,14 +361,16 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                               max: 1600,
                               min: 600,
                               divisions: 50,
-                              value: (double.tryParse(appdata.settings[116]) ??
+                              value: (double.tryParse(appdata
+                                          .settings[readerMaxDisplayWidthSettingIndex]) ??
                                       980)
                                   .clamp(600, 1600)
                                   .toDouble(),
                               overlayColor: WidgetStateColor.resolveWith(
                                   (states) => Colors.transparent),
                               onChanged: (v) {
-                                appdata.settings[116] = v.round().toString();
+                                appdata.settings[readerMaxDisplayWidthSettingIndex] =
+                                    v.round().toString();
                                 appdata.updateSettings();
                                 setState(() {});
                                 logic.update();
@@ -381,7 +383,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                     trailing: SizedBox(
                       width: 54,
                       child: Text(
-                        "${(double.tryParse(appdata.settings[116]) ?? 980).clamp(600, 1600).round()}px",
+                        "${(double.tryParse(appdata.settings[readerMaxDisplayWidthSettingIndex]) ?? 980).clamp(600, 1600).round()}px",
                         style: const TextStyle(fontSize: 14),
                         textAlign: TextAlign.end,
                       ),

@@ -418,7 +418,7 @@ void main() {
       expect(illustLibraryViewToSetting(IllustLibraryView.album), 'album');
     });
 
-    test('瀑布流列数：夹到 2..3，脏值落回默认 3', () {
+    test('瀑布流列数：夹到 2..3，脏值落回默认 2', () {
       expect(normalizeIllustWaterfallColumns('2'), 2);
       expect(normalizeIllustWaterfallColumns('3'), 3);
       expect(normalizeIllustWaterfallColumns('1'), 2);
@@ -436,7 +436,7 @@ void main() {
       // 写回 settings 的形态必须是字符串（settings 是 List<String>）。
       expect(normalizeIllustWaterfallColumnsSetting('2'), '2');
       expect(normalizeIllustWaterfallColumnsSetting('999'), '3');
-      expect(normalizeIllustWaterfallColumnsSetting(null), '3');
+      expect(normalizeIllustWaterfallColumnsSetting(null), '2');
     });
 
     test('悬浮按钮位置：只认 left，其余靠右（= Flutter FAB 默认位）', () {
@@ -448,10 +448,13 @@ void main() {
       expect(illustViewSwitcherAlignsLeft(null), isFalse);
     });
 
-    test('新设置项下标不落在 152/153/154 上（否则会顶掉 23 号计划占位）', () {
-      expect(illustLibraryViewSettingIndex, greaterThanOrEqualTo(155));
-      expect(illustWaterfallColumnsSettingIndex, greaterThan(155));
-      expect(illustViewSwitcherPositionSettingIndex, greaterThan(155));
+    test('新设置项落在「图集与插画」段 118/119/120，不占 Pixiv 段 146/147/148',
+        () {
+      // 18 计划真映射后：插画视图三项从旧 104/105/106 收到新 118/119/120；
+      // 旧 Pixiv 三项 152/153/154 现在落在新 146/147/148。
+      expect(illustLibraryViewSettingIndex, 118);
+      expect(illustWaterfallColumnsSettingIndex, 119);
+      expect(illustViewSwitcherPositionSettingIndex, 120);
       expect(
         <int>{
           illustLibraryViewSettingIndex,
@@ -460,6 +463,17 @@ void main() {
         }.length,
         3,
       );
+      for (final pixivSlot in const <int>[146, 147, 148]) {
+        expect(
+          <int>{
+            illustLibraryViewSettingIndex,
+            illustWaterfallColumnsSettingIndex,
+            illustViewSwitcherPositionSettingIndex,
+          }.contains(pixivSlot),
+          isFalse,
+          reason: '插画视图项不得占用 Pixiv 段槽位 $pixivSlot',
+        );
+      }
     });
   });
 
@@ -865,7 +879,7 @@ void main() {
       expect(find.byIcon(Icons.image_not_supported_outlined), findsOneWidget);
     });
 
-    testWidgets('信息在底部：标题与作者渲染在图片下方，且各自一行（文字 top ≥ 图片 bottom）', (tester) async {
+    testWidgets('信息在底部：标题与作者用默认下划线连成一行（文字 top ≥ 图片 bottom）', (tester) async {
       final entries = buildIllustEntries(<LocalLibraryComicItem>[
         _item(
           id: 'pixiv1',
@@ -881,7 +895,7 @@ void main() {
         find.descendant(of: card, matching: find.byType(AspectRatio)),
       );
       // 32 号起信息块是**一个** `Text.rich`（字段顺序与分隔符可配，
-      // 换行分隔符与 `-` 分隔符都由同一份拼接结果渲染），所以这里按富文本取值，
+      // 换行 / `-` / `_` 等分隔符都由同一份拼接结果渲染），所以这里按富文本取值，
       // 不能再 `find.text('标题在这里')` —— `Text.rich` 的 `data` 是 null。
       final infoFinder = find.descendant(
         of: card,
@@ -889,8 +903,10 @@ void main() {
       );
       expect(infoFinder, findsOneWidget);
       final info = tester.widget<Text>(infoFinder);
-      // 默认配置（标题 + 换行 + 作者）—— 与改动前的观感一致
-      expect(info.textSpan!.toPlainText(), '标题在这里\n作者在这里');
+      // 默认配置（2026-11-28：标题 + 作者 + 页数 + 尺寸、下划线分隔）。
+      // 本用例的条目没有页数与尺寸（取不到时整项跳过），所以只剩标题与作者，
+      // 由默认下划线连成一行。
+      expect(info.textSpan!.toPlainText(), '标题在这里_作者在这里');
       expect(info.maxLines, 2);
       expect(
         tester.getRect(infoFinder).top,

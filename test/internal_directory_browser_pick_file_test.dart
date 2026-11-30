@@ -5,7 +5,8 @@
 /// 2. pickFile 页只列**目标文件**，目录永远可见、可点；
 /// 3. 点文件 = 选中而不返回；未选时底部按钮禁用、选中后启用并返回文件路径；
 /// 4. 既有目录用途（readOnlySource / downloadDestination）的默认行为一字不改：
-///    文件仍然不可点、底部按钮仍返回当前目录。
+///    文件仍然不可点、底部按钮仍返回当前目录；
+/// 5. `initialPath` 为空时落共享存储根（导入选择器修复依赖这条既有语义）。
 library;
 
 import 'package:flutter/material.dart';
@@ -228,6 +229,42 @@ void main() {
 
       expect(find.textContaining('.picadata'), findsWidgets);
       expect(find.text('notes.txt'), findsNothing);
+    });
+
+    testWidgets('pickFile：initialPath 为空时落共享存储根', (tester) async {
+      tester.view.physicalSize = const Size(400, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final listedPaths = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: buildInternalDirectoryBrowserPageForTest(
+            title: '选择要导入的 .picadata',
+            initialPath: '',
+            sharedStorageRoot: _root,
+            purpose: DirectoryBrowserPurpose.pickFile,
+            fileExtensions: const <String>['picadata'],
+            listEntries: (path) async {
+              listedPaths.add(path);
+              return <DirectoryBrowserTestEntry>[
+                (name: 'PicaKeep', path: '$path/PicaKeep', isDirectory: true),
+              ];
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // 空初值 ⇒ 用浏览器自身的 sharedStorageRoot（导入不传 initialPath 的依赖）。
+      expect(listedPaths, isNotEmpty);
+      expect(listedPaths.first, _root,
+          reason: '空 initialPath 必须落共享存储根，而不是 Download');
+      // 面包屑按 `/storage/emulated/0` 分段显示。
+      expect(find.text('storage'), findsOneWidget);
+      expect(find.text('emulated'), findsOneWidget);
+      expect(find.text('0'), findsOneWidget);
     });
   });
 

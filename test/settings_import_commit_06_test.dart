@@ -41,20 +41,24 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/cover_local_owners.dart';
 import 'package:picakeep/foundation/cover_owner_bindings.dart';
+import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_favorite_groups_transfer.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -305,8 +309,58 @@ void main() {
         .toList();
   }
 
+  /// 本机当前布局数组夹具（227 项）：前 181 项填 [fill]，其余空串。
+///
+/// ## 为什么是 227
+/// 18 计划后本机盘 / 冷读基座都必须是当前布局（227 项 + 226 当前章）：写旧长度
+/// 盘会被判成旧布局而先迁移（断言对象从「导入前本机」变成「迁移产物」），写
+/// 227 + 空章则直接命中阻断态。
+///
+/// ## 为什么必须 growable
+/// `ComicSourceSettings.writeTo` 会写新 221 槽。用 `List<String>.filled(181, …)`
+/// 这种固定长度列表会抛 `Cannot add to a fixed-length list`（旧布局时代 171 <
+/// 181 所以没暴露，18 计划后 221 > 181）。
+List<String> localLayoutFixture(String fill) {
+  final values = List<String>.filled(kSettingsSlotCount, '', growable: true);
+  for (var i = 0; i < 181; i++) {
+    values[i] = fill;
+  }
+  return values;
+}
+
+  /// 把"本机前 181 项的值"夹具补齐成**当前阶段布局**（227 项 + 226 当前版本章）。
+  ///
+  /// 本组用例验的是导入与并发提交，不是布局迁移。夹具里的
+  /// `List<String>.filled(181, …)` 只是"本机设置数组前 181 项"的历史写法，而
+  /// 18 计划接线后 `readSettings` 第一行会按「磁盘原始长度 + 226 章」判读：
+  /// * **磁盘**必须直接是当前布局（227 项 + `'a1'`）。若照旧写 181 项，判读会
+  ///   把它认成旧布局并迁移（写备份、按映射搬值），断言对象就从"导入前的本机
+  ///   盘面"变成"迁移产物"，会把迁移问题伪装成导入问题；
+  /// * **内存基座**必须 227 项：`prepareSettingsLayout` 用它当迁移基座，长度
+  ///   不符直接阻断（计划 §6.2 ②）。
+  ///
+  /// 181..226 按当前默认值补齐，等价于接线前 `readSettings` 里
+  /// `_ensureCurrentSettingsLength` 的补齐语义；这些尾部槽不在任何断言范围内。
+  /// **只用于本机盘面**：包内 `settings` 数组（`imported` / `legacy` / `modern`）
+  /// 仍是包自己的历史长度与语义，不要经过这里补齐。
+  List<String> currentLayoutSettings(List<String> localLegacy) {
+    final values = List<String>.of(Appdata.defaultSettingsValues);
+    final copy = localLegacy.length < values.length
+        ? localLegacy.length
+        : values.length;
+    for (var i = 0; i < copy; i++) {
+      values[i] = localLegacy[i];
+    }
+    values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+    return values;
+  }
+
   /// 播种盘面 + 让协调器建立冷读基线（否则它会把整份数组当成本次改动）。
-  Future<void> seedDisk(List<String> values) async {
+  ///
+  /// [localLegacy] 是历史长度的"本机值"夹具；落盘与内存 live 都先补齐成
+  /// [currentLayoutSettings] 的 227 项当前布局。
+  Future<void> seedDisk(List<String> localLegacy) async {
+    final values = currentLayoutSettings(localLegacy);
     await File(p.join(dataPath, 'settings'))
         .writeAsString(jsonEncode(values), flush: true);
     appdata.settings = List<String>.of(values);
@@ -314,33 +368,38 @@ void main() {
   }
 
   group('导入设置走真实协调器', () {
-    test('前缀按包覆盖，132/137/180 与其它高号槽保本机', () async {
-      final local = List<String>.filled(181, 'local');
+    test('前缀按包覆盖，受保护 180/182/183 与其它高号槽保本机', () async {
+      // 本机：当前布局 227 项（18 计划后本机盘/基座都必须是 227；旧长度会先被迁移）。
+      final local = localLayoutFixture('local');
       local[aiPromptTemplatesSettingIndex] =
           '[{"name":"本机标签","prompt":"本机提示词"}]';
       local[aiPromptTemplatesInitializedSettingIndex] = '1';
-      local[180] = '1';
-      local[175] = '2';
-      local[176] = '1';
-      local[178] = '1';
-      // 179 是 JM 重组内存档位：**只有** 128/192/256 三个合法值，其它一律回落
-      // 128（`normalizeJmRecombineMemoryLimit`）。这里刻意用两个**合法且不同**的
+      local[aiPromptTagDefaultsMigrationSettingIndex] = '1';
+      local[exploreCachePolicySettingIndex] = '2';
+      local[aiCapabilityReadAppLogsSettingIndex] = '1';
+      local[historyOpenModeSettingIndex] = '1';
+      // JM 重组内存档位：**只有** 128/192/256 三个合法值，其它一律回落 128
+      // （`normalizeJmRecombineMemoryLimit`）。这里刻意用两个**合法且不同**的
       // 档位（本机 192 / 包内 256），这样"保本机"才验得出来：若夹具用了非法值
       // （如 '64'），盘上会先被归一化成 '128'，再看结果是 '128' 就分不清"导入
       // 没写"还是"归一化写回"，等于把断言改成自证。
-      local[179] = JmRecombineMemoryLimit.mib192.value;
+      local[jmRecombineMemorySettingIndex] = JmRecombineMemoryLimit.mib192.value;
       local[aiChineseReasoningSettingIndex] = '0';
       await seedDisk(local);
 
+      // 包：**旧布局 181 项**（rawLen=181），值写在旧索引位置；导入侧按 90 条
+      // 真映射生成新布局取值视图。132/137/180 等是旧布局时代的语义槽，
+      // 保留旧索引正是为了测"旧包 → 新布局"的兼容导入（规则 ①②③）。
       final imported = List<String>.filled(181, 'pkg');
-      imported[aiPromptTemplatesSettingIndex] = '[{"name":"包内标签"}]';
-      imported[aiPromptTemplatesInitializedSettingIndex] = '0';
-      imported[180] = '0';
-      imported[175] = '1';
-      imported[176] = '0';
-      imported[178] = '0';
-      imported[179] = JmRecombineMemoryLimit.mib256.value;
-      imported[aiChineseReasoningSettingIndex] = '1';
+      imported[132] = '[{"name":"包内标签"}]'; // 旧 132 → 新 180（受保护）
+      imported[137] = '0'; // 旧 137 → 新 182（受保护）
+      imported[180] = '0'; // 旧 180 → 新 183（受保护）
+      imported[175] = '1'; // 旧 175 → 新 143（非白名单，保本机）
+      imported[176] = '0'; // 旧 176 → 新 172（保本机）
+      imported[178] = '0'; // 旧 178 → 新 140（保本机）
+      imported[179] =
+          JmRecombineMemoryLimit.mib256.value; // 旧 179 → 新 131（保本机）
+      imported[174] = '1'; // 旧 174 → 新 191（白名单，按包恢复）
       final pkg = p.join(workspace.path, 'protected.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
 
@@ -352,18 +411,20 @@ void main() {
       expect(settings[aiPromptTemplatesSettingIndex],
           '[{"name":"本机标签","prompt":"本机提示词"}]');
       expect(settings[aiPromptTemplatesInitializedSettingIndex], '1');
-      expect(settings[180], '1', reason: '不能只恢复 180 却不恢复 132，也不能单独覆盖 180');
+      expect(settings[aiPromptTagDefaultsMigrationSettingIndex], '1',
+          reason: '标签族三槽是一个整体，不能只恢复其一');
       // 其余高号槽保本机。
-      expect(settings[175], '2');
-      expect(settings[176], '1');
-      expect(settings[178], '1');
-      // 179 不在可导入白名单（`kUserDataImportableHighSettings` 只有 172/173/174），
-      // 所以包内的 256 必须被忽略、本机的 192 原样保留。两个值都合法且不同，
-      // 这条断言才真的在验"导入没写 179"。
-      expect(settings[179], JmRecombineMemoryLimit.mib192.value,
-          reason: '179 不在导入白名单：包内档位必须被忽略，本机合法档位保持不变');
-      expect(settings[179], isNot(JmRecombineMemoryLimit.mib256.value));
-      // 白名单 174 按包恢复。
+      expect(settings[exploreCachePolicySettingIndex], '2');
+      expect(settings[aiCapabilityReadAppLogsSettingIndex], '1');
+      expect(settings[historyOpenModeSettingIndex], '1');
+      // 新 131 不在可导入白名单（`kUserDataImportableHighSettings` 只有新
+      // 108/137/191），所以包内旧 179 的 256 必须被忽略、本机 192 原样保留。
+      expect(settings[jmRecombineMemorySettingIndex],
+          JmRecombineMemoryLimit.mib192.value,
+          reason: '新 131 不在导入白名单：包内档位必须被忽略，本机合法档位保持不变');
+      expect(settings[jmRecombineMemorySettingIndex],
+          isNot(JmRecombineMemoryLimit.mib256.value));
+      // 白名单新 191（旧 174）按包恢复。
       expect(settings[aiChineseReasoningSettingIndex], '1');
       // 前缀按包覆盖。
       expect(settings[0], 'pkg');
@@ -372,22 +433,24 @@ void main() {
     });
 
     test('并发：标签提交与导入交错，两者都保留自己的成功写', () async {
-      final local = List<String>.filled(181, 'local');
+      final local = localLayoutFixture('local');
       local[aiPromptTemplatesSettingIndex] = '[]';
       local[aiPromptTemplatesInitializedSettingIndex] = '1';
-      local[180] = '1';
+      local[aiPromptTagDefaultsMigrationSettingIndex] = '1';
       await seedDisk(local);
 
       // 标签侧并发提交（真实协调器的受保护通道）。
       final tagCommit = appdata.settingsCommit.commitPromptTagPatch(
         <int, String>{
-          aiPromptTemplatesSettingIndex: '[{"name":"并发标签","prompt":"并发提示词"}]',
+          aiPromptTemplatesSettingIndex:
+              '[{"name":"并发标签","prompt":"并发提示词"}]',
         },
         reason: 'promptTags',
       );
 
+      // 旧布局 181 项包：旧 132（→新 180 受保护）、旧 180（→新 183 受保护）。
       final imported = List<String>.filled(181, 'pkg');
-      imported[aiPromptTemplatesSettingIndex] = '[{"name":"包内标签"}]';
+      imported[132] = '[{"name":"包内标签"}]';
       imported[180] = '0';
       final pkg = p.join(workspace.path, 'p.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
@@ -402,20 +465,23 @@ void main() {
           '[{"name":"并发标签","prompt":"并发提示词"}]');
       // 导入的前缀仍然生效。
       expect(settings[0], 'pkg');
-      // 180 由标签侧独占，导入没写。
-      expect(settings[180], '1');
+      // 新 183 由标签侧独占，导入没写。
+      expect(settings[aiPromptTagDefaultsMigrationSettingIndex], '1');
     });
 
     test('短包导入保留并发高号写，但按包覆盖已授权前缀 27', () async {
-      final local = List<String>.filled(181, 'local');
+      final local = localLayoutFixture('local');
       local[27] = 'old-theme';
-      local[175] = '2';
+      local[exploreCachePolicySettingIndex] = '2';
       local[aiChineseReasoningSettingIndex] = '0';
       await seedDisk(local);
 
-      // 27 属于 0..94 授权前缀；175 才是本机私有高号槽。
+      // 27 属于 0..94 授权前缀；新 143（旧 175）才是本机私有高号槽。
       final concurrent = appdata.settingsCommit.commitPatch(
-        <int, String>{27: 'concurrent-theme', 175: '1'},
+        <int, String>{
+          27: 'concurrent-theme',
+          exploreCachePolicySettingIndex: '1',
+        },
         reason: 'themeAndCachePolicy',
       );
 
@@ -428,13 +494,15 @@ void main() {
       expect(importResult.ok, isTrue, reason: importResult.message);
       final settings = diskSettings();
       expect(settings[27], 'pkg', reason: '已授权导入前缀必须按包覆盖');
-      expect(settings[175], '1', reason: '短包未授权高号槽须保留并发成功写');
+      expect(settings[exploreCachePolicySettingIndex], '1',
+          reason: '短包未授权高号槽须保留并发成功写');
       expect(settings[0], 'pkg');
       expect(settings[aiChineseReasoningSettingIndex], '0');
     });
 
-    test('真短包缺失来源字段时 171 派生保留本机最新配置', () async {
-      final local = List<String>.filled(181, '');
+    test('真短包缺失来源字段时 221 派生保留本机最新配置', () async {
+      // 本机：当前布局 227 项（growable 不是必须，因为 221 < 227，writeTo 不会 add）。
+      final local = List<String>.filled(kSettingsSlotCount, '');
       ComicSourceSettings(
         defaultSearchSource: 'picacg',
         enabled: {'ehentai': true},
@@ -443,7 +511,8 @@ void main() {
 
       final imported = List<String>.filled(2, '');
       imported[1] = 'dd';
-      expect(imported.length, 2, reason: '夹具必须真的缺少 63/82/171');
+      expect(imported.length, 2,
+          reason: '夹具必须真的缺少旧 63/82/171（新布局下由映射覆盖判据处理）');
       final pkg = p.join(workspace.path, 'derived171_short.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
       final result = await UserDataTransfer.import(pkg);
@@ -459,8 +528,8 @@ void main() {
       );
     });
 
-    test('95 项旧包按 63/82 派生 171，172 项长包可解析包内 171', () async {
-      final local = List<String>.filled(181, '');
+    test('95 项旧包按 63/82 派生 221，172 项长包可解析包内旧 171', () async {
+      final local = List<String>.filled(kSettingsSlotCount, '');
       ComicSourceSettings(
         defaultSearchSource: 'picacg',
         enabled: {'ehentai': true},
@@ -479,12 +548,17 @@ void main() {
       expect(restored.defaultSearchSource, 'jm');
       expect(restored.isEnabled('ehentai'), isFalse);
 
+      // 旧 172 项长包：旧 171 是漫画源派生槽，18 计划后映射到新 221。
+      // 用反向表取旧索引，避免在夹具里手写第二份映射真相。
+      final legacyComicSourceSlot =
+          oldIndexOfNewSettingSlot(comicSourceSettingsIndex)!;
+      expect(legacyComicSourceSlot, 171);
       final modern = List<String>.filled(172, '');
-      ComicSourceSettings(
+      modern[legacyComicSourceSlot] = ComicSourceSettings(
         defaultSearchSource: 'komiic',
         enabled: {'ehentai': false},
-      ).writeTo(modern);
-      expect(modern.length, 172, reason: '171 可参与现代长包解析');
+      ).encode();
+      expect(modern.length, 172, reason: '旧 171 可参与现代长包解析');
       final modernPkg = p.join(workspace.path, 'derived171_modern.picadata');
       await File(modernPkg).writeAsBytes(buildPackage(settings: modern));
       expect((await UserDataTransfer.import(modernPkg)).ok, isTrue);
@@ -493,8 +567,8 @@ void main() {
       expect(restored.isEnabled('ehentai'), isFalse);
     });
 
-    test('172/173/174 显式白名单按包恢复，缺失则保本机', () async {
-      final local = List<String>.filled(181, '');
+    test('白名单新 108/137/191（旧 172/173/174）按包恢复，缺失则保本机', () async {
+      final local = localLayoutFixture('');
       local[jmDownloadImageEncodingSettingIndex] =
           JmDownloadImageEncoding.legacyJpeg.value;
       local[favoriteQueryDisplayOrderSettingIndex] =
@@ -502,12 +576,11 @@ void main() {
       local[aiChineseReasoningSettingIndex] = '0';
       await seedDisk(local);
 
+      // 旧布局 181 项包：值写在旧 172/173/174，导入时映射到新 108/137/191。
       final imported = List<String>.filled(181, '');
-      imported[jmDownloadImageEncodingSettingIndex] =
-          JmDownloadImageEncoding.losslessPng.value;
-      imported[favoriteQueryDisplayOrderSettingIndex] =
-          FavoriteQueryDisplayOrder.sourceTypeContent.value;
-      imported[aiChineseReasoningSettingIndex] = '1';
+      imported[172] = JmDownloadImageEncoding.losslessPng.value;
+      imported[173] = FavoriteQueryDisplayOrder.sourceTypeContent.value;
+      imported[174] = '1';
       final pkg = p.join(workspace.path, 'allowlist.picadata');
       await File(pkg).writeAsBytes(buildPackage(settings: imported));
       expect((await UserDataTransfer.import(pkg)).ok, isTrue);
@@ -519,7 +592,7 @@ void main() {
           FavoriteQueryDisplayOrder.sourceTypeContent.value);
       expect(settings[aiChineseReasoningSettingIndex], '1');
 
-      // 旧包（95 项）没有这三槽 → 全部保本机。
+      // 旧包（95 项）没有这三槽 → 全部保本机（原始长度 95 覆盖不到旧 172+）。
       await seedDisk(settings);
       final legacyPkg = p.join(workspace.path, 'legacy.picadata');
       await File(legacyPkg)

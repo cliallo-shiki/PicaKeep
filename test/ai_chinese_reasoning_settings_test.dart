@@ -13,10 +13,13 @@ import 'package:picakeep/foundation/ai/ai_prompt_tags.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:sqlite3/open.dart';
+
+import 'support/settings_test_handle_cleanup.dart';
 
 class _FailOnceSettingsStore extends InMemorySharedPreferencesStore {
   _FailOnceSettingsStore(List<String> previous)
@@ -57,6 +60,16 @@ Uint8List _package(List<String> settings) {
       .encode(Archive()..addFile(ArchiveFile('appdata', bytes.length, bytes))));
 }
 
+/// 当前布局默认数组夹具：227 项 + 226 盖当前版本章 `'1'`。
+///
+/// 18 计划后不能直接把 `Appdata().settings` 写盘：226 是空串，冷读会命中
+/// 「227 + 空章」阻断态（计划 §6.2 表第 7 行）。
+List<String> _currentLayoutDefaults() {
+  final values = List<String>.of(Appdata().settings);
+  values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+  return values;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   // 本文件在导入/导出用例里走真实 `UserDataTransfer`，它会打开收藏组库（sqlite3）。
@@ -89,11 +102,18 @@ void main() {
     // 不清会让导入读到陈旧 pending/基线，从而误报 busy/blocked。
     SettingsCommitCoordinator.debugResetAllPathState();
     appdata = Appdata();
+    // 模拟「已完成冷读」的进程：live 的版本章与盘面一致，避免普通提交把 226 的
+    // 空串写回盘（那会制造「227 + 空章」阻断态）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     await File('${App.dataPath}/settings')
-        .writeAsString(jsonEncode(appdata.settings), flush: true);
+        .writeAsString(jsonEncode(_currentLayoutDefaults()), flush: true);
   });
   tearDown(() async {
     SettingsCommitCoordinator.debugResetAllPathState();
+    // 导入/导出用例会打开收藏组 store / 封面账本等句柄；不先收敛，tearDownAll
+    // 删临时目录会撞 Windows errno 32（见 support/settings_test_handle_cleanup.dart）。
+    await closeSettingsTestDataPathHandles();
   });
   tearDownAll(() async {
     SharedPreferences.resetStatic();
@@ -108,7 +128,8 @@ void main() {
           .cast<String>();
 
   test('default and old short settings remain off; only exact1 enables', () {
-    expect(aiChineseReasoningSettingIndex, 174);
+    // 18 计划真映射：旧 174 → 新 191（AI 段）。
+    expect(aiChineseReasoningSettingIndex, 191);
     expect(Appdata().settings[aiChineseReasoningSettingIndex], '0');
     expect(isAiChineseReasoningEnabled, isFalse);
     expect(readAiChineseReasoningEnabled(const []), isFalse);
@@ -136,18 +157,18 @@ void main() {
     expect(aiChineseReasoningPromptSuffix, isNot(contains('尽量')));
   });
 
-  // 06 S1：174 仍独立于 146/147（开关本身不改变是否请求/是否展示思考）。
-  test('setting 174 stays independent from thinking and display switches', () {
+  // 06 S1：191（旧 174）仍独立于思考开关 187/188（旧 146/147）。
+  test('setting 191 stays independent from thinking and display switches', () {
     final defaults = Appdata().settings;
     expect(defaults[aiThinkingEnabledSettingIndex], '1');
     expect(defaults[aiShowReasoningSettingIndex], '1');
     expect(defaults[aiChineseReasoningSettingIndex], '0');
-    // 174 之后新增的槽位不改变 174 的位置（纯追加）。
+    // AI 默认标签迁移版本槽（旧 180 → 新 183）仍在本槽之后，两者互不覆盖。
     expect(aiPromptTagDefaultsMigrationSettingIndex, greaterThan(179));
     expect(
       defaults.elementAtOrNull(aiPromptTagDefaultsMigrationSettingIndex),
       '0',
-      reason: '180 是 06 S1 新增的迁移标记槽，默认未处理',
+      reason: '183（旧 180）是 06 S1 新增的迁移标记槽，默认未处理',
     );
   });
 
@@ -188,14 +209,19 @@ void main() {
 
   test('cold read of short old disk resets absent preference to default',
       () async {
+    // 95 项是**旧布局输入 fixture**（0..94 纯前缀）：保留旧长度测「旧盘 → 当前
+    // 布局」迁移；改成 227 会让迁移分支不再被触发。
     final old = Appdata().settings.take(95).toList();
     await File('${App.dataPath}/settings').writeAsString(jsonEncode(old));
     final loaded = Appdata();
-    loaded.settings[aiChineseReasoningSettingIndex] = '1';
+    // 迁移的取值基座是 live 的当前默认数组：旧 174 不在 95 项盘里 → 新 191
+    // 直接落基座默认，所以这里不再像旧布局时代那样往 live 里塞相反值期待覆盖。
     await loaded.readSettings(await SharedPreferences.getInstance());
-    expect(loaded.settings.length, Appdata().settings.length);
+    expect(loaded.settings.length, kSettingsSlotCount);
     expect(readAiChineseReasoningEnabled(loaded.settings), isFalse);
     expect(readDisk()[aiChineseReasoningSettingIndex], '0');
+    expect(readDisk()[kSettingsLayoutVersionSlot],
+        kCurrentSettingsLayoutVersion);
   });
 
   test(
@@ -257,20 +283,25 @@ void main() {
   test(
       'same-version explicitoff/invalid normalize; unlisted high field stays current',
       () async {
-    final unknown = Appdata().settings.length;
-    final current = [...Appdata().settings, 'keep-unlisted'];
-    current[aiChineseReasoningSettingIndex] = '1';
+    // 18 计划：227 是当前布局长度，226 是版本章（导入永不写它）；未被导入覆盖的
+    // 高号槽用 225（「其他/系统」段预留位）当哨兵。
+    const unknownIndex = 225;
+    final current = _currentLayoutDefaults()
+      ..[aiChineseReasoningSettingIndex] = '1'
+      ..[unknownIndex] = 'keep-unlisted';
     await File('${App.dataPath}/settings').writeAsString(jsonEncode(current));
     final path = '${directory.path}/explicit-language.picadata';
     for (final value in ['0', 'bad-value']) {
-      final incoming = [...Appdata().settings, 'overwrite-unlisted'];
-      incoming[aiChineseReasoningSettingIndex] = value;
+      final incoming = _currentLayoutDefaults()
+        ..[aiChineseReasoningSettingIndex] = value
+        ..[unknownIndex] = 'overwrite-unlisted';
       await File(path).writeAsBytes(_package(incoming));
       final result = await UserDataTransfer.import(path);
       expect(result.ok, isTrue,
           reason: 'value=$value 导入失败：${result.message} / ${result.details}');
       expect(readDisk()[aiChineseReasoningSettingIndex], '0');
-      expect(readDisk()[unknown], 'keep-unlisted');
+      expect(readDisk()[unknownIndex], 'keep-unlisted',
+          reason: '预留槽不在导入白名单，包内值不得覆盖本机');
     }
   });
 }

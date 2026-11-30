@@ -5,9 +5,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _index = readerImagePipelineSettingIndex;
+
+/// 当前布局夹具：补上 226 版本章（18 计划后 227 + 空章会被冷读/导入判成阻断态）。
+List<String> currentLayout(List<Object?> values) {
+  final stamped = List<String>.from(values.map((e) => e.toString()));
+  stamped[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+  return stamped;
+}
 const _device = ReaderImagePipelineSettings(
   comic: ReaderDisplayMode.previewFirst,
   largeImagePolicy: ReaderLargeImagePolicy.strictOriginal,
@@ -39,11 +48,25 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    SettingsCommitCoordinator.debugResetAllPathState();
     final file = File('${root.path}/settings');
     if (await file.exists()) {
       expect(file.parent.path, root.path);
       await file.delete();
     }
+    // 迁移用例会写迁移备份：残留会让下一例的同名备份校验按 §6.8 判成
+    // 「内容与本次迁移源不一致」并阻断（同目录 tmp 一并清）。
+    for (final entry in await Directory(root.path).list().toList()) {
+      if (entry is File &&
+          (entry.path.contains('settings.pre-layout') ||
+              entry.path.endsWith('settings.tmp'))) {
+        await entry.delete();
+      }
+    }
+  });
+
+  tearDown(() {
+    SettingsCommitCoordinator.debugResetAllPathState();
   });
 
   tearDownAll(() async {
@@ -98,7 +121,7 @@ void main() {
         } else {
           raw['largeImagePolicy'] = policy;
         }
-        final values = List.of(data.settings)..[_index] = jsonEncode(raw);
+        final values = currentLayout(List.of(data.settings)..[_index] = jsonEncode(raw));
         if (disk) {
           await File('${root.path}/settings').writeAsString(jsonEncode(values));
         } else {
@@ -125,6 +148,9 @@ void main() {
   test('save normalizes a missing or invalid policy to strictOriginal',
       () async {
     final data = Appdata();
+    // live 版本章与当前布局一致，否则普通写盘会落成「227 + 空章」阻断态。
+    data.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     for (final raw in [
       withoutPolicy(_device),
       jsonEncode({...jsonDecode(_device.encode()), 'largeImagePolicy': []}),
@@ -150,7 +176,9 @@ void main() {
       expect(
           config(started).largeImagePolicy,
           ReaderLargeImagePolicy.strictOriginal);
-      final saving = Appdata()..settings = List.of(values);
+      // 保存侧沿用冷读后的当前布局数组（含版本章），否则短数组补齐写盘会落成
+      // 「227 + 空章」，下一次冷读被阻断。
+      final saving = Appdata()..settings = List.of(started.settings);
       await saving.updateSettings(false);
       expect(
           config(saving).largeImagePolicy,
@@ -163,7 +191,8 @@ void main() {
       'old schema2 backup restores backup modes and lands on the single '
       'original policy', () async {
     final data = Appdata()..settings[_index] = _device.encode();
-    final values = List.of(data.settings)..[_index] = withoutPolicy(_incoming);
+    final values = currentLayout(
+        List.of(data.settings)..[_index] = withoutPolicy(_incoming));
     await importBackup(data, values);
     expect(
         config(data).encode(),
@@ -176,11 +205,11 @@ void main() {
     test('backup with explicit $policy normalizes to the single original '
         'policy', () async {
       final data = Appdata()..settings[_index] = _device.encode();
-      final values = List.of(data.settings)
+      final values = currentLayout(List.of(data.settings)
         ..[_index] = jsonEncode({
           ...jsonDecode(_incoming.encode()),
           'largeImagePolicy': policy,
-        });
+        }));
       await importBackup(data, values);
       expect(
           config(data).encode(),
@@ -190,10 +219,23 @@ void main() {
     });
   }
 
-  test('old backup without entire 165 keeps complete current reader config',
-      () async {
+  test('old backup without entire reader slot is rejected by S6 guard and keeps '
+      'complete current reader config', () async {
+    // 18 计划 S6：`readDataFromJson` 只接受「227 项 + 226 当前章」；旧长度
+    // 备份（此例 160 项）一律 return false 且不改 live —— 旧的「短包保留本机
+    // 配置」语义已由该守卫取代（映射路径只属于 readSettings / 导入导出）。
     final data = Appdata()..settings[_index] = _device.encode();
-    await importBackup(data, data.settings.take(160).toList());
+    final before = List.of(data.settings);
+    final prefs = await SharedPreferences.getInstance();
+    final ok = data.readDataFromJson(jsonDecode(jsonEncode({
+      'settings': data.settings.take(160).toList(),
+      'firstUse': List.of(data.firstUse),
+      'blockingKeywords': <String>[],
+      'favoriteTags': <String>[],
+    })) as Map<String, dynamic>);
+    expect(ok, isFalse, reason: 'S6：旧长度输入必须被拒绝，不得猜布局');
+    expect(data.settings, before);
+    expect(prefs.getStringList('settings'), isNull);
     expect(config(data).encode(), _device.encode());
   });
 
@@ -201,7 +243,8 @@ void main() {
       'old backup without valid current policy forces the single original '
       'policy', () async {
     final data = Appdata()..settings[_index] = 'invalid';
-    final values = List.of(data.settings)..[_index] = withoutPolicy(_incoming);
+    final values = currentLayout(
+        List.of(data.settings)..[_index] = withoutPolicy(_incoming));
     await importBackup(data, values);
     expect(
         config(data).encode(),
@@ -213,6 +256,8 @@ void main() {
   test('shared setter merges latest modes and persisted backup roundtrip',
       () async {
     final data = Appdata()..settings[_index] = _incoming.encode();
+    data.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     await data.setReaderLargeImagePolicy(ReaderLargeImagePolicy.strictOriginal);
     expect(
         config(data).encode(),

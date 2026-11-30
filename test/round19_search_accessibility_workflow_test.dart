@@ -15,8 +15,11 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/built_in/ehentai.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/eh_network/eh_brief_models.dart';
 import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
@@ -369,14 +372,21 @@ void main() {
     originalFavorites = Set.of(appdata.favoriteTags);
     originalFavoriteMetadata = Map.of(appdata.favoriteQueryMetadata);
     originalBlocking = List.of(appdata.blockingKeyword);
+    // 18 计划：live 的布局版本章必须与当前布局一致，否则 UI 触发的普通提交会把
+    // 226 的空串写回盘（「227 + 空章」阻断态，后续冷读直接失败）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     appdata.settings[20] = '0';
     appdata.settings[25] = '1';
     appdata.settings[44] = '0';
     appdata.settings[64] = '0';
     appdata.settings[69] = '0';
     appdata.settings[83] = '0';
-    appdata.settings[171] = '{"version":1,"defaultSearchSource":"ehentai"}';
-    appdata.settings[173] = 'type-content-source';
+    // 18 计划真映射：漫画源派生槽旧 171 → 新 221；显示顺序旧 173 → 新 137。
+    appdata.settings[comicSourceSettingsIndex] =
+        '{"version":1,"defaultSearchSource":"ehentai"}';
+    appdata.settings[favoriteQueryDisplayOrderSettingIndex] =
+        'type-content-source';
     appdata.searchHistory = ['history fixture query'];
     appdata.favoriteTags = {};
     appdata.favoriteQueryMetadata = {};

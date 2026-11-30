@@ -29,11 +29,13 @@ import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/pixiv_library.dart';
 
-/// `settings[]` 下标：图集页当前视图（`'album'` / `'illust'`）。
+/// `settings[]` 下标：图集页当前视图（`'album'` / `'illust'`；新布局 118；
+/// 旧布局 155）。
 ///
-/// 从 **155** 起：`settings[154]` 已被 23 号计划的 `pixivMultiPageZip` 占用，
-/// 在它之前插入会让后面所有下标漂移（24 号计划步骤 2 的硬约束）。
-const int illustLibraryViewSettingIndex = 155;
+/// 旧布局「从 155 起、154 已被 23 号 pixivMultiPageZip 占用」的历史取号理由
+/// 已随 18 计划槽位重排失效：新布局按模块分区落位（图集与插画段 118..124），
+/// 新槽占用规则见 `settings_layout_map.dart`，不得在已有槽之前插队。
+const int illustLibraryViewSettingIndex = 118;
 
 /// [illustLibraryViewSettingIndex] 的取值：图集视图（默认，与改动前一致）。
 const String illustLibraryViewAlbum = 'album';
@@ -72,8 +74,8 @@ String illustLibraryViewToSetting(IllustLibraryView view) {
   }
 }
 
-/// `settings[]` 下标：插画瀑布流列数（`'2'` / `'3'`）。
-const int illustWaterfallColumnsSettingIndex = 156;
+/// `settings[]` 下标：插画瀑布流列数（`'2'` / `'3'`；新布局 119；旧布局 156）。
+const int illustWaterfallColumnsSettingIndex = 119;
 
 /// 瀑布流列数范围。上限 3 是用户明确要求（"2~3 列"）；下限 2 是因为 1 列
 /// 在手机上等于把瀑布流退化成列表，失去意义。
@@ -82,10 +84,11 @@ const int illustWaterfallMaxColumns = 3;
 
 /// 默认列数。
 ///
-/// 取 3 而非 2：既有卡片密度 `settings[44]` 的默认值是 `'0,1.0'`（详细档 +
-/// 1.0 倍大小），对应 `SliverGridDelegateWithComics` 在手机上约 3 列的观感
-/// （`lib/components/layout.dart`）。默认值要"沿用当前观感"，取 3 更接近。
-const int illustWaterfallDefaultColumns = 3;
+/// 2026-11-28 用户要求由 3 改为 2：默认 2 列在手机上单图更大、更稀疏，
+/// 符合新用户首次进入图集页的观感；上限仍是 3，用户可在设置里自行加列。
+/// **必须与 `base.dart` 的 `settings[illustWaterfallColumnsSettingIndex]`（新布局
+/// 119；旧 156）默认值保持一致**（两处同步改）。
+const int illustWaterfallDefaultColumns = 2;
 
 int normalizeIllustWaterfallColumns(String? value) {
   final parsed = int.tryParse(value?.trim() ?? '');
@@ -105,8 +108,9 @@ int normalizeIllustWaterfallColumns(String? value) {
 String normalizeIllustWaterfallColumnsSetting(String? value) =>
     normalizeIllustWaterfallColumns(value).toString();
 
-/// `settings[]` 下标：视图切换悬浮按钮的位置（`'right'` / `'left'`）。
-const int illustViewSwitcherPositionSettingIndex = 157;
+/// `settings[]` 下标：视图切换悬浮按钮的位置（`'right'` / `'left'`；新布局 120；
+/// 旧布局 157）。
+const int illustViewSwitcherPositionSettingIndex = 120;
 
 const String illustViewSwitcherRight = 'right';
 const String illustViewSwitcherLeft = 'left';
@@ -124,14 +128,16 @@ String normalizeIllustViewSwitcherPosition(String? value) {
 bool illustViewSwitcherAlignsLeft(String? value) =>
     normalizeIllustViewSwitcherPosition(value) == illustViewSwitcherLeft;
 
-/// `settings[]` 下标：插画搜索关键词是否同时匹配作品标签（19 号）。
+/// `settings[]` 下标：插画搜索关键词是否同时匹配作品标签（19 号；新布局 122；
+/// 旧布局 163）。
 ///
 /// 默认 `'0'`（关）—— 保持 56 号引入搜索面板时的匹配范围不变
 /// （只匹配标题与作者）；用户显式打开后才把 [IllustLibraryEntry.tags]
 /// 并入关键词匹配。
 ///
-/// ⚠️ 索引**只能追加**，在已有下标之前插入会让后面所有下标漂移。
-const int illustSearchMatchTagsSettingIndex = 163;
+/// ⚠️ 新槽只能占 `settings_layout_map.dart` 的图集与插画段预留区（123..124），
+/// 不得在已有下标之前插队（18 计划 §6.1 取号规则，取代旧的「只能追加」约定）。
+const int illustSearchMatchTagsSettingIndex = 122;
 
 /// 归一化：只认 `'1'`，其余（含未设置、脏值）一律回落到 `'0'`（关）。
 String normalizeIllustSearchMatchTags(String? value) =>

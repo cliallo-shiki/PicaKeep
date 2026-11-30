@@ -6,7 +6,8 @@
 /// 这几条错了都不会报错，只会静默显示错内容或把设置写坏：
 ///
 /// - `parse` 不按**出现顺序**返回 → 用户排好的顺序一存一读就丢（"配了没生效"）；
-/// - 默认值不是"标题 + 作者、各占一行" → 升级后老用户卡片观感突变；
+/// - 默认值不是"标题 + 作者 + 页数 + 尺寸、下划线相连"（2026-11-28 用户要求）
+///   → 用户看到的卡片缺少页数 / 尺寸，分隔符也不对；
 /// - 坏模板值不兜底 → 弹窗打开是空的，用户以为配置丢了；
 /// - 空值字段不跳过 → 作者缺失时卡片上多一行空白。
 ///
@@ -103,22 +104,18 @@ void main() {
           '作品标题 / 600×800');
     });
   });
-  group('默认值：与改动前的卡片观感逐字一致', () {
-    test('settings 下标与 24 号占用区不冲突（≥158）', () {
-      expect(illustCardInfoSettingIndex, 158);
-      // 24 号（图集页视图 / 瀑布流列数 / 按钮位置）与 23 号（多图打包）的占用
-      expect(illustCardInfoSettingIndex, greaterThan(157));
+  group('默认值：2026-11-28 用户要求四字段 + 下划线', () {
+    test('settings 下标落在「图集与插画」段（新 121，旧 158）', () {
+      // 18 计划真映射：旧 158 → 新 121（图集与插画段，紧邻视图/列数/按钮位置）。
+      expect(illustCardInfoSettingIndex, 121);
       expect(illustCardInfoSettingIndex,
-          greaterThan(pixivMultiPageZipSettingIndex));
-      expect(
-        illustCardInfoSettingIndex,
-        greaterThan(illustViewSwitcherPositionSettingIndex),
-      );
+          greaterThan(illustViewSwitcherPositionSettingIndex));
+      expect(illustCardInfoSettingIndex, lessThan(illustSearchMatchTagsSettingIndex));
     });
 
     test('下标真的落在 settings 数组里（漏加数组项会在这里炸）', () {
-      // 这条比"等于 158"更有用：它保证 `lib/base.dart` 的默认值数组**真的**有这一项。
-      // 只加常量、忘了往数组里补一项的话，`settings[158]` 会越界 ——
+      // 这条比"等于 121"更有用：它保证 `lib/base.dart` 的默认值数组**真的**有这一项。
+      // 只加常量、忘了往数组里补一项的话，`settings[121]` 会越界 ——
       // 而症状是启动时 `readSettings` 抛异常，离"加了个设置项"很远，很难联想起因。
       expect(
         appdata.settings.length,
@@ -132,12 +129,15 @@ void main() {
       );
     });
 
-    test('默认字段是标题 + 作者（改动前写死的那两项）', () {
-      expect(kDefaultIllustCardInfoFields, <String>['title', 'author']);
+    test('默认字段是标题 + 作者 + 页数 + 尺寸（四项全默认勾选）', () {
+      expect(
+        kDefaultIllustCardInfoFields,
+        <String>['title', 'author', 'pages', 'size'],
+      );
     });
 
-    test('默认分隔符是换行 —— 默认渲染出来是两行，与改动前一致', () {
-      expect(kDefaultIllustCardInfoSeparator, '\n');
+    test('默认分隔符是下划线 —— 默认渲染为单行下划线连接', () {
+      expect(kDefaultIllustCardInfoSeparator, '_');
       expect(
         buildIllustCardInfoTemplate(
           kDefaultIllustCardInfoFields,
@@ -145,7 +145,10 @@ void main() {
         ),
         kDefaultIllustCardInfoTemplate,
       );
-      expect(kDefaultIllustCardInfoTemplate, '{title}\n{author}');
+      expect(
+        kDefaultIllustCardInfoTemplate,
+        '{title}_{author}_{pages}_{size}',
+      );
     });
 
     test('未设置 / 空白 / 只有空格 → 一律落到默认模板', () {
@@ -209,10 +212,10 @@ void main() {
       }
     });
 
-    test('单字段模板：分隔符回落到默认值（与 27 号同规则，但默认值不同）', () {
+    test('单字段模板：分隔符各自回落到默认值（与 27 号同规则）', () {
       // 规则一致：单字段时分隔符无从还原，各自回落到**自己的**默认分隔符。
-      // 两处默认值刻意不同（卡片=换行、目录名=`-`），所以这里比的是"各自回落"，
-      // 而不是"回落成同一个值"。
+      // 卡片与目录名的默认分隔符现在都是下划线 `_`（2026-11-28 两处同步变更），
+      // 但回落路径仍需各自独立验证。
       expect(parseIllustCardInfoTemplate('{title}').separator,
           kDefaultIllustCardInfoSeparator);
       expect(parsePixivDirNameTemplate('{title}').separator,
@@ -488,20 +491,29 @@ void main() {
           <bool>[false, false, true, false, false]);
     });
 
-    test('默认配置的片段 = 标题（强调）+ 换行 + 作者（次要）', () {
-      final entry = _entry();
+    test('默认配置的片段 = 标题 + 下划线 + 作者 + 下划线 + 页数 + 下划线 + 尺寸', () {
+      // 默认四字段 + 下划线（2026-11-28 用户要求）。给全页数与尺寸，
+      // 才能看到 `_` 被拆成**独立的分隔符片段**、而不是并进某个字段的文本。
+      final entry =
+          _entry(width: 638, height: 1200).withResolvedInfo(pageCount: 3);
       final spans = illustrateCardInfoSpansFor(
         entry: entry,
         fields: kDefaultIllustCardInfoFields,
         separator: kDefaultIllustCardInfoSeparator,
       );
-      expect(spans.length, 3);
-      expect(spans[0].text, '作品标题');
-      expect(spans[0].emphasized, isTrue);
-      expect(spans[1].text, '\n');
-      expect(spans[1].emphasized, isFalse);
-      expect(spans[2].text, '作者名');
-      expect(spans[2].emphasized, isFalse);
+      expect(
+        spans.map((s) => s.text).toList(),
+        <String>['作品标题', '_', '作者名', '_', 'p3', '_', '638×1200'],
+      );
+      expect(
+        spans.map((s) => s.emphasized).toList(),
+        <bool>[true, false, false, false, false, false, false],
+      );
+      // 分隔符片段一律不计入行数（卡片 maxLines 依赖这条）。
+      expect(
+        spans.where((s) => s.isSeparator).map((s) => s.text).toList(),
+        <String>['_', '_', '_'],
+      );
     });
 
     test('分隔符为"无"时字段直接相连', () {
@@ -543,13 +555,16 @@ void main() {
   });
 
   group('预览：与真实渲染走同一条路径', () {
-    test('默认配置的预览 = 标题 + 换行 + 作者（样例取自真实形态）', () {
+    test('默认配置的预览 = 标题 + 下划线 + 作者 + 下划线 + 页数 + 下划线 + 尺寸', () {
       final preview = illustCardInfoPreview(
         kDefaultIllustCardInfoFields,
         kDefaultIllustCardInfoSeparator,
       );
       expect(
-          preview, '$kPixivDirNamePreviewTitle\n$kPixivDirNamePreviewAuthor');
+        preview,
+        '${kPixivDirNamePreviewTitle}_${kPixivDirNamePreviewAuthor}_'
+        'p${kPixivDirNamePreviewPages}_$kIllustCardInfoPreviewSize',
+      );
     });
 
     test('勾了尺寸时预览里能看到尺寸样例', () {

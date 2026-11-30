@@ -68,8 +68,8 @@ LocalLibraryComicItem _localItem({
 
 void main() {
   group('设置定义与归一化', () {
-    test('方案 A：索引 178（177 是空占位，不占号）', () {
-      expect(historyOpenModeSettingIndex, 178);
+    test('方案 A：新布局索引 140（旧 178；旧 177 空占位 → 新 109 预留）', () {
+      expect(historyOpenModeSettingIndex, 140);
     });
 
     test('三档取值常量与枚举一一对应', () {

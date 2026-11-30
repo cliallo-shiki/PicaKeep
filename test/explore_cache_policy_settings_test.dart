@@ -1,10 +1,18 @@
-/// 探索页缓存策略（`settings[175]`）的持久化与归一化测试。
+/// 探索页缓存策略（`settings[exploreCachePolicySettingIndex]`）的持久化与归一化测试。
+///
+/// 18 计划：旧布局 185 → 新布局 227，本槽旧 175 → 新 143。
 ///
 /// 覆盖**两条**读写路径（这是本项目踩过的坑：只接一条会出现"导入后不生效"）：
 /// * `Appdata.readSettings` —— 启动读盘 / SharedPreferences；
 /// * `Appdata.readDataFromJson` —— 「导入配置」路径。
 ///
-/// 以及"数组变长后旧用户升级能拿到默认值并被写回"这个升级前提。
+/// 以及"旧用户短数组升级能拿到默认值并被写回"这个升级前提。
+///
+/// ## 18 计划后的夹具约束
+///
+/// 冷读第一行按「磁盘原始长度 + 226 版本章」判读布局，因此「要一份当前布局盘」
+/// 的夹具必须写 227 项 + 盖当前章；`readDataFromJson` 只接受 227 + 当前章
+/// （S6 守卫），旧长度数组用于**升级/拒绝**用例。
 library;
 
 // ignore_for_file: depend_on_referenced_packages
@@ -15,8 +23,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+
+/// 当前布局默认数组：227 项 + 226 盖当前版本章 `'1'`。
+///
+/// 18 计划后不能直接把 `Appdata().settings` 写盘：226 是空串，冷读会判成
+/// 「227 + 空章」阻断态（计划 §6.2 表第 7 行）。
+List<String> _currentLayoutDefaults() {
+  final values = List<String>.of(Appdata().settings);
+  values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+  return values;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -36,7 +55,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     appdata = Appdata();
     await File('${App.dataPath}/settings')
-        .writeAsString(jsonEncode(appdata.settings), flush: true);
+        .writeAsString(jsonEncode(_currentLayoutDefaults()), flush: true);
   });
 
   tearDownAll(() async {
@@ -49,16 +68,21 @@ void main() {
       (jsonDecode(File('${App.dataPath}/settings').readAsStringSync()) as List)
           .cast<String>();
 
-  test('下标与默认值：175 是新增项，默认关闭，且数组长度为 181', () {
-    expect(exploreCachePolicySettingIndex, 175);
+  test('下标与默认值：143 是探索段唯一活槽，默认关闭，数组 227 项', () {
+    // 18 计划真映射：旧 175（探索缓存）→ 新 143（探索与搜索段首槽）。
+    expect(exploreCachePolicySettingIndex, 143);
     final defaults = Appdata().settings;
-    // 181 = 0..180；180 是 06 的 AI 默认标签迁移版本槽，追加在末尾。
-    expect(defaults.length, 181);
+    // 227 = 0..226；226 是布局版本章。
+    expect(defaults.length, kSettingsSlotCount);
     expect(defaults[exploreCachePolicySettingIndex], exploreCachePolicyOff);
-    // 上一项（174，AI 中文思考）仍在原位，说明是**追加**不是插入。
-    expect(defaults[174], '0');
-    // 049：176 是 AI 读取应用日志开关（默认关闭），进一步证明 175 是追加项。
-    expect(defaults[176], '0');
+    // 探索与搜索段只有 143 一个在用槽，144/145 是段尾预留：证明它落在段首，
+    // 而不是插在别的模块中间（插队违反 057 R12 的分区规则）。
+    expect(defaults[144], '');
+    expect(defaults[145], '');
+    // 相邻段位：历史打开方式（140，旧 178）与新能力开关（172，旧 176）都在，
+    // 说明本槽是按区划落位、不是"追加在末尾"。
+    expect(defaults[140], '0');
+    expect(defaults[172], '0');
   });
 
   test('归一化：只认精确的三档，其余一律回落关闭', () {
@@ -88,8 +112,8 @@ void main() {
       ('bogus', '0'),
       ('9', '0'),
     ]) {
-      final stored = List<String>.from(Appdata().settings);
-      stored[exploreCachePolicySettingIndex] = raw;
+      final stored = _currentLayoutDefaults()
+        ..[exploreCachePolicySettingIndex] = raw;
       await File('${App.dataPath}/settings')
           .writeAsString(jsonEncode(stored), flush: true);
       final loaded = Appdata();
@@ -115,7 +139,8 @@ void main() {
       final data = Appdata();
       // 先让内存里留一个相反的值，确认结果来自**导入内容**而不是残留。
       data.settings[exploreCachePolicySettingIndex] = raw == '2' ? '0' : '2';
-      final incoming = List<Object?>.from(Appdata().settings)
+      // 18 计划 S6：该路径只接受「227 项 + 226 当前章」，夹具必须是当前布局。
+      final incoming = _currentLayoutDefaults()
         ..[exploreCachePolicySettingIndex] = raw;
       expect(data.readDataFromJson(fixture(incoming)), isTrue);
       expect(data.settings[exploreCachePolicySettingIndex], expected,
@@ -124,7 +149,8 @@ void main() {
   });
 
   test('旧用户的短数组升级：新项拿到默认值并被写回盘', () async {
-    // 179 项是**旧输入**（0..178，056 之前的老盘）：保留旧长度以继续测升级。
+    // 179 项是**旧布局输入 fixture**（0..178，056 之前的老盘）：保留旧长度以继续
+    // 测「旧盘 → 当前布局」升级；改成 227 会让迁移分支不再被触发。
     final short = Appdata().settings.take(179).toList();
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(short), flush: true);
@@ -132,15 +158,18 @@ void main() {
     final loaded = Appdata();
     loaded.settings[exploreCachePolicySettingIndex] = '2';
     await loaded.readSettings(await SharedPreferences.getInstance());
-    expect(loaded.settings.length, Appdata().settings.length);
+    expect(loaded.settings.length, kSettingsSlotCount);
     expect(
         loaded.settings[exploreCachePolicySettingIndex], exploreCachePolicyOff);
+    expect(readDisk().length, kSettingsSlotCount);
+    expect(readDisk()[kSettingsLayoutVersionSlot],
+        kCurrentSettingsLayoutVersion);
     expect(readDisk()[exploreCachePolicySettingIndex], exploreCachePolicyOff);
   });
 
   test('删除该项后重开：回落默认关闭，不崩、不留空', () async {
-    final without = List<String>.from(Appdata().settings);
-    without[exploreCachePolicySettingIndex] = '';
+    final without = _currentLayoutDefaults()
+      ..[exploreCachePolicySettingIndex] = '';
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(without), flush: true);
     final loaded = Appdata();

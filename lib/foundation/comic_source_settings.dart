@@ -2,7 +2,8 @@ import 'dart:convert';
 
 /// Versioned source preferences. Source identities are independent of registry
 /// position, translated labels, credentials and offline provenance.
-const comicSourceSettingsIndex = 171;
+/// 18 计划 §6.3 步骤 2.3：新布局索引 221（原旧 171）。
+const comicSourceSettingsIndex = 221;
 const builtInComicSourceKeys = <String>[
   'picacg',
   'jm',

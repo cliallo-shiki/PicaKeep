@@ -23,7 +23,7 @@ import 'package:picakeep/foundation/pixiv_library_locations.dart';
 /// 注册 M1/M2/M3 的 Checkpoint（幂等：`registerCheckpoint` 按 kind 覆盖）。
 ///
 /// **必须在 `appdata.readEssentialData()` 之后调用**：
-/// `effectivePixivDownloadRoot()` 依赖 `settings[152]`/`settings[22]`。
+/// `effectivePixivDownloadRoot()` 依赖 `settings[pixivDownloadDirSettingIndex]`/`settings[22]`。
 void registerMigrationCheckpoints() {
   final controller = MigrationTaskController.instance;
   controller
@@ -40,7 +40,7 @@ void registerMigrationCheckpoints() {
 /// M3 的 live checkpoint：**每次现取** `PixivLibrary`，不缓存根。
 ///
 /// 不能注册 `PixivBatchCheckpoint(PixivLibrary(effectivePixivDownloadRoot()))`：
-/// 用户改 `settings[152]` 后旧 library 会指向旧根，`hasPending` 永远 false。
+/// 用户改 `settings[pixivDownloadDirSettingIndex]` 后旧 library 会指向旧根，`hasPending` 永远 false。
 class _LivePixivBatchCheckpoint implements MigrationCheckpoint {
   const _LivePixivBatchCheckpoint();
 

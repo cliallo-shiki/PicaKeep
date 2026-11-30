@@ -16,7 +16,7 @@ extension LocalLibrarySettings on LocalLibraryManager {
   /// ⚠️ 这是读取侧的一半；写入侧在 `online_download_manager._runPixivTask`
   /// （按同一个设置决定 Pixiv 的落盘根）。两边少接任一处，症状都是
   /// **"下载成功、但列表里看不到"**。两边都走
-  /// `effectivePixivDownloadRoot()`，不要各自读 `settings[152]`。
+  /// `effectivePixivDownloadRoot()`，不要各自读 `settings[pixivDownloadDirSettingIndex]`。
   String? get configuredPixivDownloadPath {
     final path = effectivePixivDownloadRoot().trim();
     return path.isEmpty ? null : path;

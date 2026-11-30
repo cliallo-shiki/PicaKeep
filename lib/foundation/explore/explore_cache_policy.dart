@@ -1,4 +1,5 @@
-/// 探索页缓存策略（`settings[175]`）的纯 Dart 定义与归一化。
+/// 探索页缓存策略（新布局 `settings[143]`；旧布局 `settings[175]`）的纯 Dart
+/// 定义与归一化。
 ///
 /// 三档语义由用户裁决：
 /// * [exploreCachePolicyOff] `'0'`：每次离开页面即销毁重建（与改动前逐字节一致，默认档）；
@@ -13,12 +14,13 @@ library;
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
 
-/// 探索页缓存策略在 `settings` 数组中的下标。
+/// 探索页缓存策略在 `settings` 数组中的下标（新布局 143；旧布局 175）。
 ///
-/// 0..174 已用（末项 `settings[174]` = 请求中文 AI 思考），本项是 175。
-/// 不做"数组到 175 就结束"的推断：其后还有 176/177(保留)/178/179 以及 06 的
-/// 180，后续新槽继续追加。
-const int exploreCachePolicySettingIndex = 175;
+/// 旧布局「0..174 已用、本项 175、其后还有 176/177(保留)/178/179 以及 06 的 180」
+/// 的追加式取号说明已随 18 计划槽位重排失效：新布局按 14 个模块段分区，探索与
+/// 搜索段为 143..145（在用 143，预留 144..145），新槽只能占本段预留位，不得插队
+/// （见 `settings_layout_map.dart`）。
+const int exploreCachePolicySettingIndex = 143;
 
 /// 关闭：与改动前一致（切走即销毁重建）。
 const String exploreCachePolicyOff = '0';

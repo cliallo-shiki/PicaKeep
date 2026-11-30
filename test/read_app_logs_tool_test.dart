@@ -15,6 +15,7 @@ import 'package:picakeep/foundation/ai/tools/read_app_logs_tool.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/log_query.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 
 const _history = 'picakeep-log-20261017_120000.txt';
 
@@ -135,19 +136,21 @@ void main() {
   });
 
   group('能力开关', () {
-    test('索引 176、默认关闭、置 1 后开启', () {
-      expect(aiCapabilitySettingIndex('read_app_logs'), 176);
-      // 181 = 0..180；180 是 06 的 AI 默认标签迁移版本槽，追加在末尾。
-      expect(Appdata().settings.length, 181);
-      expect(Appdata().settings[176], '0');
-      appdata.settings[176] = '0';
+    test('索引 172、默认关闭、置 1 后开启', () {
+      // 18 计划真映射：旧 176（049 新增）→ 新 172（AI 段能力槽）。
+      expect(aiCapabilitySettingIndex('read_app_logs'), 172);
+      expect(aiCapabilityReadAppLogsSettingIndex, 172);
+      // 227 = 0..226；226 是布局版本章（默认空串，只由迁移写）。
+      expect(Appdata().settings.length, kSettingsSlotCount);
+      expect(Appdata().settings[aiCapabilityReadAppLogsSettingIndex], '0');
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '0';
       expect(isAiCapabilityEnabled('read_app_logs'), isFalse);
-      appdata.settings[176] = '1';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
       expect(isAiCapabilityEnabled('read_app_logs'), isTrue);
     });
 
     test('能力关闭时 execute 返回失败且说明“已关闭”', () async {
-      appdata.settings[176] = '0';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '0';
       final service = _FakeAppLogQueryService();
       final result = await ReadAppLogsTool(queryService: service)
           .execute({'level': 'error'});
@@ -157,7 +160,7 @@ void main() {
     });
 
     test('能力开启时 execute 返回结构化结果并透传筛选参数', () async {
-      appdata.settings[176] = '1';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
       final service = _FakeAppLogQueryService();
       final result = await ReadAppLogsTool(queryService: service).execute({
         'level': 'error',
@@ -193,7 +196,7 @@ void main() {
     });
 
     test('参数非法时返回 AppLogQueryException 的 message', () async {
-      appdata.settings[176] = '1';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
       final result =
           await ReadAppLogsTool(queryService: _FakeAppLogQueryService())
               .execute({'fileId': '../settings'});
@@ -203,7 +206,7 @@ void main() {
     });
 
     test('查询引擎抛未知异常时兜底为通用失败', () async {
-      appdata.settings[176] = '1';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
       final service = _FakeAppLogQueryService()
         ..throwError = StateError('boom');
       final result =
@@ -220,7 +223,7 @@ void main() {
 
   group('会话 schema 下发', () {
     Future<List<Map<String, Object?>>> captureTools(String enabled) async {
-      appdata.settings[176] = enabled;
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = enabled;
       List<Map<String, Object?>>? captured;
       final ctrl = AiConversationController.restoreForTesting(
         {
@@ -255,7 +258,7 @@ void main() {
 
   group('会话接线', () {
     test('工具 dispatch 结果回填到 history，字段存在且工具名/参数正确', () async {
-      appdata.settings[176] = '1';
+      appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
       final service = _FakeAppLogQueryService();
       AiCapabilities.registry.register(ReadAppLogsTool(queryService: service));
       final ctrl = AiConversationController.restoreForTesting(
@@ -300,7 +303,7 @@ void main() {
   });
 
   test('工具结果 data 使用 items 形状（通用卡片会提供原始结果入口）', () async {
-    appdata.settings[176] = '1';
+    appdata.settings[aiCapabilityReadAppLogsSettingIndex] = '1';
     final result =
         await ReadAppLogsTool(queryService: _FakeAppLogQueryService())
             .execute(const {});

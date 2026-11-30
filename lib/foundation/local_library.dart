@@ -1254,7 +1254,7 @@ class LocalLibraryManager {
     if (dirPath.isEmpty || !item.localStorageExists) {
       return null;
     }
-    // 产物是**压缩包文件**（Pixiv 打包开关 `settings[154]`）时，封面在包里面：
+    // 产物是**压缩包文件**（Pixiv 打包开关 `settings[148]`）时，封面在包里面：
     // `cover.jpg` 是打包时写进去的第一个条目（与目录形态的产物一致），
     // 下面那套"在目录下找 cover.*"与"列页取第一张"都拿不到它。
     //

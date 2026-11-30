@@ -8,7 +8,9 @@ import 'dart:convert';
 
 import 'explore_models.dart';
 
-const int exploreSelectionSettingIndex = 164;
+/// `settings[]` 下标：探索页分区 / 入口 / 榜单范围选择状态（新布局 151；
+/// 旧布局 164）。
+const int exploreSelectionSettingIndex = 151;
 
 const String exploreSelectionKindRecommend = 'recommend';
 const String exploreSelectionKindRanking = 'ranking';

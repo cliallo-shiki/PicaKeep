@@ -238,7 +238,7 @@ Future<List<String>> _buildDownloadedEpisodeFilesForEp(
   String itemDirectory,
   int ep,
 ) async {
-  // 产物可能**不是目录**：Pixiv 的"多图打包、单图直放"（`settings[154]`）会把一个
+  // 产物可能**不是目录**：Pixiv 的"多图打包、单图直放"（`settings[148]`）会把一个
   // 作品落成**一个 zip 文件**或**一个图片文件**，此时 `itemDirectory` 指向文件。
   // 判断放在最前面，既省掉对文件路径白做一次目录枚举，也让"这不是文件产物"的
   // 情况**原样落回下面的目录逻辑** —— 老内容（目录形态）与图集等路径的行为不变。

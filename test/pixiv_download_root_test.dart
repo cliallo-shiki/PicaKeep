@@ -6,7 +6,7 @@
 /// `download_pixiv`。这里钉住三条最容易在重构里被改回原样的性质：
 ///
 /// 1. 默认位置与「本应用下载目录」**同级**（父目录相同）；
-/// 2. `settings[152]` 为空 = 用默认位置（**不再**是"跟随 download"）；
+/// 2. `settings[146]` 为空 = 用默认位置（**不再**是"跟随 download"）；
 /// 3. 旧根仍然是 `download` —— 迁移功能靠它找老内容，改错了就一条都搬不动。
 library;
 
@@ -71,7 +71,7 @@ void main() {
     expect(path, '${App.dataPath}${Platform.pathSeparator}download_pixiv');
   });
 
-  test('settings[152] 为空 → 生效值是默认位置（不再跟随 download）', () {
+  test('settings[146] 为空 → 生效值是默认位置（不再跟随 download）', () {
     appdata.settings[pixivDownloadDirSettingIndex] = '';
     expect(effectivePixivDownloadRoot(), defaultPixivDownloadPath());
     expect(pixivDownloadRootIsDefault(), isTrue);
@@ -85,7 +85,7 @@ void main() {
     expect(pixivDownloadRootIsDefault(), isTrue);
   });
 
-  test('settings[152] 非空 → 以用户指定的位置为准', () {
+  test('settings[146] 非空 → 以用户指定的位置为准', () {
     appdata.settings[pixivDownloadDirSettingIndex] = '/custom/pixiv';
     expect(effectivePixivDownloadRoot(), '/custom/pixiv');
     expect(pixivDownloadRootIsDefault(), isFalse);
@@ -138,8 +138,8 @@ void main() {
       );
     });
 
-    test('回归：Pixiv 默认位置也要算源根（用户改过 settings[152] 时）', () {
-      // `settings[152]` 为空时生效根 = 默认位置；一旦用户把它设到别处，
+    test('回归：Pixiv 默认位置也要算源根（用户改过 settings[146] 时）', () {
+      // `settings[146]` 为空时生效根 = 默认位置；一旦用户把它设到别处，
       // 之前落在默认位置的那些就**扫描不到了** —— 既不属于当前下载目录、
       // 也不属于新的 Pixiv 根（真机实证：`files/download_pixiv` 里躺着 3 张）。
       appdata.settings[22] = '/custom/downloads';

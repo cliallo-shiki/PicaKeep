@@ -70,6 +70,8 @@ Widget _harness({
   required IllustLibraryEntry entry,
   List<IllustCardInfoSpan>? infoSpans,
   List<String>? infoFields,
+  // 这些布局/重排用例固定用换行，方便按行断言字段；生产默认见
+  // `kDefaultIllustCardInfoSeparator`（2026-11-28 起为下划线）。
   String infoSeparator = '\n',
   TextScaler textScaler = TextScaler.noScaling,
   double columnWidth = 120,
@@ -367,13 +369,15 @@ void main() {
   });
 
   group('底部信息：由配置驱动', () {
-    testWidgets('默认（不传 infoSpans）渲染标题 + 作者，与改动前一致', (tester) async {
+    testWidgets('默认（不传 infoSpans）用默认字段；页数 / 尺寸取不到时只剩标题 + 作者', (tester) async {
       await tester.pumpWidget(_harness(entry: _entry()));
       await tester.pump();
 
       final richTexts = tester.widgetList<Text>(find.byType(Text)).toList();
       expect(richTexts.length, 1, reason: '信息块是**一个** Text.rich');
       final plain = richTexts.single.textSpan!.toPlainText();
+      // 默认字段是四项（2026-11-28 用户要求），但本条目的页数与尺寸都取不到，
+      // 空值整项跳过，所以只剩标题 + 作者；分隔符由 harness 显式给换行。
       expect(plain, '作品标题\n作者名');
       // 标题加粗、作者次要：分段样式不能丢
       final span = richTexts.single.textSpan! as TextSpan;
@@ -706,7 +710,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      // 默认信息区是有内容的（标题 + 作者），这里只确认图片仍可点中。
+      // 默认信息区是有内容的（标题 + 作者 + 尺寸），这里只确认图片仍可点中。
       await tester.tap(find.byType(Image));
       await tester.pumpAndSettle();
       expect(imageTaps, 1);

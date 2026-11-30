@@ -9,6 +9,7 @@ import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
+import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 13 号计划：卡片信息显示配置（本地收藏一套 / 在线收藏一套 / 搜索页按源）。
@@ -189,8 +190,8 @@ void main() {
   });
 
   group('X03 新索引默认值', () {
-    test('索引 150 存在且默认值为空对象', () {
-      expect(settingIndex, 150);
+    test('索引 208 存在且默认值为空对象（18 计划：旧 150 → 新 208）', () {
+      expect(settingIndex, 208);
       expect(appdata.settings.length, greaterThan(settingIndex));
       expect(appdata.settings[settingIndex], '{}');
     });
@@ -212,12 +213,20 @@ void main() {
   group('X04 老配置补齐', () {
     test('旧短内存 settings 在组件直接保存时也补齐阅读策略', () async {
       final data = Appdata();
-      data.settings = data.settings.take(151).toList();
-      data.settings[148] = 'preserved-custom-value';
+      // 126 项旧短数组：**保留短长度**是为了测「冷读前组件抢先写设置」的补齐
+      // 路径（规则 ②：这里不是当前布局断言，不能改成 227）。长度刻意小于阅读器
+      // 高清 legacy 槽（新 128/129，旧 159/160）与管线槽（新 130，旧 165），
+      // 这样才测得到「两者都缺失」时的补齐语义（legacyQuality = '<missing>'）。
+      data.settings = data.settings.take(126).toList();
+      // 1 是搜索模式槽（默认 'dd'）：写一个合法非默认值，验证补齐不会把用户已有
+      // 设置冲回默认。
+      data.settings[1] = 'da';
       await data.updateSettings();
-      expect(data.settings.length, greaterThan(165));
-      expect(data.settings[148], 'preserved-custom-value');
-      final policy = jsonDecode(data.settings[165]) as Map<String, dynamic>;
+      expect(data.settings.length, greaterThan(settingIndex));
+      expect(data.settings[1], 'da', reason: '用户已有的设置项不得被默认值改写');
+      // 18 计划真映射：阅读器图像管线策略旧 165 → 新 130。
+      final policy = jsonDecode(data.settings[readerImagePipelineSettingIndex])
+          as Map<String, dynamic>;
       expect(policy['schema'], 2);
       expect(policy['comic']['displayMode'], 'sharpFirst');
       expect(policy['illust']['displayMode'], 'sharpFirst');
@@ -255,8 +264,10 @@ void main() {
       // 旧列表覆盖到的最后一项（索引 148）必须是用户自己的值，不能被默认值冲掉。
       expect(data.settings[legacyLength - 1], '1', reason: '用户已有的设置项不得被默认值改写');
 
-      // 旧列表之后的索引（149）保留默认值 '0'（AI 自动下载默认关闭）。
-      expect(data.settings[149], '0', reason: '旧列表未覆盖的索引必须保持默认值，不得被补齐逻辑污染');
+      // 旧列表之后的索引（207，App 字号槽）保留默认值 '2'（标准字号）。
+      // 这里只断言"未被补齐逻辑污染"，默认值本身的语义由设置页测试覆盖。
+      expect(data.settings[legacyLength], '2',
+          reason: '旧列表未覆盖的索引必须保持默认值，不得被补齐逻辑污染');
     });
   });
 

@@ -5,10 +5,12 @@ import 'package:picakeep/base.dart';
 
 /// 卡片信息显示配置（JSON）占用的 settings 索引。
 ///
+/// 18 计划 §6.3 步骤 2.3：新布局索引 208（原旧 150）。
+///
 /// 结构见 [ComicTileDisplaySettings.toJson]：
 /// `{"idColor":"orange","local":{...},"online":{...},"search":{"<源 key>":{...}}}`
 /// 每个节点是 `{"tagRows":2,"showTags":true,"showId":true}`。
-const comicTileDisplayConfigSettingIndex = 150;
+const comicTileDisplayConfigSettingIndex = 208;
 
 /// 瀑布流卡片独立于收藏卡片，仍保存在同一份显示配置中。
 const waterfallTagDisplayKey = 'waterfall';
@@ -323,7 +325,7 @@ class _DecodedComicTileDisplaySettings {
 
 _DecodedComicTileDisplaySettings? _cached;
 
-/// 读取 settings 索引 150 的原始字符串；索引缺失时按默认值处理。
+/// 读取 settings 索引 208（原旧 150）的原始字符串；索引缺失时按默认值处理。
 String readComicTileDisplayConfigRaw() {
   final settings = appdata.settings;
   if (comicTileDisplayConfigSettingIndex < 0 ||

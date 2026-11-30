@@ -19,6 +19,7 @@ import 'package:picakeep/comic_source/built_in/picacg.dart' as builtin;
 import 'package:picakeep/components/components.dart' show NaviObserver;
 import 'package:picakeep/components/pixiv_bookmark_button.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
@@ -513,7 +514,7 @@ void main() {
     appdata.settings[44] = '1';
     appdata.settings[49] = '0';
     appdata.settings[22] = p.join(root.path, 'downloads');
-    appdata.settings[152] = p.join(root.path, 'pixiv');
+    appdata.settings[pixivDownloadDirSettingIndex] = p.join(root.path, 'pixiv');
     await Directory(appdata.settings[22]).create();
     builtin.picacg.data['token'] = 'neutral-account';
     PicacgNetwork().dioFactoryOverride = remote.dio;

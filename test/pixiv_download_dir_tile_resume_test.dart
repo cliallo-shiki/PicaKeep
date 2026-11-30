@@ -128,7 +128,7 @@ void main() {
     );
   }
 
-  testWidgets('预置 journal → 入口出现；续跑成功 → 写 settings[152] 且入口立刻消失',
+  testWidgets('预置 journal → 入口出现；续跑成功 → 写 settings[146] 且入口立刻消失',
       (tester) async {
     final from = p.join(workspace.path, 'old_root');
     final to = p.join(workspace.path, 'new_root');
@@ -198,7 +198,7 @@ void main() {
 
     // ③ runner 只跑一次，且确实走 resume。
     expect(resumeCalls, 1);
-    // ④ settings[152] 被补写成 pending.to 的规范化值。
+    // ④ settings[146] 被补写成 pending.to 的规范化值。
     expect(
       appdata.settings[pixivDownloadDirSettingIndex],
       normalizeDownloadDestinationPath(to, appPrivateRoot: null),
@@ -272,8 +272,8 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  // 077 复查 must-fix 3：页面 unmount 后迁移完成，`settings[152]` 仍必须写。
-  testWidgets('页面 unmount 后迁移完成：settings[152] 仍被写入（不依赖 mounted）',
+  // 077 复查 must-fix 3：页面 unmount 后迁移完成，`settings[146]` 仍必须写。
+  testWidgets('页面 unmount 后迁移完成：settings[146] 仍被写入（不依赖 mounted）',
       (tester) async {
     final from = p.join(workspace.path, 'unmount_old');
     final to = p.join(workspace.path, 'unmount_new');

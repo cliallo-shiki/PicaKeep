@@ -22,6 +22,7 @@ import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/ai/tools/get_comic_detail_tool.dart';
 import 'package:picakeep/foundation/ai_cover_loader.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
@@ -233,7 +234,7 @@ void main() {
     builtin.picacg.data.clear();
     builtin.picacg.data['token'] = 'neutral-account-A';
     appdata.settings[82] = '111111';
-    appdata.settings[171] = '{}';
+    appdata.settings[comicSourceSettingsIndex] = '{}';
     appdata.settings[aiCapabilityGetComicDetailSettingIndex] = '1';
     appdata.settings[aiModelSupportsVisionSettingIndex] = '1';
     appdata.settings[aiMaxToolRoundsSettingIndex] = '8';
@@ -563,7 +564,7 @@ void main() {
         appdata.settings[aiModelSupportsVisionSettingIndex] = '0';
       }
       if (action == 'source') {
-        appdata.settings[171] = '{"version":1,"enabled":{"picacg":false}}';
+        appdata.settings[comicSourceSettingsIndex] = '{"version":1,"enabled":{"picacg":false}}';
       }
       gate.complete();
       await sending.timeout(const Duration(seconds: 5));
@@ -910,7 +911,7 @@ void main() {
           builtin.picacg.data['token'] = 'neutral-account-B';
         case 'disabled':
           ComicSource.notifyAvailabilityChanged('picacg');
-          appdata.settings[171] = '{"version":1,"enabled":{"picacg":false}}';
+          appdata.settings[comicSourceSettingsIndex] = '{"version":1,"enabled":{"picacg":false}}';
         case 'vision':
           appdata.settings[aiModelSupportsVisionSettingIndex] = '0';
         case 'stop':

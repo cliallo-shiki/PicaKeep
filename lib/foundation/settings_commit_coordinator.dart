@@ -7,29 +7,36 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'log.dart';
+import 'settings_layout_map.dart';
 
-/// 设置数组里与 AI 提示词标签相关的固定下标。
+/// 设置数组里与 AI 提示词标签相关的固定下标（注释里的「新=…」指 18 计划新布局，
+/// 「旧=…」指重排前的旧布局）。
 ///
 /// 这里集中定义，是因为磁盘上的设置数组是**按下标**存值的裸列表：任何一处
-/// 手写 `132`/`137`/`180` 都会在下一次调整槽位时静默错位。其它模块（AI 设置页、
+/// 手写 `180`/`182`/`183` 都会在下一次调整槽位时静默错位。其它模块（AI 设置页、
 /// 导入导出、测试）必须从这里 import，而不是各自写字面量。
-const int settingsPromptTemplatesSlot = 132;
-const int settingsPromptTagsLongTermSlot = 136;
-const int settingsPromptTemplatesInitializedSlot = 137;
-const int settingsPromptDefaultsMigrationSlot = 180;
+///
+/// ⚠️ 标签族四个槽的旧→新编号**不一一对应**（18 计划 §6.6 第 5 条）：旧 132→
+/// 新 180（模板）、旧 136→新 181（长期开关）、旧 137→新 182（一次性初始化标记）、
+/// 旧 180→新 183（默认标签迁移版本）。**以常量名为唯一权威**，review 时禁止按
+/// 数字直觉比对。
+const int settingsPromptTemplatesSlot = 180;
+const int settingsPromptTagsLongTermSlot = 181;
+const int settingsPromptTemplatesInitializedSlot = 182;
+const int settingsPromptDefaultsMigrationSlot = 183;
 
 /// **受保护**的标签槽：只有 [SettingsCommitCoordinator.commitPromptTagPatch]
 /// 能写。普通 `updateSettings` 的全量快照、以及任何显式补丁都不许碰这三槽——
-/// 旧快照把 132/137/180 覆盖回旧值，就会出现"用户删掉的标签自己长回来"、
-/// "迁移重复执行"之类的静默错误。
+/// 旧快照把 180/182/183（旧 132/137/180）覆盖回旧值，就会出现"用户删掉的标签
+/// 自己长回来"、"迁移重复执行"之类的静默错误。
 const Set<int> settingsProtectedTagSlots = <int>{
   settingsPromptTemplatesSlot,
   settingsPromptTemplatesInitializedSlot,
   settingsPromptDefaultsMigrationSlot,
 };
 
-/// 标签"同族"槽：132/136/137/180。只有这四槽允许走
-/// [SettingsCommitCoordinator.commitPromptTagPatch]；136 是长期开关，
+/// 标签"同族"槽：180/181/182/183（旧 132/136/137/180）。只有这四槽允许走
+/// [SettingsCommitCoordinator.commitPromptTagPatch]；181（旧 136）是长期开关，
 /// 它不是受保护槽（可被普通补丁写），但允许与标签列表同一次提交。
 const Set<int> settingsPromptTagFamilySlots = <int>{
   settingsPromptTemplatesSlot,
@@ -37,6 +44,19 @@ const Set<int> settingsPromptTagFamilySlots = <int>{
   settingsPromptTemplatesInitializedSlot,
   settingsPromptDefaultsMigrationSlot,
 };
+
+/// **旧布局**（18 计划重排前 185 槽布局）标签族四槽：132/136/137/180。
+///
+/// 只用于解码旧格式 pending journal（`format == 1`）——见
+/// [SettingsCommitCoordinator.upgradeJournalToNewLayout]。**新代码不得再按这些
+/// 索引读写设置**：它们在旧布局里是标签族，在新布局里已经被别的模块占用（例如
+/// 旧 132 → 新 132 是阅读器预留、旧 137 → 新 137 是收藏查询槽），按旧索引写盘
+/// 是不可逆的数据损坏。
+///
+/// 旧→新的落点唯一来源是 [kOldToNewSettingsSlot]（转换步骤逐键查表），本集合
+/// 只负责「旧记录键是否合法」的校验，不得扩建为第二份映射真相，且**不得**用于
+/// 新格式（`format == 2`）journal 的解码。
+const Set<int> _legacyPromptTagFamilySlots = <int>{132, 136, 137, 180};
 
 /// 一次设置提交在物理层会经过的阶段。
 ///
@@ -218,8 +238,8 @@ class IoSettingsCommitFileOps implements SettingsCommitFileOps {
 /// 全量快照、`Appdata.setSearchMode`、`ComicSourcePreferences.save` 全量
 /// 快照 + 尽力回滚、`UserDataTransfer` 直接 `writeAsString`。它们都基于**调用
 /// 方手里的旧快照**写整份文件，于是并发时后完成的一方会把先完成者的成功字段
-/// 覆盖回去；`132/137/180` 这类"迁移版本 / 一次性标记"槽一旦被旧快照回滚，
-/// 就是数据损坏而不是显示问题。
+/// 覆盖回去；`180/182/183`（旧 132/137/180）这类"迁移版本 / 一次性标记"槽一旦
+/// 被旧快照回滚，就是数据损坏而不是显示问题。
 ///
 /// 本类只做一件事：把这几条入口收敛成**同一条队列 + 同一套合并规则**，
 /// 不动任何业务 setter、不改任何设置项的语义。
@@ -233,15 +253,15 @@ class IoSettingsCommitFileOps implements SettingsCommitFileOps {
 ///    都不会产生两个写者。
 /// 3. **普通补丁只写自己的槽**：补丁在队列内与**最新权威**合并，绝不整份覆盖。
 ///    这正是"别人的成功写不会被我回滚"的实现方式。
-/// 4. **132/137/180 只有标签协议能写**：普通补丁带这三槽直接 [ArgumentError]，
-///    不静默忽略；全量快照也拿不到写权限。
+/// 4. **受保护三槽 180/182/183（旧 132/137/180）只有标签协议能写**：普通补丁带
+///    这三槽直接 [ArgumentError]，不静默忽略；全量快照也拿不到写权限。
 /// 5. **标签提交是 prepare/commit 两阶段**：commit 决定落盘之前崩溃/失败一律
 ///    按**旧三槽**恢复；落盘之后按**新三槽**恢复。恢复总是与"最新其它字段"
 ///    合并，所以不会顺手回滚别人。
 ///
 /// ## 明确不做
 ///
-/// 普通补丁（槽 1、171、174、导入前缀等）**不写 journal**：它们的原子性由
+/// 普通补丁（槽 1、221、191、导入前缀等）**不写 journal**：它们的原子性由
 /// "同目录替换 + flush" 提供，prefs 镜像失败时只需回滚本补丁的槽。真正的
 /// 两阶段只给标签用，因为只有那三槽存在"旧快照回滚 = 数据损坏"的问题。
 class SettingsCommitCoordinator {
@@ -280,6 +300,42 @@ class SettingsCommitCoordinator {
   /// 当前路径的恢复错误；journal 错误由显式恢复清除，reset 错误只由重试重置清除。
   SettingsCommitException? get recoveryError =>
       _state().blocked ?? _state().resetFailure;
+
+  /// 因设置布局无法判读而**永久**阻断全部设置提交（18 计划步骤 1.4 / M5）。
+  ///
+  /// 为什么永久：布局阻断表示磁盘上的设置数组无法证明处于哪套槽位语义（损坏 /
+  /// 未知长度 / 版本章不匹配 / 备份失败等），按任何一套解释继续写盘都可能把值
+  /// 写进错误的槽且不可逆；重试同一操作不会改变判读结果。因此这里落地的异常
+  /// 固定为 `retryable: false`，不提供普通提交路径的「恢复 pending 后重试」，
+  /// 只能人工修复磁盘布局后重启。
+  ///
+  /// 阻断后受影响的入口：`commitPatch` / `commitCapturedSnapshot` /
+  /// `commitPromptTagPatch` / `readAuthoritativeSettings` / `upgradeJournalToNewLayout`
+  /// 由既有 [_throwIfBlocked] 前置检查拦截；`recoverPending` 由永久阻断守卫拦截；
+  /// `Appdata._updateSettings` 在首行用 [recoveryError] 拦截并显式置
+  /// `settingsReadinessError`。`readDataFromJson` 由布局入口守卫拦在写盘前。
+  ///
+  /// 除布局判读失败外，**旧 journal 升级失败**（未知 format / 记录损坏 / 转换
+  /// 写盘失败）也走本 API：那同样表示盘面槽位语义无法证明，按任何一套布局继续
+  /// 恢复都会写错槽（见 [upgradeJournalToNewLayout]）。
+  ///
+  /// 不能当普通失败处理：普通 IO 失败可以重试，且不会改变槽位语义；布局阻断
+  /// 是**语义层**阻断，继续提交只会扩大损坏面。调用方只应记录日志并保持
+  /// `settingsReady == false`，不得清空、覆盖或「重置」磁盘。
+  void blockForLayoutMigration(SettingsCommitException reason) {
+    final state = _state();
+    // 不另造标志：复用既有 `_PathState.blocked`。传进来的异常若被误构造为
+    // 可重试，仍在这里强制为永久，保证「布局阻断不可重试」不依赖调用方。
+    state.blocked = reason.retryable
+        ? SettingsCommitException(
+            reason.message,
+            opId: reason.opId,
+            recoveryRequired: true,
+            retryable: false,
+            cause: reason.cause,
+          )
+        : reason;
+  }
 
   /// true 表示 pending 无法解码或读取，标签槽没有可证明的旧/新值。
   bool get protectedSlotsUnknown => _state().protectedSlotsUnknown;
@@ -351,7 +407,7 @@ class SettingsCommitCoordinator {
 
   /// 提交一个**显式补丁**：只改 [changes] 里的槽，其余字段一律取最新权威。
   ///
-  /// 带 132/137/180 会 [ArgumentError]（不静默忽略）——它们属于
+  /// 带受保护三槽（180/182/183）会 [ArgumentError]（不静默忽略）——它们属于
   /// [commitPromptTagPatch]。补丁在队列内与最新 disk 权威合并，所以并发时
   /// 不会抹掉别人已成功的字段。
   ///
@@ -429,7 +485,8 @@ class SettingsCommitCoordinator {
     }, resetToken: resetToken);
   }
 
-  /// 提交提示词标签族（132/136/137/180）的变更，走 prepare/commit 两阶段。
+  /// 提交提示词标签族（180/181/182/183，旧 132/136/137/180）的变更，走
+  /// prepare/commit 两阶段。
   ///
   /// 成功返回时：disk + prefs 都已是新三槽，`appdata.settings` 已发布合并结果，
   /// 本操作的 pending 记录已清理。调用方（`AiPromptTagSettingsController`）
@@ -474,9 +531,21 @@ class SettingsCommitCoordinator {
   }
 
   /// 恢复 pending 记录（幂等）。冷读、以及每个提交入队后都会先跑一次。
+  ///
+  /// 永久阻断（`retryable == false`）时直接抛出：布局迁移阻断是**语义层**损坏，
+  /// 不是「把 journal 恢复掉就能解决」的问题；继续走 [_recoverLocked] 反而可能
+  /// 在没有记录时把阻断清掉，或对同一份坏布局重复写盘。
+  ///
+  /// 可恢复的 journal 阻断（`retryable == true`，例如一次写失败后回滚未完成）
+  /// 仍允许显式重试：磁盘上的 pending 记录正是重试所需的证据，恢复成功后
+  /// [_recoverLocked] 会自行清除阻断。
   Future<void> recoverPending({SettingsCommitResetToken? resetToken}) {
     final state = _state();
     if (_hasResetToken(state, resetToken)) return Future<void>.value();
+    final blocked = state.blocked;
+    if (blocked != null && !blocked.retryable) {
+      return Future<void>.error(_exceptionForBlocked(blocked));
+    }
     return _enqueue(() async {
       final handle = _handle();
       await _recoverLocked(
@@ -486,6 +555,143 @@ class SettingsCommitCoordinator {
         recoverOrdinaryRollback: true,
       );
     }, resetToken: resetToken);
+  }
+
+  /// 18 计划步骤 2.5（M4）：把旧布局 pending 记录（`format=1`、旧家族索引
+  /// 132/136/137/180）就地升级为新布局（`format=2`、新家族索引 180/181/182/183）。
+  ///
+  /// ## 为什么每次启动都执行、为什么与「设置是否刚迁移」解耦
+  ///
+  /// 设置数组迁移与 journal 格式升级是**两次独立的写盘**，中间崩溃窗口无法消除：
+  /// 设置文件已经原子写成新布局、而 journal 还是 v1 时进程被杀，下一次启动会命中
+  /// 「设置已迁移 → 跳过迁移」分支。如果 journal 升级只挂在设置迁移分支里，这个
+  /// 窗口就永远不会被修复——v1 记录被普通恢复路径按「只接受 v2」拒绝 → 每次启动
+  /// 都永久阻断，标签族长期不可用。因此升级必须**每次启动无条件执行**，只以
+  /// journal 自身的格式为条件；设置迁移是否发生与它无关。v2 记录直接 no-op
+  /// （不重写），正常启动的成本只有一次存在性检查 + 读文件 + 内存解码。
+  ///
+  /// ## 崩溃窗口（M4，三种情况的最终状态）
+  /// 1. 设置原子写成功、本方法执行**之前**被杀：下次启动设置命中当前章跳过迁移，
+  ///    但本方法照常执行 → v1→v2 → 随后的 [recoverPending] 成功（不再走恢复失败
+  ///    路径）。
+  /// 2. 转换**写盘途中**被杀：[_writeRecord] 的 tmp + flush + rename 保证盘上要么
+  ///    仍是完整 v1（下次重转），要么已是完整 v2（下次 no-op），不存在半截记录。
+  /// 3. 转换完成、恢复之前被杀：v2 已就绪，启动后的正常恢复直接按新家族工作。
+  ///
+  /// ## 原子性与失败语义
+  ///
+  /// 读 → 解码（`allowLegacyLayout: true`）→ 逐键查 [kOldToNewSettingsSlot] → 校验
+  /// 落点属于 [settingsPromptTagFamilySlots] 且旧/新键集一一对应 → 复用
+  /// [_writeRecord] 的 tmp+flush+rename 原子写回。**失败（未知 format / 记录损坏 /
+  /// 读写失败）由 [blockForLayoutMigration] 置永久阻断并抛出**，原记录与 tmp 现场
+  /// 保留（不删、不改名、不猜）：下一次启动人工修复后会重新执行本方法，所以不存在
+  /// 「转了一半」的盘面。**绝不按旧索引恢复**：旧家族编号在新布局对应完全不同的
+  /// 语义槽，写错是不可逆的数据损坏。
+  ///
+  /// 调用契约：启动早期**单线程**调用，位于 `prepareSettingsLayout` 返回正常之后、
+  /// 任何 [recoverPending] 与设置读盘/补齐之前；不得在运行期与提交并发调用。
+  Future<void> upgradeJournalToNewLayout() async {
+    final handle = _handle();
+    if (handle.realPath == null) {
+      // 数据目录没就绪：连 journal 路径都定位不到。与 [_writeRecord] 的降级语义
+      // 一致（此时盘上也不可能有本进程写出的记录），直接 no-op。
+      return;
+    }
+    _throwIfBlocked(handle.state);
+    final path = _recordPath(handle);
+    try {
+      if (!await _fileOps.exists(path)) return;
+      final raw = await _fileOps.readString(path);
+      if (raw == null) return; // exists 与 read 之间被并发删除：视为无记录
+      // 只 JSON 解码一次，再按 `format` 分派到**同一个**严格解码器：不复刻字段
+      // 集合 / 键集校验，避免因版本分流分裂成两套解码逻辑（计划步骤 2.5）。
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        throw const FormatException('提交记录顶层不是对象');
+      }
+      final map = Map<String, dynamic>.from(decoded);
+      final format = map['format'];
+      if (format == _PendingRecord.formatVersion) {
+        // v2：完整解码校验通过即 no-op。**不重写**（字节与 mtime 都不动），
+        // 保证「每次启动都执行」不会给正常启动叠加一次无意义的写盘窗口。
+        _PendingRecord.tryDecode(map, allowLegacyLayout: false);
+        return;
+      }
+      if (format != _PendingRecord.legacyFormatVersion) {
+        throw FormatException('不支持的提交记录版本：$format');
+      }
+      final legacy = _PendingRecord.tryDecode(map, allowLegacyLayout: true)!;
+      final upgraded = _upgradeLegacyJournalRecord(legacy);
+      await _writeRecord(handle, upgraded);
+      LogManager.addLog(
+        LogLevel.info,
+        'SettingsCommit',
+        '提交记录已升级为新布局：${legacy.opId}'
+            '（format ${_PendingRecord.legacyFormatVersion} → '
+            '${_PendingRecord.formatVersion}；旧家族键 → 新家族键）',
+      );
+    } catch (error) {
+      final detail = error is FormatException ? error.message : '$error';
+      final exception = SettingsCommitException(
+        '设置提交记录无法升级到新布局，已保留原记录并阻断全部设置写入：$detail',
+        recoveryRequired: true,
+        retryable: false,
+        cause: error,
+      );
+      blockForLayoutMigration(exception);
+      LogManager.addLog(LogLevel.error, 'SettingsCommit',
+          'journal layout upgrade failed: $error');
+      throw exception;
+    }
+  }
+
+  /// 把一条**旧布局** pending 记录的全部槽位键从旧家族映射到新家族。
+  ///
+  /// 旧 132/136/137/180 在新布局分别落到 180/181/182/183，**不一一对应**；映射的
+  /// 唯一来源是 [kOldToNewSettingsSlot]（旧索引 - [kSettingsLayoutPrefixLength]
+  /// 查表），这里**不写第二份 132→180 之类的映射表**。逐键校验落点必须属于
+  /// [settingsPromptTagFamilySlots] 且不重复：表一旦被改坏，宁可阻断也不能把旧值
+  /// 写进非标签槽。解码阶段已保证 oldSlots/newSlots 键集相同，映射是纯函数，
+  /// 因此两边的对应关系保持不变。
+  _PendingRecord _upgradeLegacyJournalRecord(_PendingRecord legacy) {
+    Map<int, String> mapSlots(Map<int, String> slots) {
+      final mapped = <int, String>{};
+      for (final entry in slots.entries) {
+        final oldIndex = entry.key;
+        final offset = oldIndex - kSettingsLayoutPrefixLength;
+        if (offset < 0 || offset >= kOldToNewSettingsSlot.length) {
+          throw FormatException(
+              '旧布局提交记录的槽 $oldIndex 不在旧重排区 95..184，无法映射');
+        }
+        final newIndex = kOldToNewSettingsSlot[offset];
+        if (!settingsPromptTagFamilySlots.contains(newIndex)) {
+          throw FormatException(
+              '旧布局提交记录的槽 $oldIndex 映射到新槽 $newIndex，不属于标签族');
+        }
+        if (mapped.containsKey(newIndex)) {
+          throw FormatException(
+              '旧布局提交记录的槽 $oldIndex 重复映射到新槽 $newIndex');
+        }
+        mapped[newIndex] = entry.value;
+      }
+      return mapped;
+    }
+
+    final oldSlots = mapSlots(legacy.oldSlots);
+    final newSlots = mapSlots(legacy.newSlots);
+    if (oldSlots.length != newSlots.length ||
+        !oldSlots.keys.toSet().containsAll(newSlots.keys)) {
+      throw const FormatException('旧布局提交记录的 oldSlots/newSlots 映射后不再一一对应');
+    }
+    // digest 是整份合并结果的 sha256，与槽位键的布局无关，原样保留。
+    return _PendingRecord(
+      opId: legacy.opId,
+      phase: legacy.phase,
+      oldSlots: oldSlots,
+      newSlots: newSlots,
+      digest: legacy.digest,
+      createdAt: legacy.createdAt,
+    );
   }
 
   /// 恢复失败时，把"可证明已提交"的三槽值覆盖到给定数组上。
@@ -612,8 +818,9 @@ class SettingsCommitCoordinator {
     if (normalizeMerged != null) {
       normalizeMerged(merged);
       // 机械保护：回调是"纯值归一化"的扩展点，**不是**受保护三槽的写权限。
-      // 无论它是有意还是无意改了 132/137/180，都在写盘之前硬失败——此时
-      // disk/prefs/live 一个字节都没动，调用方拿到 ArgumentError 可以立即修正。
+      // 无论它是有意还是无意改了受保护三槽（180/182/183），都在写盘之前硬失败
+      // ——此时 disk/prefs/live 一个字节都没动，调用方拿到 ArgumentError 可以
+      // 立即修正。
       _assertProtectedSlotsUnchanged(base.values, merged, reason);
     }
     final changed = _diffSlots(base.values, merged);
@@ -1043,7 +1250,17 @@ class SettingsCommitCoordinator {
   void _throwIfBlocked(_PathState state) {
     final blocked = state.blocked;
     if (blocked == null) return;
-    throw SettingsCommitException(
+    throw _exceptionForBlocked(blocked);
+  }
+
+  /// 把已落地的阻断态包装成对调用方抛出的异常（保留 retryable 语义）。
+  ///
+  /// `recoveryRequired: true` 对 journal 阻断是事实；对布局阻断则是提醒调用方
+  /// 该路径不走普通重试，唯一放行方式是人工修复磁盘后重启。
+  SettingsCommitException _exceptionForBlocked(
+    SettingsCommitException blocked,
+  ) {
+    return SettingsCommitException(
       blocked.message,
       opId: blocked.opId,
       recoveryRequired: true,
@@ -1178,8 +1395,9 @@ class SettingsCommitCoordinator {
       if (expectedOpId != null) {
         final durable = await _readRecord(handle);
         if (durable != null && durable.opId != expectedOpId) return false;
-        if (!await _deletePrepareTempIfOwned(handle, expectedOpId))
+        if (!await _deletePrepareTempIfOwned(handle, expectedOpId)) {
           return false;
+        }
         await _fileOps.delete(path);
         return true;
       }
@@ -1194,6 +1412,11 @@ class SettingsCommitCoordinator {
   }
 
   /// 临时记录也核对属主；内容残缺或属于别的操作时留证，不猜测删除。
+  ///
+  /// 临时记录按**当前格式**（v2）解码，不启用 `allowLegacyLayout`：v1 临时记录
+  /// 无法证明它按哪套布局写入（也可能是别的进程留下的），保留比误删安全；旧格
+  /// 式 pending.json 的正式转换见
+  /// [SettingsCommitCoordinator.upgradeJournalToNewLayout]。
   Future<bool> _deletePrepareTempIfOwned(
     _PathHandle handle,
     String opId,
@@ -1203,7 +1426,8 @@ class SettingsCommitCoordinator {
     try {
       final raw = await _fileOps.readString(path);
       if (raw == null) return true;
-      final temporary = _PendingRecord.tryDecode(raw);
+      final temporary =
+          _PendingRecord.tryDecode(raw, allowLegacyLayout: false);
       if (temporary == null || temporary.opId != opId) return false;
       await _fileOps.delete(path);
       return true;
@@ -1221,6 +1445,12 @@ class SettingsCommitCoordinator {
     } catch (_) {}
   }
 
+  /// 读取盘上的 pending 记录；**只接受新布局 v2**。
+  ///
+  /// 旧布局 v1 记录会在这里抛 [FormatException]（`allowLegacyLayout: false`），
+  /// 由调用方转成永久阻断——这正是「恢复路径绝不按旧索引恢复」的实现点。v1 的
+  /// 唯一放行通道是启动早期的
+  /// [SettingsCommitCoordinator.upgradeJournalToNewLayout]。
   Future<_PendingRecord?> _readRecord(_PathHandle handle) async {
     if (handle.realPath == null) return null;
     final path = _recordPath(handle);
@@ -1228,7 +1458,7 @@ class SettingsCommitCoordinator {
     final raw = await _fileOps.readString(path);
     if (raw == null) return null;
     try {
-      return _PendingRecord.tryDecode(raw);
+      return _PendingRecord.tryDecode(raw, allowLegacyLayout: false);
     } on FormatException catch (error) {
       // 记录本身损坏时不能猜：保守起见按"有未完成操作"处理，交给用户重试，
       // 而不是当它不存在继续写盘。
@@ -1297,7 +1527,32 @@ class SettingsCommitCoordinator {
         // prefs 不可用时继续回退 live；磁盘仍是权威，镜像缺失不影响正确性。
       }
     }
-    values ??= List<String>.of(_readLive());
+    if (values == null) {
+      if (strict) {
+        values = List<String>.of(_readLive());
+      } else {
+        // 磁盘与镜像都不存在（全新安装）。权威必须是**默认布局 + live 的版本章**，
+        // 不能回退 live：回退 live 会让 base 已经包含本次改动，`merged` 与 base
+        // 无差异 → `changed` 为空 → 早退不写盘，磁盘永远没有 settings 文件；
+        // 用户改的设置只活在内存里，重启即丢（2026-11-29 正式版反馈）。
+        //
+        // 版本章必须取 live：`base.dart` 的默认数组 226 是未盖章的 `''`，而布局
+        // 迁移模块已在 live 上盖好当前章；直接用默认数组写盘会让下次启动判读成
+        // 「未盖章」→ 永久阻断（18 计划 §6.2 表第 7 行 / S6）。
+        final live = _readLive();
+        final defaults = _defaultsProvider?.call();
+        if (defaults == null) {
+          values = List<String>.of(live);
+        } else {
+          values = List<String>.of(defaults);
+          if (live.length > kSettingsLayoutVersionSlot &&
+              values.length > kSettingsLayoutVersionSlot) {
+            values[kSettingsLayoutVersionSlot] =
+                live[kSettingsLayoutVersionSlot];
+          }
+        }
+      }
+    }
     return _Authority(_padValues(values, handle));
   }
 
@@ -1408,8 +1663,8 @@ class SettingsCommitCoordinator {
   /// `normalizeMerged` 之后逐槽核对受保护三槽：必须与最新权威**完全一致**。
   ///
   /// 重复赋同值是无害的（相等即通过），所以 A/T 的守规写法不会因此失败；但任何
-  /// 试图通过这个回调改写 132/137/180 的实现都会在这里拿到 [ArgumentError]，
-  /// 且发生在写盘之前——disk、prefs、live 一个字节都不会变。
+  /// 试图通过这个回调改写受保护三槽（180/182/183）的实现都会在这里拿到
+  /// [ArgumentError]，且发生在写盘之前——disk、prefs、live 一个字节都不会变。
   void _assertProtectedSlotsUnchanged(
     List<String> base,
     List<String> merged,
@@ -1442,8 +1697,8 @@ class SettingsCommitCoordinator {
       }
       if (allowProtected && !settingsPromptTagFamilySlots.contains(entry.key)) {
         throw ArgumentError(
-          'commitPromptTagPatch 只接受 132/136/137/180，收到 ${entry.key}'
-          '（本次入口：$reason）',
+          'commitPromptTagPatch 只接受标签族 $settingsPromptTagFamilySlots，'
+          '收到 ${entry.key}（本次入口：$reason）',
         );
       }
     }
@@ -1531,8 +1786,18 @@ enum _PendingPhase {
 
 /// pending 记录：一次标签提交的全部恢复依据。
 ///
-/// 只存**受影响的槽**（通常就是 132/137/180，可能含 136）的旧/新值，不存整份
-/// 设置数组：其它字段的权威永远以最新盘面为准，恢复时不会顺手回滚别人。
+/// 只存**受影响的槽**（通常就是受保护三槽 180/182/183，可能含长期开关 181）的
+/// 旧/新值，不存整份设置数组：其它字段的权威永远以最新盘面为准，恢复时不会顺手
+/// 回滚别人。
+///
+/// ## 格式版本即布局版本（18 计划步骤 2.5 / M4）
+///
+/// * [formatVersion] = **2**：槽位键是**新布局**标签族索引 180/181/182/183；
+/// * [legacyFormatVersion] = **1**：槽位键是**旧布局**标签族索引 132/136/137/180
+///   （重排前的历史记录）。
+///
+/// 不新增 `layoutVersion` 字段是刻意的：`format` 已经完整表达了"槽位键按哪套
+/// 布局解释"，再加一个字段只会让 [tryDecode] 的字段集合严格校验分裂成两套解码器。
 class _PendingRecord {
   const _PendingRecord({
     required this.opId,
@@ -1543,7 +1808,16 @@ class _PendingRecord {
     required this.createdAt,
   });
 
-  static const int formatVersion = 1;
+  /// 当前 journal 格式版本：槽位键为**新布局**标签族索引（180/181/182/183）。
+  ///
+  /// [toJson] 永远写这个版本；生产提交路径只产出 v2 记录。
+  static const int formatVersion = 2;
+
+  /// 旧布局 journal 格式版本：槽位键为**旧布局**标签族索引（132/136/137/180）。
+  ///
+  /// 只允许 [SettingsCommitCoordinator.upgradeJournalToNewLayout] 在显式
+  /// `allowLegacyLayout: true` 时解码；普通恢复路径必须拒绝它（见 [tryDecode]）。
+  static const int legacyFormatVersion = 1;
 
   final String opId;
   final _PendingPhase phase;
@@ -1577,8 +1851,25 @@ class _PendingRecord {
         'createdAt': createdAt,
       };
 
-  static _PendingRecord? tryDecode(String raw) {
-    final decoded = jsonDecode(raw);
+  /// 解码一条 pending 记录。
+  ///
+  /// [allowLegacyLayout] 的语义（18 计划步骤 2.5）：
+  /// * `false`（**普通恢复路径的唯一取值**）：只接受 [formatVersion]（新布局、
+  ///   新家族键）。读到旧布局 `format == 1` 记录直接抛 [FormatException]。
+  ///   为什么不能在这里兼容：旧家族四个编号在新布局对应完全不同的槽（旧 132/136
+  ///   是 AI 槽、新 132/136 是阅读器/收藏槽），按旧索引写盘是不可逆的数据损坏；
+  ///   旧记录必须先在启动早期由
+  ///   [SettingsCommitCoordinator.upgradeJournalToNewLayout] 转成新布局。
+  /// * `true`（**只有 journal 布局升级步骤会传**）：额外接受
+  ///   [legacyFormatVersion]，此时槽位键按旧家族 [_legacyPromptTagFamilySlots]
+  ///   校验，返回的记录仍是旧索引——调用方负责逐键映射后才能写回。
+  ///
+  /// 参数名里的 "legacy layout" 指 18 计划重排前的 185 槽布局，不是"旧备份包"。
+  static _PendingRecord? tryDecode(
+    Object? raw, {
+    required bool allowLegacyLayout,
+  }) {
+    final decoded = raw is String ? jsonDecode(raw) : raw;
     if (decoded is! Map) throw const FormatException('提交记录顶层不是对象');
     final map = Map<String, dynamic>.from(decoded);
     const expectedKeys = <String>{
@@ -1594,8 +1885,20 @@ class _PendingRecord {
         !map.keys.toSet().containsAll(expectedKeys)) {
       throw const FormatException('提交记录字段集合无效');
     }
+    // 槽位键的合法集合完全由 format 决定：2 = 新家族、1 = 旧家族。未知 format
+    // 不能猜任何一套布局，一律拒绝（上层会把它变成永久阻断并保留记录现场）。
     final format = map['format'];
-    if (format is! int || format != formatVersion) {
+    final Set<int> slotFamily;
+    if (format == formatVersion) {
+      slotFamily = settingsPromptTagFamilySlots;
+    } else if (format == legacyFormatVersion && allowLegacyLayout) {
+      slotFamily = _legacyPromptTagFamilySlots;
+    } else if (format == legacyFormatVersion) {
+      throw const FormatException(
+        '旧布局提交记录（format=1）只能由启动时的布局升级步骤转换；'
+        '恢复路径只接受新布局记录（format=2）',
+      );
+    } else {
       throw FormatException('不支持的提交记录版本：$format');
     }
     final opId = map['opId'];
@@ -1603,8 +1906,8 @@ class _PendingRecord {
       throw const FormatException('提交记录缺少 opId');
     }
     final phase = _PendingPhase.parse(map['phase']);
-    final oldSlots = _decodeSlots(map['oldSlots'], 'oldSlots');
-    final newSlots = _decodeSlots(map['newSlots'], 'newSlots');
+    final oldSlots = _decodeSlots(map['oldSlots'], 'oldSlots', slotFamily);
+    final newSlots = _decodeSlots(map['newSlots'], 'newSlots', slotFamily);
     final oldKeys = oldSlots.keys.toSet();
     if (oldKeys.isEmpty ||
         oldKeys.length != newSlots.length ||
@@ -1616,6 +1919,8 @@ class _PendingRecord {
     if (digest is! String || createdAt is! String || createdAt.isEmpty) {
       throw const FormatException('提交记录缺少合法 digest 或 createdAt');
     }
+    // v1 返回的仍是旧索引：调用方（升级步骤）必须逐键映射后才能写回，恢复路径
+    // 永远拿不到 `allowLegacyLayout: true` 的记录。
     return _PendingRecord(
       opId: opId,
       phase: phase,
@@ -1626,7 +1931,11 @@ class _PendingRecord {
     );
   }
 
-  static Map<int, String> _decodeSlots(Object? raw, String field) {
+  static Map<int, String> _decodeSlots(
+    Object? raw,
+    String field,
+    Set<int> slotFamily,
+  ) {
     if (raw is! Map) throw FormatException('提交记录缺少 $field');
     final slots = <int, String>{};
     raw.forEach((key, value) {
@@ -1634,7 +1943,7 @@ class _PendingRecord {
       if (index == null ||
           index < 0 ||
           '$index' != key ||
-          !settingsPromptTagFamilySlots.contains(index) ||
+          !slotFamily.contains(index) ||
           value is! String) {
         throw FormatException('提交记录的 $field 含非法项：$key');
       }

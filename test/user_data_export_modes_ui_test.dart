@@ -50,8 +50,14 @@ void main() {
     }
   });
 
-  setUp(UserDataTransferPlatformOverride.reset);
-  tearDown(UserDataTransferPlatformOverride.reset);
+  setUp(() {
+    UserDataTransferPlatformOverride.reset();
+    UserDataImportBrowserOpenerOverride.reset();
+  });
+  tearDown(() {
+    UserDataTransferPlatformOverride.reset();
+    UserDataImportBrowserOpenerOverride.reset();
+  });
 
   Future<void> pumpTiles(WidgetTester tester) async {
     tester.view.physicalSize = const Size(420, 900);
@@ -118,5 +124,54 @@ void main() {
     expect(find.textContaining('不含已下载的漫画'), findsOneWidget);
     expect(find.text('取消'), findsOneWidget);
     expect(find.text('导出'), findsOneWidget);
+  });
+
+  testWidgets('Android：导入选择器从存储根开始，不读上次导入目录', (tester) async {
+    UserDataTransferPlatformOverride.android = true;
+    UserDataTransferPlatformOverride.desktop = false;
+    // 模拟旧版本已写入的 Download 记忆。**不设这条会假绿**：桌面宿主上
+    // `/storage/emulated/0/Download` 不存在，旧代码也会回根。
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'user_data_import_directory': '/storage/emulated/0/Download',
+    });
+
+    final calls = <({
+      String title,
+      DirectoryBrowserPurpose purpose,
+      List<String>? fileExtensions,
+      String? initialPath,
+    })>[];
+    UserDataImportBrowserOpenerOverride.opener = (
+      BuildContext context, {
+      required String title,
+      required DirectoryBrowserPurpose purpose,
+      List<String>? fileExtensions,
+      String? initialPath,
+    }) async {
+      calls.add((
+        title: title,
+        purpose: purpose,
+        fileExtensions: fileExtensions,
+        initialPath: initialPath,
+      ));
+      return null;
+    };
+
+    await pumpTiles(tester);
+
+    await tester.tap(find.text('导入用户数据'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('选择文件'));
+    await tester.pumpAndSettle();
+
+    // 调用真的经过注入点（没接上时顶层函数在桌面直接返回 null，calls == 0）。
+    expect(calls, hasLength(1));
+    final call = calls.single;
+    // 核心：导入不传初始目录 ⇒ 浏览器用自己的共享存储根（A5）。
+    expect(call.initialPath, isNull,
+        reason: '导入不得传上次目录/Download；空初值让浏览器落共享存储根');
+    expect(call.purpose, DirectoryBrowserPurpose.pickFile);
+    expect(call.fileExtensions, <String>['picadata']);
+    expect(call.title, contains('.picadata'));
   });
 }

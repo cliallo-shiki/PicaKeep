@@ -1867,27 +1867,22 @@ class _DeleteBehaviorTileState extends State<_DeleteBehaviorTile> {
       title: Text('删除行为'.tl),
       subtitle: Text('删除整部漫画时，默认放进回收站或直接删除'.tl),
       trailingWidth: 320,
-      trailing: SegmentedButton<String>(
-        showSelectedIcon: false,
-        segments: [
-          ButtonSegment<String>(
-            value: 'trash',
-            label: Text('放进回收站'.tl),
-          ),
-          ButtonSegment<String>(
-            value: 'permanent',
-            label: Text('直接删除'.tl),
-          ),
-        ],
-        selected: {value},
-        onSelectionChanged: _busy
-            ? null
-            : (selection) {
-                if (selection.isEmpty) {
-                  return;
-                }
-                unawaited(_setValue(selection.first));
-              },
+      // 2 档 × 5 字标签在窄槽位会被省略：`trailingWidth: 320` 在 320dp 屏上
+      // 实际只剩约 112（`buildResponsiveSettingTile` 按剩余宽收窄），此处按
+      // 实际可用宽把字号降一档兜底；再窄则维持组件「单行 + ellipsis」的下限行为。
+      trailing: LayoutBuilder(
+        builder: (context, constraints) {
+          return AnimatedSegmentedControl<String>(
+            segments: [
+              AnimatedSegment<String>(value: 'trash', label: '放进回收站'.tl),
+              AnimatedSegment<String>(value: 'permanent', label: '直接删除'.tl),
+            ],
+            selected: value,
+            onChanged: _busy ? null : (v) => unawaited(_setValue(v)),
+            height: 34,
+            fontSize: constraints.maxWidth < 130 ? 11 : 12,
+          );
+        },
       ),
     );
   }
@@ -2069,123 +2064,37 @@ class _ManagedDataSourceModeTileState
     }
   }
 
-  Widget _buildSegment(
-    BuildContext context, {
-    required String value,
-    required String label,
-    required bool isFirst,
-    required bool isLast,
-    required bool vertical,
-  }) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final selected = _currentValue == value;
-    final radius = vertical
-        ? BorderRadius.only(
-            topLeft: isFirst ? const Radius.circular(20) : Radius.zero,
-            topRight: isFirst ? const Radius.circular(20) : Radius.zero,
-            bottomLeft: isLast ? const Radius.circular(20) : Radius.zero,
-            bottomRight: isLast ? const Radius.circular(20) : Radius.zero,
-          )
-        : BorderRadius.only(
-            topLeft: isFirst ? const Radius.circular(999) : Radius.zero,
-            bottomLeft: isFirst ? const Radius.circular(999) : Radius.zero,
-            topRight: isLast ? const Radius.circular(999) : Radius.zero,
-            bottomRight: isLast ? const Radius.circular(999) : Radius.zero,
-          );
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: _busy ? null : () => _selectValue(value),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: selected ? colorScheme.primaryContainer : Colors.transparent,
-          border: Border(
-            left: !vertical && !isFirst
-                ? BorderSide(color: colorScheme.outlineVariant)
-                : BorderSide.none,
-            top: vertical && !isFirst
-                ? BorderSide(color: colorScheme.outlineVariant)
-                : BorderSide.none,
-          ),
-          borderRadius: radius,
-        ),
-        child: SizedBox(
-          height: 36,
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(
-                label.tl,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: widget.width >= 900 ? 13 : 12,
-                  fontWeight: FontWeight.w500,
-                  color: selected
-                      ? colorScheme.onPrimaryContainer
-                      : colorScheme.onSurface,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildSelector(BuildContext context) {
-    const options = <MapEntry<String, String>>[
-      MapEntry(managedDataSourceModeCurrentOnly, '仅本应用'),
-      MapEntry(managedDataSourceModeCurrentAndOriginal, '本+原应用'),
-      MapEntry(managedDataSourceModeOriginalOnly, '仅原应用'),
+    // 3 档文案与顺序沿用旧实现（「仅本应用 / 本+原应用 / 仅原应用」）；
+    // 翻译在构造时完成——组件只接收纯文本 label。
+    final segments = <AnimatedSegment<String>>[
+      AnimatedSegment(
+        value: managedDataSourceModeCurrentOnly,
+        label: '仅本应用'.tl,
+      ),
+      AnimatedSegment(
+        value: managedDataSourceModeCurrentAndOriginal,
+        label: '本+原应用'.tl,
+      ),
+      AnimatedSegment(
+        value: managedDataSourceModeOriginalOnly,
+        label: '仅原应用'.tl,
+      ),
     ];
     return LayoutBuilder(
       builder: (context, constraints) {
+        // 横竖排阈值留在调用方：< 210 沿用旧实现「3 档 × 68 + 6」的既有观感。
+        // 组件不做自动切换（标签长度差异大会造成隐式重排）。
         final vertical = constraints.maxWidth < 210;
-        final radius = BorderRadius.circular(vertical ? 20 : 999);
-        return Opacity(
-          opacity: _busy ? 0.7 : 1,
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: radius,
-              border: Border.all(color: Theme.of(context).colorScheme.outline),
-            ),
-            child: ClipRRect(
-              borderRadius: radius,
-              child: vertical
-                  ? Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (int i = 0; i < options.length; i++)
-                          SizedBox(
-                            width: double.infinity,
-                            child: _buildSegment(
-                              context,
-                              value: options[i].key,
-                              label: options[i].value,
-                              isFirst: i == 0,
-                              isLast: i == options.length - 1,
-                              vertical: true,
-                            ),
-                          ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        for (int i = 0; i < options.length; i++)
-                          Expanded(
-                            child: _buildSegment(
-                              context,
-                              value: options[i].key,
-                              label: options[i].value,
-                              isFirst: i == 0,
-                              isLast: i == options.length - 1,
-                              vertical: false,
-                            ),
-                          ),
-                      ],
-                    ),
-            ),
-          ),
+        return AnimatedSegmentedControl<String>(
+          segments: segments,
+          selected: _currentValue,
+          // 忙碌即传 null：组件统一表达禁用（0.5 透明度），调用方不再额外套
+          // `Opacity(0.7)`。
+          onChanged: _busy ? null : (value) => unawaited(_selectValue(value)),
+          height: 34,
+          fontSize: widget.width >= 900 ? 13 : 12,
+          orientation: vertical ? Axis.vertical : Axis.horizontal,
         );
       },
     );
@@ -3508,8 +3417,8 @@ class _DownloadRootMediaVisibleTileState
 ///   Android 上**不再提供分享入口**（用户明确不要；两个入口已覆盖场景）。
 /// - **桌面**：应用内浏览器不可用（非 Android 直接返回 null），走系统保存
 ///   对话框；保存对话框起不来时回退分享面板。
-/// - **导入**：Android 用应用内文件浏览器（只列 `.picadata`），其它平台保留
-///   系统文件选择器。
+/// - **导入**：Android 用应用内文件浏览器（只列 `.picadata`），初始目录恒为
+///   设备共享存储根（不记忆上次目录）；其它平台保留系统文件选择器。
 ///
 /// 导出/导入的数据逻辑全部仍在 `UserDataTransfer`，这里只决定“存到哪、怎么选”。
 class _UserDataTransferTiles extends StatefulWidget {
@@ -3560,6 +3469,30 @@ class UserDataTransferPlatformOverride {
   }
 }
 
+/// 导入文件选择器的调用签名（生产 = 直接调 [openInternalDirectoryBrowser]）。
+///
+/// 桌面单测里 [openInternalDirectoryBrowser] 因非 Android 直接返回 null，看不到
+/// 实参；这里给 widget 测试一个可注入的记录型 opener，锁住「导入不传初始目录」。
+typedef UserDataImportBrowserOpener = Future<String?> Function(
+  BuildContext context, {
+  required String title,
+  required DirectoryBrowserPurpose purpose,
+  List<String>? fileExtensions,
+  String? initialPath,
+});
+
+/// [UserDataImportBrowserOpener] 的测试注入点。
+///
+/// 做法对齐 [UserDataTransferPlatformOverride]：生产为 null → 直接调生产实现；
+/// 测试注入记录型闭包后即可断言实际传了哪些实参。**仅测试使用**。
+@visibleForTesting
+class UserDataImportBrowserOpenerOverride {
+  static UserDataImportBrowserOpener? opener;
+
+  @visibleForTesting
+  static void reset() => opener = null;
+}
+
 bool _userDataIsAndroid() =>
     UserDataTransferPlatformOverride.android ?? App.isAndroid;
 
@@ -3599,7 +3532,6 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
   bool _busy = false;
 
   static const String _exportDirectoryPrefsKey = 'user_data_export_directory';
-  static const String _importDirectoryPrefsKey = 'user_data_import_directory';
 
   Future<void> _showDetails(
     String title,
@@ -4018,23 +3950,16 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     if (confirmed != true || !mounted) return;
 
     if (resolveUserDataImportMode() == UserDataImportMode.internalFileBrowser) {
-      final initial = await _savedDirectory(_importDirectoryPrefsKey) ??
-          await _defaultSharedDownloadDirectory();
-      if (!mounted) {
-        return;
-      }
-      final path = await openInternalDirectoryBrowser(
+      final opener =
+          UserDataImportBrowserOpenerOverride.opener ??
+              openInternalDirectoryBrowser;
+      final path = await opener(
         context,
         title: '选择要导入的 .picadata'.tl,
         purpose: DirectoryBrowserPurpose.pickFile,
         fileExtensions: const <String>['picadata'],
-        initialPath: initial,
       );
       if (path == null || !mounted) {
-        return;
-      }
-      await _rememberDirectory(_importDirectoryPrefsKey, _parentOf(path));
-      if (!mounted) {
         return;
       }
       await _runImport(path);

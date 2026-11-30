@@ -7,6 +7,7 @@ library;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/illust_card_info_config.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
 
@@ -127,17 +128,21 @@ void main() {
     });
   });
 
-  group('设置项（settings[163]，19 号）', () {
-    test('下标只能追加在既有插画设置之后', () {
-      expect(illustSearchMatchTagsSettingIndex, 163);
+  group('设置项（新布局 settings[122]，旧 163）', () {
+    test('下标落在「图集与插画」段的卡片信息槽之后', () {
+      expect(illustSearchMatchTagsSettingIndex, 122);
       expect(
         illustSearchMatchTagsSettingIndex,
         greaterThan(illustViewSwitcherPositionSettingIndex),
       );
+      expect(
+        illustSearchMatchTagsSettingIndex,
+        greaterThan(illustCardInfoSettingIndex),
+      );
     });
 
     test('下标真的落在 settings 数组里（漏加数组项会在这里炸）', () {
-      // 只加常量、忘了往 `lib/base.dart` 的数组里补一项的话，`settings[163]`
+      // 只加常量、忘了往 `lib/base.dart` 的数组里补一项的话，`settings[122]`
       // 会越界 —— 而症状是启动时 readSettings 抛异常，离"加了个设置项"很远。
       expect(
         appdata.settings.length,

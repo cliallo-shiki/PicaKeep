@@ -163,7 +163,7 @@ void main() {
     controller.finish(running.id);
   });
 
-  test('M2 checkpoint：先存 pending，成功后写 settings[152]', () async {
+  test('M2 checkpoint：先存 pending，成功后写 settings[146]', () async {
     final from = p.join(workspace.path, 'm2_from');
     final to = p.join(workspace.path, 'm2_to');
     await Directory(from).create(recursive: true);
@@ -192,7 +192,7 @@ void main() {
     expect(applied, to, reason: '必须用 capture 的 pending.to，不能读已删的 journal');
   });
 
-  test('M2 checkpoint 真实注册：续跑后 settings[152] == pending.to', () async {
+  test('M2 checkpoint 真实注册：续跑后 settings[146] == pending.to', () async {
     final from = p.join(workspace.path, 'm2_real_from');
     final to = p.join(workspace.path, 'm2_real_to');
     await Directory(from).create(recursive: true);
@@ -218,7 +218,7 @@ void main() {
 
     expect(journal.existsSync(), isFalse);
     expect(appdata.settings[pixivDownloadDirSettingIndex], to,
-        reason: 'composition root 的 applySettings 必须写 settings[152]');
+        reason: 'composition root 的 applySettings 必须写 settings[146]');
     appdata.settings[pixivDownloadDirSettingIndex] = before;
   });
 

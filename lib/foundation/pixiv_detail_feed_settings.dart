@@ -1,8 +1,13 @@
 import 'package:picakeep/base.dart';
 
-const int pixivAuthorPreviewCountSettingIndex = 168;
-const int pixivRelatedBatchSizeSettingIndex = 169;
-const int pixivRelatedModeSettingIndex = 170;
+/// Pixiv 详情页作者横排作品数（新布局 153；旧布局 168）。
+const int pixivAuthorPreviewCountSettingIndex = 153;
+
+/// 相关推荐自定义每轮数量（新布局 154；旧布局 169）。
+const int pixivRelatedBatchSizeSettingIndex = 154;
+
+/// 相关推荐模式（新布局 155；旧布局 170）。
+const int pixivRelatedModeSettingIndex = 155;
 const String pixivRelatedModePixiv = 'pixiv';
 const String pixivRelatedModeCustom = 'custom';
 const int pixivDetailFeedDefaultCount = 5;

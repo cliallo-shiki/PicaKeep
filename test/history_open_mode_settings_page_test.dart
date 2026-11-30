@@ -45,7 +45,7 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('浏览页在线浏览组出现「点击历史记录时」，绑定 178 三档且说明随档位变化',
+  testWidgets('浏览页在线浏览组出现「点击历史记录时」，绑定新布局 140（旧 178）三档且说明随档位变化',
       (tester) async {
     addTearDown(() {
       appdata.settings[historyOpenModeSettingIndex] = historyOpenModeDetailFirst;
@@ -72,7 +72,7 @@ void main() {
 
     final setting = tester.widget<SelectSetting>(entry);
     expect(setting.settingsIndex, historyOpenModeSettingIndex);
-    expect(setting.settingsIndex, 178);
+    expect(setting.settingsIndex, 140);
     expect(setting.values.length, 3);
     expect(setting.titles.length, 3);
     expect(setting.values,

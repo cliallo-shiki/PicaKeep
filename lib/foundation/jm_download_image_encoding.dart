@@ -1,5 +1,6 @@
 /// Download storage only. Reader/cache restoration keeps its lossless default.
-const jmDownloadImageEncodingSettingIndex = 172;
+/// 18 计划 §6.3 步骤 2.3：新布局索引 108（原旧 172）。
+const jmDownloadImageEncodingSettingIndex = 108;
 
 /// Settings-slot default: the original project's JPEG q100 behavior. Only
 /// users who never persisted this slot follow it; saved values are preserved.

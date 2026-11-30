@@ -5,7 +5,7 @@
 /// 用户反馈：Pixiv 下载的内容"裸露"在「本应用下载目录」（`files/download`）里，
 /// 与其它来源的作品混在一层。要求**在 `download` 同级放一个 `download_pixiv`**。
 ///
-/// 机制本来就有 —— `settings[152]`（`pixivDownloadDir`）是一个**独立的下载根**，
+/// 机制本来就有 —— `settings[pixivDownloadDirSettingIndex]`（`pixivDownloadDir`）是一个**独立的下载根**，
 /// 只是它默认是空串（= 跟随 `download`）。本文件把"空"的语义从
 /// **"跟随 `download`"改成"用同级的 `download_pixiv`"**，于是新下载自动分开，
 /// 不需要用户手动配置。
@@ -18,7 +18,7 @@
 /// - **读取侧**：`_effectiveDownloadRoots()`（已下载列表）与
 ///   `configuredPixivDownloadPath`（本地扫描的 `pixiv_download` 源）。
 ///
-/// 所以两条路径都必须走 [effectivePixivDownloadRoot]，**不要各自读 `settings[152]`**。
+/// 所以两条路径都必须走 [effectivePixivDownloadRoot]，**不要各自读 `settings[pixivDownloadDirSettingIndex]`**。
 library;
 
 import 'dart:io' show Platform;
@@ -39,14 +39,14 @@ String defaultPixivDownloadPath() =>
 
 /// 当前**生效**的 Pixiv 下载根。
 ///
-/// `settings[152]` 非空时以它为准（用户显式指定过位置，必须尊重）；
+/// `settings[pixivDownloadDirSettingIndex]` 非空时以它为准（用户显式指定过位置，必须尊重）；
 /// 为空时回落到 [defaultPixivDownloadPath]。
 String effectivePixivDownloadRoot() {
   final configured = appdata.settings[pixivDownloadDirSettingIndex].trim();
   return resolvePixivLibraryRoot(configured.isEmpty ? defaultPixivDownloadPath() : configured);
 }
 
-/// `settings[152]` 是否仍是空值（即"用默认位置"）。
+/// `settings[pixivDownloadDirSettingIndex]` 是否仍是空值（即"用默认位置"）。
 ///
 /// UI 用它决定显示"默认位置"还是"用户指定的位置"，也用于判断要不要提供迁移入口。
 bool pixivDownloadRootIsDefault() =>
@@ -80,7 +80,7 @@ String legacyPixivDownloadPath() =>
 /// ∪ `settings[22]`，再**去掉当前生效的 Pixiv 根**
 ///（不把自己当归位源，否则会自己搬自己）。
 ///
-/// 为什么要带上 [defaultPixivDownloadPath]：它是 `settings[152]` **为空时**的生效根。
+/// 为什么要带上 [defaultPixivDownloadPath]：它是 `settings[pixivDownloadDirSettingIndex]` **为空时**的生效根。
 /// 用户一旦把它设成别处，**之前落在默认位置的那些就扫描不到了** ——
 /// 它们既不属于当前下载目录、也不属于新的 Pixiv 根，表现为"文件还在、
 /// 但哪个页面都看不见"（真机实证：`files/download_pixiv` 里躺着 3 张）。

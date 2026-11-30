@@ -13,12 +13,12 @@
 /// - `{id}`     作品 ID
 /// - `{pages}`  页数，**渲染成 `p3` 这种形态**（见 [renderPixivDirectoryName]）
 ///
-/// 默认勾选标题和作品 ID；已有非空模板保持用户保存的值。
+/// 默认勾选作者、标题、作品 ID、页数四项，下划线分隔；已有非空模板保持用户保存的值。
 library;
 
 import 'package:picakeep/foundation/template_field_order.dart';
 
-/// `settings[]` 下标：Pixiv 专属下载目录。
+/// `settings[]` 下标：Pixiv 专属下载目录（新布局 146；旧布局 152）。
 ///
 /// 空串 = 跟随「本应用下载目录」（`settings[22]`）。
 ///
@@ -27,18 +27,19 @@ import 'package:picakeep/foundation/template_field_order.dart';
 /// `online_download_manager.dart` 的 `_effectiveDownloadRoots()` 与
 /// `local_library_scan.dart` 里新增的 Pixiv 源）。少接一处，症状就是
 /// **"下载成功、但任何列表里都看不到"** —— 不报错、最难排查。
-const int pixivDownloadDirSettingIndex = 152;
+const int pixivDownloadDirSettingIndex = 146;
 
-/// `settings[]` 下标：Pixiv 下载的目录名模板。
-const int pixivDirNameTemplateSettingIndex = 153;
+/// `settings[]` 下标：Pixiv 下载的目录名模板（新布局 147；旧布局 153）。
+const int pixivDirNameTemplateSettingIndex = 147;
 
-/// `settings[]` 下标：Pixiv 多图打包为压缩包（`'1'` 开 / `'0'` 关，默认关）。
+/// `settings[]` 下标：Pixiv 多图打包为压缩包（`'1'` 开 / `'0'` 关，默认关；
+/// 新布局 148；旧布局 154）。
 ///
 /// ⚠️ 它改的是**产物形态**（一个作品是"目录"还是"一个文件"），属于兼容性变更：
 /// 老内容是目录形态且**不会被转换**，所以读取链路必须同时认两种形态
 /// （见 `local_library_static.dart` 的 `_buildDownloadedEpisodeFilesForEp`）。
 /// 默认关，是为了让"没主动开过的用户"与改动前**逐字节一致**。
-const int pixivMultiPageZipSettingIndex = 154;
+const int pixivMultiPageZipSettingIndex = 148;
 
 /// [pixivMultiPageZipSettingIndex] 的归一化：只认 `'1'`，其余一律 `'0'`（关）。
 ///
@@ -112,9 +113,12 @@ List<String> reorderPixivDirNameFieldOrder(
   return reorderTemplateFieldOrder(order, oldIndex, newIndex);
 }
 
-/// 默认模板：标题在前、作品 ID 在后，沿用默认连字符分隔。
+/// 默认模板：作者 + 标题 + 作品 ID + 页数，下划线分隔（2026-11-28 用户要求）。
+///
+/// 顺序取自 [kPixivDirNameFieldKeys]（作者 → 标题 → 作品 ID → 页数），
+/// 与设置页弹窗的初始排列一致。
 const String kDefaultPixivDirNameTemplate =
-    '{title}$kDefaultPixivDirNameSeparator{id}';
+    '{author}$kDefaultPixivDirNameSeparator{title}$kDefaultPixivDirNameSeparator{id}$kDefaultPixivDirNameSeparator{pages}';
 
 /// 归一化模板值：空白（含未设置）一律回落到 [kDefaultPixivDirNameTemplate]。
 ///
@@ -158,11 +162,11 @@ const Map<String, String> kPixivDirNameFieldLabels = <String, String>{
 final RegExp _pixivDirNameVariablePattern =
     RegExp(r'\{(title|author|id|pages)\}');
 
-/// 分隔符默认值。
-const String kDefaultPixivDirNameSeparator = '-';
+/// 分隔符默认值（2026-11-28 用户要求由 `-` 改为 `_`，与插画卡片底部信息一致）。
+const String kDefaultPixivDirNameSeparator = '_';
 
 /// 分隔符候选（第一项为默认）。空串 = 字段之间不加任何字符。
-const List<String> kPixivDirNameSeparators = <String>['-', '_', ' ', ''];
+const List<String> kPixivDirNameSeparators = <String>['_', '-', ' ', ''];
 
 /// 按 [fields] 的顺序、用 [separator] 连接，生成目录名模板串。
 ///
@@ -174,7 +178,8 @@ String buildPixivDirNameTemplate(List<String> fields, String separator) {
 
 /// 解析目录名模板 → （勾选的字段按出现顺序、字段间的分隔符）。
 ///
-/// 这是"勾选 + 拖拽排序"能落回**既有持久化格式**的桥：`settings[153]` 里存的仍然是
+/// 这是"勾选 + 拖拽排序"能落回**既有持久化格式**的桥：
+/// `settings[pixivDirNameTemplateSettingIndex]`（新布局 147；旧 153）里存的仍然是
 /// 模板字符串，设置页只是它的另一个编辑入口 —— 因此**不需要数据迁移**，
 /// 老值（含用户手写过的模板）也能被还原成勾选与顺序。
 ///
@@ -184,7 +189,8 @@ String buildPixivDirNameTemplate(List<String> fields, String separator) {
 /// - 重复出现的字段**保序去重**（`{title}_{title}` 只算一个 `title`）；
 /// - 分隔符取「第一个字段结束 → 第二个字段开始」之间的**原文**；
 ///   不足两个字段时分隔符无意义，返回 [kDefaultPixivDirNameSeparator]；
-/// - **一个字段都解析不出**（例如历史值是 `{foo}`）→ 退回标题 + ID 的默认规格。
+/// - **一个字段都解析不出**（例如历史值是 `{foo}`）→ 退回默认四字段规格
+///   （作者 + 标题 + 作品 ID + 页数，下划线分隔）。
 ///   **不抛错、不返回空** —— 用户不该因为一个坏值看到弹窗变空、或把设置写坏。
 ({List<String> fields, String separator}) parsePixivDirNameTemplate(
   String template,

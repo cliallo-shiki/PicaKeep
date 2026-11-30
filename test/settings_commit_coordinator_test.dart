@@ -157,7 +157,9 @@ void main() {
   final previousStore = SharedPreferencesStorePlatform.instance;
   late _FailSettingsPrefsStore prefsStore;
 
-  final defaults = <String>[for (var i = 0; i < 181; i++) '$i'];
+  // 18 计划真映射后的标签族槽位最高到 183（模板 180 / 长期 181 / 初始化 182 /
+  // 补装版本 183）。夹具必须覆盖到 183，否则标签受保护提交会越界。
+  final defaults = <String>[for (var i = 0; i < 184; i++) '$i'];
 
   SettingsCommitCoordinator build(
     _FaultyFileOps ops, {
@@ -695,7 +697,7 @@ void main() {
           '${File(settingsPath).parent.path}/settings_commit/pending.json');
       final pending = decodePending(await pendingFile.readAsString());
       final newSlots = Map<String, String>.from(pending['newSlots'] as Map)
-        ..remove('${settingsPromptDefaultsMigrationSlot}');
+        ..remove('$settingsPromptDefaultsMigrationSlot');
       pending['newSlots'] = newSlots;
       final invalidRaw = jsonEncode(pending);
       await pendingFile.writeAsString(invalidRaw, flush: true);
@@ -776,7 +778,7 @@ void main() {
           defaults[settingsPromptTemplatesSlot]);
     });
 
-    test('只接受 132/136/137/180；其它槽 ArgumentError', () async {
+    test('只接受 180/181/182/183；其它槽 ArgumentError', () async {
       final coordinator = build(_FaultyFileOps(root));
       await expectLater(
         () => coordinator.commitPromptTagPatch({1: 'dd'}),

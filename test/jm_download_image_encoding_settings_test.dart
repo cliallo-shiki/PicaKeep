@@ -10,6 +10,8 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -51,9 +53,14 @@ void main() {
   setUp(() async {
     SharedPreferences.resetStatic();
     SharedPreferences.setMockInitialValues({});
+    SettingsCommitCoordinator.debugResetAllPathState();
     final settingsFile = File('${App.dataPath}/settings');
     if (await settingsFile.exists()) await settingsFile.delete();
     appdata = Appdata();
+    // 18 计划：live 的版本章必须与当前布局一致；否则设置页普通保存把 226 的
+    // 空串写回盘（「227 + 空章」阻断态，后续冷读直接失败）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
   });
 
   File settingsFile() => File('${App.dataPath}/settings');
@@ -170,8 +177,9 @@ void main() {
   test('empty or garbage JM values normalize to JPEG and are written back',
       () async {
     for (final raw in ['', 'garbage']) {
-      final stored = List<String>.from(Appdata().settings);
-      stored[jmDownloadImageEncodingSettingIndex] = raw;
+      final stored = List<String>.from(Appdata().settings)
+        ..[jmDownloadImageEncodingSettingIndex] = raw
+        ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
       await settingsFile().writeAsString(jsonEncode(stored));
       final loaded = await reloadSettings();
       expect(loaded.settings[jmDownloadImageEncodingSettingIndex],
@@ -198,6 +206,8 @@ void main() {
   test('failed persistence retains both authoritative disk and live choice',
       () async {
     appdata = Appdata();
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     final prior = List<String>.from(appdata.settings);
     await settingsFile().writeAsString(jsonEncode(prior));
     SharedPreferences.resetStatic();

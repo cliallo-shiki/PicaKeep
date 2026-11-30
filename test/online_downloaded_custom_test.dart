@@ -15,6 +15,7 @@ import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_artifact.dart';
+import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -489,9 +490,9 @@ void main() {
       }
 
       final previousRoot = appdata.settings[22];
-      final previousPixivRoot = appdata.settings[152];
+      final previousPixivRoot = appdata.settings[pixivDownloadDirSettingIndex];
       appdata.settings[22] = root.path;
-      appdata.settings[152] = '';
+      appdata.settings[pixivDownloadDirSettingIndex] = '';
       try {
         final items =
             await OnlineDownloadManager.instance.loadCompletedDownloads();
@@ -514,7 +515,7 @@ void main() {
         }
       } finally {
         appdata.settings[22] = previousRoot;
-        appdata.settings[152] = previousPixivRoot;
+        appdata.settings[pixivDownloadDirSettingIndex] = previousPixivRoot;
       }
     });
   });

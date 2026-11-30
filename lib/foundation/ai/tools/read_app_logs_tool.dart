@@ -11,7 +11,7 @@ import '../ai_tool.dart';
 ///   fileId/includeStack/maxCharsPerEntry`，**不能给任何路径**；
 /// - `fileId` 只接受 `sourceFiles[].id`（日志文件名白名单）；
 /// - 返回内容由 [AppLogQueryService] 统一做凭据/本地路径前缀脱敏与硬上限；
-/// - 能力默认关闭（`settings[176]`），关闭时 schema 不下发且本工具直接拒绝。
+/// - 能力默认关闭（`settings[aiCapabilityReadAppLogsSettingIndex]`），关闭时 schema 不下发且本工具直接拒绝。
 class ReadAppLogsTool extends AiTool {
   const ReadAppLogsTool({this.queryService});
 

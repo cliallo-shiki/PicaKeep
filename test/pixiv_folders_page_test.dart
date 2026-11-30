@@ -4,6 +4,8 @@ import 'package:image/image.dart' as img;
 import 'package:picakeep/pages/local_library_page.dart';
 import 'package:picakeep/pages/local_library_illust_card.dart';
 import 'package:picakeep/foundation/local_library.dart';
+import 'package:picakeep/foundation/local_library_illust_view.dart';
+import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/illust_page_count_cache.dart';
 import 'package:picakeep/foundation/illust_folder_preferences.dart';
 import 'package:picakeep/pages/illust_folder_selector.dart';
@@ -254,8 +256,9 @@ void main() {
           db.dispose();
         }
       }
-      appdata.settings[155] = 'illust';
-      appdata.settings[104] = 'local';
+      // 18 计划真映射：插画视图旧 155 → 新 118；本地库视图旧 104 → 新 100。
+      appdata.settings[illustLibraryViewSettingIndex] = 'illust';
+      appdata.settings[localLibraryViewSettingIndex] = 'local';
       setManagedDataSourceMode(managedDataSourceModeCurrentOnly);
       await LocalLibraryManager().refresh();
     });

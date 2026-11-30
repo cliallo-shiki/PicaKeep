@@ -59,6 +59,15 @@ Widget _buildDownloadSettings(double width) {
           controlWidth: 170,
           tailing: Icon(Icons.arrow_drop_down),
         ),
+        // 26 号计划：导出清单偏好（默认勾选字段 + 清单样式）。
+        //
+        // 与「下载」的其他项不同，这两项**不写 appdata.settings**（不占 227 槽），
+        // 而是走 SharedPreferences 的 `download_export_preferences` 单键——它们是
+        // 导出动作的操作偏好，不是需要跨设备迁移的下载参数（用户已拍板）。
+        SettingsTitle('导出清单'.tl),
+        const _ExportManifestFieldsTile(),
+        const Divider(),
+        const _ExportManifestStyleTile(),
       ]),
     ],
   );
@@ -1956,6 +1965,197 @@ class _PixivDirNameFieldRow extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 导出清单「默认勾选字段」设置项（26 号计划）。
+///
+/// 点击打开字段勾选对话框；**确定才写 prefs、取消不写**。该偏好走
+/// SharedPreferences（`download_export_preferences`），**不写 appdata.settings**
+/// ——因此不占 227 槽，也不随 `.picadata` 导出包迁移（用户 2026-11-28 拍板）。
+class _ExportManifestFieldsTile extends StatefulWidget {
+  const _ExportManifestFieldsTile();
+
+  @override
+  State<_ExportManifestFieldsTile> createState() =>
+      _ExportManifestFieldsTileState();
+}
+
+class _ExportManifestFieldsTileState extends State<_ExportManifestFieldsTile> {
+  DownloadExportPreferences _prefs = DownloadExportPreferences.defaults();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final prefs = await readDownloadExportPreferences();
+    if (!mounted) return;
+    setState(() => _prefs = prefs);
+  }
+
+  Future<void> _edit() async {
+    final result = await showDialog<DownloadExportFieldConfiguration>(
+      context: context,
+      builder: (_) => _ExportFieldPickerDialog(initial: _prefs.defaultFields),
+    );
+    if (result == null || !mounted) return;
+    try {
+      await writeDownloadExportPreferences(
+        _prefs.copyWith(defaultFields: result),
+      );
+      if (!mounted) return;
+      setState(() => _prefs = _prefs.copyWith(defaultFields: result));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('保存失败：$error')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fields = _prefs.defaultFields.fields;
+    return buildResponsiveSettingTile(
+      leading: const Icon(Icons.checklist_outlined),
+      title: const Text('默认勾选字段'),
+      subtitle: Text(
+        fields.isEmpty ? '未选择' : fields.map((field) => field.label).join('、'),
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: _edit,
+    );
+  }
+}
+
+/// 字段勾选对话框：确定返回新配置，取消返回 null。
+///
+/// 与导出页内的字段选择不同，这里编辑的是「默认勾选」而非本次导出；空选择时
+/// 「确定」禁用，避免用户把默认字段清空后无法从设置页恢复。
+class _ExportFieldPickerDialog extends StatefulWidget {
+  const _ExportFieldPickerDialog({required this.initial});
+
+  final DownloadExportFieldConfiguration initial;
+
+  @override
+  State<_ExportFieldPickerDialog> createState() =>
+      _ExportFieldPickerDialogState();
+}
+
+class _ExportFieldPickerDialogState extends State<_ExportFieldPickerDialog> {
+  late final Set<DownloadExportField> _selected = {...widget.initial.fields};
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('默认勾选字段'),
+      content: SizedBox(
+        width: 360,
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            for (final field in DownloadExportField.values)
+              CheckboxListTile(
+                value: _selected.contains(field),
+                title: Text(field.label),
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                onChanged: (checked) {
+                  setState(() {
+                    if (checked ?? false) {
+                      _selected.add(field);
+                    } else {
+                      _selected.remove(field);
+                    }
+                  });
+                },
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _selected.isEmpty
+              ? null
+              : () => Navigator.of(context).pop(
+                    DownloadExportFieldConfiguration(
+                      DownloadExportField.values.where(_selected.contains),
+                    ),
+                  ),
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 导出清单样式设置项（样式一 / 样式二）。
+///
+/// 写 prefs 失败时**必须** `setState(() {})` 强制重建：`Select` 组件在
+/// `onChanged` 触发前已把自己的显示值改成新值，不重建就会出现「界面新值、
+/// prefs 旧值」的分裂（27 号 S2）。
+class _ExportManifestStyleTile extends StatefulWidget {
+  const _ExportManifestStyleTile();
+
+  @override
+  State<_ExportManifestStyleTile> createState() =>
+      _ExportManifestStyleTileState();
+}
+
+class _ExportManifestStyleTileState extends State<_ExportManifestStyleTile> {
+  DownloadExportPreferences _prefs = DownloadExportPreferences.defaults();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final prefs = await readDownloadExportPreferences();
+    if (!mounted) return;
+    setState(() => _prefs = prefs);
+  }
+
+  Future<void> _save(DownloadExportStyle next) async {
+    try {
+      await writeDownloadExportPreferences(_prefs.copyWith(style: next));
+      if (!mounted) return;
+      setState(() => _prefs = _prefs.copyWith(style: next));
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {});
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('保存失败：$error')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return buildResponsiveSettingTile(
+      leading: const Icon(Icons.format_list_bulleted),
+      title: const Text('清单样式'),
+      subtitle: const Text(
+        '样式一：每条带「=== 标题 ===」横幅；样式二：无标题等号线（默认）',
+      ),
+      trailing: Select(
+        width: 150,
+        initialValue: _prefs.style.value,
+        values: const ['1', '2'],
+        titles: const ['样式一', '样式二（默认）'],
+        onChanged: (value) => unawaited(
+          _save(DownloadExportStyle.parse(value)),
         ),
       ),
     );

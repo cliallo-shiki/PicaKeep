@@ -9,6 +9,7 @@ import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -39,6 +40,10 @@ void main() {
 
   setUp(() {
     appdata.settings = Appdata().settings;
+    // 18 计划：live 的布局版本章必须与当前布局一致；否则普通提交把 226 的空串
+    // 写回盘，会制造「227 + 空章」阻断态并污染后续用例。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     ComicSourceCheckIn.instance.requestOverride = null;
   });
 
@@ -59,7 +64,10 @@ void main() {
 
   test('malformed bits fall back individually and new values take priority',
       () {
-    final settings = List<String>.filled(172, '');
+    // 18 计划后 `writeTo` 写新 221 槽（旧 171）；用**可增长的 227 项**夹具，
+    // 固定长度 172 列表会在 writeTo 时抛 Cannot add to a fixed-length list。
+    // 其余槽留空串 → `fromSettings` 的 221 版本化 JSON 无效、回落到 legacy 82。
+    final settings = List<String>.filled(kSettingsSlotCount, '', growable: true);
     settings[82] = '0?';
     final config = ComicSourceSettings.fromSettings(settings);
     expect(config.isEnabled('picacg'), isFalse);
@@ -197,6 +205,10 @@ void main() {
     config.writeTo(freshSettings);
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(freshSettings));
+    // 模拟"设置已持久化并发布到 live"：live 必须与盘面一致。否则
+    // `_readFreshState` 会把 live 里尚未发布的旧值当成"本地未提交编辑"保留下来，
+    // 覆盖刚读到的权威 221 值（`captureSnapshotDelta` 的语义，不是本用例要测的）。
+    appdata.settings = List.of(freshSettings);
     expect((await worker.run('picacg', recheckPersistedState: true)).error,
         isTrue);
     expect(calls, 0);
@@ -204,6 +216,7 @@ void main() {
     config.writeTo(freshSettings);
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(freshSettings));
+    appdata.settings = List.of(freshSettings);
     await File(source.filePath).writeAsString(jsonEncode({
       'token': 'fresh',
       'user': {'id': 'fresh'}

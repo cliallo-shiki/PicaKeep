@@ -8,15 +8,15 @@
 /// ## 持久化格式：与 27 号一致（模板串）
 ///
 /// `settings[illustCardInfoSettingIndex]` 里存的是**模板串**，例如默认值
-/// `'{title}\n{author}'`。选模板串而不是 JSON 数组的理由与 27 号相同：
+/// `'{title}_{author}_{pages}_{size}'`。选模板串而不是 JSON 数组的理由与 27 号相同：
 ///
 /// - 设置数组是 `List<String>`，一个下标只能放一个字符串；模板串是它的自然形态；
 /// - `build` → `store` → `parse` 往返幂等，可被直接单元测试；
 /// - 与 27 号共用 [reorderTemplateFieldOrder] 与同构的 parse/build，
 ///   将来加字段时两处的改法一致，不会一处会、一处不会。
 ///
-/// 唯一与 27 号不同的是**默认分隔符是换行**（27 号是 `-`）。原因见
-/// [kDefaultIllustCardInfoSeparator]。
+/// 2026-11-28 用户要求默认值与 27 号对齐为**下划线**分隔，并把四个字段
+/// 全部默认勾选；原因见 [kDefaultIllustCardInfoSeparator]。
 library;
 
 import 'package:picakeep/foundation/local_library_illust_view.dart';
@@ -28,13 +28,13 @@ import 'package:picakeep/foundation/pixiv_download_naming.dart'
         pixivPagesSuffix;
 import 'package:picakeep/foundation/template_field_order.dart';
 
-/// `settings[]` 下标：插画卡片底部信息模板。
+/// `settings[]` 下标：插画卡片底部信息模板（新布局 121；旧布局 158）。
 ///
-/// 从 **158** 起：执行前实测 `lib/base.dart` 的 `settings` 数组长度为 158
-/// （下标 0..157），155/156/157 已被 24 号的「图集页改版与插画视图」占用
-/// （视图 / 瀑布流列数 / 切换按钮位置），154 是 23 号的 `pixivMultiPageZip`。
-/// 在已有下标之前插入会让后面全部漂移，所以新项一律**追加**。
-const int illustCardInfoSettingIndex = 158;
+/// 旧布局「从 158 起」的历史理由——执行前实测 `lib/base.dart` 数组长度为 158
+/// （下标 0..157），155/156/157 已被 24 号「图集页改版与插画视图」占用、154 是
+/// 23 号 `pixivMultiPageZip`——已随 18 计划槽位重排失效。新布局按模块分区落位
+/// （图集与插画段 118..124），新槽取号见 `settings_layout_map.dart`，不得插队。
+const int illustCardInfoSettingIndex = 121;
 
 /// 可参与卡片底部信息的字段，**顺序即设置页弹窗里的初始排列**。
 ///
@@ -59,34 +59,34 @@ const Map<String, String> kIllustCardInfoFieldLabels = <String, String>{
 final RegExp _illustCardInfoVariablePattern =
     RegExp(r'\{(title|author|pages|size)\}');
 
-/// 默认分隔符：**换行**。
+/// 默认分隔符：**下划线 `_`**（2026-11-28 用户要求）。
 ///
-/// 这是本配置与 27 号唯一的形态差异，理由很具体：改动前卡片底部就是
-/// **标题 + 作者各占一行**（`local_library_illust_card.dart` 里两个独立的 `Text`）。
-/// 「默认值要与现状一致」是 32 号计划的硬约束 —— 默认 `-` 会让升级后的卡片
-/// 从两行变成一行中间多个横杠，观感突变。
-///
-/// 换行作为分隔符也正好让"每项一行"成为默认手感，而想紧凑的用户可以选空格 /
-/// 横杠 / 下划线 / 无。
-const String kDefaultIllustCardInfoSeparator = '\n';
+/// 历史：32 号计划当时的硬约束是「默认值与改动前一致」，所以默认取换行
+/// （标题 + 作者各占一行）。用户现在明确要求默认改为下划线 + 四字段全选，
+/// 观感从「每项一行」变成「单行下划线连接」，例如
+/// `夜の海_久蒼穹_p3_1200×1600`。
+const String kDefaultIllustCardInfoSeparator = '_';
 
-/// 默认字段顺序：标题 + 作者（= 改动前写死的那两项）。
+/// 默认字段顺序：标题 + 作者 + 页数 + 尺寸（2026-11-28 用户要求四项全默认勾选）。
 const List<String> kDefaultIllustCardInfoFields = <String>[
   'title',
   'author',
+  'pages',
+  'size',
 ];
 
 /// 默认模板串（与 [kDefaultIllustCardInfoFields] + 默认分隔符等价）。
-const String kDefaultIllustCardInfoTemplate = '{title}\n{author}';
+const String kDefaultIllustCardInfoTemplate =
+    '{title}_{author}_{pages}_{size}';
 
 /// 分隔符候选（第一项为默认）。`''` = 字段之间不加任何字符。
 ///
 /// 顺序即设置页里 chip 的排列顺序，默认项在前。
 const List<String> kIllustCardInfoSeparators = <String>[
+  '_',
   '\n',
   ' ',
   '-',
-  '_',
   ''
 ];
 
@@ -130,9 +130,9 @@ String buildIllustCardInfoTemplate(List<String> fields, String separator) {
 
 /// 解析模板串 →（勾选的字段按出现顺序、字段间的分隔符）。
 ///
-/// 这是"勾选 + 拖拽排序"能落回**模板串**的桥：`settings[158]` 里存的仍然是
-/// 模板字符串，设置页只是它的另一个编辑入口 —— 因此**不需要数据迁移**，
-/// 老值（含用户手写过的模板）也能被还原成勾选与顺序。
+/// 这是"勾选 + 拖拽排序"能落回**模板串**的桥：`settings[illustCardInfoSettingIndex]`
+/// （新布局 121；旧 158）里存的仍然是模板字符串，设置页只是它的另一个编辑入口
+/// —— 因此**不需要数据迁移**，老值（含用户手写过的模板）也能被还原成勾选与顺序。
 ///
 /// 规则（与 `parsePixivDirNameTemplate` 逐条对齐）：
 /// - 字段按模板里的**出现顺序**返回 —— 这正是"排序"能被保存并还原的关键；
