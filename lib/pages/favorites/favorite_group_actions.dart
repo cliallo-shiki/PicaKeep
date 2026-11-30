@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/foundation/local_favorite_group_models.dart';
 
 /// 收藏分组 UI 的共享动作与小部件。
@@ -621,9 +622,9 @@ class FavoriteCreateResult {
 /// 二选一）。形态照 `test/preview/favorite_ops_dart_preview_test.dart` 里已认可
 /// 的 Dart 原型 `_ProtoCreateSheet` / `_ProtoSegmented`，逐参数一致：
 ///
-/// - 顶部 `.segmented`：容器色底 + 圆角 12 + 内边距 3，两档等宽、段高 44，
-///   选中档用 `primaryContainer`（**不是**实心 `primary`：分档是轻量状态，
-///   实心主色会与主按钮抢焦点）；
+/// - 顶部两档：统一 `AnimatedSegmentedControl`（高 40、两档等宽、实心
+///   `primary` 滑块 + 弹簧滑动）；原自研 `.segmented` 的容器色底 / 44 段高 /
+///   `primaryContainer` 高亮已在「多档选择器样式统一」（计划 19）中移除；
 /// - 档位「收藏夹」：名称输入框 + 归属行（「将建在 X 分组」＋「切换」）+
 ///   重名说明 + 主按钮「新建收藏夹」；
 /// - 档位「分组」：名称输入框 + 重名说明（分组没有归属，**不画**归属行）+
@@ -736,17 +737,28 @@ class _FavoriteCreateDialogState extends State<_FavoriteCreateDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _FavoriteSegmented(
-              labels: const ['收藏夹', '分组'],
-              selectedIndex: _creatingFolder ? 0 : 1,
-              onSelected: (index) => setState(() {
-                _kind = index == 0
-                    ? FavoriteCreateKind.folder
-                    : FavoriteCreateKind.group;
+            AnimatedSegmentedControl<FavoriteCreateKind>(
+              segments: const [
+                AnimatedSegment<FavoriteCreateKind>(
+                  value: FavoriteCreateKind.folder,
+                  label: '收藏夹',
+                ),
+                AnimatedSegment<FavoriteCreateKind>(
+                  value: FavoriteCreateKind.group,
+                  label: '分组',
+                ),
+              ],
+              selected: _kind,
+              onChanged: (kind) => setState(() {
+                _kind = kind;
                 // 换档位时清掉上一档留下的"名称不能为空"：它针对的是上一档
                 // 那个输入框，留着会让人以为新档位也不让提交。
+                //
+                // 已知差异（计划 19 §5）：点已选中档不再回调，所以"重复点当前
+                // 档"不会再清一次 error；只在新旧档不同时触发，符合统一后的预期。
                 _error = null;
               }),
+              height: 40,
             ),
             const SizedBox(height: 16),
             // 标签外置（设计稿 `.field__label`），与 `_FavoriteFolderNameDialog` 同口径。
@@ -811,123 +823,6 @@ class _FavoriteCreateDialogState extends State<_FavoriteCreateDialog> {
           child: Text(_creatingFolder ? '新建收藏夹' : '新建分组'),
         ),
       ],
-    );
-  }
-}
-
-/// 设计稿 `.segmented` 的 Flutter 等价物：两档等宽、容器色底、选中档浅主色。
-///
-/// 不用 `SegmentedButton`：M3 默认带图标位与勾选标记，与设计稿「纯文字、两档
-/// 等宽、容器色底」的形态不同。参数与原型 `_ProtoSegmented` 逐项一致：
-/// padding 3 / 外层圆角 12 / 段高 44 / 段圆角 9。
-///
-/// ## 选中背景是**一条滑块**，不是"两格各自切颜色"（231）
-///
-/// 早先每段自己的 `Container.decoration.color` 随 `selectedIndex` 变，视觉上是
-/// "旧的高亮瞬间消失、新的瞬间出现"（用户：「这个它们两档的开关也要做切换时的
-/// 动画，也是那种非线性弹的」）。
-///
-/// 现在用 `Stack` + `AnimatedPositioned`：整条只有一个背景滑块，切档时它从
-/// 旧段**滑到**新段（700ms / `easeOutBack`，用户指定）。文字色/字重仍**立即**
-/// 切换 —— 只让位置动，不动字的尺寸（那会引起重排抖动）。
-///
-/// 结构分两层，各自职责：
-/// - 底层滑块：`IgnorePointer` 包住，**不参与命中**（否则它会挡住点击）；
-/// - 上层 `Row`：每段透明背景，只负责文字 + 点击 + `Semantics`。
-class _FavoriteSegmented extends StatelessWidget {
-  const _FavoriteSegmented({
-    required this.labels,
-    required this.selectedIndex,
-    required this.onSelected,
-  });
-
-  final List<String> labels;
-  final int selectedIndex;
-  final ValueChanged<int> onSelected;
-
-  /// 滑块滑动时长（用户 231：「应该 700ms 左右就可以了」）。
-  static const Duration slideDuration = Duration(milliseconds: 700);
-
-  /// 滑块曲线（用户要「非线性弹的」）⇒ 末段过冲再回落。
-  ///
-  /// 过冲只会让滑块短暂越过目标一点点、随即回来；滑块在 `Stack` 里用
-  /// `top: 0, bottom: 0` 撑满、宽度固定为一段，不会因此露出容器底色。
-  static const Curve slideCurve = Curves.easeOutBack;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          // 每段等宽：与上面 `Row` 的 `Expanded` 完全一致（不含 padding，
-          // 因为 `LayoutBuilder` 拿到的是 padding 之内的宽度）。
-          final segmentWidth = constraints.maxWidth / labels.length;
-          return Stack(
-            children: [
-              // 底层滑块：只画背景。
-              AnimatedPositioned(
-                key: const ValueKey<String>('favorite-segmented-thumb'),
-                left: segmentWidth * selectedIndex,
-                top: 0,
-                bottom: 0,
-                width: segmentWidth,
-                duration: reduceMotion ? Duration.zero : slideDuration,
-                curve: slideCurve,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: scheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                  ),
-                ),
-              ),
-              // 上层文字/点击层：背景透明。
-              Row(
-                children: [
-                  for (var index = 0; index < labels.length; index++)
-                    Expanded(
-                      // 读屏要能听出"第几档 / 选没选"；`GestureDetector`
-                      // 自己不带这层语义。
-                      child: Semantics(
-                        button: true,
-                        selected: index == selectedIndex,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => onSelected(index),
-                          // 文字色/字重**立即**切换（不做动画）：需要动的是滑块。
-                          child: Container(
-                            height: 44,
-                            alignment: Alignment.center,
-                            child: Text(
-                              labels[index],
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: index == selectedIndex
-                                    ? scheme.onPrimaryContainer
-                                    : scheme.onSurfaceVariant,
-                                fontWeight: index == selectedIndex
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          );
-        },
-      ),
     );
   }
 }

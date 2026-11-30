@@ -3,6 +3,7 @@ import 'package:picakeep/pages/pixiv_folders_page.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/history.dart';
@@ -715,6 +716,16 @@ class _PixivPagePreviewPageState extends State<_PixivPagePreviewPage> {
   @override
   Widget build(BuildContext context) {
     final total = widget.pages.length;
+    // 本页是全黑沉浸预览，AppBar 的亮度语义不跟随主题；分段控件需要一组
+    // 在黑底上可读的局部颜色（本计划唯一一次显式颜色覆盖，见 19 计划 §6.3 #6）。
+    final theme = Theme.of(context);
+    final immersiveColorScheme = theme.colorScheme.copyWith(
+      surfaceContainerHighest: const Color(0xFF2A2A2A),
+      outlineVariant: Colors.white24,
+      primary: Colors.white,
+      onPrimary: Colors.black,
+      onSurfaceVariant: Colors.white70,
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -725,25 +736,29 @@ class _PixivPagePreviewPageState extends State<_PixivPagePreviewPage> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8),
             child: Center(
-              child: SegmentedButton<_PixivPreviewQuality>(
-                segments: const [
-                  ButtonSegment(
-                    value: _PixivPreviewQuality.regular,
-                    label: Text('常规'),
+              // AppBar.actions 是宽约束无界的 Row 槽位，组件默认吃满宽度，
+              // 因此这里先固定 140 宽（19 计划 §6.3 #6）。
+              child: SizedBox(
+                width: 140,
+                child: Theme(
+                  data: theme.copyWith(colorScheme: immersiveColorScheme),
+                  child: AnimatedSegmentedControl<_PixivPreviewQuality>(
+                    segments: const [
+                      AnimatedSegment(
+                        value: _PixivPreviewQuality.regular,
+                        label: '常规',
+                      ),
+                      AnimatedSegment(
+                        value: _PixivPreviewQuality.original,
+                        label: '原图',
+                      ),
+                    ],
+                    selected: _quality,
+                    onChanged: (value) => setState(() => _quality = value),
+                    height: 32,
+                    fontSize: 12,
                   ),
-                  ButtonSegment(
-                    value: _PixivPreviewQuality.original,
-                    label: Text('原图'),
-                  ),
-                ],
-                selected: {_quality},
-                showSelectedIcon: false,
-                style: const ButtonStyle(
-                  visualDensity: VisualDensity.compact,
                 ),
-                onSelectionChanged: (selection) {
-                  setState(() => _quality = selection.first);
-                },
               ),
             ),
           ),

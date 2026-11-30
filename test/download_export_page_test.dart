@@ -233,6 +233,205 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('导出完成'), findsOneWidget);
   });
+
+  // F4① 验收点：注入 initialFields 后页面初始勾选 = 传入值（不是出厂默认）。
+  testWidgets('初始勾选等于注入的 initialFields（F4①）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final initial = DownloadExportFieldConfiguration(const [
+      DownloadExportField.title,
+      DownloadExportField.source,
+      DownloadExportField.rawTags,
+    ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadExportFieldConfigPage(
+          requests: [_request()],
+          initialFields: initial,
+        ),
+      ),
+    );
+
+    expect(
+      _checkedFieldLabels(tester),
+      {'标题', '来源', '原始标签'},
+      reason: '初始勾选必须来自注入的 initialFields',
+    );
+    expect(_checkboxValue(tester, '作者/画师'), isFalse);
+    expect(_checkboxValue(tester, 'ID'), isFalse);
+  });
+
+  // F4② 验收点：不传 initialFields 时初始勾选仍等于出厂默认
+  // [DownloadExportFieldConfiguration.defaults]（title/author/id）。
+  testWidgets('不传 initialFields 时初始勾选等于出厂默认（F4②）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(home: DownloadExportFieldConfigPage(requests: [_request()])),
+    );
+
+    final expectedDefaults = DownloadExportFieldConfiguration.defaults()
+        .fields
+        .map((field) => field.label)
+        .toSet();
+    expect(expectedDefaults, {'标题', '作者/画师', 'ID'});
+    expect(
+      _checkedFieldLabels(tester),
+      expectedDefaults,
+      reason: '不传 initialFields 必须与出厂默认同源，而不是页面内另写一份',
+    );
+  });
+
+  // F4③ 验收点：「恢复默认」回 title/author/id（只重置字段），并清掉注入的额外字段。
+  testWidgets('「恢复默认」把注入的额外字段清回 title/author/id（F4③）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadExportFieldConfigPage(
+          requests: [_request()],
+          initialFields: DownloadExportFieldConfiguration(const [
+            DownloadExportField.title,
+            DownloadExportField.source,
+            DownloadExportField.coverPath,
+          ]),
+        ),
+      ),
+    );
+    expect(_checkedFieldLabels(tester), {'标题', '来源', '封面路径'});
+
+    await tester.tap(find.text('恢复默认'));
+    await tester.pump();
+
+    expect(
+      _checkedFieldLabels(tester),
+      {'标题', '作者/画师', 'ID'},
+      reason: '恢复默认仍回字段出厂默认，不跟随 initialFields',
+    );
+  });
+
+  // F4④ 验收点：复制到剪贴板时 service 收到页面 style（不是 service 自己的默认）。
+  testWidgets('复制到剪贴板时 service 收到页面 style（F4④）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final service = _RecordingExportService();
+    final clipboardGate = Completer<void>();
+    addTearDown(() {
+      if (!clipboardGate.isCompleted) clipboardGate.complete();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadExportFieldConfigPage(
+          requests: [_request()],
+          service: service,
+          style: DownloadExportStyle.style2,
+          clipboardWriter: (text) async {
+            await clipboardGate.future;
+          },
+        ),
+      ),
+    );
+    expect(service.lastStyle, isNull);
+
+    await tester.tap(find.widgetWithText(OutlinedButton, '复制到剪贴板'));
+    await tester.pump();
+
+    expect(service.buildManifestCalls, 1);
+    expect(
+      service.lastStyle,
+      DownloadExportStyle.style2,
+      reason: '复制路径必须把页面 style 传给 buildManifestText',
+    );
+
+    clipboardGate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('已复制到剪贴板'), findsOneWidget);
+  });
+
+  // F4④ 验收点：生成并分享（进度页调用 exportAndDeliver）时 service 收到页面 style。
+  testWidgets('生成并分享时 service 收到页面 style（F4④）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final service = _RecordingExportService();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadExportFieldConfigPage(
+          requests: [_request()],
+          service: service,
+          style: DownloadExportStyle.style2,
+        ),
+      ),
+    );
+
+    await tester.tap(find.widgetWithText(FilledButton, '生成并分享清单'));
+    await tester.pump();
+    for (var attempt = 0;
+        attempt < 20 && service.exportAndDeliverCalls == 0;
+        attempt++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    expect(service.exportAndDeliverCalls, 1);
+    expect(
+      service.lastStyle,
+      DownloadExportStyle.style2,
+      reason: '分享路径必须把页面 style 透传到进度页的 exportAndDeliver',
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('导出完成'), findsOneWidget);
+  });
+
+  // F4⑤ 验收点：注入 0 字段时仍显示「至少选择一项」并禁用两个提交按钮；
+  // 「恢复默认」后恢复可用（证明 0 字段不是死锁）。
+  testWidgets('注入 0 字段仍禁用两个提交按钮（F4⑤）', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DownloadExportFieldConfigPage(
+          requests: [_request()],
+          initialFields: DownloadExportFieldConfiguration(const []),
+        ),
+      ),
+    );
+
+    expect(_checkedFieldLabels(tester), isEmpty);
+    expect(find.text('至少选择一项'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, '生成并分享清单'),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, '复制到剪贴板'),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    await tester.tap(find.text('恢复默认'));
+    await tester.pump();
+    expect(find.text('至少选择一项'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, '生成并分享清单'),
+          )
+          .onPressed,
+      isNotNull,
+    );
+  });
 }
 
 bool _checkboxValue(WidgetTester tester, String label) {
@@ -240,6 +439,14 @@ bool _checkboxValue(WidgetTester tester, String label) {
     find.widgetWithText(CheckboxListTile, label),
   );
   return tile.value ?? false;
+}
+
+/// 当前页面所有勾选字段的中文标签集合（F4：注入 / 恢复默认的整组断言）。
+Set<String> _checkedFieldLabels(WidgetTester tester) {
+  return {
+    for (final field in DownloadExportField.values)
+      if (_checkboxValue(tester, field.label)) field.label,
+  };
 }
 
 DownloadExportRequest _request() {
@@ -278,6 +485,9 @@ class _RecordingExportService extends DownloadExportService {
   int buildManifestCalls = 0;
   int exportAndDeliverCalls = 0;
 
+  /// 最近一次收到的清单样式（F4：验证调用方把 prefs 的 style 传到了 service）。
+  DownloadExportStyle? lastStyle;
+
   @override
   Future<String> buildManifestText({
     required List<DownloadExportRequest> requests,
@@ -285,8 +495,10 @@ class _RecordingExportService extends DownloadExportService {
     DownloadExportCancellationToken? cancellation,
     DownloadExportProgressCallback? onProgress,
     bool omitEmptyOptionalFields = false,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     buildManifestCalls++;
+    lastStyle = style;
     if (buildError != null) throw buildError!;
     return '=== 测试漫画 ===\n标题: 测试漫画\n';
   }
@@ -301,8 +513,10 @@ class _RecordingExportService extends DownloadExportService {
     DownloadExportProgressCallback? onProgress,
     String? suggestedName,
     Directory? tempRoot,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     exportAndDeliverCalls++;
+    lastStyle = style;
     return DownloadExportResult(
       status: DownloadExportResultStatus.success,
       processed: requests.length,
@@ -330,6 +544,7 @@ class _IndeterminateExportService extends DownloadExportService {
     DownloadExportProgressCallback? onProgress,
     String? suggestedName,
     Directory? tempRoot,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     // totalBytes 为 null 且 total > 0 → fraction 走 `current / total` 分支……
     // 为了真正拿到 null，这里给 `total: 0`（`fraction` 的唯一 null 出口）。

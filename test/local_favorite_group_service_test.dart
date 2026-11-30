@@ -115,7 +115,7 @@ void main() {
   });
 
   /// 用**同一批真实目录**重新打开（“重启”），盘上的库与 journal 全部保留。
-  Future<void> _reopen() async {
+  Future<void> reopen() async {
     LocalFavoriteGroupService.debugSetOperationGate(null);
     await manager.dispose();
     await service.debugReset();
@@ -493,7 +493,7 @@ void main() {
       );
 
       // 重启（同一批真实根）由 journal 续跑，而不是在进程内“重试即完成”。
-      await _reopen();
+      await reopen();
       expect(service.isRestricted, isFalse);
       expect(service.hasFolder('Src（副本）'), isTrue);
       expect(service.groupIdOfFolder('Src（副本）'), alpha);
@@ -562,7 +562,7 @@ void main() {
           manager.existsMany(['1', 'missing']), {'1': true, 'missing': false});
       expect(manager.isComicFavorited('1', FavoriteType.jm), isTrue);
 
-      await _reopen();
+      await reopen();
       expect(service.pendingFolderNames, isEmpty);
       expect(manager.count('Src（副本）'), 1);
       expect(manager.getAllComics('Src（副本）'), hasLength(1));
@@ -671,7 +671,7 @@ void main() {
       expect(manager.isComicFavorited('same-id', FavoriteType.jm), isTrue);
       expect(manager.isComicFavorited('same-id', FavoriteType.hitomi), isTrue);
 
-      await _reopen();
+      await reopen();
       expect(manager.count('Pending'), 2);
       expect(manager.getAllComics('Pending').map((item) => item.target),
           ['pending-only', 'same-id']);

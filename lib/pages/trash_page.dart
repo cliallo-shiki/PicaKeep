@@ -598,6 +598,13 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    // 两个档位面板都只有两个字档位（本地 / 远程、漫画 / 图集）：宽度按内容实测，
+    // 复用收藏页同一条公共算式（短档位版），默认字号实测同为 170。此前用默认
+    // 280，两字档位会空出近一半，用户真机反馈这类面板「宽过头」。
+    // 标题只写一处，面板宽度与面板标题不会因为两处手写而分叉。
+    const sourcePanelTitle = '回收站 · 来源';
+    const kindPanelTitle = '回收站 · 内容类型';
+
     Widget page = Scaffold(
       appBar: AppBar(
         title: _selecting
@@ -654,7 +661,7 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
                 // （漫画 / 图集）是两个正交维度，合成一个面板反而会让用户
                 // 以为"选了远程就不能看图集"。图标不同、面板标题不同。
                 LibraryViewSelectorAction<_TrashPageView>(
-                  title: '回收站 · 来源',
+                  title: sourcePanelTitle,
                   entries: <LibraryViewSelectorEntry<_TrashPageView>>[
                     for (final view in _TrashPageView.values)
                       LibraryViewSelectorEntry<_TrashPageView>(
@@ -664,6 +671,14 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
                       ),
                   ],
                   selected: _view,
+                  panelWidth: libraryViewSelectorCompactPanelWidth(
+                    context: context,
+                    title: sourcePanelTitle,
+                    labels: <String>[
+                      for (final view in _TrashPageView.values)
+                        _trashPageViewLabel(view),
+                    ],
+                  ),
                   onSelected: (view) {
                     setState(() {
                       _view = view;
@@ -673,7 +688,7 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
                   },
                 ),
                 LibraryViewSelectorAction<_TrashItemKindView>(
-                  title: '回收站 · 内容类型',
+                  title: kindPanelTitle,
                   entries: <LibraryViewSelectorEntry<_TrashItemKindView>>[
                     for (final view in _TrashItemKindView.values)
                       LibraryViewSelectorEntry<_TrashItemKindView>(
@@ -683,6 +698,14 @@ class _TrashPageState extends State<TrashPage> with WidgetsBindingObserver {
                       ),
                   ],
                   selected: _kindView,
+                  panelWidth: libraryViewSelectorCompactPanelWidth(
+                    context: context,
+                    title: kindPanelTitle,
+                    labels: <String>[
+                      for (final view in _TrashItemKindView.values)
+                        _trashItemKindViewLabel(view),
+                    ],
+                  ),
                   onSelected: (view) {
                     setState(() {
                       _kindView = view;

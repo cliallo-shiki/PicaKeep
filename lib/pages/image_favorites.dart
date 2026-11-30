@@ -177,6 +177,16 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
         final useRemote = _view == _ImageFavoritesView.remote;
         final isEmpty = useRemote ? _remoteImages.isEmpty : localImages.isEmpty;
 
+        // 档位项与面板宽度共用同一份列表（宽度按标签实测，见下方 `panelWidth`）。
+        final viewEntries = <LibraryViewSelectorEntry<_ImageFavoritesView>>[
+          for (final view in _ImageFavoritesView.values)
+            LibraryViewSelectorEntry<_ImageFavoritesView>(
+              value: view,
+              label: _imageFavoritesViewLabel(view),
+              icon: _imageFavoritesViewIcon(view),
+            ),
+        ];
+
         return Scaffold(
           appBar: AppBar(
             title: Text('图片收藏'.tl),
@@ -187,18 +197,22 @@ class _ImageFavoritesPageState extends State<ImageFavoritesPage> {
               // 这两档**不做置灰**：本页原本就是"切过去再报错"的模型
               // （切到远程时探测可用性，失败显示 `_remoteError`），
               // 加置灰要新引入一份可用性状态，超出"统一样式"的范围。
+              //
+              // 面板宽度：2026-11-30 用户真机反馈本页默认 280 太宽。本页与本地
+              // 收藏完全同构（只有「本地 / 远程」两字档位），所以复用同一条按
+              // 内容实测的公共算式（短档位版），实测同为 170，不在本页另写算式。
               LibraryViewSelectorAction<_ImageFavoritesView>(
                 title: '图片收藏 · 档位',
-                entries: <LibraryViewSelectorEntry<_ImageFavoritesView>>[
-                  for (final view in _ImageFavoritesView.values)
-                    LibraryViewSelectorEntry<_ImageFavoritesView>(
-                      value: view,
-                      label: _imageFavoritesViewLabel(view),
-                      icon: _imageFavoritesViewIcon(view),
-                    ),
-                ],
+                entries: viewEntries,
                 selected: _view,
                 onSelected: (view) => unawaited(_setView(view)),
+                panelWidth: libraryViewSelectorCompactPanelWidth(
+                  context: context,
+                  title: '图片收藏 · 档位',
+                  labels: <String>[
+                    for (final entry in viewEntries) entry.label
+                  ],
+                ),
               ),
               if (useRemote)
                 IconButton(

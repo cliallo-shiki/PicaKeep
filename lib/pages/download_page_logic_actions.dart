@@ -115,7 +115,20 @@ extension DownloadPageLogicActions on DownloadPageLogic {
       _isDeletingItems = false;
       App.temporaryDisablePopGesture = false;
       App.endNavigationLock();
-      update();
+      // 删除结束（成功 / 部分失败 / 全部失败）**直接退出多选**（2026-11-29 用户
+      // 实机反馈：「比起删除操作后仍在多选状态，更想直接退出多选界面」）。
+      //
+      // 为什么放在 reload 之后而不是之前：`reload()` 会重建列表，选中下标按位置
+      // 存（`selected` 是 `List<bool>`），先退多选再 reload 会让重建期间的
+      // `selectedNum` 与列表长度短暂不一致；放在最后等于「列表已是新数据，再收
+      // 起多选」，一步到位。
+      //
+      // 失败时也退：多选残留指向的条目可能已经被部分删除，留在多选态只会显示
+      // 「已选 N 项」而点进去是空/错位的条目，比退出更难理解。错误文案由调用方
+      // 通过返回值提示，不依赖列表仍处于多选态。
+      //
+      // `exitSelection()` 内部已 `update()`，这里不再重复。
+      exitSelection();
     }
     return errorText;
   }

@@ -133,6 +133,10 @@ prepared → legacyApplied → metadataCommitted → committed
 - 设计稿与 Dart 预览已就绪（`design/favorite-ops-light/` 13 屏、`build/favorite-ops-dart-preview/`），**尚未实施**；详见 `docs/调研/04-调研-收藏操作界面现状.md` 与 `交接待办.md` 第 68 项。
 
 
+**网络收藏入口与多选下载（2026-11-27）**：`MainFavoritesPage` 的网络来源整行选择及 `_drawerVisible`/`PopScope` 返回折叠位于 `pages/favorites/main_favorites_page.dart`。进入来源后，`NetworkFavoritesPage` 让普通列表与 Pixiv 瀑布流共用页面级 `BatchDownloadSession`：长按/右键菜单选择或选中态点击立即登记，作品详情由 session 限并发后台准备；多章节作品只在用户点下载后按选择顺序复用 deferred 章节选择器，确认后调用原下载服务。准备失败项可留选重试，离页、切源、文件夹或账号变化会拒绝迟到结果。两类卡片均不覆盖圆形“···”，普通列表和 Pixiv 瀑布流保留桌面右键菜单；来源标题继续通过顶栏点击折回来源列表。网络收藏下拉刷新成功会推进封面 ready 展示周期，但不重播旧卡入场；分页、失败/错误重试、收藏/下载通知与滚回不推进。共享层契约及本轮待验证项见 `../计划/round-01/17-计划-多选下载.md` §14 与 `交接待办.md` 第 82 项，刷新周期见 16 号计划 §26。
+
+此前桌面代理回归记录：网络收藏多选、来源标题、Pixiv 瀑布流合跑 **21 项通过**；本地选框/滚动保持/Pixiv 反馈合跑 **21 项通过、2 项跳过、0 项失败**，本地即时选章 **1 项通过**；探索主页/结果页合跑 **57 项通过、1 项跳过、0 项失败，exit 0**。这些是此前阶段结果，不代表本次 `select()`、菜单及刷新周期改动已复验。本轮页面测试等待共享文件编译修复后重跑。本地收藏多选下载与“整理收藏”仍是独立模式；网络收藏来源标题仍可由鼠标或触屏点击收起。真机、真实来源及实际下载表现未验，见 17 号计划 §11/§14 与 `交接待办.md` 第 82 项。
+
 ## 证据窗口
 
 - **U 落回（2026-11-14）**：`local_favorites_scroll_retention_test` **`+10 ~2 -0` 全绿**、`local_favorite_groups_ui_test` **`+19 -4`**（红名与 119 基线零差异）、`favorites_action_row_layout_test` + `network_favorites_back_collapse_test` **`+13` 全绿**、old8 **`+41 -1`**、52px `RenderFlex` 溢出 **0 次**、`analyze` 四文件各 0 issue；`flutter build apk --debug` / `--profile` 均成功。日志 `build/06-validation/168*`、`171*`、`172*`。

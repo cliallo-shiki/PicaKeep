@@ -389,6 +389,7 @@ class DownloadExportService {
     DownloadExportCancellationToken? cancellation,
     DownloadExportProgressCallback? onProgress,
     bool omitEmptyOptionalFields = false,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     if (requests.isEmpty || fields.isEmpty) return '';
     final token = cancellation ?? DownloadExportCancellationToken();
@@ -424,6 +425,7 @@ class DownloadExportService {
       records,
       fields,
       omitEmptyOptionalFields: omitEmptyOptionalFields,
+      style: style,
     );
   }
 
@@ -436,6 +438,7 @@ class DownloadExportService {
     DownloadExportProgressCallback? onProgress,
     String? suggestedName,
     Directory? tempRoot,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     final token = cancellation ?? DownloadExportCancellationToken();
     if (requests.isEmpty) {
@@ -476,6 +479,7 @@ class DownloadExportService {
           token: token,
           onProgress: onProgress,
           suggestedName: suggestedName,
+          style: style,
         );
       }
       return await _exportManifest(
@@ -487,6 +491,7 @@ class DownloadExportService {
         token: token,
         onProgress: onProgress,
         suggestedName: suggestedName,
+        style: style,
       );
     } on DownloadExportCancelledException {
       return DownloadExportResult(
@@ -530,6 +535,7 @@ class DownloadExportService {
     required DownloadExportCancellationToken token,
     required DownloadExportProgressCallback? onProgress,
     required String? suggestedName,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     _report(
       onProgress,
@@ -547,6 +553,7 @@ class DownloadExportService {
       fields: fields,
       cancellation: token,
       onProgress: onProgress,
+      style: style,
     );
     await artifactFile.writeAsString(content, encoding: utf8, flush: true);
     token.throwIfCancelled();
@@ -581,6 +588,7 @@ class DownloadExportService {
     required DownloadExportCancellationToken token,
     required DownloadExportProgressCallback? onProgress,
     required String? suggestedName,
+    DownloadExportStyle style = DownloadExportStyle.style1,
   }) async {
     final records = <DownloadExportManifestRecord>[];
     final failures = <DownloadExportFailure>[];
@@ -695,6 +703,7 @@ class DownloadExportService {
           records,
           DownloadExportFieldConfiguration.compact(),
           omitEmptyOptionalFields: true,
+          style: style,
         ),
         encoding: utf8,
         flush: true,

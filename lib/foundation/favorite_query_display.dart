@@ -1,6 +1,7 @@
 import 'package:picakeep/foundation/query_collections.dart';
 
-const favoriteQueryDisplayOrderSettingIndex = 173;
+/// 18 计划 §6.3 步骤 2.3：新布局索引 137（原旧 173）。
+const favoriteQueryDisplayOrderSettingIndex = 137;
 
 /// Field order only. This never sorts the collection or rewrites a query.
 enum FavoriteQueryDisplayOrder {

@@ -15,8 +15,11 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_search/online_search_page.dart';
@@ -111,10 +114,17 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     appdata = Appdata();
+    // 18 计划：live 的版本章必须与盘面一致，否则普通提交会把 226 的空串写回盘
+    // （「227 + 空章」阻断态）。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     appdata.settings[20] = '0';
     appdata.settings[25] = '1';
-    appdata.settings[171] = '{"version":1,"defaultSearchSource":"jm"}';
-    appdata.settings[173] = 'type-content-source';
+    // 18 计划真映射：漫画源派生槽旧 171 → 新 221；显示顺序旧 173 → 新 137。
+    appdata.settings[comicSourceSettingsIndex] =
+        '{"version":1,"defaultSearchSource":"jm"}';
+    appdata.settings[favoriteQueryDisplayOrderSettingIndex] =
+        'type-content-source';
     ComicSource.sources.clear();
     setTagTranslationsForTesting({});
     await File('${App.dataPath}/settings')
@@ -225,7 +235,7 @@ void main() {
                     const ValueKey('favorite-query-display-order-setting')));
             await _tap(
                 tester, find.byKey(ValueKey('favorite-query-order-$order')));
-            await _wait(tester, () => appdata.settings[173] == order);
+            await _wait(tester, () => appdata.settings[favoriteQueryDisplayOrderSettingIndex] == order);
             navigator.currentState!.popUntil((route) => route.isFirst);
             await tester.pumpAndSettle();
             expect(
@@ -241,7 +251,8 @@ void main() {
             expect(requests, isEmpty);
           }
           final prefs = await SharedPreferences.getInstance();
-          expect(prefs.getStringList('settings')![173], 'content-type-source');
+          expect(prefs.getStringList('settings')![favoriteQueryDisplayOrderSettingIndex],
+          'content-type-source');
           expect(prefs.getStringList('favoriteTags'), originalOrder);
           await _tap(tester, _favorite('jm:$author'));
           await _wait(tester, () => requests.length == 1);

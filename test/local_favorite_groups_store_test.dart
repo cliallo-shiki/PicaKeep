@@ -1249,7 +1249,7 @@ void main() {
       );
 
       await store.deleteGroup(group.groupId,
-          journal: LocalFavoriteGroupJournalCommit(
+          journal: const LocalFavoriteGroupJournalCommit(
               opId: 'op-bind', receipt: {'migrated': 1}));
       final journal = await store.findJournal('op-bind');
       expect(journal!.phase, LocalFavoriteGroupJournalPhase.metadataCommitted);

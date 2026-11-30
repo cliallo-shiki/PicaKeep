@@ -2,15 +2,23 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:flutter_reorderable_grid_view/widgets/reorderable_builder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/foundation/declarative_identity.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/components/animated_segmented_control.dart';
+import 'package:picakeep/components/batch_download_controls.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
+// 「更多操作」卡片面板复用档位选择器的面板常量与选项行（见
+// `_showMoreActionsPanel`）；只读依赖，不改那个文件。
+import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/components/local_favorite_update_dialog.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -20,8 +28,11 @@ import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/download.dart';
+import 'package:picakeep/foundation/download_enqueue_receipt.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/history.dart';
+import 'package:picakeep/foundation/online_download_manager.dart';
 
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
@@ -38,8 +49,14 @@ import 'package:picakeep/pages/local_search_page.dart';
 // 本地文件，点击时必须降级到对应源的在线详情页，故需要这四个页面入口。
 import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/jm_comic_page_v2.dart';
+import 'package:picakeep/pages/online_comic/komiic_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/nhentai_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/picacg_comic_page_v2.dart';
+import 'package:picakeep/pages/online_comic/chapter_download_selection.dart';
+// 26 号计划 C4：本地收藏多选 → 导出清单。
+import 'package:picakeep/foundation/download_export/download_export_page.dart';
+import 'package:picakeep/foundation/download_export/download_export_preferences.dart';
+import 'package:picakeep/pages/favorites/favorite_export_adapter.dart';
 
 import 'package:picakeep/tools/read_history_helper.dart';
 import 'package:picakeep/tools/tags_translation.dart';
@@ -145,6 +162,208 @@ Widget? buildOnlineComicPage(OnlineTargetSpec spec) {
   if (spec.kind == FavoriteType.ehentai) return EhentaiComicPageV2(spec.id);
   if (spec.kind == FavoriteType.pixiv) return PixivComicPageV2(spec.id);
   return null;
+}
+
+class _LocalFavoriteBatchDownloadPlan {
+  const _LocalFavoriteBatchDownloadPlan({
+    required this.title,
+    required this.sourceKey,
+    required this.candidateIds,
+    required this.chapterNames,
+    required this.enqueue,
+  });
+
+  final String title;
+  final String sourceKey;
+  final List<String> candidateIds;
+  final List<String> chapterNames;
+  final Future<Res<bool>> Function(List<int> indexes) enqueue;
+}
+
+OnlineTargetSpec? _resolveLocalFavoriteBatchTarget(FavoriteItem comic) {
+  if (comic.type == FavoriteType.komiic) {
+    final raw = comic.target.trim();
+    final id =
+        raw.startsWith('Komiic-') ? raw.substring('Komiic-'.length) : raw;
+    return id.isEmpty ? null : OnlineTargetSpec(comic.type, id);
+  }
+  return resolveOnlineTargetSpec(comic.target, comic.type);
+}
+
+Widget? _buildLocalFavoriteBatchPage(OnlineTargetSpec spec) {
+  if (spec.kind == FavoriteType.komiic) {
+    return KomiicComicPageV2(spec.id);
+  }
+  return buildOnlineComicPage(spec);
+}
+
+class _LocalFavoriteBatchDownloadSkip implements Exception {
+  const _LocalFavoriteBatchDownloadSkip(this.message,
+      {this.alreadyDownloaded = false});
+
+  final String message;
+  final bool alreadyDownloaded;
+
+  @override
+  String toString() => message;
+}
+
+Future<_LocalFavoriteBatchDownloadPlan> _loadLocalFavoriteBatchDownloadPlan(
+  FavoriteItem comic,
+) async {
+  final target = await OpenFavoriteComicHelper.resolveOpenTarget(comic);
+  late final Widget page;
+  if (target is FavoriteOpenLocal) {
+    // Picacg/JM 的本地记录可能只包含部分章节；仍查详情并由章节状态选择器
+    // 逐章筛掉已下载/排队项，不能把“本地存在”误判成“整本已完成”。
+    if (comic.type != FavoriteType.picacg &&
+        comic.type != FavoriteType.jm &&
+        comic.type != FavoriteType.komiic) {
+      throw const _LocalFavoriteBatchDownloadSkip('已下载，已跳过',
+          alreadyDownloaded: true);
+    }
+    final spec = _resolveLocalFavoriteBatchTarget(comic);
+    if (spec == null) {
+      throw const _LocalFavoriteBatchDownloadSkip('本地作品缺少可用的在线章节标识',
+          alreadyDownloaded: true);
+    }
+    final onlinePage = _buildLocalFavoriteBatchPage(spec);
+    if (onlinePage == null) {
+      throw const _LocalFavoriteBatchDownloadSkip('该来源暂不支持批量下载');
+    }
+    page = onlinePage;
+  } else if (target is FavoriteOpenUnavailable &&
+      comic.type == FavoriteType.komiic) {
+    // Komiic 有在线详情与下载实现，但旧收藏打开解析器尚未登记该来源；
+    // 批量下载在本入口单独桥接，不改变普通点击路由。
+    final spec = _resolveLocalFavoriteBatchTarget(comic);
+    final onlinePage = spec == null ? null : _buildLocalFavoriteBatchPage(spec);
+    if (onlinePage == null) {
+      throw _LocalFavoriteBatchDownloadSkip(target.reason);
+    }
+    page = onlinePage;
+  } else if (target is FavoriteOpenUnavailable) {
+    throw _LocalFavoriteBatchDownloadSkip(target.reason);
+  } else if (target is FavoriteOpenOnline) {
+    page = target.page;
+  } else {
+    throw const _LocalFavoriteBatchDownloadSkip('无法识别此收藏来源');
+  }
+
+  final sourceKey = switch (page) {
+    PicacgComicPageV2 value => value.sourceKey,
+    JmComicPageV2 value => value.sourceKey,
+    KomiicComicPageV2 value => value.sourceKey,
+    EhentaiComicPageV2 value => value.sourceKey,
+    NhentaiComicPageV2 value => value.sourceKey,
+    PixivComicPageV2 value => value.sourceKey,
+    _ => null,
+  };
+  if (sourceKey == null) {
+    throw const _LocalFavoriteBatchDownloadSkip('该来源暂不支持批量下载');
+  }
+  final source = ComicSource.find(sourceKey);
+  if (source == null || !source.isEnabled) {
+    throw const _LocalFavoriteBatchDownloadSkip('来源已停用，无法下载');
+  }
+
+  _LocalFavoriteBatchDownloadPlan plan;
+  if (page is PicacgComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: data.title,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: page.extractEpisodes(data) ?? const [],
+      enqueue: (indexes) => OnlineDownloadManager.instance
+          .enqueuePicacg(data, chapterIndexes: indexes),
+    );
+  } else if (page is JmComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: data.title,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: page.extractEpisodes(data) ?? const [],
+      enqueue: (indexes) => OnlineDownloadManager.instance
+          .enqueueJm(data, chapterIndexes: indexes),
+    );
+  } else if (page is KomiicComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: page.extractTitle(data) ?? comic.name,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: page.extractEpisodes(data) ?? const [],
+      enqueue: (indexes) => OnlineDownloadManager.instance
+          .enqueueKomiic(data, chapterIndexes: indexes),
+    );
+  } else if (page is EhentaiComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: page.extractTitle(data) ?? comic.name,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: const [],
+      // 批量下载沿用详情页的默认“普通下载”；归档模式仍可在详情页选择。
+      enqueue: (_) => OnlineDownloadManager.instance.enqueueEhentai(data),
+    );
+  } else if (page is NhentaiComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: page.extractTitle(data) ?? comic.name,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: const [],
+      enqueue: (_) => OnlineDownloadManager.instance.enqueueNhentai(data),
+    );
+  } else if (page is PixivComicPageV2) {
+    final res = await page.loadData();
+    if (res.error) {
+      throw _LocalFavoriteBatchDownloadSkip(res.errorMessageWithoutNull);
+    }
+    final data = res.data;
+    plan = _LocalFavoriteBatchDownloadPlan(
+      title: page.extractTitle(data) ?? comic.name,
+      sourceKey: page.sourceKey,
+      candidateIds: page.downloadCandidateIds(data) ?? const [],
+      chapterNames: const [],
+      enqueue: (_) => OnlineDownloadManager.instance.enqueuePixiv(data),
+    );
+  } else {
+    throw const _LocalFavoriteBatchDownloadSkip('该来源暂不支持批量下载');
+  }
+
+  if ((plan.sourceKey == 'picacg' ||
+          plan.sourceKey == 'jm' ||
+          plan.sourceKey == 'komiic') &&
+      plan.chapterNames.isEmpty) {
+    throw const _LocalFavoriteBatchDownloadSkip('该作品没有可下载的章节');
+  }
+  if (plan.candidateIds.isEmpty) {
+    throw const _LocalFavoriteBatchDownloadSkip('该作品缺少下载标识');
+  }
+  return plan;
 }
 
 /// 单个标签的翻译（带回退）。**顶层纯函数 + 缓存**，便于单测。
@@ -417,6 +636,25 @@ class _FavoritePixivDetailEntryState extends State<_FavoritePixivDetailEntry> {
       );
 }
 
+Future<Map<String, History>> _loadFavoriteReadingHistory(
+    Iterable<FavoriteItem> comics) async {
+  if (appdata.settings[73] != '1') {
+    return const <String, History>{};
+  }
+  final ids = comics
+      .map((comic) => comic.toDownloadId().trim())
+      .where((id) => id.isNotEmpty)
+      .toSet();
+  if (ids.isEmpty) {
+    return const <String, History>{};
+  }
+  final manager = HistoryManager();
+  if (!manager.isInitialized) {
+    await manager.init();
+  }
+  return manager.findManySync(ids);
+}
+
 // ============================================================
 // LocalFavoriteTile — matches PicaComic's LocalFavoriteTile
 // ============================================================
@@ -430,7 +668,10 @@ class LocalFavoriteTile extends StatelessWidget {
     required this.enableLongPressed,
     this.onTap,
     this.onLongPressed,
+    this.onBatchDownload,
     this.detailEntries,
+    this.readingHistoryOverride,
+    this.readingHistoryResolved = false,
   });
 
   final FavoriteItem comic;
@@ -439,7 +680,10 @@ class LocalFavoriteTile extends StatelessWidget {
   final bool enableLongPressed;
   final bool Function()? onTap;
   final VoidCallback? onLongPressed;
+  final VoidCallback? onBatchDownload;
   final Iterable<FavoriteItem>? detailEntries;
+  final History? readingHistoryOverride;
+  final bool readingHistoryResolved;
 
   static void clearDisplayCaches() {
     clearFavoriteTagTranslationCache();
@@ -762,6 +1006,11 @@ class LocalFavoriteTile extends StatelessWidget {
       position:
           RelativeRect.fromLTRB(offset.dx, offset.dy, offset.dx, offset.dy),
       items: [
+        if (onBatchDownload != null)
+          PopupMenuItem(
+            onTap: onBatchDownload,
+            child: Text('多选下载'.tl),
+          ),
         PopupMenuItem(
           onTap: _read,
           child: Text('阅读'.tl),
@@ -864,6 +1113,8 @@ class LocalFavoriteTile extends StatelessWidget {
               // 未命中时走带磁盘缓存的 provider（而非 NetworkImage），避免每次滚入
               // 都重新下载 + 全尺寸解码。
               imageProvider: provider,
+              readingHistoryOverride: readingHistoryOverride,
+              readingHistoryResolved: readingHistoryResolved,
               type: badge,
               // 「显示标签」关闭时不白跑一遍整表标签翻译（_generateTags 是本页最大的
               // CPU 热点之一）：卡片侧本就不会渲染标签区，结果等价。
@@ -894,6 +1145,8 @@ class _LocalFavoriteDownloadedComicTile extends DownloadedComicTile {
     required super.imagePath,
     // 来源由共享 resolver 决定，卡片只按目标尺寸解码。
     super.imageProvider,
+    super.readingHistoryOverride,
+    super.readingHistoryResolved,
     super.cardDisplayConfig,
     super.descriptionLeading,
     super.idColorKey,
@@ -1011,15 +1264,35 @@ class ComicsPageView extends StatefulWidget {
   State<ComicsPageView> createState() => _ComicsPageViewState();
 }
 
+enum _LocalFavoriteSelectionAction { download, update, exportManifest }
+
+// ── 「更多操作」卡片面板（视觉 = 档位选择器面板）────────────────────────────
+//
+// 面板外壳（宽度算式 / 高度上限 / 圆角 / 底色 / 阴影）、内容排版（标题行）与每行
+// （`LibraryViewSelectorTile`）全部复用 `components/library_view_selector.dart`
+// 的实现：本文件只提供命令项，不另写一套数值或排版，两个面板因此不会分叉。
+// 定位也走同一个 `showMenu` 锚点函数（`showLibraryCommandMenu`），面板贴「更多」
+// 按钮下方并水平对齐按钮边。
+
 class _ComicsPageViewState extends State<ComicsPageView> {
   final _scrollController = ScrollController();
+  final _batchDownloadSession = BatchDownloadSession();
   List<FavoriteItem> _comics = [];
+  Map<String, History> _readingHistoryById = const <String, History>{};
   bool _loading = true;
   bool _selecting = false;
+  bool _batchDownloadBusy = false;
   int _loadRequest = 0;
 
   /// 移动/复制正在落库：期间两个按钮置灰，避免重复提交。
   bool _placing = false;
+
+  /// 「更多操作」按钮的锚点：面板贴在这颗按钮下方、水平对齐它的边展开。
+  ///
+  /// 工具条不在页顶，「更多」右边还有「删除」，所以垂直和水平都不能用固定值
+  /// （固定 top 会盖住工具条，固定 topRight 会让面板贴屏幕右上角、与按钮横向
+  /// 错开，见 [_showMoreActionsPanel]）。
+  final _moreActionsAnchorKey = GlobalKey();
 
   /// 交给 [ComicsSelectionController] 的处理器（存字段而不是每次 tear-off：
   /// `identical` 判据要用它，方法 tear-off 不保证同一对象）。
@@ -1039,8 +1312,10 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   void didUpdateWidget(covariant ComicsPageView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.folder != widget.folder) {
+      _batchDownloadSession.cancel();
       widget.selectedComics.clear();
       _selecting = false;
+      _batchDownloadBusy = false;
       _loading = true;
       _loadComics();
     } else if (oldWidget.refreshVersion != widget.refreshVersion) {
@@ -1051,6 +1326,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   @override
   void dispose() {
     widget.selectionController?._detach(_exitSelectionHandler);
+    _batchDownloadSession.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -1063,9 +1339,13 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     final folder = widget.folder;
     await LocalLibraryManager().ensureLoaded();
     if (!mounted || request != _loadRequest || folder != widget.folder) return;
+    final comics = LocalFavoritesManager().getAllComics(folder);
+    final readingHistoryById = await _loadFavoriteReadingHistory(comics);
+    if (!mounted || request != _loadRequest || folder != widget.folder) return;
     LocalFavoriteTile.clearDisplayCaches();
     setState(() {
-      _comics = LocalFavoritesManager().getAllComics(folder);
+      _comics = comics;
+      _readingHistoryById = readingHistoryById;
       _loading = false;
       widget.selectedComics.removeWhere((comic) => !_comics.contains(comic));
       _selecting = widget.selectedComics.isNotEmpty;
@@ -1074,37 +1354,220 @@ class _ComicsPageViewState extends State<ComicsPageView> {
 
   int get _selectedNum => widget.selectedComics.length;
 
-  void _enterSelectMode(FavoriteItem comic) {
+  void _enterDownloadSelectionMode(FavoriteItem comic) {
     setState(() {
       _selecting = true;
       widget.selectedComics
         ..clear()
         ..add(comic);
     });
+    _prepareLocalBatchComic(comic);
   }
 
-  bool _toggleSelected(FavoriteItem comic) {
-    if (!_selecting) {
-      return false;
+  bool _toggleDownloadSelection(FavoriteItem comic) {
+    if (!_selecting) return false;
+    if (_batchDownloadBusy) return true;
+    final key = '${comic.type.key}:${comic.target}';
+    if (widget.selectedComics.contains(comic)) {
+      _batchDownloadSession.remove(key);
+      setState(() => widget.selectedComics.remove(comic));
+      return true;
     }
-    setState(() {
-      if (widget.selectedComics.contains(comic)) {
-        widget.selectedComics.remove(comic);
-      } else {
-        widget.selectedComics.add(comic);
-      }
-      if (widget.selectedComics.isEmpty) {
-        _selecting = false;
-      }
-    });
+    setState(() => widget.selectedComics.add(comic));
+    _prepareLocalBatchComic(comic);
     return true;
   }
 
+  bool _isBatchPageCurrent(String folder) =>
+      mounted &&
+      _selecting &&
+      folder == widget.folder &&
+      TickerMode.valuesOf(context).enabled &&
+      (ModalRoute.of(context)?.isCurrent ?? true);
+
+  void _prepareLocalBatchComic(FavoriteItem comic) {
+    final key = '${comic.type.key}:${comic.target}';
+    final folder = widget.folder;
+    _batchDownloadSession.select(
+      key: key,
+      title: comic.name,
+      prepare: (isCurrent) async {
+        try {
+          if (!isCurrent() || !_isBatchPageCurrent(folder)) return null;
+          final localPlan = await _loadLocalFavoriteBatchDownloadPlan(comic);
+          if (!isCurrent() || !_isBatchPageCurrent(folder)) return null;
+
+          final source = ComicSource.find(localPlan.sourceKey);
+          if (source == null ||
+              !source.isEnabled ||
+              (source.requiresLogin && !source.isLoggedIn)) {
+            throw const _LocalFavoriteBatchDownloadSkip('来源已停用，无法下载');
+          }
+          final sourceGeneration = source.onlineGeneration;
+          final sourceToken = source.data['token'];
+          bool sourceIsCurrent() =>
+              isCurrent() &&
+              _isBatchPageCurrent(folder) &&
+              identical(ComicSource.find(source.key), source) &&
+              source.onlineGeneration == sourceGeneration &&
+              source.isEnabled &&
+              (!source.requiresLogin || source.isLoggedIn) &&
+              source.data['token'] == sourceToken;
+
+          return BatchDownloadPlan(
+            key: key,
+            title: localPlan.title,
+            selectForEnqueue: (pickerContext, isEntryCurrent) async {
+              if (!pickerContext.mounted ||
+                  !sourceIsCurrent() ||
+                  !isEntryCurrent()) {
+                return null;
+              }
+
+              late final List<int> chapterIndexes;
+              if (localPlan.chapterNames.length > 1) {
+                final selectedIndexes =
+                    await showOnlineChapterDownloadSelectionDeferred(
+                  pickerContext,
+                  title: localPlan.title,
+                  chapterNames: localPlan.chapterNames,
+                  sourceKey: localPlan.sourceKey,
+                  candidateIds: localPlan.candidateIds,
+                );
+                if (!pickerContext.mounted ||
+                    !sourceIsCurrent() ||
+                    !isEntryCurrent()) {
+                  return null;
+                }
+                if (selectedIndexes == null) return null;
+                if (selectedIndexes.isEmpty) {
+                  OpenFavoriteComicHelper.notify('未选择可下载章节');
+                  return null;
+                }
+                chapterIndexes = selectedIndexes;
+              } else if (localPlan.chapterNames.length == 1 &&
+                  (localPlan.sourceKey == 'picacg' ||
+                      localPlan.sourceKey == 'jm' ||
+                      localPlan.sourceKey == 'komiic')) {
+                final manager = OnlineDownloadManager.instance;
+                var managerVersion = manager.version.value;
+                var statuses = await manager.chapterStatuses(
+                  sourceKey: localPlan.sourceKey,
+                  candidateIds: localPlan.candidateIds,
+                  chapterCount: 1,
+                );
+                if (!pickerContext.mounted ||
+                    !sourceIsCurrent() ||
+                    !isEntryCurrent()) {
+                  return null;
+                }
+                if (manager.version.value != managerVersion) {
+                  managerVersion = manager.version.value;
+                  statuses = await manager.chapterStatuses(
+                    sourceKey: localPlan.sourceKey,
+                    candidateIds: localPlan.candidateIds,
+                    chapterCount: 1,
+                  );
+                  if (!pickerContext.mounted ||
+                      !sourceIsCurrent() ||
+                      !isEntryCurrent()) {
+                    return null;
+                  }
+                }
+                if (statuses.containsKey(0)) {
+                  OpenFavoriteComicHelper.notify('该章节已下载或排队，已跳过');
+                  return null;
+                }
+                chapterIndexes = const [0];
+              } else {
+                if (localPlan.candidateIds
+                    .any(OnlineDownloadManager.instance.isDownloading)) {
+                  OpenFavoriteComicHelper.notify('该作品已在下载队列，已跳过');
+                  return null;
+                }
+                chapterIndexes = const [0];
+              }
+
+              if (!pickerContext.mounted ||
+                  !sourceIsCurrent() ||
+                  !isEntryCurrent()) {
+                return null;
+              }
+              return BatchDownloadEntry(
+                key: key,
+                title: localPlan.title,
+                enqueue: () => localPlan.enqueue(chapterIndexes),
+              );
+            },
+          );
+        } catch (error) {
+          if (isCurrent() && _isBatchPageCurrent(folder)) {
+            final message = error is _LocalFavoriteBatchDownloadSkip
+                ? error.message
+                : '读取作品信息失败：$error';
+            OpenFavoriteComicHelper.notify('${comic.name}：$message');
+          }
+          rethrow;
+        }
+      },
+    );
+  }
+
   void _exitSelectMode() {
+    // **下载准备中也允许退出多选**（2026-11-29 用户实机反馈）：此前 busy 时直接
+    // `return`，配合工具栏置灰，读起来像「取消按钮坏了 / 页面卡死」。
+    //
+    // 这里安全的原因：`cancel()` 只清会话自己的条目 / 准备队列并作废 generation，
+    // 不动正在执行的 `enqueueAll` 批次（它持有的是快照副本，`_submitting` 由它
+    // 自己的 finally 复位）；已入队的下载任务本来就在下载管理器里，不受影响。
+    _batchDownloadSession.cancel();
     setState(() {
       _selecting = false;
       widget.selectedComics.clear();
     });
+  }
+
+  Future<void> _downloadSelectedComics() async {
+    if (_batchDownloadBusy ||
+        widget.selectedComics.isEmpty ||
+        _batchDownloadSession.selectedCount == 0) {
+      return;
+    }
+    final session = _batchDownloadSession;
+    setState(() => _batchDownloadBusy = true);
+
+    final failures = <String>[];
+    try {
+      final results = await session.enqueueAll(context: context);
+      final succeeded = results.where((result) => result.succeeded).toList();
+      final alreadyPresent = succeeded.where((result) {
+        final receipt = result.result.subData;
+        return receipt is DownloadEnqueueReceipt &&
+            receipt.status == DownloadEnqueueStatus.existing;
+      }).length;
+      final enqueued = succeeded.length - alreadyPresent;
+      for (final result in results.where((result) => !result.succeeded)) {
+        failures.add(
+            '${result.entry.title}：${result.result.errorMessageWithoutNull}');
+      }
+      if (!mounted) return;
+      final succeededKeys = succeeded.map((result) => result.entry.key).toSet();
+      setState(() {
+        widget.selectedComics.removeWhere((comic) =>
+            succeededKeys.contains('${comic.type.key}:${comic.target}'));
+        if (!session.isActive && widget.selectedComics.isEmpty) {
+          _selecting = false;
+        }
+      });
+      final summary = <String>['已加入队列 $enqueued 本'];
+      if (alreadyPresent > 0) summary.add('已存在 $alreadyPresent 本，未重复添加');
+      if (failures.isNotEmpty) summary.add('失败 ${failures.length} 本');
+      final detail = failures.take(2).join('；');
+      OpenFavoriteComicHelper.notify(
+          detail.isEmpty ? summary.join('，') : '${summary.join('，')}：$detail');
+    } finally {
+      if (mounted) setState(() => _batchDownloadBusy = false);
+    }
   }
 
   void _refreshAfterDelete(FavoriteItem comic) {
@@ -1121,6 +1584,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     if (toRemove.isEmpty) {
       return;
     }
+    _batchDownloadSession.cancel();
     final failures = <FavoriteItem>[];
     for (final comic in toRemove) {
       try {
@@ -1173,6 +1637,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   /// 更新选中的条目（长按多选后的入口，复用「更新卡片信息」的同一套流程）。
   Future<void> _updateSelectedComics() async {
     if (_selectedNum == 0) return;
+    _batchDownloadSession.cancel();
     final report = await showDialog<LocalFavoriteUpdateReport>(
       context: context,
       barrierDismissible: false,
@@ -1198,7 +1663,37 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     });
   }
 
+  /// 26 号计划 C4：把当前多选的本地收藏导出成清单。
+  ///
+  /// 先快照 `widget.selectedComics` 再 `await`（准备期间列表可能变化）；
+  /// `_selectedNum == 0` 时菜单项本就被禁用；导出**不退出**多选。
+  Future<void> _exportSelectedManifest() async {
+    final items = List<FavoriteItem>.of(widget.selectedComics);
+    if (items.isEmpty) return;
+    final requests = await buildLocalFavoriteExportRequests(
+      items,
+      translateTag: translateFavoriteTag,
+    );
+    final prefs = await readDownloadExportPreferences();
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => DownloadExportFieldConfigPage(
+        requests: requests,
+        initialFields: prefs.defaultFields,
+        style: prefs.style,
+      ),
+    ));
+  }
+
   /// 把选中的漫画放进目标收藏夹（`move` 决定写完后是否从本夹删掉）。
+  ///
+  /// ## 两条路径
+  ///
+  /// - **复制（`move: false`）**：目标夹**可多选**。面板逐夹串行写入并带回每夹的
+  ///   真实结果，这里只把结果汇总成一条提示（`buildLocalFolderCopySummary`），
+  ///   没有"从来源夹删除"这一步。
+  /// - **移动（`move: true`）**：**只能单选**（一本漫画同时"移"到多个夹语义矛盾）。
+  ///   写入仍由面板完成，这里负责"先加后删"的删除后置步骤。
   ///
   /// ## 为什么"先加后删"
   ///
@@ -1213,39 +1708,56 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     final selected = List<FavoriteItem>.of(widget.selectedComics);
     if (selected.isEmpty || _placing) return;
     final manager = LocalFavoritesManager();
+    // `multiSelect` 只对**复制**开：一份内容进多个夹是自然语义；移动把一本漫画
+    // 同时"移"到多个夹语义矛盾，所以移动保持单选，后续删除逻辑也仍是单目标判据。
     final outcome = await showLocalFolderCopySheet(
       context,
       sourceFolder: widget.folder,
       comics: selected,
       verb: move ? '移动' : '复制',
+      multiSelect: !move,
     );
     if (outcome == null || !mounted) return;
+    _batchDownloadSession.cancel();
+    if (!move) {
+      // 复制：写入已经由面板完成（多目标时逐夹串行 + 失败隔离），这里只汇总提示
+      // —— 没有"从来源夹删掉"这一步，所以与下面的移动分支完全分开。
+      setState(() {
+        _placing = false;
+        _comics = LocalFavoritesManager().getAllComics(widget.folder);
+        widget.selectedComics.clear();
+        _selecting = false;
+      });
+      LocalFavoriteTile.clearDisplayCaches();
+      OpenFavoriteComicHelper.notify(buildLocalFolderCopySummary(outcome));
+      return;
+    }
+
+    // ── 移动：单选目标，先加后删 ──────────────────────────────────────────
     final target = outcome.target;
     final result = outcome.result;
     var removed = 0;
     var removeFailed = 0;
-    if (move) {
-      // 只删"确实进了目标夹"的那些。判据是**逐关系结果**，不是自己重算身份：
-      // `LocalFavoriteRelationResult.status` 已经把 added / alreadyPresent /
-      // failed 分好了，用它最准（`comicIdentity` 的规范化口径属数据层私有）。
-      final landed = <LocalFavoriteRelationResult>[
-        for (final relation in result.relations)
-          if (relation.status != LocalFavoriteAddStatus.failed) relation,
-      ];
-      final landedKeys = <String>{
-        for (final relation in landed)
-          '${relation.target}|${relation.type.key}',
-      };
-      setState(() => _placing = true);
-      for (final comic in outcome.comics) {
-        // 目标夹里没有它（失败）→ 留在原夹，绝不删。
-        if (!landedKeys.contains('${comic.target}|${comic.type.key}')) continue;
-        try {
-          await manager.deleteComic(widget.folder, comic);
-          removed++;
-        } catch (_) {
-          removeFailed++;
-        }
+    // 只删"确实进了目标夹"的那些。判据是**逐关系结果**，不是自己重算身份：
+    // `LocalFavoriteRelationResult.status` 已经把 added / alreadyPresent /
+    // failed 分好了，用它最准（`comicIdentity` 的规范化口径属数据层私有）。
+    final landed = <LocalFavoriteRelationResult>[
+      for (final relation in result.relations)
+        if (relation.status != LocalFavoriteAddStatus.failed) relation,
+    ];
+    final landedKeys = <String>{
+      for (final relation in landed)
+        '${relation.target}|${relation.type.key}',
+    };
+    setState(() => _placing = true);
+    for (final comic in outcome.comics) {
+      // 目标夹里没有它（失败）→ 留在原夹，绝不删。
+      if (!landedKeys.contains('${comic.target}|${comic.type.key}')) continue;
+      try {
+        await manager.deleteComic(widget.folder, comic);
+        removed++;
+      } catch (_) {
+        removeFailed++;
       }
     }
     if (!mounted) return;
@@ -1256,128 +1768,260 @@ class _ComicsPageViewState extends State<ComicsPageView> {
       _selecting = false;
     });
     LocalFavoriteTile.clearDisplayCaches();
-    final action = move ? '移动' : '复制';
     if (result.failedRelations > 0) {
       OpenFavoriteComicHelper.notify(
-        '有 ${result.failedRelations} 本$action到「$target」失败，请重试',
+        '有 ${result.failedRelations} 本移动到「$target」失败，请重试',
       );
     } else if (removeFailed > 0) {
       OpenFavoriteComicHelper.notify(
-        '已$action ${result.addedRelations + result.alreadyPresentRelations} 本到'
+        '已移动 ${result.addedRelations + result.alreadyPresentRelations} 本到'
         '「$target」，但有 $removeFailed 本未能从本夹移除，请重试',
       );
     } else if (result.alreadyPresentRelations > 0 &&
         result.addedRelations == 0) {
       OpenFavoriteComicHelper.notify(
-        '「$target」中已有这 ${result.alreadyPresentRelations} 本'
-        '${move ? '，已从本夹移除' : ''}',
+        '「$target」中已有这 ${result.alreadyPresentRelations} 本，已从本夹移除',
       );
     } else {
       OpenFavoriteComicHelper.notify(
-        '已$action ${result.addedRelations} 本到「$target」'
+        '已移动 ${result.addedRelations} 本到「$target」'
         '${removed > 0 ? '，并从本夹移除 $removed 本' : ''}',
       );
     }
   }
 
   Widget _buildSelectionBar() {
-    if (!_selecting) {
-      return const SizedBox.shrink();
-    }
-    return Material(
-      color: Theme.of(context).colorScheme.primaryContainer,
-      // 高度**不写死**：`Row` 里 5 枚 `IconButton`（关闭 + 移动 + 复制 +
-      // 更新信息 + 删除）各 48 dp = 240 dp，320 dp 窄屏仍放得下，剩下的宽度
-      // 由 `Expanded` 里的计数文字吃（`maxLines: 1` + 省略号），因此不会溢出。
-      // 一旦将来再加按钮，请改成 `Wrap`（参考 `favorite_group_pager`
-      // 的 `_buildSelectionBar`），不要靠压缩字号硬塞。
-      child: Row(
-        children: [
-          IconButton(
-            onPressed: _exitSelectMode,
-            icon: const Icon(Icons.close),
+    return AnimatedBuilder(
+      animation: _batchDownloadSession,
+      builder: (context, _) {
+        if (!_selecting) return const SizedBox.shrink();
+        return Material(
+          color: Theme.of(context).colorScheme.primaryContainer,
+          // 高度**不写死**：`Row` 里 5 个操作按钮（关闭 + 移动 + 复制 + 更多 + 删除）
+          // 各 48 dp = 240 dp，320 dp 窄屏仍放得下，剩下的宽度
+          // 由 `Expanded` 里的计数文字吃（`maxLines: 1` + 省略号），因此不会溢出。
+          // 一旦将来再加按钮，请改成 `Wrap`（参考 `favorite_group_pager`
+          // 的 `_buildSelectionBar`），不要靠压缩字号硬塞。
+          //
+          // **下载准备/排队中不禁用任何操作**（2026-11-29 用户实机反馈）：
+          // 此前这套工具栏在多选下载的 `enqueueAll` 期间把「取消 / 移动 / 复制 /
+          // 下载选中 / 更新信息 / 导出清单 / 删除」全部置灰——下载只是个后台任务，
+          // 却把同页所有本地收藏操作一起锁死，用户读成「整个页面坏了」。
+          // 现在 UI 一律可点：重复点「下载选中」由 `_downloadSelectedComics` 内部
+          // 的 `_batchDownloadBusy` 早退兜住（点了没反应，但不再装作功能不可用）；
+          // 其余操作本来就与该会话无关，不需要任何门禁。
+          child: Row(
+            children: [
+              IconButton(
+                tooltip: '取消'.tl,
+                onPressed: _exitSelectMode,
+                icon: const Icon(Icons.close),
+              ),
+              Expanded(
+                child: Text(
+                  '已选择 @num 个项目'.tlParams({'num': _selectedNum.toString()}),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IconButton(
+                tooltip: '移动到收藏夹'.tl,
+                onPressed: _selectedNum == 0 || _placing
+                    ? null
+                    : () => _placeSelectedTo(move: true),
+                icon: const Icon(Icons.drive_file_move_outline),
+              ),
+              IconButton(
+                tooltip: '复制到收藏夹'.tl,
+                onPressed: _selectedNum == 0 || _placing
+                    ? null
+                    : () => _placeSelectedTo(move: false),
+                icon: const Icon(Icons.copy_all_outlined),
+              ),
+              IconButton(
+                key: _moreActionsAnchorKey,
+                tooltip: '更多操作'.tl,
+                onPressed: _showMoreActionsPanel,
+                icon: const Icon(Icons.more_horiz),
+              ),
+              IconButton(
+                tooltip: '删除选中'.tl,
+                onPressed: _selectedNum == 0 ? null : _showRemoveSelectedDialog,
+                icon: const Icon(Icons.delete_forever_outlined),
+              ),
+            ],
           ),
-          Expanded(
-            child: Text(
-              '已选择 @num 个项目'.tlParams({'num': _selectedNum.toString()}),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          IconButton(
-            tooltip: '移动到收藏夹'.tl,
-            onPressed: _selectedNum == 0 || _placing
-                ? null
-                : () => _placeSelectedTo(move: true),
-            icon: const Icon(Icons.drive_file_move_outline),
-          ),
-          IconButton(
-            tooltip: '复制到收藏夹'.tl,
-            onPressed: _selectedNum == 0 || _placing
-                ? null
-                : () => _placeSelectedTo(move: false),
-            icon: const Icon(Icons.copy_all_outlined),
-          ),
-          IconButton(
-            tooltip: '更新信息'.tl,
-            onPressed: _selectedNum == 0 ? null : _updateSelectedComics,
-            icon: const Icon(Icons.cloud_sync_outlined),
-          ),
-          IconButton(
-            tooltip: '删除选中'.tl,
-            onPressed: _selectedNum == 0 ? null : _showRemoveSelectedDialog,
-            icon: const Icon(Icons.delete_forever_outlined),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 
-  Widget _buildGrid() {
-    return DesktopScrollbarDragBehavior(
-      child: Scrollbar(
-        controller: _scrollController,
-        interactive: true,
-        child: GridView.builder(
-          key: PageStorageKey(('local-favorites', widget.folder)),
-          controller: _scrollController,
-          physics: const ClampingScrollPhysics(),
-          gridDelegate: _localFavoriteGridDelegate(),
-          itemCount: _comics.length,
-          padding: const EdgeInsets.only(bottom: 80, left: 4, right: 4, top: 4),
-          itemBuilder: (context, index) {
-            final comic = _comics[index];
-            final selected = widget.selectedComics.contains(comic);
-            final tile = LocalFavoriteTile(
-              detailEntries: _comics,
-              key: ValueKey('${comic.type.key}_${comic.target}'),
-              comic: comic,
-              folderName: widget.folder,
-              onDelete: () => _refreshAfterDelete(comic),
-              enableLongPressed: true,
-              onTap: () =>
-                  _toggleSelected(comic) ||
-                  (widget.onClick?.call(comic) ?? false),
-              onLongPressed: () {
-                if (_selecting) {
-                  _toggleSelected(comic);
-                } else {
-                  _enterSelectMode(comic);
-                }
-                widget.onLongPressed?.call(comic);
-              },
-            );
-            if (!_selecting) {
-              widget.onRegisterMenu?.call(comic, tile.openMenu);
-            }
+  /// 弹出「更多操作」卡片面板。
+  ///
+  /// 为什么不再用 `PopupMenuButton`：本项目的多选/档位操作在引导页主题弹窗、
+  /// 回收站与图集页的档位面板里已经是同一套「圆角 18 / 宽 280 的卡片面板」
+  /// （`components/library_view_selector.dart`），只有这里还是系统尖角下拉菜单
+  /// —— 同一件事两套视觉，用户点名要求统一。
+  ///
+  /// 为什么是命令菜单（[showLibraryCommandMenu]）而不是 [showLibraryViewSelector]：
+  /// 后者是**单选器**形态（`selected` 必填、当前档铺 `secondaryContainer` 并打
+  /// 勾），而本面板是一次性命令菜单、没有「当前选中项」；两者共用同一套外壳、
+  /// 行渲染与锚点定位，只是语义不混。
+  ///
+  /// 为什么改走 `showMenu` 锚点路径，而不是早先自建的透明 `Dialog`：`Dialog` 只有
+  /// `alignment` + `insetPadding`，水平方向只能贴屏幕边（`Alignment.topRight` +
+  /// 固定 right inset = 面板永远在屏幕右上角）。本工具条里「更多」不在最右
+  /// （右边还有「删除」按钮），所以旧实现的面板与按钮横向错开一大截（用户
+  /// 2026-11-30 真机截图反馈）。现在把按钮 `GlobalKey` 的 context 交给
+  /// [showLibraryCommandMenu]：面板顶边贴按钮底边 +4、右边缘对齐按钮右边缘，
+  /// 靠近屏幕边缘时由 `showMenu` 夹进安全区。
+  ///
+  /// 三项的 `enabled` 条件与改版前的菜单逐条一致（见下方 `entries`）：工具栏本身
+  /// 始终可点，依赖「作品详细信息」的下载/导出两项在准备未完成时置灰。
+  Future<void> _showMoreActionsPanel() async {
+    final entries = <LibraryViewSelectorEntry<_LocalFavoriteSelectionAction>>[
+      LibraryViewSelectorEntry(
+        value: _LocalFavoriteSelectionAction.download,
+        label: '下载选中',
+        icon: Icons.download_outlined,
+        // 只有「需要作品详细信息」的操作才受准备状态约束（用户 2026-11-29 澄清：
+        // 某本还没准备好时，该灰的是下载选中 / 导出清单这类依赖详情的操作，而
+        // 不是整条工具栏）。`isPreparing` = 任意一项还在拉作品信息，此时入队或
+        // 导出会缺数据，置灰并等它准备完。
+        enabled: _batchDownloadSession.selectedCount > 0 &&
+            !_batchDownloadSession.isPreparing,
+      ),
+      LibraryViewSelectorEntry(
+        value: _LocalFavoriteSelectionAction.update,
+        label: '更新信息',
+        icon: Icons.cloud_sync_outlined,
+        enabled: _selectedNum > 0,
+      ),
+      // 26 号计划 C3：导出清单入口（只做面板行，不加工具栏按钮——该栏 5 个
+      // 48dp 按钮已接近窄屏上限，见 `_buildSelectionBar`）。
+      //
+      // 导出清单要读每本的完整作品信息（标题/作者/标签/来源），所以和「下载选中」
+      // 同一口径：有项还在准备时置灰。
+      LibraryViewSelectorEntry(
+        value: _LocalFavoriteSelectionAction.exportManifest,
+        label: '导出清单',
+        icon: Icons.assignment_outlined,
+        enabled: _selectedNum > 0 && !_batchDownloadSession.isPreparing,
+      ),
+    ];
 
-            // 065：抽成 `ComicSelectionFrame`（与已下载/管理器同一套配方）。
-            return ComicSelectionFrame(
-              selected: selected,
-              radius: 12,
-              child: tile,
-            );
-          },
+    // 面板宽度按内容实测（2026-11-30 用户真机反馈：固定 280 对三个四字命令太宽，
+    // 原话「宽度减少一半」）。140 放不下四字标签——行固定件 112 已占掉大半，只剩
+    // 28，连两个字都勉强；所以取「能放下四字 + 呼吸」的实测值：默认字号下
+    // 4 字标签 56 + 固定件 112 + 呼吸 8 = 176（约 280 的 63%，再窄就要折行）。
+    // 走与档位面板同一条公共算式，字号/翻译变化时面板会跟着长，不会挤坏文字。
+    final panelWidth = libraryViewSelectorPanelWidthForLabels(
+      context: context,
+      title: '更多操作',
+      labels: <String>[for (final entry in entries) entry.label],
+    );
+
+    // 锚点必须是「更多」按钮自己：工具条不在页顶、按钮也不在屏幕最右，所以
+    // 垂直与水平都不能用固定值。`GlobalKey` 挂在工具栏那颗 IconButton 上，
+    // 点击时 `currentContext` 就是它的 `BuildContext`（非空：本方法只能由这颗
+    // 按钮触发，为空说明按钮已被卸载，此时没有可贴的位置）。
+    final anchorContext = _moreActionsAnchorKey.currentContext;
+    if (anchorContext == null) {
+      return;
+    }
+    final action = await showLibraryCommandMenu<_LocalFavoriteSelectionAction>(
+      context: context,
+      anchorContext: anchorContext,
+      title: '更多操作',
+      entries: entries,
+      panelWidth: panelWidth,
+    );
+    if (!mounted || action == null) return;
+    _runMoreActionsPanelAction(action);
+  }
+
+  /// 执行「更多操作」面板里选中的命令。
+  ///
+  /// 顺序是硬约束：面板先 `pop`（`showLibraryCommandMenu` 返回）再执行——
+  /// `_exportSelectedManifest` 会 push 导出字段配置页，若面板还开着，被关掉的
+  /// 可能是新页面而不是面板。
+  ///
+  /// 三个命令都是「发起后台任务」语义（不阻塞 UI），与改版前的
+  /// `PopupMenuButton.onSelected` 一致；`unawaited` 只是把"故意不等待"写明。
+  void _runMoreActionsPanelAction(_LocalFavoriteSelectionAction action) {
+    switch (action) {
+      case _LocalFavoriteSelectionAction.download:
+        unawaited(_downloadSelectedComics());
+        break;
+      case _LocalFavoriteSelectionAction.update:
+        unawaited(_updateSelectedComics());
+        break;
+      case _LocalFavoriteSelectionAction.exportManifest:
+        unawaited(_exportSelectedManifest());
+        break;
+    }
+  }
+
+  Widget _buildGrid() {
+    return CoverMotionPageHost(
+      itemScopeKey: Object.hash(
+        widget.folder,
+        Object.hashAll(
+            _comics.map((comic) => '${comic.type.key}:${comic.target}')),
+      ),
+      child: DesktopScrollbarDragBehavior(
+        child: Scrollbar(
+          controller: _scrollController,
+          interactive: true,
+          child: GridView.builder(
+            key: PageStorageKey(('local-favorites', widget.folder)),
+            controller: _scrollController,
+            physics: const ClampingScrollPhysics(),
+            gridDelegate: _localFavoriteGridDelegate(),
+            itemCount: _comics.length,
+            padding:
+                const EdgeInsets.only(bottom: 80, left: 4, right: 4, top: 4),
+            itemBuilder: (context, index) {
+              final comic = _comics[index];
+              final selected = widget.selectedComics.contains(comic);
+              final tile = LocalFavoriteTile(
+                detailEntries: _comics,
+                key: ValueKey('${comic.type.key}_${comic.target}'),
+                comic: comic,
+                folderName: widget.folder,
+                onDelete: () => _refreshAfterDelete(comic),
+                readingHistoryOverride:
+                    _readingHistoryById[comic.toDownloadId()],
+                readingHistoryResolved: true,
+                enableLongPressed: true,
+                onBatchDownload: () => _enterDownloadSelectionMode(comic),
+                onTap: () {
+                  if (_selecting) {
+                    return _toggleDownloadSelection(comic);
+                  }
+                  return widget.onClick?.call(comic) ?? false;
+                },
+                onLongPressed: () {
+                  if (_selecting) {
+                    _toggleDownloadSelection(comic);
+                  } else {
+                    _enterDownloadSelectionMode(comic);
+                  }
+                  widget.onLongPressed?.call(comic);
+                },
+              );
+              if (!_selecting) {
+                widget.onRegisterMenu?.call(comic, tile.openMenu);
+              }
+
+              // 065：抽成 `ComicSelectionFrame`（与已下载/管理器同一套配方）。
+              return ComicSelectionFrame(
+                selected: selected,
+                radius: 12,
+                child: tile,
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1385,19 +2029,23 @@ class _ComicsPageViewState extends State<ComicsPageView> {
 
   @override
   Widget build(BuildContext context) {
+    late final Widget content;
     if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+      content = const Center(child: CircularProgressIndicator());
+    } else if (_comics.isEmpty) {
+      content = Center(child: Text('这里什么都没有'.tl));
+    } else {
+      content = Column(
+        children: [
+          _buildSelectionBar(),
+          Expanded(child: _buildGrid()),
+        ],
+      );
     }
 
-    if (_comics.isEmpty) {
-      return Center(child: Text('这里什么都没有'.tl));
-    }
-
-    return Column(
-      children: [
-        _buildSelectionBar(),
-        Expanded(child: _buildGrid()),
-      ],
+    return BatchDownloadFeedbackBinding(
+      session: _batchDownloadSession,
+      child: content,
     );
   }
 }
@@ -1420,6 +2068,7 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   final _favManager = LocalFavoritesManager();
   final _scrollController = ScrollController();
   List<FavoriteItem> _comics = [];
+  Map<String, History> _readingHistoryById = const <String, History>{};
   bool _loading = true;
   bool _orderDirty = false;
   Future<bool>? _orderSaveInFlight;
@@ -1516,9 +2165,12 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
     await localLibraryManager.ensureLoaded();
     final comics = _favManager.getAllComics(widget.folderName);
     _applySort(comics);
+    final readingHistoryById = await _loadFavoriteReadingHistory(comics);
+    if (!mounted) return;
     LocalFavoriteTile.clearDisplayCaches();
     setState(() {
       _comics = comics;
+      _readingHistoryById = readingHistoryById;
       _loading = false;
       if (_selecting) {
         _selected = List.filled(comics.length, false);
@@ -1773,6 +2425,9 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
                           comic: _comics[index],
                           folderName: widget.folderName,
                           onDelete: _onDeleteOne,
+                          readingHistoryOverride: _readingHistoryById[
+                              _comics[index].toDownloadId()],
+                          readingHistoryResolved: true,
                           enableLongPressed: true,
                           onTap: _selecting
                               ? () {
@@ -1883,24 +2538,22 @@ class _CreateFolderDialogState extends State<CreateFolderDialog> {
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
                 const SizedBox(height: 8),
-                SegmentedButton<FavoriteFolderCreateTarget>(
+                AnimatedSegmentedControl<FavoriteFolderCreateTarget>(
                   segments: [
-                    ButtonSegment(
+                    AnimatedSegment(
                       value: FavoriteFolderCreateTarget.current,
-                      label: Text('本应用'.tl),
+                      label: '本应用'.tl,
                     ),
-                    ButtonSegment(
+                    AnimatedSegment(
                       value: FavoriteFolderCreateTarget.original,
-                      label: Text('原应用'.tl),
+                      label: '原应用'.tl,
                     ),
                   ],
-                  selected: {_target},
-                  showSelectedIcon: false,
-                  onSelectionChanged: (selection) {
-                    setState(() {
-                      _target = selection.first;
-                    });
-                  },
+                  selected: _target,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _target = value),
+                  height: 34,
                 ),
               ],
             ),

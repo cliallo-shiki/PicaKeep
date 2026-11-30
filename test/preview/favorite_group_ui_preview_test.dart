@@ -141,19 +141,19 @@ void main() {
     await tester.runAsync(_loadPreviewFonts);
 
     final scenarios = <_PreviewScenario>[
-      _PreviewScenario(
+      const _PreviewScenario(
         fileName: 'preview-A-current.png',
         builder: _buildCurrentDrawer,
       ),
-      _PreviewScenario(
+      const _PreviewScenario(
         fileName: 'preview-B-proposal.png',
         builder: _buildProposalDrawer,
       ),
-      _PreviewScenario(
+      const _PreviewScenario(
         fileName: 'preview-C-variant.png',
         builder: _buildVariantDrawer,
       ),
-      _PreviewScenario(
+      const _PreviewScenario(
         fileName: 'preview-D-manage-and-empty.png',
         builder: _buildManageAndEmptyDrawer,
       ),
@@ -384,7 +384,7 @@ Widget _buildManageAndEmptyDrawer(BuildContext context) {
       const SizedBox(height: 8),
       // 真实组件：空分组的空态。高度由外层给定，内部本来就是 Center +
       // 可滚动的兜底；给到 200 才不会把"新建 / 移入"两个按钮挤进滚动区。
-      SizedBox(
+      const SizedBox(
         height: 200,
         child: FavoriteGroupEmptyState(
           onCreateFolder: _ignoreTap,
@@ -436,8 +436,8 @@ List<Widget> _networkSection(BuildContext context) {
 /// 本地视图这一排是 5 个：新建 / 搜索 / 排序 / 更新信息 / 档位，与
 /// main_favorites_page.dart:1530-1575 同序同名。
 Widget _actionRow() {
-  return Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 12),
+  return const Padding(
+    padding: EdgeInsets.symmetric(horizontal: 12),
     child: FavoritesActionRow(
       actions: <FavoritesActionItem>[
         FavoritesActionItem(
@@ -505,10 +505,10 @@ Widget _folderGrid(
 
 /// 网络源行：复刻 `_NetworkSourceTile` 的视觉（不是真实组件）。
 class _NetworkSourceRow extends StatelessWidget {
-  const _NetworkSourceRow({required this.label, this.selected = false});
+  const _NetworkSourceRow({required this.label});
 
   final String label;
-  final bool selected;
+  final bool selected = false;
 
   @override
   Widget build(BuildContext context) {

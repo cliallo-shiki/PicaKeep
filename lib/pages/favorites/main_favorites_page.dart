@@ -24,6 +24,7 @@ import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/tools/translations.dart';
 
@@ -34,6 +35,7 @@ import 'favorite_group_bridge.dart';
 import 'favorite_group_folder_tile.dart';
 import 'favorite_group_pager.dart';
 import 'favorite_group_tab_strip.dart';
+import 'local_folder_copy_sheet.dart';
 import 'local_favorites.dart';
 import 'network_favorites_page.dart';
 
@@ -110,6 +112,60 @@ FavoritesView _favoritesViewFromSetting(String value) {
 
 String _favoritesViewToSetting(FavoritesView view) {
   return view == FavoritesView.remote ? 'remote' : 'local';
+}
+
+/// 批量「更新卡片信息」的结果汇总口径（多夹流程用）。
+///
+/// 单夹更新继续用 [buildLocalFavoriteUpdateSummary]（文案逐字不变）；这里只服务
+/// [_MainFavoritesPageState._updateCardInfoForFolders] 一次选多个夹的流程。
+///
+/// 为什么按**夹**分类而不是把条数直接相加：用户选的是收藏夹，提示要先回答
+/// "哪几个夹成了、哪几个没成"，再补总条数，否则"已更新 12 条"看不出是一个夹
+/// 成功还是三个夹各 4 条。
+///
+/// - **成功** = 该夹至少写回 1 条且没有失败条目；
+/// - **失败** = 该夹有条目失败（哪怕同时也有成功的 —— 这个夹没弄干净）；
+/// - **没有可更新的条目** = 空夹 / 来源全不支持 / 用户在进度框里点了取消；
+/// - [unprocessedFolders] = 用户取消后**根本没跑**的夹数，单独说明，不算进失败。
+@visibleForTesting
+String buildLocalFolderBatchUpdateSummary(
+  List<LocalFavoriteUpdateReport> reports, {
+  int unprocessedFolders = 0,
+}) {
+  var succeededFolders = 0;
+  var failedFolders = 0;
+  var idleFolders = 0;
+  var updatedComics = 0;
+  var cancelled = false;
+  String? firstError;
+  for (final report in reports) {
+    updatedComics += report.updated;
+    firstError ??= report.firstErrorMessage;
+    if (report.cancelled) cancelled = true;
+    if (report.failed > 0) {
+      failedFolders++;
+    } else if (report.updated > 0) {
+      succeededFolders++;
+    } else {
+      idleFolders++;
+    }
+  }
+  if (succeededFolders == 0 && failedFolders == 0) {
+    if (cancelled || unprocessedFolders > 0) {
+      final parts = <String>['已取消更新'];
+      if (idleFolders > 0) parts.add('$idleFolders 个没有可更新的条目');
+      if (unprocessedFolders > 0) parts.add('$unprocessedFolders 个未处理');
+      return parts.join('，');
+    }
+    return '没有需要更新的条目';
+  }
+  final parts = <String>['成功 $succeededFolders 个（共更新 $updatedComics 条）'];
+  if (failedFolders > 0) parts.add('失败 $failedFolders 个');
+  if (idleFolders > 0) parts.add('$idleFolders 个没有可更新的条目');
+  if (cancelled) parts.add('已取消');
+  if (unprocessedFolders > 0) parts.add('$unprocessedFolders 个未处理');
+  final summary = parts.join('，');
+  return firstError == null ? summary : '$summary。原因示例：$firstError';
 }
 
 class _FavoritesPageSession {
@@ -1598,19 +1654,30 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   }
 
   Future<void> _selectLibraryView() async {
+    final entries = <LibraryViewSelectorEntry<FavoritesView>>[
+      for (final view in FavoritesView.values)
+        LibraryViewSelectorEntry(
+          value: view,
+          label: _favoritesViewLabel(view),
+          icon: _favoritesViewIcon(view),
+        ),
+    ];
     final picked = await showLibraryViewSelector<FavoritesView>(
       context: context,
       anchorContext: _viewSelectorKey.currentContext,
       title: '收藏 · 档位',
-      entries: [
-        for (final view in FavoritesView.values)
-          LibraryViewSelectorEntry(
-            value: view,
-            label: _favoritesViewLabel(view),
-            icon: _favoritesViewIcon(view),
-          ),
-      ],
+      entries: entries,
       selected: _view,
+      // 本页只有「本地 / 远程」两项（2 个字 + 32 图标块 + 20 勾位），共享默认宽
+      // 280 会空出近一半；上一轮固定 220 仍被用户嫌宽。改为按标题/标签的**实测
+      // 像素宽**算，夹在 170–200（见 `libraryViewSelectorCompactPanelWidth`）：
+      // 不写死是为了跟随应用内字号设置与语言切换——写死小值会在调大字号时挤坏
+      // 文字，写死大值又会在默认字号下继续空一大片。
+      panelWidth: libraryViewSelectorCompactPanelWidth(
+        context: context,
+        title: '收藏 · 档位',
+        labels: <String>[for (final entry in entries) entry.label],
+      ),
     );
     if (!mounted || picked == null || picked == _view) return;
     await _setView(picked);
@@ -1642,59 +1709,126 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   /// 「更新卡片信息」入口（操作区）。
   ///
-  /// 操作区在文件夹列表页（`_currentFolder == null`），所以这里先让用户选一个
-  /// 收藏夹；已在夹子内时则直接更新它。真正干活的是 [_updateCardInfoFor]，
-  /// 文件夹卡片菜单也走同一个方法。
+  /// 操作区在文件夹列表页（`_currentFolder == null`），所以这里先让用户选收藏夹
+  /// （**可多选**，一次更新多个）；已在夹子内时则直接更新它。真正干活的是
+  /// [_updateCardInfoForFolders]，文件夹卡片菜单也走同一个方法。
   Future<void> _updateCardInfo() async {
     final current = _currentFolder;
     if (current != null) {
       await _updateCardInfoFor(current);
       return;
     }
-    final folder = await _pickFolderForUpdate();
-    if (folder == null || !mounted) return;
-    await _updateCardInfoFor(folder);
+    final folders = await _pickFoldersForUpdate();
+    if (folders == null || folders.isEmpty || !mounted) return;
+    await _updateCardInfoForFolders(folders);
   }
 
-  /// 选一个收藏夹（「更新卡片信息」在操作区触发时用）。
-  Future<String?> _pickFolderForUpdate() {
-    final candidates = _isRemoteView
-        ? const <String>[]
-        : (_snapshot?.folders.map((f) => f.folderName).toList() ??
-            List<String>.of(_folders));
-    if (candidates.isEmpty) {
+  /// 选要更新卡片信息的收藏夹（**可多选**，操作区触发时用）。
+  ///
+  /// 面板**复用「复制到收藏夹」的同一个底部面板**（`showLocalFolderCopySheet`）：
+  /// 手把 / 标题 / 分组栏 / 可滚列表 / 常驻底栏是同一套渲染，语义差别只有
+  /// `selectionOnly` —— 这里只挑目标、不写库，写入时机由更新流程自己决定
+  /// （逐个夹开进度框）。多选是因为用户常常要一次更新多个夹的卡片信息，
+  /// 逐个夹确认太碎。
+  ///
+  /// 候选来自**组快照**：本地视图里沿用分组栏按组浏览；组快照还没就绪时退回
+  /// 旧版夹名平铺（不能把"分组暂不可用"当成空库）。远程视图没有本地分组/夹，
+  /// 保持原行为：提示「还没有收藏夹」。
+  Future<List<String>?> _pickFoldersForUpdate() async {
+    if (_isRemoteView) {
       showFavoriteGroupMessage(context, '还没有收藏夹');
-      return Future.value();
+      return null;
     }
-    return showDialog<String>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text('更新哪个收藏夹的卡片信息？'.tl),
-        children: [
-          for (final folder in candidates)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, folder),
-              child: Text(folder),
-            ),
-        ],
-      ),
+    final snapshot = _snapshot;
+    final groups = <LocalFolderTargetGroup>[
+      if (snapshot != null)
+        for (final group in snapshot.groups)
+          LocalFolderTargetGroup(id: group.groupId, label: group.displayName),
+    ];
+    final folders = <LocalFolderTargetFolder>[
+      if (snapshot != null)
+        for (final folder in snapshot.folders)
+          LocalFolderTargetFolder(
+            folderName: folder.folderName,
+            groupId: folder.groupId,
+            count: folder.count,
+          )
+      else
+        for (final name in _folders)
+          LocalFolderTargetFolder(
+            // 快照未就绪时没有归属组：groupId 字段只用于分栏，空串等价于平铺。
+            folderName: name,
+            groupId: '',
+            count: _folderCounts[name] ?? 0,
+          ),
+    ];
+    if (folders.isEmpty) {
+      showFavoriteGroupMessage(context, '还没有收藏夹');
+      return null;
+    }
+    final outcome = await showLocalFolderCopySheet(
+      context,
+      multiSelect: true,
+      selectionOnly: true,
+      title: '更新卡片信息',
+      hint: '勾选要更新卡片信息的收藏夹（可多选）',
+      confirmLabelBuilder: (count) => '更新选中的 $count 个',
+      targetGroups: groups,
+      targetFolders: folders,
     );
+    if (outcome == null || !mounted) return null;
+    return outcome.targets;
   }
 
-  /// 对指定收藏夹逐条拉取来源详情并回写本地库。
-  Future<void> _updateCardInfoFor(String folder) async {
-    final report = await showDialog<LocalFavoriteUpdateReport>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: LocalFavoriteUpdateDialog(folder: folder),
-      ),
-    );
+  /// 对**一个**收藏夹逐条拉取来源详情并回写本地库。
+  Future<void> _updateCardInfoFor(String folder) =>
+      _updateCardInfoForFolders(<String>[folder]);
+
+  /// 对多个收藏夹**按顺序**逐个更新，最后只弹**一条**汇总提示。
+  ///
+  /// 为什么逐个夹弹进度框而不是一个框跑全部：进度分母与取消状态在
+  /// `LocalFavoriteUpdateDialog` 内部（一次只能跑一个夹，且该组件要求保持不动），
+  /// 串行也避免并发网络请求 + 写库。用户在某个进度框里点取消 ⇒ **停止后续夹**，
+  /// 剩下没跑的记作未处理 —— 点取消的意图是"别再继续了"，不是"跳过这个夹继续下一个"。
+  ///
+  /// 汇总口径见 [buildLocalFolderBatchUpdateSummary]；单夹仍用
+  /// [buildLocalFavoriteUpdateSummary]，文案与改版前一致。
+  Future<void> _updateCardInfoForFolders(List<String> folders) async {
+    if (folders.isEmpty) return;
+    final reports = <LocalFavoriteUpdateReport>[];
+    var unprocessed = 0;
+    for (var i = 0; i < folders.length; i++) {
+      final report = await showDialog<LocalFavoriteUpdateReport>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: LocalFavoriteUpdateDialog(folder: folders[i]),
+        ),
+      );
+      if (!mounted) return;
+      if (report == null) {
+        // `canPop: false` + 不可点遮罩下实际到不了这里；防御性地把剩余夹记作
+        // 未处理，绝不假装更新过。
+        unprocessed += folders.length - i;
+        break;
+      }
+      reports.add(report);
+      if (report.cancelled) {
+        unprocessed += folders.length - i - 1;
+        break;
+      }
+    }
     if (!mounted) return;
-    if (report != null) {
+    if (reports.isNotEmpty) {
+      final message = folders.length == 1
+          ? buildLocalFavoriteUpdateSummary(reports.single)
+          : buildLocalFolderBatchUpdateSummary(
+              reports,
+              unprocessedFolders: unprocessed,
+            );
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(buildLocalFavoriteUpdateSummary(report).tl)),
+        SnackBar(content: Text(message.tl)),
       );
     }
     // 兜底刷新：批量流程也会经文件夹流通知一次，这里保证界面一定拿到新值。
@@ -1735,20 +1869,20 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       elevation: 1,
       child: InkWell(
         hoverColor: Colors.transparent,
-        // 顶栏的点击有两段语义（用户原话「原本是可以点上面的收藏夹收起的，你怎么
-        // 改了啊」）：
+        // 顶栏点击按当前层级收起：网络收藏回到来源列表，夹内容页回到夹列表，
+        // 远程库切换抽屉；本地组页没有第二态，因此不挂空动作。
         //
-        // 1. **在夹内容页**（`_currentFolder != null`）：点这行收起、回到夹列表。
+        // 在夹内容页（`_currentFolder != null`）：点这行收起、回到夹列表。
         //    ⚠️ 删掉面包屑之后，**这里就是唯一的"收起回列表"入口** —— 别再删掉
         //    这个 onTap，否则进夹后无法回到夹列表（系统返回可以，但那是两层语义）。
         //    走 [_exitFolderToRoot]。注意**不能**照抄历史版的 `_hasAnyItems` 判据：
         //    那一版抽屉可见性直接看 `_foldersExpanded`，而本轮本地视图恒展开
         //    （见 `_drawerVisible`），照抄会点了没反应；
-        // 2. 其余情况（组页本地）：没有可切换的第二态，**不挂动作**——挂一个空
-        //    动作会让用户以为"点了没反应"。远程视图仍沿用旧的展开/收起抽屉。
-        onTap: _currentFolder != null
-            ? _exitFolderToRoot
-            : (_isRemoteView && _hasAnyItems ? _toggleFolders : null),
+        onTap: networkSource != null
+            ? _exitNetworkSource
+            : _currentFolder != null
+                ? _exitFolderToRoot
+                : (_isRemoteView && _hasAnyItems ? _toggleFolders : null),
         child: SizedBox(
           // 这个 key 原来挂在**面包屑**上（测试用它做"当前在夹页 / 点它回夹列表"
           // 的锚点：`local_favorites_scroll_retention_test.dart`、
@@ -1783,9 +1917,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                 ),
               ),
               const SizedBox(width: 8),
-              // 箭头只在**真的能收起**时给：夹内容页（点它会回夹列表）或能切换
+              // 箭头只在**真的能收起**时给：网络来源页、夹内容页，或能切换
               // 抽屉的远程视图。本地组页恒展开，画一个点不动的箭头会误导。
-              if (_currentFolder != null || (_isRemoteView && _hasAnyItems))
+              if (networkSource != null ||
+                  _currentFolder != null ||
+                  (_isRemoteView && _hasAnyItems))
                 Icon(
                   _foldersExpanded
                       ? Icons.keyboard_arrow_up
@@ -2819,22 +2955,28 @@ class _RemoteFavoritesComicsPageView extends StatelessWidget {
     if (items.isEmpty) {
       return Center(child: Text('这里什么都没有'.tl));
     }
-    return GridView.builder(
-      physics: const ClampingScrollPhysics(),
-      gridDelegate: SliverGridDelegateWithComics(),
-      itemCount: items.length,
-      padding: const EdgeInsets.only(bottom: 80, left: 4, right: 4, top: 4),
-      itemBuilder: (context, index) {
-        final item = items[index];
-        return Padding(
-          padding: const EdgeInsets.all(2),
-          child: _RemoteFavoriteTile(
-            item: item,
-            client: client,
-            onDelete: () => onDelete(item),
-          ),
-        );
-      },
+    return CoverMotionPageHost(
+      itemScopeKey: Object.hash(
+        folder,
+        Object.hashAll(items.map((item) => item.itemId)),
+      ),
+      child: GridView.builder(
+        physics: const ClampingScrollPhysics(),
+        gridDelegate: SliverGridDelegateWithComics(),
+        itemCount: items.length,
+        padding: const EdgeInsets.only(bottom: 80, left: 4, right: 4, top: 4),
+        itemBuilder: (context, index) {
+          final item = items[index];
+          return Padding(
+            padding: const EdgeInsets.all(2),
+            child: _RemoteFavoriteTile(
+              item: item,
+              client: client,
+              onDelete: () => onDelete(item),
+            ),
+          );
+        },
+      ),
     );
   }
 }

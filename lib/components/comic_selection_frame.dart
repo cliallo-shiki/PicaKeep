@@ -65,7 +65,8 @@ class ComicSelectionFrame extends StatelessWidget {
         tween: DecorationTween(
           begin: kComicSelectionFrameIdleDecoration(radius),
           end: selected
-              ? _selectedDecoration(colorScheme.primary, radius)
+              ? comicSelectionFrameSelectedDecoration(
+                  colorScheme.primary, radius)
               : kComicSelectionFrameIdleDecoration(radius),
         ),
         duration: effectiveDuration,
@@ -80,17 +81,26 @@ class ComicSelectionFrame extends StatelessWidget {
       ),
     );
   }
+}
 
-  static BoxDecoration _selectedDecoration(Color primary, double radius) {
-    return BoxDecoration(
-      color: primary.withValues(alpha: kComicSelectionFrameFillAlpha),
-      border: Border.all(
-        color: primary.withValues(alpha: kComicSelectionFrameBorderAlpha),
-        width: kComicSelectionFrameBorderWidth,
-      ),
-      borderRadius: BorderRadius.circular(radius),
-    );
-  }
+/// 选中态装饰：几何与 [kComicSelectionFrameIdleDecoration] **完全相同**，
+/// 只把颜色由透明打开（1.2 @ primary 75% + primary 14% 填充）。
+///
+/// 公开给「不参与布局的覆盖层」复用（`BatchDownloadSelectionMarker`）：
+/// 在线收藏 / 探索 / 在线搜索的选中框与已下载页共用同一套描边规格，
+/// 避免两处各写一份颜色/宽度常量后悄悄漂移。
+BoxDecoration comicSelectionFrameSelectedDecoration(
+  Color primary,
+  double radius,
+) {
+  return BoxDecoration(
+    color: primary.withValues(alpha: kComicSelectionFrameFillAlpha),
+    border: Border.all(
+      color: primary.withValues(alpha: kComicSelectionFrameBorderAlpha),
+      width: kComicSelectionFrameBorderWidth,
+    ),
+    borderRadius: BorderRadius.circular(radius),
+  );
 }
 
 /// 未选中态装饰：**几何与选中态完全相同**，只把颜色置透明。

@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
@@ -95,23 +96,21 @@ class _AccountsPageState extends State<AccountsPage> {
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: SegmentedButton<AccountStorageMode>(
+            child: AnimatedSegmentedControl<AccountStorageMode>(
               segments: [
-                ButtonSegment(
+                AnimatedSegment(
                   value: AccountStorageMode.local,
-                  icon: const Icon(Icons.devices),
-                  label: Text('本地'.tl),
+                  label: '本地'.tl,
                 ),
-                const ButtonSegment(
+                const AnimatedSegment(
                   value: AccountStorageMode.nas,
-                  icon: Icon(Icons.dns_outlined),
-                  label: Text('NAS'),
+                  label: 'NAS',
                 ),
               ],
-              selected: {_modeController.mode},
-              onSelectionChanged: _loadingMode || _savingMode
-                  ? null
-                  : (value) => _setMode(value.first),
+              selected: _modeController.mode,
+              onChanged: _loadingMode || _savingMode ? null : _setMode,
+              height: 34,
+              fontSize: 12,
             ),
           ),
           const SizedBox(height: 8),

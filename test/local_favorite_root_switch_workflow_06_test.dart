@@ -88,6 +88,7 @@ import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_search_data_source.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/server/local_server_runtime.dart';
 import 'package:picakeep/server/managed_data_root_resolver.dart';
 import 'package:picakeep/server/server_config.dart';
@@ -173,7 +174,7 @@ void main() {
   late String sharedSystemTempPath;
 
   /// 所有"可能把结构写挂住"的 gate 的放行句柄。
-  final List<void Function()> _gateReleases = <void Function()>[];
+  final List<void Function()> gateReleases = <void Function()>[];
 
   /// 放行所有还在飞的 gate，再摘掉静态引用。
   ///
@@ -183,12 +184,12 @@ void main() {
   /// 到来的 release，`tearDownAll` 就地挂死 —— 测试不是失败而是超时，掩盖真因。
   /// 因此释放必须分两步：先逐个 complete（唤醒在飞任务），再清引用（挡住新任务）。
   void forceReleaseGates() {
-    for (final release in List<void Function()>.of(_gateReleases)) {
+    for (final release in List<void Function()>.of(gateReleases)) {
       try {
         release();
       } catch (_) {}
     }
-    _gateReleases.clear();
+    gateReleases.clear();
     LocalFavoriteGroupService.debugSetOperationGate(null);
   }
 
@@ -203,7 +204,7 @@ void main() {
       if (!release.isCompleted) release.complete();
     }
 
-    _gateReleases.add(releaseNow);
+    gateReleases.add(releaseNow);
     LocalFavoriteGroupService.debugSetOperationGate((opId, phase) async {
       if (phase != target) return;
       if (!started.isCompleted) started.complete();
@@ -218,7 +219,7 @@ void main() {
           .timeout(const Duration(seconds: 15), onTimeout: () => false),
       release: () {
         releaseNow();
-        _gateReleases.remove(releaseNow);
+        gateReleases.remove(releaseNow);
       },
     );
   }
@@ -228,7 +229,7 @@ void main() {
   /// 为什么三步都要 `finally`：任一步抛都不能让后面的还原被跳过 —— 尤其
   /// `IOOverrides.global`，它一旦留在"指向已删目录"的状态，同进程其它测试文件
   /// 的 `Directory.systemTemp` 全部变成不可创建路径。
-  Future<void> _restoreOverridesAndWorkspace() async {
+  Future<void> restoreOverridesAndWorkspace() async {
     try {
       PathProviderPlatform.instance = savedPaths;
     } catch (_) {}
@@ -280,7 +281,7 @@ void main() {
     } catch (_) {
       // 半途失败也必须把覆盖还原：否则同进程后续测试文件会继续用"指向一个可能
       // 不存在目录"的 systemTemp，把一个局部失败扩散成整批失败。
-      await _restoreOverridesAndWorkspace();
+      await restoreOverridesAndWorkspace();
       rethrow;
     }
   });
@@ -307,7 +308,7 @@ void main() {
       setManagedDataRootOverride(savedOverride);
       setManagedDataSourceMode(savedMode);
     } catch (_) {}
-    await _restoreOverridesAndWorkspace();
+    await restoreOverridesAndWorkspace();
   });
 
   /// 盘上设置文件的全量内容；文件不存在时返回空列表。
@@ -332,6 +333,9 @@ void main() {
   Future<void> seedDiskMode(String mode) async {
     final values = List<String>.of(Appdata().settings);
     values[managedDataSourceModeSettingIndex] = mode;
+    // 18 计划：写盘夹具必须是「227 项 + 226 当前章」。默认数组的 226 是空串，
+    // 直接写盘会被紧随其后的 `readSettings` 判成「227 + 空章」永久阻断。
+    values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
     await File(p.join(dataPath, 'settings'))
         .writeAsString(jsonEncode(values), flush: true);
     appdata.settings = List<String>.of(values);

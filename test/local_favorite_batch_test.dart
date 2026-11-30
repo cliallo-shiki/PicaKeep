@@ -238,7 +238,7 @@ void main() {
     await switchStore;
     expect(manager.rootPaths, [next.path], reason: '切根请求最终必须真的完成');
     expect(manager.folderNames, isEmpty, reason: '新根没有旧夹');
-    final old = sqlite3.open('${oldRoot}/local_favorite.db');
+    final old = sqlite3.open('$oldRoot/local_favorite.db');
     expect(old.select('SELECT * FROM A'), hasLength(100),
         reason: '旧根必须拿到完整的 100 行，不能被中途切库截断');
     old.dispose();

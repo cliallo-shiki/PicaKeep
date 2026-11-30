@@ -1191,8 +1191,9 @@ class FavoriteGroupsImportInputStore {
       final name = p.basename(entity.path);
       if (!name.endsWith('.json')) continue;
       // 组快照副本不是输入清单本体。
-      if (name.endsWith('.groups.json') || name.endsWith('.unpublished.json'))
+      if (name.endsWith('.groups.json') || name.endsWith('.unpublished.json')) {
         continue;
+      }
       final opId = name.substring(0, name.length - '.json'.length);
       final inputs = await read(opId);
       if (inputs != null) result.add(inputs);

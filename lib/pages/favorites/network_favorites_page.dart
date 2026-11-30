@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+import 'package:picakeep/components/batch_download_controls.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
@@ -14,6 +15,7 @@ import 'package:picakeep/comic_source/built_in/pixiv.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/cover_network_favorite_owners.dart';
 import 'package:picakeep/foundation/cover_identity.dart';
@@ -32,16 +34,32 @@ import 'package:picakeep/network/eh_network/eh_models.dart'
 import 'package:picakeep/network/nhentai_network/models.dart'
     show NhentaiComicBrief;
 import 'package:picakeep/foundation/cover_cache.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
+    show prepareOnlineBatchDownloadPlan, readyBatchDownloadPlan;
 import 'package:picakeep/network/pixiv_network/pixiv_parsing.dart'
     show pixivProportionalThumbUrl, pixivWaterfallThumbUrls;
 import 'package:picakeep/pages/online_common/online_card_tag_labels.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
 import 'package:picakeep/pages/online_common/waterfall_columns.dart';
+// 26 号计划 C2：网络收藏多选 → 导出清单。
+import 'package:picakeep/foundation/download_export/download_export_page.dart';
+import 'package:picakeep/foundation/download_export/download_export_preferences.dart';
+import 'package:picakeep/pages/favorites/favorite_export_adapter.dart';
+import 'package:picakeep/pages/favorites/local_favorites.dart'
+    show translateOnlineTag;
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
+
+typedef NetworkFavoriteBatchEntryBuilder = Future<BatchDownloadEntry?> Function(
+    BuildContext context,
+    ComicSource source,
+    BaseComic comic,
+    String? folderId,
+    String key);
 
 /// 解码宽度的冗余系数，与 `OnlineWaterfallCard` 的 `_decodeQualityScale` 同口径。
 const double _pixivCoverDecodeQualityScale = 1.35;
@@ -159,8 +177,12 @@ class _PixivCoverSizeProbe {
 // ─────────────────────────────────────────────────────────────────────────────
 
 class NetworkFavoriteWidget extends StatefulWidget {
-  const NetworkFavoriteWidget(
-      {super.key, required this.source, required this.onExitSource});
+  const NetworkFavoriteWidget({
+    super.key,
+    required this.source,
+    required this.onExitSource,
+    @visibleForTesting this.batchEntryBuilder,
+  });
 
   final ComicSource source;
 
@@ -168,11 +190,22 @@ class NetworkFavoriteWidget extends StatefulWidget {
   /// 退回网络源列表。本组件无法自行完成——源的选择状态在父级。
   final VoidCallback onExitSource;
 
+  @visibleForTesting
+  final NetworkFavoriteBatchEntryBuilder? batchEntryBuilder;
+
   @override
   State<NetworkFavoriteWidget> createState() => _NetworkFavoriteWidgetState();
 }
 
 class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
+  final _batchDownloadSession = BatchDownloadSession();
+  final _pendingBatchKeys = <String>{};
+  final _batchRequestVersions = <String, int>{};
+  ComicSource? _batchContextSource;
+  int? _batchContextGeneration;
+  Object? _batchContextAccount;
+  bool? _batchContextEnabled;
+
   // ── 文件夹层 ────────────────────────────────────────────────────────────────
   Map<String, String>? _folders;
   bool _loadingFolders = false;
@@ -186,10 +219,15 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   bool _loading = false;
   String? _error;
   int _generation = 0;
+  int _presentationRevision = 0;
   int _pixivWaterfallRevision = 0;
+  int _coverRenditionRevision = 0;
   Map<String, String> _coverRenditions = {};
   Object? _coverRenditionScope;
   int? _totalCount;
+
+  /// 动效宿主 `CoverMotionPageHost` 的稳定 itemScopeKey 缓存（见 [_coverMotionScopeKey]）。
+  String? _coverMotionScopeKeyCache;
   PixivBookmarkFeedbackController? _feedback;
 
   /// 上次触发翻译表预热时的 locale 语言标签（如 `zh-CN`）。
@@ -221,6 +259,302 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   /// 这是本页**唯一出口**：`_buildComicList` 是六源共用的，散落判断迟早漏一个。
   bool get _isPixivWaterfall => widget.source.key.toLowerCase() == 'pixiv';
 
+  String _batchEntryKey(BaseComic comic) =>
+      '${widget.source.key}:${Uri.encodeComponent(_currentFolderId ?? '')}:${Uri.encodeComponent(comic.id)}';
+
+  bool get _batchSourceContextChanged =>
+      !identical(_batchContextSource, widget.source) ||
+      _batchContextGeneration != widget.source.onlineGeneration ||
+      _batchContextAccount != widget.source.data['token'] ||
+      _batchContextEnabled != widget.source.isEnabled;
+
+  void _rememberBatchSourceContext() {
+    _batchContextSource = widget.source;
+    _batchContextGeneration = widget.source.onlineGeneration;
+    _batchContextAccount = widget.source.data['token'];
+    _batchContextEnabled = widget.source.isEnabled;
+  }
+
+  void _handleSourceAvailabilityChanged() {
+    if (!mounted || !_batchSourceContextChanged) return;
+    _cancelBatchSelection();
+    setState(_rememberBatchSourceContext);
+  }
+
+  bool _isBatchRequestCurrent({
+    required String key,
+    required int requestVersion,
+    required ComicSource source,
+    required String? folderId,
+    required int sourceGeneration,
+    required Object? account,
+  }) =>
+      mounted &&
+      TickerMode.valuesOf(context).enabled &&
+      (ModalRoute.of(context)?.isCurrent ?? true) &&
+      _batchDownloadSession.isActive &&
+      _pendingBatchKeys.contains(key) &&
+      _batchRequestVersions[key] == requestVersion &&
+      identical(source, widget.source) &&
+      folderId == _currentFolderId &&
+      source.onlineGeneration == sourceGeneration &&
+      source.data['token'] == account &&
+      source.isEnabled &&
+      (!source.requiresLogin || source.isLoggedIn);
+
+  void _cancelPendingBatchRequests() {
+    for (final key in _pendingBatchKeys) {
+      _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+    }
+    _pendingBatchKeys.clear();
+  }
+
+  void _cancelBatchSelection() {
+    _cancelPendingBatchRequests();
+    _batchDownloadSession.cancel();
+  }
+
+  Future<void> _toggleBatchSelection(BaseComic comic) async {
+    if (_batchDownloadSession.isSubmitting) return;
+    final key = _batchEntryKey(comic);
+    if (_batchDownloadSession.contains(key)) {
+      if (_pendingBatchKeys.remove(key)) {
+        _batchRequestVersions[key] = (_batchRequestVersions[key] ?? 0) + 1;
+        if (mounted) setState(() {});
+      }
+      _batchDownloadSession.remove(key);
+      return;
+    }
+
+    final source = widget.source;
+    final batchEntryBuilder = widget.batchEntryBuilder;
+    final folderId = _currentFolderId;
+    final sourceGeneration = source.onlineGeneration;
+    final account = source.data['token'];
+    final requestVersion = (_batchRequestVersions[key] ?? 0) + 1;
+    _batchRequestVersions[key] = requestVersion;
+    final selectionContext = context;
+    setState(() => _pendingBatchKeys.add(key));
+    final selected = _batchDownloadSession.select(
+      key: key,
+      title: comic.title,
+      prepare: (sessionIsCurrent) async {
+        bool isCurrent() =>
+            sessionIsCurrent() &&
+            _isBatchRequestCurrent(
+              key: key,
+              requestVersion: requestVersion,
+              source: source,
+              folderId: folderId,
+              sourceGeneration: sourceGeneration,
+              account: account,
+            );
+
+        void discardIfStale() {
+          if (sessionIsCurrent()) _batchDownloadSession.remove(key);
+        }
+
+        try {
+          if (!mounted || !isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          final plan = batchEntryBuilder == null
+              ? await prepareOnlineBatchDownloadPlan(
+                  source: source,
+                  comic: comic,
+                  key: key,
+                  isCurrent: isCurrent,
+                )
+              : await batchEntryBuilder(
+                  // ignore: use_build_context_synchronously
+                  selectionContext,
+                  source,
+                  comic,
+                  folderId,
+                  key,
+                ).then(
+                  (entry) =>
+                      entry == null ? null : readyBatchDownloadPlan(entry),
+                );
+          if (!isCurrent()) {
+            discardIfStale();
+            return null;
+          }
+          if (plan == null) {
+            return null;
+          }
+          return plan;
+        } catch (error) {
+          if (isCurrent()) {
+            _showBatchMessage('读取作品信息失败：$error');
+          } else {
+            discardIfStale();
+          }
+          rethrow;
+        } finally {
+          if (mounted && _batchRequestVersions[key] == requestVersion) {
+            setState(() => _pendingBatchKeys.remove(key));
+          }
+        }
+      },
+    );
+    if (!selected && mounted && _batchRequestVersions[key] == requestVersion) {
+      setState(() => _pendingBatchKeys.remove(key));
+    }
+  }
+
+  void _handleComicTap(BaseComic comic) {
+    if (_batchDownloadSession.isActive) {
+      unawaited(_toggleBatchSelection(comic));
+      return;
+    }
+    unawaited(_openComic(comic));
+  }
+
+  void _handleComicLongPress(BaseComic comic) {
+    // 普通态长按就是进入下载多选并选中首项；转存/取消收藏保留在
+    // 显式「更多」按钮中，避免长按先弹操作菜单而无法连续选项。
+    unawaited(_toggleBatchSelection(comic));
+  }
+
+  Future<void> _enqueueBatchSelection() async {
+    final results = await _batchDownloadSession.enqueueAll(context: context);
+    if (!mounted || results.isEmpty) return;
+    final added = results.where((result) => result.wasEnqueued).length;
+    final existing = results.where((result) => result.alreadyPresent).length;
+    final failed = results.where((result) => !result.succeeded).length;
+    final firstFailure = results
+        .where((result) => !result.succeeded)
+        .map((result) => result.result.errorMessageWithoutNull)
+        .firstOrNull;
+    final message =
+        existing == 0 ? '已加入下载队列 $added 项' : '新增 $added 项，已存在 $existing 项';
+    _showBatchMessage(failed == 0
+        ? message
+        : '$message，失败 $failed 项：${firstFailure ?? '请重试'}');
+  }
+
+  /// 26 号计划 C2：把当前多选的网络收藏导出成清单。
+  ///
+  /// 口径（计划 §7 C2 边界）：
+  /// * 先快照选中条目再 `await`（准备期间列表可能变化）；
+  /// * 只反查当前 `_items`，反查不到即忽略（页面切换/刷新清 session 属既有契约）；
+  /// * 清单顺序 = `_items` 列表顺序，**不是**点击顺序；
+  /// * 导出**不退出**多选（用户可继续操作/再次导出）；
+  /// * 翻译必须用 `translateOnlineTag`（`translateFavoriteTag` 带
+  ///   `@visibleForTesting`，跨库调用会触发 analyzer 警告）。
+  Future<void> _exportSelectedFavoritesManifest() async {
+    final selected = <BaseComic>[
+      for (final comic in _items)
+        if (_batchDownloadSession.contains(_batchEntryKey(comic))) comic,
+    ];
+    if (selected.isEmpty) return;
+    final requests = await buildNetworkFavoriteExportRequests(
+      source: widget.source,
+      comics: selected,
+      translateTag: translateOnlineTag,
+    );
+    final prefs = await readDownloadExportPreferences();
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => DownloadExportFieldConfigPage(
+        requests: requests,
+        initialFields: prefs.defaultFields,
+        style: prefs.style,
+      ),
+    ));
+  }
+
+  void _showBatchMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  void _showComicMenu(BaseComic comic, bool canRemove) {
+    final key = _batchEntryKey(comic);
+    final selected = _batchDownloadSession.contains(key);
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(selected
+                  ? Icons.remove_circle_outline
+                  : Icons.checklist_outlined),
+              title: Text(selected ? '从下载选择中移除' : '多选下载'.tl),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(_toggleBatchSelection(comic));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.playlist_add),
+              title: Text('转存本地'.tl),
+              onTap: () {
+                Navigator.pop(ctx);
+                _copyToLocal(context, comic);
+              },
+            ),
+            if (canRemove)
+              ListTile(
+                leading: const Icon(Icons.bookmark_remove_outlined),
+                title: Text('取消收藏'.tl),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _removeFavorite(comic);
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBatchSelectableCard(
+    BaseComic comic,
+    Widget child, {
+    required bool canRemove,
+    required SelectionCoverGeometry geometry,
+  }) {
+    final key = _batchEntryKey(comic);
+    return AnimatedBuilder(
+      animation: _batchDownloadSession,
+      builder: (context, _) => BatchDownloadSelectionMarker(
+        selected: _batchDownloadSession.contains(key),
+        // 几何由调用点按「分支 × 档位」传进来（网格 / 瀑布流），marker 本身
+        // 不猜分支 —— 同一条卡在网格与瀑布流下的可见轮廓圆角不同。
+        inset: geometry.inset,
+        radius: geometry.radius,
+        coverKey: kBatchDownloadSelectionCoverKey,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            child,
+            if (_pendingBatchKeys.contains(key))
+              PositionedDirectional(
+                top: 12,
+                end: 12,
+                child: IgnorePointer(
+                  child: SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _resetCoverRenditions() {
     _coverRenditions = {};
     _coverRenditionScope = null;
@@ -229,6 +563,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   @override
   void initState() {
     super.initState();
+    _rememberBatchSourceContext();
+    ComicSource.availabilityChanges.addListener(
+      _handleSourceAvailabilityChanged,
+    );
     // 列数（`settings[156]`）现在也管本页。回调里**只允许**重读列数并 setState：
     // 写成 `_load()` 会让"改个标签行数"变成联网重拉 48 条（032 §R8 的硬约束）。
     App.displaySettingsVersion.addListener(_displaySettingsChanged);
@@ -301,6 +639,11 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   @override
   void dispose() {
+    _cancelPendingBatchRequests();
+    _batchDownloadSession.dispose();
+    ComicSource.availabilityChanges.removeListener(
+      _handleSourceAvailabilityChanged,
+    );
     App.displaySettingsVersion.removeListener(_displaySettingsChanged);
     // 只释放**真正创建过**的探测（非 Pixiv 源从未走到分支 B，`_coverProbeState`
     // 仍是 null —— 不能在这里访问 `_coverProbe` getter，那会临时建一个再丢掉）。
@@ -321,7 +664,12 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   @override
   void didUpdateWidget(NetworkFavoriteWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_batchSourceContextChanged) {
+      _cancelBatchSelection();
+      _rememberBatchSourceContext();
+    }
     if (oldWidget.source.key != widget.source.key) {
+      _cancelBatchSelection();
       _generation++;
       _resetCoverRenditions();
       // 换源会改变"要不要加载翻译表"（EH/NH ↔ 其它源），但语言没变，
@@ -399,7 +747,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   // ── 漫画加载 ────────────────────────────────────────────────────────────────
 
-  Future<void> _load({bool reset = false}) async {
+  Future<void> _load({bool reset = false, bool manualRefresh = false}) async {
+    if (reset && _batchDownloadSession.isActive) {
+      _cancelBatchSelection();
+    }
     if (_loading) return;
     if (!widget.source.isEnabled) {
       setState(() => _error = '漫画源已停用');
@@ -413,10 +764,14 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     final generation = reset ? ++_generation : _generation;
     final account = pixivDetailAccountIdentity(widget.source);
     if (!reset && _maxPage != null && _page >= _maxPage!) return;
+    if (reset && !manualRefresh && _isPixivWaterfall) {
+      _pixivWaterfallRevision++;
+      _coverRenditionRevision++;
+    }
     setState(() {
       _loading = true;
       _error = null;
-      if (reset) {
+      if (reset && !manualRefresh) {
         _resetCoverRenditions();
         _items.clear();
         _page = 0;
@@ -444,11 +799,25 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     // 作用域，声明在里面就在闭包外拿不到，只能在那儿投递 —— 而闭包是 build 前的
     // 同步上下文，不该夹异步落盘。
     final added = <BaseComic>[];
+    var manualRefreshFailed = false;
     setState(() {
       _loading = false;
       if (res.error) {
-        _error = res.errorMessageWithoutNull;
+        if (manualRefresh && reset && _items.isNotEmpty) {
+          manualRefreshFailed = true;
+        } else {
+          _error = res.errorMessageWithoutNull;
+        }
         return;
+      }
+      if (manualRefresh && reset) {
+        _resetCoverRenditions();
+        _items.clear();
+        _page = 0;
+        _maxPage = null;
+        _totalCount = null;
+        if (_isPixivWaterfall) _coverRenditionRevision++;
+        _presentationRevision++;
       }
       _page = nextPage;
       final sub = res.subData;
@@ -459,6 +828,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _items.addAll(added);
       if (res.data.isEmpty) _maxPage = _page;
     });
+    if (manualRefreshFailed) {
+      _showBatchMessage('刷新失败：${res.errorMessageWithoutNull}');
+      return;
+    }
     // 只投递**本次新增**的条目：传整个 `_items` 会让第 1 页每个标签在第 2、3 页
     // 各被记账一次，`encounterCount` 虚高、"待翻译标签"清单排序失真。
     if (added.isNotEmpty) {
@@ -472,10 +845,25 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     }
   }
 
+  // ── 动效宿主作用域 ──────────────────────────────────────────────────────────
+
+  /// 动效宿主 `CoverMotionPageHost` 的稳定作用域键。
+  ///
+  /// `networkFavoriteCoverScopeFor(...)` 的摘要包含 `source.data` 中的账号令牌/用户 id，
+  /// 这些值可能在滚动、分页或会话刷新时变化。若每次 build 都重算，宿主会把
+  /// 「令牌刷新」误判成「换账号/换收藏夹」并调用 `resetPlayed()` 清空已播集合，
+  /// 已显示过的卡片随后滚出/回挂就会重播整卡入场（2026-11-27 实机现象）。
+  /// 这里首次计算后缓存，只在收藏夹切换或页面重建时失效。
+  String get _coverMotionScopeKey =>
+      _coverMotionScopeKeyCache ??=
+          networkFavoriteCoverScopeFor(widget.source, folderId: _currentFolderId).key;
+
   // ── 文件夹选择 ──────────────────────────────────────────────────────────────
 
   void _selectFolder(String folderId) {
+    _cancelBatchSelection();
     _generation++;
+    _coverMotionScopeKeyCache = null;
     _resetCoverRenditions();
     setState(() {
       _currentFolderId = folderId;
@@ -490,7 +878,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   }
 
   void _backToFolders() {
+    _cancelBatchSelection();
     _generation++;
+    _coverMotionScopeKeyCache = null;
     _resetCoverRenditions();
     setState(() {
       _currentFolderId = null;
@@ -749,6 +1139,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
+        if (_batchDownloadSession.isActive) {
+          _cancelBatchSelection();
+          return;
+        }
         if (_currentFolderId != null && _multiFolder) {
           _backToFolders();
           return;
@@ -930,6 +1324,12 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     // 依赖查询，放进 `itemBuilder` 会让每个卡片各查一次（一屏 12~48 次）。
     // 兜底用 `App.locale`（读 settings[50]），不用 `const Locale('zh')`。
     final cardLocale = Localizations.maybeLocaleOf(context) ?? App.locale;
+    final itemIndices = <Key, int>{
+      for (var index = 0; index < _items.length; index++)
+        ValueKey<String>(
+          'network-favorite-item:${widget.source.key}:${_items[index].id}',
+        ): index,
+    };
     return Column(
       children: [
         if (_multiFolder && folderName != null)
@@ -944,98 +1344,96 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
               return false;
             },
             child: RefreshIndicator(
-              onRefresh: () => _load(reset: true),
+              onRefresh: () => _load(reset: true, manualRefresh: true),
               child: ValueListenableBuilder<int>(
                 valueListenable: tagTranslationChanges,
                 // 回调里**只允许**重建网格。绝不能调 `_load()`：那会让"翻译表 300ms
                 // 后 ready"变成"联网重拉 48 条收藏"（067 R11 的同型陷阱）。
                 // 也不在这里 `loadTagTranslations()`：预热由 `didChangeDependencies`
                 // 负责，build 期再发起加载会让每次滚动/翻页都白调一次。
-                builder: (context, _, __) => GridView.builder(
-                  padding: const EdgeInsets.only(
-                      bottom: 80, left: 4, right: 4, top: 4),
-                  gridDelegate: SliverGridDelegateWithComics(),
-                  itemCount: _items.length + (_loading ? 1 : 0),
-                  itemBuilder: (context, index) {
-                    if (index >= _items.length) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    final comic = _items[index];
-                    final headers =
-                        widget.source.imageHeadersBuilder?.call(comic) ?? {};
-                    final imageProvider = onlineComicCoverProvider(
-                        source: widget.source,
-                        comic: comic,
-                        headers: headers,
-                        requestCategory: CoverOwnerKind.networkFavorite);
-                    // 在线收藏只读「online」这一套（不区分源）：同一页面里 source
-                    // 固定，逐条读取没有额外信息量。
-                    final cardConfig = readOnlineComicTileDisplayConfig();
-                    return Padding(
-                      padding: const EdgeInsets.all(2),
-                      child: DownloadedComicTile(
-                        cardDisplayConfig: cardConfig,
-                        name: comic.title,
-                        // ⚠️ `author` 必须继续用 `comic.tags`：把它换成显示名
-                        // 会剥掉 `artist:` 前缀，EH 作者位会**静默变空**
-                        // （不报错、不抛异常，只是没字）。
-                        author: resolveSourceAuthors(
-                          source: widget.source.key,
-                          flatTags: comic.tags,
-                          fallbackAuthor: comic.subTitle,
-                        ).join(', '),
-                        imagePath: File(''),
-                        imageProvider: imageProvider,
-                        optimizeCoverDecode: true,
-                        type: null,
-                        // 只有显示名走翻译；原始 `comic.tags` 仍是转存本地、
-                        // 作者解析、去重与详情跳转的唯一数据来源。
-                        tag: _cardTagLabels(comic, cardLocale),
-                        size: displaySourceInfoLine(
-                          source: widget.source.key,
-                          comicId: comic.id,
-                          description: comic.description,
-                          showId: cardConfig.showId,
+                builder: (context, _, __) => CoverMotionPageHost(
+                  itemScopeKey: _coverMotionScopeKey,
+                  presentationScopeKey: _presentationRevision,
+                  child: GridView.builder(
+                    padding: const EdgeInsets.only(
+                        bottom: 80, left: 4, right: 4, top: 4),
+                    gridDelegate: SliverGridDelegateWithComics(),
+                    findChildIndexCallback: (key) => itemIndices[key],
+                    itemCount: _items.length + (_loading ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (index >= _items.length) {
+                        return const Center(child: CircularProgressIndicator());
+                      }
+                      final comic = _items[index];
+                      final headers =
+                          widget.source.imageHeadersBuilder?.call(comic) ?? {};
+                      final imageProvider = onlineComicCoverProvider(
+                          source: widget.source,
+                          comic: comic,
+                          headers: headers,
+                          requestCategory: CoverOwnerKind.networkFavorite);
+                      // 在线收藏只读「online」这一套（不区分源）：同一页面里 source
+                      // 固定，逐条读取没有额外信息量。
+                      final cardConfig = readOnlineComicTileDisplayConfig();
+                      return KeyedSubtree(
+                        key: ValueKey<String>(
+                          'network-favorite-item:${widget.source.key}:${comic.id}',
                         ),
-                        onTap: () => _openComic(comic),
-                        onLongTap: () {
-                          showModalBottomSheet<void>(
-                            context: context,
-                            builder: (ctx) => SafeArea(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  ListTile(
-                                    leading: const Icon(Icons.playlist_add),
-                                    title: Text('转存本地'.tl),
-                                    onTap: () {
-                                      Navigator.pop(ctx);
-                                      _copyToLocal(context, comic);
-                                    },
-                                  ),
-                                  if (canRemove)
-                                    ListTile(
-                                      leading: const Icon(
-                                          Icons.bookmark_remove_outlined),
-                                      title: Text('取消收藏'.tl),
-                                      onTap: () {
-                                        Navigator.pop(ctx);
-                                        _removeFavorite(comic);
-                                      },
-                                    ),
-                                ],
+                        child: _buildBatchSelectableCard(
+                          comic,
+                          Padding(
+                            padding: const EdgeInsets.all(2),
+                            child: DownloadedComicTile(
+                              cardDisplayConfig: cardConfig,
+                              name: comic.title,
+                              // ⚠️ `author` 必须继续用 `comic.tags`：把它换成显示名
+                              // 会剥掉 `artist:` 前缀，EH 作者位会**静默变空**
+                              // （不报错、不抛异常，只是没字）。
+                              author: resolveSourceAuthors(
+                                source: widget.source.key,
+                                flatTags: comic.tags,
+                                fallbackAuthor: comic.subTitle,
+                              ).join(', '),
+                              imagePath: File(''),
+                              imageProvider: imageProvider,
+                              optimizeCoverDecode: true,
+                              gaplessCoverPlayback: true,
+                              type: null,
+                              // 只有显示名走翻译；原始 `comic.tags` 仍是转存本地、
+                              // 作者解析、去重与详情跳转的唯一数据来源。
+                              tag: _cardTagLabels(comic, cardLocale),
+                              size: displaySourceInfoLine(
+                                source: widget.source.key,
+                                comicId: comic.id,
+                                description: comic.description,
+                                showId: cardConfig.showId,
                               ),
+                              onTap: () => _handleComicTap(comic),
+                              onLongTap: () => _handleComicLongPress(comic),
+                              onSecondaryTap: (_) =>
+                                  _showComicMenu(comic, canRemove),
                             ),
-                          );
-                        },
-                        onSecondaryTap: (_) {},
-                      ),
-                    );
-                  },
+                          ),
+                          canRemove: canRemove,
+                          // 普通网格：marker 包 `Padding(all: 2)` → 卡片；
+                          // 详细档贴 `InkWell(12)`，简略档框只包整格（8）。
+                          geometry: SelectionCoverGeometry.forGridTile(
+                            detailed: downloadedTileIsDetailedMode,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
           ),
+        ),
+        BatchDownloadActionBar(
+          session: _batchDownloadSession,
+          onCancel: _cancelBatchSelection,
+          onDownload: _enqueueBatchSelection,
+          onExportManifest: _exportSelectedFavoritesManifest,
         ),
       ],
     );
@@ -1051,7 +1449,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       pixivDetailAccountIdentity(widget.source),
       widget.source.data['userId']?.toString(),
       _currentFolderId,
-      _generation,
+      _coverRenditionRevision,
       CoverCache.instance.viewRevision,
     );
     if (_coverRenditionScope != scope) {
@@ -1061,6 +1459,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _coverRenditionScope = scope;
     }
     final coverRenditions = _coverRenditions;
+    final itemIndices = <Key, int>{
+      for (var index = 0; index < _items.length; index++)
+        ValueKey<String>('pixiv-favorite-item-${_items[index].id}'): index,
+    };
     final columns = readWaterfallColumns();
     final dpr =
         MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0).toDouble();
@@ -1081,48 +1483,60 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
             },
             child: RefreshIndicator(
               // 原样保留下拉刷新。
-              onRefresh: () => _load(reset: true),
-              child: CustomScrollView(
-                key: const ValueKey('pixiv-network-favorites-waterfall'),
-                controller: _scrollController,
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(2, 4, 2, 80),
-                    sliver: KeyedSubtree(
-                      // 尾部续页保留已有 index 与列高，不能换 Key，否则深处滚动会
-                      // 被新网格纠正回顶部；重载或删中间项才重建，避免留洞。
-                      key: ValueKey((_generation, _pixivWaterfallRevision)),
-                      child: SliverMasonryGrid(
-                        key: const ValueKey('pixiv-favorites-masonry'),
-                        gridDelegate:
-                            SliverSimpleGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: columns),
-                        delegate: SliverChildBuilderDelegate(
-                          (context, index) => _pixivFavoriteItem(
-                            _items[index],
-                            canRemove,
-                            columns: columns,
-                            viewportWidth: viewportWidth,
-                            dpr: dpr,
-                            coverRenditions: coverRenditions,
+              onRefresh: () => _load(reset: true, manualRefresh: true),
+              child: CoverMotionPageHost(
+                itemScopeKey: _coverMotionScopeKey,
+                presentationScopeKey: _presentationRevision,
+                child: CustomScrollView(
+                  key: const ValueKey('pixiv-network-favorites-waterfall'),
+                  controller: _scrollController,
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(2, 4, 2, 80),
+                      sliver: KeyedSubtree(
+                        // 尾部续页保留已有 index 与列高，不能换 Key，否则深处滚动会
+                        // 被新网格纠正回顶部；重载或删中间项才重建，避免留洞。
+                        key: ValueKey(
+                            (_currentFolderId, _pixivWaterfallRevision)),
+                        child: SliverMasonryGrid(
+                          key: const ValueKey('pixiv-favorites-masonry'),
+                          gridDelegate:
+                              SliverSimpleGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: columns),
+                          delegate: SliverChildBuilderDelegate(
+                            (context, index) => _pixivFavoriteItem(
+                              _items[index],
+                              canRemove,
+                              columns: columns,
+                              viewportWidth: viewportWidth,
+                              dpr: dpr,
+                              coverRenditions: coverRenditions,
+                            ),
+                            childCount: _items.length,
+                            findChildIndexCallback: (key) => itemIndices[key],
                           ),
-                          childCount: _items.length,
                         ),
                       ),
                     ),
-                  ),
-                  if (_loading)
-                    const SliverToBoxAdapter(
-                      child: Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Center(child: CircularProgressIndicator()),
+                    if (_loading)
+                      const SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Center(child: CircularProgressIndicator()),
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
+        ),
+        BatchDownloadActionBar(
+          session: _batchDownloadSession,
+          onCancel: _cancelBatchSelection,
+          onDownload: _enqueueBatchSelection,
+          onExportManifest: _exportSelectedFavoritesManifest,
         ),
       ]);
     });
@@ -1163,37 +1577,45 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     // 偏高、可能多下载一次。key 挂在外层 `KeyedSubtree` 上供测试定位。
     return KeyedSubtree(
       key: ValueKey('pixiv-favorite-item-${comic.id}'),
-      child: OnlineWaterfallCard(
-        coverIdentity: CoverIdentity.fromSource(widget.source.key, comic.id),
-        requestCategory: CoverOwnerKind.networkFavorite,
-        title: comic.title,
-        // 封面必须经 `pixivProportionalThumbUrl` + `pixivWaterfallThumbUrls`：
-        // 前者把 `250x250` 方图改成保比例版（方图会被 `contain` 缩在格子中间），
-        // 后者给 540/720/1200 档位。裸 `NetworkImage` 还缺磁盘缓存与 in-flight
-        // 去重，瀑布流滚动会反复下载。
-        cover: pixivProportionalThumbUrl(comic.cover),
-        fallbackCover: comic.cover,
-        coverCandidatesBuilder: (edge) =>
-            pixivWaterfallThumbUrls(comic.cover, targetLongestEdge: edge),
-        coverRenditions: coverRenditions,
-        imageHeaders:
-            widget.source.imageHeadersBuilder?.call(comic) ?? const {},
-        author: resolveSourceAuthors(
-          source: widget.source.key,
-          flatTags: comic.tags,
-          fallbackAuthor: comic.subTitle,
-        ).join(', '),
-        pageCount: brief?.pageCount ?? 0,
-        width: width,
-        height: height,
-        tags: comic.tags,
-        // 换卡后 `readOnlineComicTileDisplayConfig()`（online 档）不再生效，
-        // 改读与推荐页/搜索页同一套 `recommendTags`（067 §5.5「卡片配置」）。
-        tagConfig: readComicTileDisplaySettings().recommendTags,
-        onTap: () => _openComic(comic),
-        onLongPress: () => _showComicMenu(comic, canRemove),
-        // 不传 onToggleFavorite：取消收藏是破坏性操作，唯一入口保持
-        // "长按 → 菜单 → 确认框"，滚动中不会误触。
+      child: _buildBatchSelectableCard(
+        comic,
+        OnlineWaterfallCard(
+          coverIdentity: CoverIdentity.fromSource(widget.source.key, comic.id),
+          requestCategory: CoverOwnerKind.networkFavorite,
+          title: comic.title,
+          // 封面必须经 `pixivProportionalThumbUrl` + `pixivWaterfallThumbUrls`：
+          // 前者把 `250x250` 方图改成保比例版（方图会被 `contain` 缩在格子中间），
+          // 后者给 540/720/1200 档位。裸 `NetworkImage` 还缺磁盘缓存与 in-flight
+          // 去重，瀑布流滚动会反复下载。
+          cover: pixivProportionalThumbUrl(comic.cover),
+          fallbackCover: comic.cover,
+          coverCandidatesBuilder: (edge) =>
+              pixivWaterfallThumbUrls(comic.cover, targetLongestEdge: edge),
+          coverRenditions: coverRenditions,
+          imageHeaders:
+              widget.source.imageHeadersBuilder?.call(comic) ?? const {},
+          author: resolveSourceAuthors(
+            source: widget.source.key,
+            flatTags: comic.tags,
+            fallbackAuthor: comic.subTitle,
+          ).join(', '),
+          pageCount: brief?.pageCount ?? 0,
+          width: width,
+          height: height,
+          tags: comic.tags,
+          // 换卡后 `readOnlineComicTileDisplayConfig()`（online 档）不再生效，
+          // 改读与推荐页/搜索页同一套 `recommendTags`（067 §5.5「卡片配置」）。
+          tagConfig: readComicTileDisplaySettings().recommendTags,
+          onTap: () => _handleComicTap(comic),
+          onLongPress: () => _handleComicLongPress(comic),
+          onSecondaryTap: (_) => _showComicMenu(comic, canRemove),
+          // 不传 onToggleFavorite：取消收藏是破坏性操作，唯一入口保持
+          // "更多 → 取消收藏 → 确认框"，滚动中不会误触。
+        ),
+        canRemove: canRemove,
+        // Pixiv 瀑布流：卡片根有 `Padding(all: 3)`，覆盖层同量内缩才贴住
+        // 卡片内容矩形（封面圆角 8）；不分档。
+        geometry: SelectionCoverGeometry.forWaterfallCard(),
       ),
     );
   }
@@ -1278,40 +1700,6 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     } catch (_) {
       // 标签采集是诊断侧数据，不得影响收藏列表。
     }
-  }
-
-  /// 长按菜单（原内联在 `DownloadedComicTile.onLongTap` 里，逐字搬出）。
-  ///
-  /// 两个分支（Pixiv 瀑布流 / 其它源网格）共用同一份实现，避免两处文案与
-  /// `Navigator.pop` 顺序各自演化。
-  void _showComicMenu(BaseComic comic, bool canRemove) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.playlist_add),
-              title: Text('转存本地'.tl),
-              onTap: () {
-                Navigator.pop(ctx);
-                _copyToLocal(context, comic);
-              },
-            ),
-            if (canRemove)
-              ListTile(
-                leading: const Icon(Icons.bookmark_remove_outlined),
-                title: Text('取消收藏'.tl),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _removeFavorite(comic);
-                },
-              ),
-          ],
-        ),
-      ),
-    );
   }
 }
 

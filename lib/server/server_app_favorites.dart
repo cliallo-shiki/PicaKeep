@@ -84,6 +84,7 @@ extension ServerAppFavorites on PicaKeepAdminServer {
               throw const _FavoriteWriteFailure(
                 code: 'favorite_write_failed',
                 message: '收藏未能写入该收藏夹，请稍后重试',
+                retryable: true,
               );
             }
           },
@@ -502,6 +503,9 @@ extension ServerAppFavorites on PicaKeepAdminServer {
 ///
 /// 典型场景：`addComicAsync` 返回 `LocalFavoriteAddStatus.failed`（夹不存在、
 /// 存储已切换）。它不是参数错误，但也不能报 200 —— 客户端据此提示"稍后重试"。
+///
+/// `retryable` 表示重试同一请求是否可能成功。当前唯一的构造点都是可重试失败，
+/// 故默认 `true`；该可选参数保留给未来"业务失败但重试无意义"的场景，不要删。
 class _FavoriteWriteFailure implements Exception {
   const _FavoriteWriteFailure({
     required this.code,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,10 @@ import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart'
+    show CoverMotionPageHost, CoverMotionScope;
+import 'package:picakeep/foundation/cover_network_favorite_owners.dart'
+    show synchronizeNetworkFavoriteCoverOwners;
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 
@@ -24,6 +29,7 @@ import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/favorites/network_favorites_page.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
+import 'support/cover_lifecycle_fixture.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  067 P2：Pixiv 网络收藏瀑布流
@@ -161,7 +167,10 @@ void main() {
 
   tearDownAll(() async {
     HistoryManager().dispose();
-    LocalFavoritesManager().dispose();
+    await LocalFavoritesManager().dispose();
+    await synchronizeNetworkFavoriteCoverOwners(dataRoot: App.dataPath);
+    final ledger = File('${App.dataPath}/cover_lifecycle/ledger.db');
+    if (await ledger.exists()) await closeCoverLifecycleFixture();
     PathProviderPlatform.instance = paths;
     await temp.delete(recursive: true);
   });
@@ -209,17 +218,17 @@ void main() {
   SliverMasonryGrid masonry(WidgetTester tester) =>
       tester.widget<SliverMasonryGrid>(find.byType(SliverMasonryGrid));
 
-  int columns(WidgetTester tester) =>
-      (masonry(tester).gridDelegate
-              as SliverSimpleGridDelegateWithFixedCrossAxisCount)
-          .crossAxisCount;
+  int columns(WidgetTester tester) => (masonry(tester).gridDelegate
+          as SliverSimpleGridDelegateWithFixedCrossAxisCount)
+      .crossAxisCount;
 
   Finder card(String id) => find.byKey(ValueKey('pixiv-favorite-item-$id'));
 
   group('P2 · Pixiv 收藏瀑布流', () {
     testWidgets('390dp 下 2/3 列真实生效，且改列数不重新联网', (tester) async {
-      final fixture = _Favorites(items: [for (var i = 0; i < 6; i++) _pixiv('$i')])
-        ..build();
+      final fixture =
+          _Favorites(items: [for (var i = 0; i < 6; i++) _pixiv('$i')])
+            ..build();
       await pump(tester, fixture);
 
       expect(columns(tester), 2);
@@ -234,6 +243,69 @@ void main() {
       expect(columns(tester), 3);
       expect(fixture.loads, hasLength(1),
           reason: '032 §R8：监听回调里只允许重读列数并 setState，禁止 _load');
+    });
+
+    for (final sourceKey in ['pixiv', 'jm']) {
+      testWidgets('$sourceKey 下拉刷新成功后推进展示周期', (tester) async {
+        final comic = sourceKey == 'pixiv' ? _pixiv('cycle') : _jmComic;
+        var loads = 0;
+        final fixture = _Favorites(
+          key: sourceKey,
+          items: [comic],
+          loader: (_) async {
+            loads++;
+            return Res<List<BaseComic>>([comic], subData: 1);
+          },
+        )..build();
+        await pump(tester, fixture);
+
+        final hostFinder = find.byType(CoverMotionPageHost);
+        final revisionBefore =
+            tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey;
+        await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+        await tester.pumpAndSettle();
+
+        expect(loads, 2);
+        expect(
+          tester.widget<CoverMotionPageHost>(hostFinder).presentationScopeKey,
+          isNot(revisionBefore),
+        );
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('失败刷新和错误重试都不推进展示周期', (tester) async {
+      final comic = _pixiv('failed-refresh');
+      var loads = 0;
+      final fixture = _Favorites(
+        items: [comic],
+        loader: (_) async {
+          loads++;
+          if (loads == 2) {
+            return const Res<List<BaseComic>>.error('刷新失败');
+          }
+          return Res<List<BaseComic>>([comic], subData: 1);
+        },
+      )..build();
+      await pump(tester, fixture);
+      final revisionBefore = tester
+          .widget<CoverMotionPageHost>(find.byType(CoverMotionPageHost))
+          .presentationScopeKey;
+
+      await tester.drag(find.byType(RefreshIndicator), const Offset(0, 400));
+      await tester.pumpAndSettle();
+      expect(find.text('刷新失败'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+
+      expect(loads, 3);
+      expect(
+        tester
+            .widget<CoverMotionPageHost>(find.byType(CoverMotionPageHost))
+            .presentationScopeKey,
+        revisionBefore,
+      );
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('不同比例不错位，同一列紧接其上', (tester) async {
@@ -274,8 +346,8 @@ void main() {
       final fixture = _Favorites(items: [_pixiv('nosize')])..build();
       await pump(tester, fixture);
 
-      final card = tester.widget<OnlineWaterfallCard>(
-          find.byType(OnlineWaterfallCard));
+      final card =
+          tester.widget<OnlineWaterfallCard>(find.byType(OnlineWaterfallCard));
       expect(card.width, isNull);
       expect(card.height, isNull);
       // 3:4 兜底，不是 0、不是 NaN。
@@ -348,10 +420,65 @@ void main() {
 
       expect(fixture.loads, [(1, null), (2, null)]);
       expect(masonry(tester).delegate.estimatedChildCount, 30);
-      expect(tester.widget<CustomScrollView>(waterfall).controller, same(scroll));
+      expect(
+          tester.widget<CustomScrollView>(waterfall).controller, same(scroll));
       expect(tester.renderObject(find.byType(SliverMasonryGrid)), same(layout));
       expect(scroll.offset, closeTo(offset, .01));
       expect(tester.getTopLeft(anchor).dy, closeTo(anchorTop, .01));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('续页后滚回已播旧卡不重播整卡入场', (tester) async {
+      final nextPage = Completer<Res<List<BaseComic>>>();
+      final fixture = _Favorites(
+        loader: (page) async {
+          if (page == 1) {
+            return Res<List<BaseComic>>([
+              for (var i = 0; i < 24; i++)
+                _pixiv('replay-$i', width: 800, height: 1200),
+            ], subData: 2);
+          }
+          return nextPage.future;
+        },
+      )..build();
+      await pump(tester, fixture);
+
+      final waterfall =
+          find.byKey(const ValueKey('pixiv-network-favorites-waterfall'));
+      final scroll = tester.widget<CustomScrollView>(waterfall).controller!;
+      final oldCard = card('replay-0');
+      expect(oldCard, findsOneWidget);
+      await tester.pumpAndSettle();
+      final oldCardTop = tester.getTopLeft(oldCard).dy;
+      final coverCard = tester.widget<OnlineWaterfallCard>(find.descendant(
+        of: oldCard,
+        matching: find.byType(OnlineWaterfallCard),
+      ));
+      final motionId = coverCard.coverIdentity?.key ??
+          'waterfall|${coverCard.title}|${coverCard.author}';
+      final initialScope = CoverMotionScope.of(tester.element(oldCard));
+      expect(initialScope.playedIds, contains(motionId));
+
+      scroll.jumpTo(scroll.position.maxScrollExtent - 100);
+      await tester.pump();
+      expect(oldCard, findsNothing, reason: '首屏旧卡应已被真实 sliver 销毁');
+      expect(fixture.loads, [(1, null), (2, null)]);
+
+      nextPage.complete(Res<List<BaseComic>>([
+        for (var i = 0; i < 6; i++)
+          _pixiv('replay-next-$i', width: 800, height: 1200),
+      ], subData: 2));
+      await tester.pumpAndSettle();
+      expect(masonry(tester).delegate.estimatedChildCount, 30);
+
+      scroll.jumpTo(0);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(oldCard, findsOneWidget);
+      final restoredScope = CoverMotionScope.of(tester.element(oldCard));
+      expect(restoredScope.itemScopeKey, initialScope.itemScopeKey);
+      expect(restoredScope.playedIds, contains(motionId));
+      expect(tester.getTopLeft(oldCard).dy, closeTo(oldCardTop, .5));
       expect(tester.takeException(), isNull);
     });
 
@@ -413,7 +540,7 @@ void main() {
       expect(find.byType(SliverMasonryGrid), findsNothing);
     });
 
-    testWidgets('长按 → 取消收藏 → 确认后该条消失且不留空洞', (tester) async {
+    testWidgets('桌面右键更多操作 → 取消收藏 → 确认后该条消失且不留空洞', (tester) async {
       final fixture = _Favorites(items: [
         _pixiv('keep', width: 800, height: 1200),
         _pixiv('drop', width: 800, height: 1200),
@@ -423,7 +550,15 @@ void main() {
       expect(find.byType(OnlineWaterfallCard), findsNWidgets(2));
       final layout = tester.renderObject(find.byType(SliverMasonryGrid));
 
-      await tester.longPress(card('drop'));
+      expect(
+        find.byKey(const ValueKey('network-favorite-more:pixiv::drop')),
+        findsNothing,
+        reason: '卡片上不再覆盖圆形更多按钮',
+      );
+      await tester.tap(
+        find.byType(OnlineWaterfallCard).last,
+        buttons: kSecondaryMouseButton,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ListTile, '取消收藏'));
       await tester.pumpAndSettle();
@@ -435,7 +570,8 @@ void main() {
       expect(card('keep'), findsOneWidget);
       expect(find.byType(OnlineWaterfallCard), findsOneWidget);
       expect(tester.renderObject(find.byType(SliverMasonryGrid)),
-          isNot(same(layout)), reason: '删除改变已有 index，仍须重建列高缓存');
+          isNot(same(layout)),
+          reason: '删除改变已有 index，仍须重建列高缓存');
       // 顺序 Key 换了 → masonry 整组重建，滚动范围随条目缩短。
       final scroll = tester
           .widget<CustomScrollView>(
@@ -445,14 +581,18 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('瀑布流没有单击爱心（取消收藏只能走长按菜单）', (tester) async {
-      final fixture = _Favorites(items: [_pixiv('noh', width: 800, height: 1200)])
-        ..build();
+    testWidgets('瀑布流没有单击爱心或圆形更多按钮', (tester) async {
+      final fixture =
+          _Favorites(items: [_pixiv('noh', width: 800, height: 1200)])..build();
       await pump(tester, fixture);
 
       expect(find.byKey(const ValueKey('waterfall-favorite')), findsNothing);
-      final card = tester.widget<OnlineWaterfallCard>(
-          find.byType(OnlineWaterfallCard));
+      expect(
+        find.byKey(const ValueKey('network-favorite-more:pixiv::noh')),
+        findsNothing,
+      );
+      final card =
+          tester.widget<OnlineWaterfallCard>(find.byType(OnlineWaterfallCard));
       expect(card.onToggleFavorite, isNull);
     });
   });
@@ -462,8 +602,7 @@ void main() {
         (tester) async {
       final fixture = _Favorites(
         key: 'jm',
-        loader: (_) async =>
-            const Res<List<BaseComic>>([_jmComic], subData: 1),
+        loader: (_) async => const Res<List<BaseComic>>([_jmComic], subData: 1),
       )..build();
       await pump(tester, fixture);
 
@@ -478,8 +617,7 @@ void main() {
     testWidgets('改列数设置不会让 jm 变瀑布流', (tester) async {
       final fixture = _Favorites(
         key: 'jm',
-        loader: (_) async =>
-            const Res<List<BaseComic>>([_jmComic], subData: 1),
+        loader: (_) async => const Res<List<BaseComic>>([_jmComic], subData: 1),
       )..build();
       await pump(tester, fixture);
       appdata.settings[illustWaterfallColumnsSettingIndex] = '3';

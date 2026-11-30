@@ -20,21 +20,33 @@
 library;
 
 import 'dart:ffi';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:dio/dio.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
+import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
+import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart';
+import 'package:picakeep/pages/online_comic/chapter_download_selection.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 
@@ -49,12 +61,69 @@ class _Paths extends PathProviderPlatform {
   Future<String?> getApplicationCachePath() async => p.join(root, 'cache');
 }
 
-FavoriteItem _item(String target) => FavoriteItem(
+class _PicacgAdapter implements HttpClientAdapter {
+  _PicacgAdapter(this.comicId);
+
+  final String comicId;
+  final requests = <RequestOptions>[];
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    requests.add(options);
+    final path = options.uri.path;
+    late final Object body;
+    late final int status;
+    if (path == '/comics/$comicId') {
+      status = 200;
+      body = {
+        'data': {
+          'comic': {
+            '_id': comicId,
+            'title': '批量选章作品',
+            'epsCount': 2,
+            'pagesCount': 0,
+            'thumb': <String, String>{},
+          },
+        },
+      };
+    } else if (path == '/comics/$comicId/eps') {
+      status = 200;
+      body = {
+        'data': {
+          'eps': {
+            'pages': 1,
+            'docs': [
+              {'title': '第一章'},
+              {'title': '第二章'},
+            ],
+          },
+        },
+      };
+    } else if (path == '/comics/$comicId/recommendation') {
+      status = 200;
+      body = {
+        'data': {'comics': <Object>[]},
+      };
+    } else {
+      status = 404;
+      body = {'error': 'fixture endpoint not found'};
+    }
+    return ResponseBody.fromString(jsonEncode(body), status, headers: {
+      'content-type': ['application/json'],
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+FavoriteItem _item(String target, {FavoriteType? type}) => FavoriteItem(
       target: target,
       name: '收藏条目 $target',
       coverPath: '',
       author: '',
-      type: FavoriteType.jm,
+      type: type ?? FavoriteType.jm,
       tags: const <String>[],
     );
 
@@ -65,6 +134,9 @@ Future<void> _flush(WidgetTester tester, [int count = 1]) async {
     await tester.pump(const Duration(milliseconds: 20));
   }
 }
+
+Future<void> _tapIO(WidgetTester tester, Finder control) =>
+    tester.runAsync(() => tester.tap(control));
 
 Future<void> _until(
     WidgetTester tester, bool Function() ready, String reason) async {
@@ -106,6 +178,7 @@ void main() {
     // 的插件通道，用假实现 + `App.init(dataPathOverride:)` 把它指到临时目录。
     PathProviderPlatform.instance = _Paths(workspace.path);
     await App.init(dataPathOverride: p.join(workspace.path, 'app'));
+    await ComicSource.init();
   });
 
   tearDownAll(() async {
@@ -151,6 +224,7 @@ void main() {
   });
 
   tearDown(() async {
+    PicacgNetwork().dioFactoryOverride = null;
     // 顺序是硬约束：页面链路会让组服务在本例的 `root` 下开 sidecar（含 WAL），
     // 必须先让它 settle 在飞操作并**关库**，再关 legacy 句柄，最后复位单例。
     // `dispose()` 之后 `init()` 会直接以「收藏分组服务已关闭」失败，而下一例
@@ -177,6 +251,13 @@ void main() {
   });
 
   testWidgets('主入口：选中后装饰符合设计规范，且卡片 Rect 不因选中变化', (tester) async {
+    await tester.runAsync(() async {
+      await manager.deleteComic('t', _item('1472970'));
+      await manager.addComic(
+        't',
+        _item('1472970', type: const FavoriteType(9999)),
+      );
+    });
     final selected = <FavoriteItem>[];
     await tester.pumpWidget(MaterialApp(
       theme: ThemeData(colorSchemeSeed: Colors.purple),
@@ -201,10 +282,20 @@ void main() {
         reason: '描边宽度必须常驻，否则选中瞬间会跳布局');
 
     final sizeBefore = tester.getSize(frame);
-    // 长按进入多选（真实用户路径）。
+    expect(find.text('整理收藏'), findsNothing, reason: '长按直接进入原选择工具栏后不再需要独立整理入口');
     await tester.longPress(find.text('收藏条目 1472970'));
     await _flush(tester, 20);
     expect(selected.length, 1, reason: '长按必须真实选中该条目');
+    expect(find.byIcon(Icons.drive_file_move_outline), findsOneWidget,
+        reason: '新增下载入口不得移除原批量移动能力');
+    expect(find.byIcon(Icons.copy_all_outlined), findsOneWidget,
+        reason: '新增下载入口不得移除原批量复制能力');
+    await tester.tap(find.byIcon(Icons.more_horiz));
+    await tester.pumpAndSettle();
+    expect(find.text('下载选中'), findsOneWidget);
+    expect(find.text('更新信息'), findsOneWidget);
+    await tester.tapAt(const Offset(8, 8));
+    await tester.pumpAndSettle();
 
     final decoration = _frameDecoration(tester, _frameDecorationOf(frame));
     expect(decoration.borderRadius, BorderRadius.circular(12),
@@ -223,6 +314,198 @@ void main() {
         reason: '选中前后卡片尺寸必须完全相等（065 明确修掉的 1.2px 副作用）');
 
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('右键提供选择入口，不可下载项仍可整理且选择可取消', (tester) async {
+    final unsupported = _item(
+      'local-only-unsupported',
+      type: const FavoriteType(9999),
+    );
+    await tester.runAsync(() => manager.addComic('t', unsupported));
+    final selected = <FavoriteItem>[];
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: App.navigatorKey,
+      home: Scaffold(
+        body: ComicsPageView(folder: 't', selectedComics: selected),
+      ),
+    ));
+    await _until(
+      tester,
+      () => find.text('收藏条目 local-only-unsupported').evaluate().isNotEmpty,
+      '未知本地收藏应显示在内容列表中',
+    );
+
+    final tile = find.text('收藏条目 local-only-unsupported');
+    await tester.tap(tile, buttons: kSecondaryMouseButton);
+    await _flush(tester, 20);
+    expect(find.text('多选下载'), findsOneWidget, reason: '普通态右键菜单提供与长按相同的下载选择入口');
+    await tester.tap(find.text('多选下载'));
+    await _flush(tester, 20);
+    expect(selected, contains(unsupported), reason: '未知来源不能入队，但仍可移动、复制或删除');
+    expect(find.byIcon(Icons.drive_file_move_outline), findsOneWidget);
+    expect(find.byIcon(Icons.copy_all_outlined), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close).first);
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty, reason: '关闭选择工具栏应清空当前选中项');
+    await _flush(tester, 20);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('本地收藏多章作品延后选章：取消保留选择，确认后入队', (tester) async {
+    tester.view.physicalSize = const ui.Size(800, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const comicId = 'local-batch-chapter-fixture';
+    final comic = _item(comicId, type: FavoriteType.picacg);
+    await tester.runAsync(() => manager.addComic('t', comic));
+
+    final source = ComicSource.require('picacg');
+    final oldToken = source.data['token'];
+    final oldSettings = List<String>.of(appdata.settings);
+    final sourceSettings = ComicSourceSettings.fromSettings(appdata.settings)
+      ..enabled['picacg'] = true;
+    sourceSettings.writeTo(appdata.settings);
+    source.data['token'] = 'fixture-token';
+    final adapter = _PicacgAdapter(comicId);
+    PicacgNetwork().dioFactoryOverride =
+        (options) => Dio(options)..httpClientAdapter = adapter;
+    final downloads = OnlineDownloadManager.instance;
+
+    try {
+      final selected = <FavoriteItem>[];
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: App.navigatorKey,
+        home: Scaffold(
+          body: ComicsPageView(folder: 't', selectedComics: selected),
+        ),
+      ));
+      await _until(
+        tester,
+        () => find.text('收藏条目 $comicId').evaluate().isNotEmpty,
+        'Picacg 收藏应显示在本地列表',
+      );
+
+      await tester.longPress(find.text('收藏条目 $comicId'));
+      expect(
+        selected,
+        contains(comic),
+        reason: '长按只进入多选并选中作品',
+      );
+      expect(
+        find.byType(ChapterDownloadSelection),
+        findsNothing,
+        reason: '选择作品时不应提前打开章节选择器',
+      );
+
+      final sessionFinder = find.byWidgetPredicate(
+        (widget) =>
+            widget is AnimatedBuilder &&
+            widget.animation is BatchDownloadSession,
+      );
+      BatchDownloadSession session() =>
+          tester.widget<AnimatedBuilder>(sessionFinder.first).animation
+              as BatchDownloadSession;
+      // 「更多操作」自 2026-11-29 起是 `IconButton` + 卡片面板（换掉了
+      // `PopupMenuButton`，见 `local_favorites.dart` 的 `_showMoreActionsPanel`）。
+      // 面板行用共享的 `LibraryViewSelectorTile` 渲染，所以这里按该组件取行、
+      // 读 `entry.enabled`——断言语义与改版前一致：准备完成后「下载选中」可用。
+      final moreActions = find.byIcon(Icons.more_horiz);
+      final downloadRow = find.ancestor(
+        of: find.text('下载选中'),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is LibraryViewSelectorTile<Object?>,
+        ),
+      );
+      bool downloadRowEnabled() => tester
+          .widget<LibraryViewSelectorTile<Object?>>(downloadRow.first)
+          .entry
+          .enabled;
+
+      Future<void> submitDownload() async {
+        await _until(
+          tester,
+          () => session().selections.any((selection) =>
+              selection.state == BatchDownloadPreparationState.ready),
+          '作品信息准备完成后下载入口应可用',
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.tap(moreActions.first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        await _until(
+          tester,
+          () => downloadRow.evaluate().isNotEmpty && downloadRowEnabled(),
+          '下载选中面板行应处于可用状态',
+        );
+        await tester.tap(downloadRow);
+        await tester.pump();
+        await _until(
+          tester,
+          () => find.byType(ChapterDownloadSelection).evaluate().isNotEmpty,
+          '提交后打开章节选择器',
+        );
+      }
+
+      await submitDownload();
+      await _until(
+        tester,
+        () =>
+            find.text('第一章').evaluate().isNotEmpty &&
+            find.text('第二章').evaluate().isNotEmpty,
+        '受控详情应加载两章供选择',
+      );
+      await _flush(tester, 20);
+      expect(
+        downloads.tasks.where((task) => task.taskId == comicId),
+        isEmpty,
+        reason: '打开选择器不能提前入队',
+      );
+
+      await _tapIO(tester, find.text('取消').last);
+      await _flush(tester, 20);
+      expect(selected, contains(comic), reason: '取消选章应保留当前作品选择');
+      expect(
+        downloads.tasks.where((task) => task.taskId == comicId),
+        isEmpty,
+        reason: '取消章节选择后仍不能入队',
+      );
+
+      await submitDownload();
+      await _until(
+        tester,
+        () => find.byType(ChapterDownloadSelection).evaluate().isNotEmpty,
+        '再次提交应沿用原作品计划并重新打开章节选择器',
+      );
+      await _until(
+        tester,
+        () =>
+            find.text('第一章').evaluate().isNotEmpty &&
+            find.text('第二章').evaluate().isNotEmpty,
+        '章节选项应完成加载',
+      );
+      await _flush(tester, 20);
+      await _tapIO(tester, find.text('第一章'));
+      await _tapIO(tester, find.text('第二章'));
+      await tester.pump();
+      await _tapIO(tester, find.text('暂存所选（2）'));
+      await _until(
+        tester,
+        () => downloads.tasks.any((task) => task.taskId == comicId),
+        '确认章节后由本次最终操作加入原下载队列',
+      );
+      final task =
+          downloads.tasks.singleWhere((task) => task.taskId == comicId);
+      expect(task.requestedChapters, [0, 1]);
+    } finally {
+      downloads.pauseAll();
+      downloads.removeAll([comicId]);
+      source.data.remove('token');
+      if (oldToken != null) source.data['token'] = oldToken;
+      appdata.settings
+        ..clear()
+        ..addAll(oldSettings);
+      PicacgNetwork().dioFactoryOverride = null;
+    }
   });
 
   testWidgets('第二处：ReorderableBuilder 的 item Key 移到组件根上', (tester) async {

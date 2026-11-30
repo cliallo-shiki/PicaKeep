@@ -9,6 +9,7 @@ import 'declarative_identity.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
+import 'package:picakeep/foundation/local_search_core.dart';
 import 'package:picakeep/foundation/local_favorite_group_models.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:sqlite3/sqlite3.dart';

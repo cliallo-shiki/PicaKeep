@@ -89,7 +89,7 @@ void main() {
   });
 
   /// 用**同一批真实目录**打开服务与 manager（这就是“重启”）。
-  Future<void> _openFresh({List<String>? roots}) async {
+  Future<void> openFresh({List<String>? roots}) async {
     final dataRoots = roots ?? <String>[primary.path];
     // 先固定 sidecar 上下文，再让 manager 打开 legacy 两库：否则 manager 的
     // prepareForManagerInitialization 会先按 ambient 目录开一次服务，测试的
@@ -109,19 +109,19 @@ void main() {
     groups = await Directory('$base/groups').create(recursive: true);
     contexts = await Directory('$base/contexts').create(recursive: true);
     setManagedDataRootOverride(primary.path);
-    await _openFresh();
+    await openFresh();
   });
 
   /// 模拟进程重启：关掉句柄与内存状态，但**保留盘上的库与 journal**。
-  Future<void> _restart({List<String>? roots}) async {
+  Future<void> restart({List<String>? roots}) async {
     LocalFavoriteGroupService.debugSetOperationGate(null);
     LocalFavoriteGroupService.debugSetCommitWindowHook(null);
     await manager.dispose();
     await service.debugReset();
-    await _openFresh(roots: roots);
+    await openFresh(roots: roots);
   }
 
-  String _journalPhase(String opId) {
+  String journalPhase(String opId) {
     final db = sqlite3.open('${groups.path}/local_favorite_groups.db');
     try {
       final rows =
@@ -132,10 +132,10 @@ void main() {
     }
   }
 
-  Future<String?> _journalReceipt(String opId) async =>
+  Future<String?> journalReceipt(String opId) async =>
       (await service.storeOrNull?.findJournal(opId))?.receiptJson;
 
-  String? _bindingGroup(String folder, {String? rootPath}) {
+  String? bindingGroup(String folder, {String? rootPath}) {
     final db = sqlite3.open('${groups.path}/local_favorite_groups.db',
         mode: OpenMode.readOnly);
     try {
@@ -150,7 +150,7 @@ void main() {
     }
   }
 
-  List<String> _legacyTables({String? rootPath}) {
+  List<String> legacyTables({String? rootPath}) {
     final db = sqlite3.open('${rootPath ?? primary.path}/local_favorite.db');
     try {
       return db
@@ -163,7 +163,7 @@ void main() {
   }
 
   /// 直接在某个根里建一张同名物理夹表（模拟外部写者/真实第二根）。
-  void _createPhysicalFolder(String rootPath, String folder) {
+  void createPhysicalFolder(String rootPath, String folder) {
     final db = sqlite3.open('$rootPath/local_favorite.db');
     try {
       db.execute('CREATE TABLE "$folder"(target text, name TEXT, author TEXT, '
@@ -176,7 +176,7 @@ void main() {
 
   /// 提前挂上错误监听：被测 Future 可能在断言前完成，避免 unhandled async error
   /// 污染测试 zone。
-  Future<Object?> _guard(Future<void> future) =>
+  Future<Object?> guard(Future<void> future) =>
       future.then<Object?>((_) => null, onError: (Object error) => error);
 
   group('物理 commit 后 metadata 前崩溃', () {
@@ -200,18 +200,18 @@ void main() {
         throwsA(isA<StateError>()),
       );
       expect(gateHits, 1, reason: 'copy legacyApplied gate必须真实命中一次');
-      expect(_legacyTables(), contains('Src（副本）'));
-      expect(_journalPhase(opId), 'legacyApplied');
+      expect(legacyTables(), contains('Src（副本）'));
+      expect(journalPhase(opId), 'legacyApplied');
       expect(service.hasFolder('Src（副本）'), isFalse);
 
-      await _restart();
+      await restart();
 
-      expect(_journalPhase(opId), 'committed');
+      expect(journalPhase(opId), 'committed');
       expect(service.hasFolder('Src（副本）'), isTrue);
       expect(service.groupIdOfFolder('Src（副本）'), alpha);
       expect(service.getAllComics('Src（副本）'), hasLength(2));
       expect(service.isRestricted, isFalse);
-      final recoveredReceipt = await _journalReceipt(opId);
+      final recoveredReceipt = await journalReceipt(opId);
       expect(recoveredReceipt, isNotNull);
 
       final retry = await service.copyFolder(
@@ -221,7 +221,7 @@ void main() {
       );
       expect(retry.reusedExisting, isTrue);
       expect(retry.folderName, 'Src（副本）');
-      expect(await _journalReceipt(opId), recoveredReceipt);
+      expect(await journalReceipt(opId), recoveredReceipt);
       // 只补了一次：没有“副本2”。
       expect(
         service.allFolders
@@ -247,10 +247,10 @@ void main() {
         throwsA(isA<StateError>()),
       );
       expect(gateHits, 1, reason: 'create legacyApplied gate必须真实命中一次');
-      expect(_legacyTables(), contains('Fresh'));
+      expect(legacyTables(), contains('Fresh'));
       expect(service.hasFolder('Fresh'), isFalse);
 
-      await _restart();
+      await restart();
       expect(service.hasFolder('Fresh'), isTrue);
       expect(service.groupIdOfFolder('Fresh'), alpha);
     });
@@ -273,25 +273,25 @@ void main() {
       );
       expect(gateHits, 1, reason: 'prepared gate必须真实命中一次');
       expect(gatedOpId, opId);
-      expect(_journalPhase(opId), 'prepared');
-      expect(_legacyTables(), isNot(contains('Fresh')));
+      expect(journalPhase(opId), 'prepared');
+      expect(legacyTables(), isNot(contains('Fresh')));
 
-      await _restart();
+      await restart();
 
-      expect(_journalPhase(opId), 'committed');
-      expect(_legacyTables().where((table) => table == 'Fresh'), hasLength(1));
+      expect(journalPhase(opId), 'committed');
+      expect(legacyTables().where((table) => table == 'Fresh'), hasLength(1));
       expect(service.hasFolder('Fresh'), isTrue);
       expect(manager.folderNames, contains('Fresh'));
       expect(service.groupIdOfFolder('Fresh'), alpha);
       expect(service.isRestricted, isFalse);
-      final recoveredReceipt = await _journalReceipt(opId);
+      final recoveredReceipt = await journalReceipt(opId);
       expect(recoveredReceipt, isNotNull);
 
       // 再次重开同一sidecar必须保留同一提交收据，不重复创建物理夹。
-      await _restart();
-      expect(_journalPhase(opId), 'committed');
-      expect(await _journalReceipt(opId), recoveredReceipt);
-      expect(_legacyTables().where((table) => table == 'Fresh'), hasLength(1));
+      await restart();
+      expect(journalPhase(opId), 'committed');
+      expect(await journalReceipt(opId), recoveredReceipt);
+      expect(legacyTables().where((table) => table == 'Fresh'), hasLength(1));
       expect(service.groupIdOfFolder('Fresh'), alpha);
     });
 
@@ -317,14 +317,14 @@ void main() {
       expect(gateHits, 1, reason: '改名legacyApplied gate必须真实命中一次');
       final actualOpId = opId!;
       expect(actualOpId, isNotEmpty);
-      expect(_journalPhase(actualOpId), 'legacyApplied');
-      expect(_legacyTables(), contains('New'));
-      expect(_legacyTables(), isNot(contains('Old')));
-      expect(_bindingGroup('Old'), alpha);
-      expect(_bindingGroup('New'), isNull);
+      expect(journalPhase(actualOpId), 'legacyApplied');
+      expect(legacyTables(), contains('New'));
+      expect(legacyTables(), isNot(contains('Old')));
+      expect(bindingGroup('Old'), alpha);
+      expect(bindingGroup('New'), isNull);
 
-      await _restart();
-      expect(_journalPhase(actualOpId), 'committed');
+      await restart();
+      expect(journalPhase(actualOpId), 'committed');
       expect(service.hasFolder('New'), isTrue);
       expect(service.hasFolder('Old'), isFalse);
       expect(service.groupIdOfFolder('New'), alpha);
@@ -352,12 +352,12 @@ void main() {
       expect(gateHits, 1, reason: '删除legacyApplied gate必须真实命中一次');
       final actualOpId = opId!;
       expect(actualOpId, isNotEmpty);
-      expect(_journalPhase(actualOpId), 'legacyApplied');
-      expect(_legacyTables(), isNot(contains('Doomed')));
-      expect(_bindingGroup('Doomed'), alpha);
+      expect(journalPhase(actualOpId), 'legacyApplied');
+      expect(legacyTables(), isNot(contains('Doomed')));
+      expect(bindingGroup('Doomed'), alpha);
 
-      await _restart();
-      expect(_journalPhase(actualOpId), 'committed');
+      await restart();
+      expect(journalPhase(actualOpId), 'committed');
       expect(service.hasFolder('Doomed'), isFalse);
       expect(service.snapshot.groupById(alpha)?.folderCount, 0);
       expect(service.isRestricted, isFalse);
@@ -368,9 +368,9 @@ void main() {
     test('双opened根第一根physicalCommitted故障：第二根未写、journal未legacyApplied，重启完成',
         () async {
       // 两根都真的存在同名逻辑夹：rename 会对每个打开的根各做一次物理提交。
-      _createPhysicalFolder(primary.path, 'Merge');
-      _createPhysicalFolder(secondary.path, 'Merge');
-      await _restart(roots: <String>[primary.path, secondary.path]);
+      createPhysicalFolder(primary.path, 'Merge');
+      createPhysicalFolder(secondary.path, 'Merge');
+      await restart(roots: <String>[primary.path, secondary.path]);
       expect(manager.openedLegacyRoots, hasLength(2), reason: '前提：两个物理根都真实打开');
       await service.createGroup('Alpha');
       await service.ensureReady();
@@ -406,29 +406,29 @@ void main() {
       expect(opId, isNotNull);
       final actualOp = opId!;
       expect(hits, 1);
-      expect(_legacyTables(), contains('MergeRenamed'));
-      expect(_legacyTables(rootPath: secondary.path), contains('Merge'));
-      expect(_legacyTables(rootPath: secondary.path),
+      expect(legacyTables(), contains('MergeRenamed'));
+      expect(legacyTables(rootPath: secondary.path), contains('Merge'));
+      expect(legacyTables(rootPath: secondary.path),
           isNot(contains('MergeRenamed')));
-      expect(_journalPhase(actualOp), 'prepared',
+      expect(journalPhase(actualOp), 'prepared',
           reason: '第二根未提交前 journal 不得推进到 legacyApplied');
 
       release.complete();
-      final error = await _guard(pending);
+      final error = await guard(pending);
       LocalFavoriteGroupService.debugSetCommitWindowHook(null);
       expect(error, isA<StateError>());
-      expect(_journalPhase(actualOp), 'prepared');
-      expect(_legacyTables(), contains('MergeRenamed'));
-      expect(_legacyTables(rootPath: secondary.path),
+      expect(journalPhase(actualOp), 'prepared');
+      expect(legacyTables(), contains('MergeRenamed'));
+      expect(legacyTables(rootPath: secondary.path),
           isNot(contains('MergeRenamed')));
-      expect(_bindingGroup('Merge', rootPath: primary.path), isNull);
+      expect(bindingGroup('Merge', rootPath: primary.path), isNull);
 
-      await _restart(roots: <String>[primary.path, secondary.path]);
+      await restart(roots: <String>[primary.path, secondary.path]);
 
       // 重启后按 journal 完成第二根并补 binding，两根都不留第二个夹。
-      expect(_journalPhase(actualOp), 'committed');
+      expect(journalPhase(actualOp), 'committed');
       for (final root in <String>[primary.path, secondary.path]) {
-        final tables = _legacyTables(rootPath: root);
+        final tables = legacyTables(rootPath: root);
         expect(tables.where((name) => name == 'MergeRenamed'), hasLength(1),
             reason: '根 $root 必须只有一个改名后的夹');
         expect(tables, isNot(contains('Merge')));
@@ -479,19 +479,19 @@ void main() {
           'primary key (target, type))');
       db.dispose();
 
-      await _restart();
+      await restart();
       // 恢复不能猜：两名都保留，操作保持受限。
-      expect(_legacyTables(), containsAll(<String>['A', 'B']));
+      expect(legacyTables(), containsAll(<String>['A', 'B']));
       expect(service.isRestricted, isTrue);
       expect(service.restrictionReason, isNotNull);
-      expect(_journalPhase(actualOpId), isNot('committed'));
+      expect(journalPhase(actualOpId), isNot('committed'));
 
       // 冲突解除后，再次重启让恢复重跑同一 opId 并完成。
       final clean = sqlite3.open('${primary.path}/local_favorite.db');
       clean.execute('DROP TABLE "B"');
       clean.dispose();
-      await _restart();
-      expect(_journalPhase(actualOpId), 'committed');
+      await restart();
+      expect(journalPhase(actualOpId), 'committed');
       expect(service.isRestricted, isFalse);
       expect(service.hasFolder('B'), isTrue);
       expect(service.hasFolder('A'), isFalse);
@@ -526,7 +526,7 @@ void main() {
       db.execute('DELETE FROM "Src（副本）" WHERE target = ?', ['1']);
       db.dispose();
 
-      await _restart();
+      await restart();
       expect(service.isRestricted, isTrue);
       // 目标表没有被 drop/重建：仍是外部改过的那一行。
       final verify = sqlite3.open('${primary.path}/local_favorite.db');
@@ -570,8 +570,8 @@ void main() {
       expect(hits, 1);
 
       // 真实状态：journal 已经 committed、binding 已在组库、物理表已写入。
-      expect(_journalPhase(opId), 'committed');
-      expect(_bindingGroup('Src（副本）'), alpha.groupId);
+      expect(journalPhase(opId), 'committed');
+      expect(bindingGroup('Src（副本）'), alpha.groupId);
       final rowsDb = sqlite3.open('${primary.path}/local_favorite.db',
           mode: OpenMode.readOnly);
       final rowsBefore = rowsDb
@@ -580,20 +580,20 @@ void main() {
           .toList();
       rowsDb.dispose();
       expect(rowsBefore, <String>['1', '2']);
-      final receiptBefore = await _journalReceipt(opId);
+      final receiptBefore = await journalReceipt(opId);
       expect(receiptBefore, isNotNull);
       // 收据已确立的情况下，故障点之后的重启只能做终态清理；这里先记下
       // 物理行集合与收据，重启后逐字对比。
 
       release.complete();
-      final error = await _guard(pending);
+      final error = await guard(pending);
       LocalFavoriteGroupService.debugSetCommitWindowHook(null);
       expect(error, isA<StateError>());
 
-      await _restart();
+      await restart();
 
       // 重启只做终态清理（收据已确立），不重放物理写入：行集合与收据都不变。
-      expect(_journalPhase(opId), 'committed');
+      expect(journalPhase(opId), 'committed');
       final db = sqlite3.open('${primary.path}/local_favorite.db',
           mode: OpenMode.readOnly);
       final rowsAfter = db
@@ -602,7 +602,7 @@ void main() {
           .toList();
       db.dispose();
       expect(rowsAfter, rowsBefore, reason: '恢复不得重放物理写或造第二份行');
-      expect(await _journalReceipt(opId), receiptBefore,
+      expect(await journalReceipt(opId), receiptBefore,
           reason: '已确立的提交收据必须逐字稳定');
       expect(service.hasFolder('Src（副本）'), isTrue);
       expect(service.groupIdOfFolder('Src（副本）'), alpha.groupId);
@@ -641,14 +641,14 @@ void main() {
       expect(result.reusedExisting, isFalse);
       expect(service.hasFolder('Src（副本）'), isTrue);
       expect(service.groupIdOfFolder('Src（副本）'), alpha);
-      expect(_journalPhase(opId), 'committed');
-      expect(await _journalReceipt(opId), isNotNull);
+      expect(journalPhase(opId), 'committed');
+      expect(await journalReceipt(opId), isNotNull);
       expect(service.isRestricted, isFalse);
-      expect(_legacyTables().where((name) => name == 'Src（副本）'), hasLength(1));
+      expect(legacyTables().where((name) => name == 'Src（副本）'), hasLength(1));
 
       // 观察者失败不得撤销提交：再重启也不会变成失败或产生副本。
-      await _restart();
-      expect(_journalPhase(opId), 'committed');
+      await restart();
+      expect(journalPhase(opId), 'committed');
       expect(
         service.allFolders
             .map((folder) => folder.folderName)
@@ -689,14 +689,14 @@ void main() {
       );
       expect(gateHits, 1, reason: 'pre-schema prepared gate必须真实命中一次');
       LocalFavoriteGroupService.debugSetOperationGate(null);
-      expect(_journalPhase(opId), 'prepared');
-      expect(_legacyTables(), contains('Ancient'));
-      expect(_legacyTables(), isNot(contains('Fresh')));
+      expect(journalPhase(opId), 'prepared');
+      expect(legacyTables(), contains('Ancient'));
+      expect(legacyTables(), isNot(contains('Fresh')));
 
-      await _restart();
+      await restart();
 
       // pre-schema恢复先完成；Fresh按prepare输入落盘并进入默认组。
-      expect(_journalPhase(opId), 'committed');
+      expect(journalPhase(opId), 'committed');
       expect(service.hasFolder('Fresh'), isTrue);
       expect(service.groupIdOfFolder('Fresh'), localFavoriteDefaultGroupId);
       expect(service.isRestricted, isFalse);

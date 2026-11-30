@@ -41,8 +41,6 @@ import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/favorites/favorite_group_actions.dart';
 import 'package:picakeep/pages/favorites/favorite_group_folder_tile.dart';
-import 'package:picakeep/pages/favorites/favorite_group_pager.dart';
-import 'package:picakeep/pages/favorites/favorite_group_tab_strip.dart';
 import 'package:picakeep/pages/favorites/main_favorites_page.dart';
 import 'package:picakeep/pages/online_comic/platform_favorite_panel.dart';
 
@@ -125,16 +123,6 @@ const List<_GroupSpec> _groups = <_GroupSpec>[
 
 _GroupSpec _groupOf(String id) =>
     _groups.firstWhere((group) => group.id == id, orElse: () => _groups.first);
-
-List<FavoriteGroupTab> _tabs() => <FavoriteGroupTab>[
-      for (final group in _groups)
-        FavoriteGroupTab(
-          groupId: group.id,
-          label: group.label,
-          isDefault: group.isDefault,
-          folderCount: group.folders.length,
-        ),
-    ];
 
 int get _totalFolderCount =>
     _groups.fold<int>(0, (sum, group) => sum + group.folders.length);
@@ -687,19 +675,6 @@ List<
         ),
     ];
 
-List<FavoriteGroupSection> _sections() => <FavoriteGroupSection>[
-      for (final group in _groups)
-        FavoriteGroupSection(
-          groupId: group.id,
-          label: group.label,
-          isDefault: group.isDefault,
-          folders: <FavoriteGroupFolder>[
-            for (final folder in group.folders)
-              FavoriteGroupFolder(folderName: folder.name, count: folder.count),
-          ],
-        ),
-    ];
-
 // ───────────────────────── 出图脚手架 ─────────────────────────
 
 /// 准备画布、加载字体、构建组件树，返回导出用的 boundary key。
@@ -900,19 +875,19 @@ class _DetailBackdrop extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+        const Padding(
+          padding: EdgeInsets.fromLTRB(4, 8, 4, 0),
           child: Row(
             children: <Widget>[
               IconButton(
                 onPressed: _noop,
-                icon: const Icon(Icons.arrow_back),
+                icon: Icon(Icons.arrow_back),
                 tooltip: '返回',
               ),
-              const Spacer(),
+              Spacer(),
               IconButton(
                 onPressed: _noop,
-                icon: const Icon(Icons.more_vert),
+                icon: Icon(Icons.more_vert),
                 tooltip: '更多',
               ),
             ],
@@ -986,11 +961,11 @@ class _DetailBackdrop extends StatelessWidget {
             ],
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
           child: FilledButton(
             onPressed: _noop,
-            child: const Text('开始阅读'),
+            child: Text('开始阅读'),
           ),
         ),
       ],
@@ -1072,8 +1047,8 @@ class _FavoritesBackdrop extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 12),
           child: FavoritesActionRow(
             actions: <FavoritesActionItem>[
               FavoritesActionItem(
@@ -1108,7 +1083,7 @@ class _FavoritesBackdrop extends StatelessWidget {
         ),
         if (showTabStrip)
           // 探索页同款的文字页签分组栏（原型，见 `_ProtoGroupTabBar`）。
-          _ProtoGroupTabBar(selectedGroupId: _gDefault),
+          const _ProtoGroupTabBar(selectedGroupId: _gDefault),
         if (showGrid)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -1416,8 +1391,8 @@ class _ProtoSheetTabs extends StatelessWidget {
         DefaultTabController(
           length: 2,
           initialIndex: initialIndex,
-          child: TabBar(
-            tabs: const <Widget>[Tab(text: '网络'), Tab(text: '本地')],
+          child: const TabBar(
+            tabs: <Widget>[Tab(text: '网络'), Tab(text: '本地')],
           ),
         ),
       ],
@@ -1434,7 +1409,7 @@ class _ProtoPanelLocalBody extends StatefulWidget {
 }
 
 class _ProtoPanelLocalBodyState extends State<_ProtoPanelLocalBody> {
-  String _groupId = _gDefault;
+  final String _groupId = _gDefault;
   final Set<String> _checked = <String>{'全部收藏', '单行本'};
   final TextEditingController _name = TextEditingController();
 
@@ -1699,9 +1674,9 @@ class _ProtoLocalFavoriteDialog extends StatelessWidget {
           ],
         ),
       ),
-      actions: <Widget>[
-        TextButton(onPressed: _noop, child: const Text('取消')),
-        FilledButton(onPressed: _noop, child: const Text('添加到所选收藏夹')),
+      actions: const <Widget>[
+        TextButton(onPressed: _noop, child: Text('取消')),
+        FilledButton(onPressed: _noop, child: Text('添加到所选收藏夹')),
       ],
     );
   }
@@ -1830,21 +1805,20 @@ class _ProtoCreateSheetState extends State<_ProtoCreateSheet> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text.rich(
-                        TextSpan(
+                        const TextSpan(
                           children: <InlineSpan>[
-                            const TextSpan(text: '将建在 '),
+                            TextSpan(text: '将建在 '),
                             TextSpan(
                               text: '默认',
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w600),
+                              style: TextStyle(fontWeight: FontWeight.w600),
                             ),
-                            const TextSpan(text: ' 分组'),
+                            TextSpan(text: ' 分组'),
                           ],
                         ),
                         style: theme.textTheme.bodyMedium,
                       ),
                     ),
-                    TextButton(onPressed: _noop, child: const Text('切换')),
+                    const TextButton(onPressed: _noop, child: Text('切换')),
                   ],
                 ),
               ),
@@ -1860,7 +1834,7 @@ class _ProtoCreateSheetState extends State<_ProtoCreateSheet> {
         ),
       ),
       actions: <Widget>[
-        TextButton(onPressed: _noop, child: const Text('取消')),
+        const TextButton(onPressed: _noop, child: Text('取消')),
         FilledButton(
           onPressed: _noop,
           child: Text(_creatingFolder ? '新建收藏夹' : '新建分组'),
@@ -1997,21 +1971,20 @@ class _ProtoNewFolderDialogState extends State<_ProtoNewFolderDialog> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text.rich(
-                      TextSpan(
+                      const TextSpan(
                         children: <InlineSpan>[
-                          const TextSpan(text: '将建在 '),
+                          TextSpan(text: '将建在 '),
                           TextSpan(
                             text: '默认',
-                            style:
-                                const TextStyle(fontWeight: FontWeight.w600),
+                            style: TextStyle(fontWeight: FontWeight.w600),
                           ),
-                          const TextSpan(text: ' 分组'),
+                          TextSpan(text: ' 分组'),
                         ],
                       ),
                       style: theme.textTheme.bodyMedium,
                     ),
                   ),
-                  TextButton(onPressed: _noop, child: const Text('切换')),
+                  const TextButton(onPressed: _noop, child: Text('切换')),
                 ],
               ),
             ),
@@ -2024,9 +1997,9 @@ class _ProtoNewFolderDialogState extends State<_ProtoNewFolderDialog> {
           ],
         ),
       ),
-      actions: <Widget>[
-        TextButton(onPressed: _noop, child: const Text('取消')),
-        FilledButton(onPressed: _noop, child: const Text('新建')),
+      actions: const <Widget>[
+        TextButton(onPressed: _noop, child: Text('取消')),
+        FilledButton(onPressed: _noop, child: Text('新建')),
       ],
     );
   }
@@ -2680,7 +2653,7 @@ class _ProtoBreathingBarPreviewState extends State<_ProtoBreathingBarPreview>
             pulse: _pulse,
             onPick: _ignoreString,
           ),
-          _ProtoSelectionBar(
+          const _ProtoSelectionBar(
             count: 2,
             stage: _ProtoMoveStage.pickingMove,
             hasTarget: false,
@@ -2775,27 +2748,6 @@ PopupMenuEntry<void> _menuItem(
   );
 }
 
-/// 分组管理入口（真实收藏页挂在页签条右端的 tune 按钮）。
-Widget _tuneEntry() {
-  return SizedBox(
-    width: 44,
-    height: FavoriteGroupTabStrip.tabHeight,
-    child: IconButton(
-      onPressed: _noop,
-      tooltip: '分组管理',
-      iconSize: 20,
-      padding: EdgeInsets.zero,
-      visualDensity: VisualDensity.standard,
-      style: IconButton.styleFrom(
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        minimumSize: const Size(44, 42),
-        padding: EdgeInsets.zero,
-      ),
-      icon: const Icon(Icons.tune),
-    ),
-  );
-}
-
 // ───────────────────── 分组栏（探索页同款，原型）─────────────────────
 //
 // PROTOTYPE: 仅供预览，未落 lib。
@@ -2836,10 +2788,6 @@ class _ProtoGroupTabBar extends StatelessWidget {
 void _noop() {}
 
 void _ignoreString(String _) {}
-
-void _ignoreStringList(List<String> _) {}
-
-void _ignoreOffset(Offset _) {}
 
 void _ignoreBool(bool? _) {}
 

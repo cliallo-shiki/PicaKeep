@@ -292,7 +292,10 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
 
   List<FavoriteItemWithFolderInfo> search(String keyword,
       {List<String> aliases = const []}) {
-    final keywordList = keyword.split(" ").where((e) => e.isNotEmpty).toList();
+    final keywordList = normalizeLocalSearchKeyword(keyword)
+        .split(" ")
+        .where((e) => e.isNotEmpty)
+        .toList();
     if (keywordList.isEmpty) {
       return allComics();
     }

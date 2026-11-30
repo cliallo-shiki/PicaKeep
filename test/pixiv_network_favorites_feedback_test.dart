@@ -12,6 +12,8 @@ import 'package:picakeep/components/components.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/cover_network_favorite_owners.dart'
+    show synchronizeNetworkFavoriteCoverOwners;
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/network/base_comic.dart';
@@ -19,6 +21,8 @@ import 'package:picakeep/network/pixiv_network/pixiv_models.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/favorites/network_favorites_page.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
+
+import 'support/cover_lifecycle_fixture.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.path);
@@ -115,6 +119,10 @@ void main() {
   tearDownAll(() async {
     HistoryManager().dispose();
     LocalFavoritesManager().dispose();
+    await synchronizeNetworkFavoriteCoverOwners(dataRoot: App.dataPath);
+    if (await File('${App.dataPath}/cover_lifecycle/ledger.db').exists()) {
+      await closeCoverLifecycleFixture();
+    }
     PathProviderPlatform.instance = paths;
     await temp.delete(recursive: true);
   });
@@ -149,14 +157,6 @@ void main() {
     }
   }
 
-  Finder cardFinder(_Favorites fixture, BaseComic comic) {
-    if (fixture.source.key == 'pixiv') {
-      return find.byKey(ValueKey('pixiv-favorite-item-${comic.id}'));
-    }
-    return find.byWidgetPredicate(
-        (widget) => widget is DownloadedComicTile && widget.name == comic.title);
-  }
-
   Future<GlobalKey<NavigatorState>> pumpFavorites(
       WidgetTester tester, _Favorites fixture,
       {double textScale = 1}) async {
@@ -181,6 +181,10 @@ void main() {
         ),
       ),
     ));
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    });
     await tester.pumpAndSettle();
     expect(fixture.loads, [(1, null)]);
     expectCardCount(fixture, 2);
@@ -189,7 +193,8 @@ void main() {
   }
 
   Future<void> openConfirmation(WidgetTester tester, _Favorites fixture) async {
-    await tester.longPress(cardFinder(fixture, fixture.first));
+    await tester.tap(find.byKey(ValueKey(
+        'network-favorite-more:${fixture.source.key}::${fixture.first.id}')));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(ListTile, '取消收藏'), findsOneWidget);
     expect(fixture.writes, isEmpty);
@@ -302,8 +307,7 @@ void main() {
     });
   }
 
-  testWidgets('other sources use scoped failure capsules',
-      (tester) async {
+  testWidgets('other sources use scoped failure capsules', (tester) async {
     final fixture = _Favorites(key: 'jm')..result = const Res.error('离线其他源原因');
     await pumpFavorites(tester, fixture);
     expect(find.byType(PixivBookmarkFeedbackHost), findsNothing);

@@ -9,6 +9,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
@@ -499,6 +500,58 @@ void main() {
     expect(find.text('Replacement'), findsOneWidget);
     expect(logic.selecting, isTrue);
     expect(logic.selectedNum, 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('下载完成新增条目后动效范围键保持不变', (tester) async {
+    final logic = await launch(tester, count: 2);
+    final hostFinder = find.byType(CoverMotionPageHost);
+    final scopeKeyBefore =
+        tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey;
+    expect(scopeKeyBefore, isNotNull);
+
+    // 模拟一本漫画刚下载完成：真实写库 + 新目录，再发本地资料变更通知。
+    await tester.runAsync(() async {
+      final dir = await Directory('${appdata.settings[22]}/Finished').create();
+      final bytes = image.encodePng(image.Image(width: 3, height: 2));
+      await File('${dir.path}/cover.png').writeAsBytes(bytes);
+      await File('${dir.path}/1.png').writeAsBytes(bytes);
+      final db = sqlite3.open('${appdata.settings[22]}/download.db');
+      try {
+        db.execute('INSERT INTO download VALUES(?,?,?,?,?,?,?)', [
+          'jm999',
+          'Finished',
+          'Author',
+          1710000009999,
+          'Finished',
+          1.0,
+          jsonEncode({
+            'comicId': '999',
+            'name': 'Finished',
+            'author': 'Author',
+            'downloadedChapters': [0],
+            'epNames': ['First']
+          })
+        ]);
+      } finally {
+        db.dispose();
+      }
+      App.notifyLocalDataChanged();
+    });
+    await tester.runAsync(() async {
+      for (var i = 0;
+          i < 500 && !logic.baseComics.any((item) => item.name == 'Finished');
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await tester.pumpAndSettle();
+
+    expect(logic.baseComics.any((item) => item.name == 'Finished'), isTrue,
+        reason: '下载完成通知应把新条目带进列表（复现触发条件）');
+    expect(tester.widget<CoverMotionPageHost>(hostFinder).itemScopeKey,
+        scopeKeyBefore,
+        reason: '列表内容变化不应被当成换动效范围；否则 resetPlayed 会让已显示卡重播入场');
     expect(tester.takeException(), isNull);
   });
 }

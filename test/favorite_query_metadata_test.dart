@@ -13,6 +13,8 @@ import 'package:picakeep/components/tag_actions.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/foundation/query_collections.dart';
+import 'package:picakeep/foundation/settings_commit_coordinator.dart';
+import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
 import 'package:picakeep/pages/online_comic/jm_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/online_comic_page_components.dart';
@@ -72,6 +74,10 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     appdata = Appdata();
+    // 18 计划：live/盘面都必须是当前布局（227 + 226 当前章）；否则设置页普通
+    // 保存把 226 的空串写回盘，随后的冷读会命中「227 + 空章」阻断态。
+    appdata.settings[kSettingsLayoutVersionSlot] =
+        kCurrentSettingsLayoutVersion;
     ComicSource.sources.clear();
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(appdata.settings));
@@ -302,15 +308,26 @@ void main() {
             FavoriteQueryDisplayOrder.sourceTypeContent);
     await tester.pumpAndSettle();
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getStringList('settings')![173], 'source-type-content');
+    expect(
+        prefs.getStringList('settings')![favoriteQueryDisplayOrderSettingIndex],
+        'source-type-content');
     final saved = (await tester
         .runAsync(() => File('${App.dataPath}/settings').readAsString()))!;
-    expect((jsonDecode(saved) as List)[173], 'source-type-content');
+    expect(
+        (jsonDecode(saved) as List)[favoriteQueryDisplayOrderSettingIndex],
+        'source-type-content');
     expect(appdata.favoriteTags.toList(), ['jm:Z', 'jm:A']);
+    // 页面保存走进程级共享的协调器队列；先清空路径状态，避免新实例的冷读排在
+    // 仍绑在 fake-zone 上的队列尾后：runAsync 里 pump 不推进，会假死）。
+    SettingsCommitCoordinator.debugResetAllPathState();
     final loaded = Appdata();
     await tester.runAsync(() => loaded.readSettings(prefs));
     expect(FavoriteQueryDisplayOrder.fromSettings(loaded.settings),
         FavoriteQueryDisplayOrder.sourceTypeContent);
+    // 冷读会同时把读者图像管线槽等归一化写回盘；失败保存的对照基线必须取
+    // **这次冷读之后**的盘面，而不是更早的字节快照。
+    final beforeFailedSave = (await tester
+        .runAsync(() => File('${App.dataPath}/settings').readAsString()))!;
     final store = _FailStore()..failKey = 'flutter.settings';
     SharedPreferencesStorePlatform.instance = store;
     await tester.tap(
@@ -324,7 +341,7 @@ void main() {
     expect(
         (await tester
             .runAsync(() => File('${App.dataPath}/settings').readAsString()))!,
-        saved);
+        beforeFailedSave);
     expect(appdata.favoriteTags.toList(), ['jm:Z', 'jm:A']);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
