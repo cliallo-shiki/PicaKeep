@@ -30,6 +30,7 @@ import 'download_author_resolver.dart';
 import 'download_directory_migration.dart' show kDownloadMigrationPartialSuffix;
 import 'download_migration_controller.dart'
     show downloadMigrationOnVerifiedMove;
+import 'download_root.dart';
 import 'download_snapshot_reader.dart';
 import 'cover_thumbnail_cache.dart';
 import 'local_cover_cache.dart';
@@ -813,12 +814,7 @@ class LocalLibraryManager {
   final Map<String, List<LocalLibraryComicItem>> _coverCandidateIndex = {};
 
   Future<String> resolveCurrentDownloadPath() async {
-    final configured = appdata.settings[22].trim();
-    if (configured.isNotEmpty) {
-      return configured;
-    }
-    final support = await getApplicationSupportDirectory();
-    return _joinPath(support.path, 'download');
+    return resolvedDownloadRoot(configured: appdata.settings[22]);
   }
 
   Future<bool> shouldUseShizukuFallbackForCurrentDownloads() async {

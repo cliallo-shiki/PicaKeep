@@ -268,6 +268,42 @@ void main() {
     });
   });
 
+  group('downloadDestination 空初值守卫', () {
+    testWidgets('downloadDestination：initialPath 为空时落共享存储根', (tester) async {
+      tester.view.physicalSize = const Size(400, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final listedPaths = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: buildInternalDirectoryBrowserPageForTest(
+            title: '选择导出位置',
+            initialPath: '',
+            sharedStorageRoot: _root,
+            purpose: DirectoryBrowserPurpose.downloadDestination,
+            listEntries: (path) async {
+              listedPaths.add(path);
+              return <DirectoryBrowserTestEntry>[
+                (name: 'PicaKeep', path: '$path/PicaKeep', isDirectory: true),
+              ];
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // 空初值 ⇒ 共享存储根（导出「首次落根」依赖的浏览器既有语义）。
+      expect(listedPaths, isNotEmpty);
+      expect(listedPaths.first, _root,
+          reason: 'downloadDestination 空 initialPath 必须落共享存储根，而不是 Download');
+      expect(find.text('storage'), findsOneWidget);
+      expect(find.text('emulated'), findsOneWidget);
+      expect(find.text('0'), findsOneWidget);
+    });
+  });
+
   group('既有目录用途零回归', () {
     for (final purpose in <DirectoryBrowserPurpose>[
       DirectoryBrowserPurpose.readOnlySource,

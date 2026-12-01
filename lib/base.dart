@@ -333,7 +333,11 @@ class Appdata {
     webUA,
   ];
 
-  void writeImplicitData() async {
+  /// 写入 implicitData 到 SharedPreferences。
+  ///
+  /// 返回 Future：退出路径需要在关闭窗口前做有界等待，避免「不再提示」丢失；
+  /// 其它 fire-and-forget 调用点用 `unawaited` 明确忽略。
+  Future<void> writeImplicitData() async {
     var s = await SharedPreferences.getInstance();
     await s.setStringList("implicitData", implicitData);
   }
@@ -342,7 +346,7 @@ class Appdata {
     var s = await SharedPreferences.getInstance();
     var data = s.getStringList("implicitData");
     if (data == null) {
-      writeImplicitData();
+      unawaited(writeImplicitData());
       return;
     }
     for (int i = 0; i < data.length && i < implicitData.length; i++) {

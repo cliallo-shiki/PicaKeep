@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 import '../base.dart';
 import 'android_application_id.dart';
@@ -12,8 +11,14 @@ import 'cover_local_owners.dart';
 import 'cover_cache.dart';
 import 'download_list_reader.dart';
 import 'download_author_resolver.dart';
+import 'download_root.dart';
 import 'local_library_settings.dart';
 import 'local_trash_store.dart';
+import 'log.dart';
+
+// 下载根决策（默认根 / Windows POSIX 守卫）与 DownloadManager 同源；
+// 对已 import 本文件的设置页等调用方一并导出，避免第二份规则。
+export 'download_root.dart';
 
 const MethodChannel _storageAccessChannel =
     MethodChannel(kStorageAccessChannelName);
@@ -253,11 +258,17 @@ class DownloadManager with _DownloadDb {
 
   Future<void> _getPath() async {
     _DownloadDb.clearDirectoryCache();
-    if (appdata.settings[22].isEmpty) {
-      final appPath = await getApplicationSupportDirectory();
-      path = "${appPath.path}/download";
-    } else {
-      path = appdata.settings[22];
+    final configured = appdata.settings[22];
+    path = await resolvedDownloadRoot(configured: configured);
+    if (isWindowsPosixDownloadPath(configured)) {
+      // P1：Windows 上 Android 带过来的 POSIX 路径不可用，运行期兜底到默认根；
+      // 只记日志，不写 settings、不删除任何数据。
+      LogManager.addLog(
+        LogLevel.warning,
+        'Download',
+        '配置下载路径为 Android 风格（$configured），Windows 不可用，'
+        '使用默认下载根：$path',
+      );
     }
     final dir = Directory(path!);
     final shouldUsePrivilegedExists =
@@ -321,9 +332,9 @@ class DownloadManager with _DownloadDb {
 
   bool get _configuredDatabaseIsOpen {
     if (_db == null || _dbFilePath == null || path == null) return false;
-    final configuredPath =
-        appdata.settings[22].isEmpty ? path! : appdata.settings[22];
-    return _dbFilePath == '$configuredPath/download.db';
+    final configuredPath = effectiveConfiguredDownloadRoot(appdata.settings[22]);
+    final effectiveRoot = configuredPath.isEmpty ? path! : configuredPath;
+    return _dbFilePath == '$effectiveRoot/download.db';
   }
 
   Future<void> _initializeCurrentRoot() async {
@@ -353,10 +364,10 @@ class DownloadManager with _DownloadDb {
     debugDownloadMigrationWriteDownloadRoot ??= _persistDownloadRootSetting;
     await _recoverWholeRenameMarker();
     if (_db != null && _dbFilePath != null && path != null) {
-      final configuredPath =
-          appdata.settings[22].isEmpty ? path! : appdata.settings[22];
-      if (_dbFilePath == "$configuredPath/download.db") {
-        path = configuredPath;
+      final configuredPath = effectiveConfiguredDownloadRoot(appdata.settings[22]);
+      final effectiveRoot = configuredPath.isEmpty ? path! : configuredPath;
+      if (_dbFilePath == "$effectiveRoot/download.db") {
+        path = effectiveRoot;
         return;
       }
     }

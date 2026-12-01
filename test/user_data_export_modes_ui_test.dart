@@ -53,10 +53,12 @@ void main() {
   setUp(() {
     UserDataTransferPlatformOverride.reset();
     UserDataImportBrowserOpenerOverride.reset();
+    UserDataExportBrowserOpenerOverride.reset();
   });
   tearDown(() {
     UserDataTransferPlatformOverride.reset();
     UserDataImportBrowserOpenerOverride.reset();
+    UserDataExportBrowserOpenerOverride.reset();
   });
 
   Future<void> pumpTiles(WidgetTester tester) async {
@@ -173,5 +175,87 @@ void main() {
     expect(call.purpose, DirectoryBrowserPurpose.pickFile);
     expect(call.fileExtensions, <String>['picadata']);
     expect(call.title, contains('.picadata'));
+  });
+
+  testWidgets('Android：首次导出（无记忆）选择器初值为 null（落共享存储根）', (tester) async {
+    UserDataTransferPlatformOverride.android = true;
+    UserDataTransferPlatformOverride.desktop = false;
+    // 不预置 user_data_export_directory：必须验证「无记忆 → null」。
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+
+    final calls = <({
+      String title,
+      DirectoryBrowserPurpose purpose,
+      String? initialPath,
+    })>[];
+    UserDataExportBrowserOpenerOverride.opener = (
+      BuildContext context, {
+      required String title,
+      required DirectoryBrowserPurpose purpose,
+      String? initialPath,
+    }) async {
+      calls.add((title: title, purpose: purpose, initialPath: initialPath));
+      return null;
+    };
+
+    await pumpTiles(tester);
+
+    await tester.tap(find.text('选择位置导出'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('不含已下载的漫画'), findsOneWidget,
+        reason: '点击「选择位置导出」应先弹导出确认框');
+    // 旧代码会在无记忆时探测 `<共享根>/Download` 是否存在（真实文件 IO），
+    // widget 测试的 fake async 不会自动推进这类 IO；先等确认框收起，再用
+    // runAsync 给真实 IO 让出事件循环，然后回来把 continuation 跑完。
+    await tester.tap(find.text('导出'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+    await tester.pumpAndSettle();
+
+    // 没接上注入点时桌面顶层函数直接返回 null，calls == 0。
+    expect(calls, hasLength(1));
+    final call = calls.single;
+    // 核心：无记忆 ⇒ initialPath == null，浏览器落共享存储根（不是 Download）。
+    expect(call.initialPath, isNull,
+        reason: '首次导出不得回退 Download；空初值让浏览器落共享存储根');
+    expect(call.purpose, DirectoryBrowserPurpose.downloadDestination);
+    expect(call.title, contains('导出'));
+  });
+
+  testWidgets('Android：有导出记忆时按记忆目录打开', (tester) async {
+    UserDataTransferPlatformOverride.android = true;
+    UserDataTransferPlatformOverride.desktop = false;
+    // 必须真正预置记忆键，否则「记忆读丢了」也会因 null 而假绿。
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'user_data_export_directory': '/storage/emulated/0/Download',
+    });
+
+    final calls = <({
+      String title,
+      DirectoryBrowserPurpose purpose,
+      String? initialPath,
+    })>[];
+    UserDataExportBrowserOpenerOverride.opener = (
+      BuildContext context, {
+      required String title,
+      required DirectoryBrowserPurpose purpose,
+      String? initialPath,
+    }) async {
+      calls.add((title: title, purpose: purpose, initialPath: initialPath));
+      return null;
+    };
+
+    await pumpTiles(tester);
+
+    await tester.tap(find.text('选择位置导出'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导出'));
+    await tester.pumpAndSettle();
+
+    expect(calls, hasLength(1));
+    expect(calls.single.initialPath, '/storage/emulated/0/Download',
+        reason: '导出保留上次目录记忆（方案 B）');
   });
 }

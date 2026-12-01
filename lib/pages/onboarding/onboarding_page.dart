@@ -116,6 +116,7 @@ import 'package:picakeep/pages/auth_page.dart';
 import 'package:picakeep/pages/main_page.dart';
 import 'package:picakeep/tools/night_mode_channel.dart';
 import 'package:picakeep/tools/translations.dart';
+import 'package:picakeep/tools/window_exit.dart';
 import 'package:window_manager/window_manager.dart';
 
 /// 引导步骤总数（改这里会同时改步进边界与底部指示点）。
@@ -534,10 +535,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
   /// 首步确认退出后的默认实现。
   ///
   /// * 移动端：`SystemNavigator.pop()` 直接关闭应用；
-  /// * 桌面：先解除 Windows 的关窗拦截，再 `destroy()`（与托盘菜单「退出」同一
-  ///   套做法，见 `tools/tray_controller.dart` 的 `_exitApp`）。用户已在本页
-  ///   确认过，所以不再走 `windowManager.close()`——Windows 上 `WindowFrame`
-  ///   会再弹一次「是否退出程序」，连续两次确认没有意义。
+  /// * 桌面 Windows：先解除关窗拦截再走系统默认 `close()`（见
+  ///   `tools/window_exit.dart` 的 `quitWindowsApplication`）。用户已在本页
+  ///   确认过，`WindowFrame` 的 `_WindowsTrayCloseListener` 看到
+  ///   `isPreventClose()==false` 会直接 return，不会二次弹「是否退出程序」。
+  /// * 其它桌面（Linux）：保持现有 `destroy()`，本主题只覆盖 Windows。
   ///
   /// 失败只记日志、保持窗口：这里不做「假装已退出」的兜底（用户仍在引导页，
   /// 再按一次返回即可重试），也不能把失败当成引导完成去导航。
@@ -548,9 +550,10 @@ class _OnboardingPageState extends State<OnboardingPage> {
     }
     try {
       if (App.isWindows) {
-        await windowManager.setPreventClose(false);
+        await quitWindowsApplication();
+      } else {
+        await windowManager.destroy();
       }
-      await windowManager.destroy();
     } catch (error, stackTrace) {
       LogManager.addLog(
         LogLevel.warning,

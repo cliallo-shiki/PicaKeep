@@ -215,8 +215,7 @@ extension LocalLibraryScan on LocalLibraryManager {
     }
 
     if (includeAllConfigured) {
-      final defaultPath =
-          _joinPath((await getApplicationSupportDirectory()).path, 'download');
+      final defaultPath = await defaultDownloadRoot();
       if (!sources.any((source) => p.equals(source.path, defaultPath)) &&
           await _directoryExists(defaultPath)) {
         sources.add(LocalLibrarySource(

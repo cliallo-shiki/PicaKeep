@@ -2177,6 +2177,7 @@ class _DirectoryPathDialog extends StatefulWidget {
     required this.onOpenCurrentDirectory,
     required this.initialPath,
     required this.hasExistingDownloads,
+    this.effectivePathText,
     this.onRestoreDefault,
     this.extraSectionBuilder,
   });
@@ -2194,11 +2195,18 @@ class _DirectoryPathDialog extends StatefulWidget {
   /// 「还原默认路径」（可空）。
   ///
   /// 非空时在「取消 / 确定」**左侧**多出一个按钮 —— 用于"清空自定义值、
-  /// 回到该设置项的默认位置"这一类操作（目前只有 Pixiv 专属下载目录用它）。
+  /// 回到该设置项的默认位置"这一类操作（Pixiv 专属下载目录与桌面端
+  /// 「本应用下载目录」用它）。
   ///
   /// 之所以做成可选回调而不是硬编码：本弹窗是**通用组件**，
-  /// 「本应用下载目录」「原应用下载目录」等处也在用，那里没有"默认路径"可言。
+  /// 「原应用下载目录」等处也在用，那里没有"默认路径"可言。
   final Future<void> Function()? onRestoreDefault;
+
+  /// 「现在的路径为: …」提示（可空）。
+  ///
+  /// 桌面端的「本应用下载目录」用它显示**实际生效路径**：空配置显示
+  /// App 数据目录下的默认根，Windows POSIX 配置显示兜底后的默认根。
+  final String? effectivePathText;
 
   /// 打开弹窗时的下载目录配置值，用于判断路径是否真的被改动。
   final String initialPath;
@@ -2332,6 +2340,13 @@ class _DirectoryPathDialogState extends State<_DirectoryPathDialog> {
                 widget.helperText,
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+              if (widget.effectivePathText != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  widget.effectivePathText!,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
               if (widget.extraSectionBuilder != null) ...[
                 const SizedBox(height: 12),
                 widget.extraSectionBuilder!(context, setState),
@@ -3410,7 +3425,8 @@ class _DownloadRootMediaVisibleTileState
 /// - **Android 导出**两个入口并存：
 ///   1. [UserDataExportMode.internalDirectory]：应用内目录浏览器选目录，
 ///      写 `<目录>/userData.picadata`；同名先确认覆盖。需要存储权限，
-///      浏览器门禁会引导（直接写裸路径的前提）。
+///      浏览器门禁会引导（直接写裸路径的前提）。**首次（无记忆）打开位置为
+///      共享存储根，之后按 `user_data_export_directory` 记忆打开**。
 ///   2. [UserDataExportMode.systemSaveDialog]：系统「保存到…」（SAF
 ///      `ACTION_CREATE_DOCUMENT`），用户可自选任意位置/云盘并改文件名，
 ///      **不需要存储权限**——这就是它必须和 1 并存的理由。
@@ -3488,6 +3504,30 @@ typedef UserDataImportBrowserOpener = Future<String?> Function(
 @visibleForTesting
 class UserDataImportBrowserOpenerOverride {
   static UserDataImportBrowserOpener? opener;
+
+  @visibleForTesting
+  static void reset() => opener = null;
+}
+
+/// 导出目录选择器的调用签名（生产 = 直接调 [openInternalDirectoryBrowser]）。
+///
+/// 与 [UserDataImportBrowserOpener] 同一思路：桌面单测里
+/// [openInternalDirectoryBrowser] 因非 Android 直接返回 null，看不到实参；
+/// 这里给 widget 测试一个可注入的记录型 opener，锁住「首次导出不传初始目录」。
+typedef UserDataExportBrowserOpener = Future<String?> Function(
+  BuildContext context, {
+  required String title,
+  required DirectoryBrowserPurpose purpose,
+  String? initialPath,
+});
+
+/// [UserDataExportBrowserOpener] 的测试注入点。
+///
+/// 生产 null → 直接调生产实现；测试注入记录型闭包后即可断言实际传了哪些实参。
+/// **仅测试使用**。
+@visibleForTesting
+class UserDataExportBrowserOpenerOverride {
+  static UserDataExportBrowserOpener? opener;
 
   @visibleForTesting
   static void reset() => opener = null;
@@ -3612,31 +3652,8 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(key, value);
     } catch (_) {
-      // 记住位置只是便利；写不进去不影响导出，下一次回落到 Download。
+      // 记住位置只是便利；写不进去不影响导出，下一次首次落共享存储根（无记忆时）。
     }
-  }
-
-  /// 共享存储的 Download 目录；取不到就用共享存储根。
-  Future<String> _defaultSharedDownloadDirectory() async {
-    var root = kAndroidDefaultSharedStorageRoot;
-    try {
-      final status =
-          await _AndroidStorageAccessController.instance.getStorageAccessStatus();
-      if (status.externalStorageRoot.trim().isNotEmpty) {
-        root = status.externalStorageRoot.trim();
-      }
-    } catch (_) {
-      // 保持默认根；下一步遍历时若不可读，浏览器会自己报权限问题。
-    }
-    final candidate = _joinPath(root, 'Download');
-    try {
-      if (await Directory(candidate).exists()) {
-        return candidate;
-      }
-    } catch (_) {
-      // 读不到就退到根，别把“判断失败”说成“没有 Download”。
-    }
-    return root;
   }
 
   Future<bool> _confirmExport() async {
@@ -3687,12 +3704,14 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
     if (!await _confirmExport() || !mounted) {
       return;
     }
-    final initial = await _savedDirectory(_exportDirectoryPrefsKey) ??
-        await _defaultSharedDownloadDirectory();
+    final initial = await _savedDirectory(_exportDirectoryPrefsKey);
     if (!mounted) {
       return;
     }
-    final directory = await openInternalDirectoryBrowser(
+    final opener =
+        UserDataExportBrowserOpenerOverride.opener ??
+            openInternalDirectoryBrowser;
+    final directory = await opener(
       context,
       title: '选择导出位置'.tl,
       purpose: DirectoryBrowserPurpose.downloadDestination,
@@ -4110,6 +4129,13 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
 @visibleForTesting
 Widget buildUserDataTransferTilesForTest() => const _UserDataTransferTiles();
 
+/// 仅测试用：把「本应用下载目录」tile 单独渲染出来。
+///
+/// 用于桌面端默认路径呈现 / Windows POSIX 警告的 widget 断言；整页
+/// `SettingsPage` 会拉起下载库与迁移面板等重 IO，不适合只为测一个 tile 整页挂载。
+@visibleForTesting
+Widget buildDownloadDirTileForTest() => const _DownloadDirTile();
+
 /// 未完成的迁移入口。没有待续任务时整条不渲染。
 class _PendingDownloadMigrationTile extends StatefulWidget {
   const _PendingDownloadMigrationTile();
@@ -4222,6 +4248,41 @@ class _DownloadDirTile extends StatefulWidget {
 }
 
 class _DownloadDirTileState extends State<_DownloadDirTile> {
+  /// 默认下载根只解析一次（P0：设置页显示实际默认位置）。
+  late final Future<String> _defaultRootFuture = defaultDownloadRoot();
+
+  Future<String> _resolveDefaultRootForDialog() async {
+    try {
+      return await _defaultRootFuture;
+    } catch (_) {
+      // 取不到默认根时不阻塞对话框；显示空串，路径行为仍由运行时兜底。
+      return '';
+    }
+  }
+
+  /// 有下载目录迁移进行中时，禁止从设置页写 `settings[22]`。
+  ///
+  /// 迁移引擎会自行切换/回滚下载根，并发写入会破坏「搬完才切」的顺序。
+  Future<bool> _ensureNoDownloadMigrationInFlight() async {
+    if (!mounted) {
+      return false;
+    }
+    if (MigrationTaskController.instance.isRunning) {
+      _showSettingMessage(context, '下载目录迁移进行中，请完成或取消后再修改下载目录');
+      return false;
+    }
+    final pending = DownloadMigrationController.instance.pending ??
+        await DownloadMigrationController.instance.loadPending();
+    if (!mounted) {
+      return false;
+    }
+    if (pending != null) {
+      _showSettingMessage(context, '有未完成的下载目录迁移，请先在「继续转移下载数据」处理');
+      return false;
+    }
+    return true;
+  }
+
   Future<String?> _pickFolder() async {
     try {
       return await FilePicker.platform.getDirectoryPath();
@@ -4244,7 +4305,32 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
   /// 提到顶层是因为「原应用下载目录 → 复制到本应用」也要用同一个结果。
 
   Future<void> _showBrowseDialog() async {
+    if (!await _ensureNoDownloadMigrationInFlight()) {
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
     final configuredPath = appdata.settings[22];
+    final isDesktop = App.isDesktop;
+    final windowsPosix =
+        isDesktop && isWindowsPosixDownloadPath(configuredPath);
+    final defaultRoot = isDesktop ? await _resolveDefaultRootForDialog() : '';
+    if (!mounted) {
+      return;
+    }
+    if (windowsPosix) {
+      await _showMessageDialog(
+        context,
+        '下载目录不可用（Windows）',
+        '当前保存的是 Android 路径：“${configuredPath.trim()}”。\n\n'
+            'Windows 无法使用该路径，实际使用默认位置：$defaultRoot。\n'
+            '点「还原默认路径」可清除该设置；不会删除任何文件。',
+      );
+      if (!mounted) {
+        return;
+      }
+    }
     // 历史数据可能把挂载父目录（`/storage/emulated` 等）存进了 settings[22]。
     // 只提示 + 预填规范化根，用户点“确定”时才真正改写，不做启动静默迁移。
     final normalizedConfigured = normalizeDownloadDestinationPath(
@@ -4275,17 +4361,28 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
     final controller = TextEditingController(
       text: needsRepair ? normalizedConfigured : configuredPath,
     );
+    final effectivePath = configuredPath.trim().isEmpty || windowsPosix
+        ? defaultRoot
+        : configuredPath.trim();
     await showDialog<void>(
       context: context,
       builder: (ctx) => _DirectoryPathDialog(
         title: '设置本应用下载目录'.tl,
-        hintText: '请输入下载目录路径'.tl,
+        hintText: isDesktop ? '为空表示使用App数据目录'.tl : '请输入下载目录路径'.tl,
         helperText:
             '提示：点按“浏览”调用系统目录选择；长按“浏览”打开内置文件夹浏览，支持安卓全部文件访问权限、Shizuku 授权或 Root 模式。'
                 .tl,
         controller: controller,
         initialPath: needsRepair ? normalizedConfigured : configuredPath,
         hasExistingDownloads: hasExistingDownloads,
+        effectivePathText:
+            isDesktop ? '现在的路径为: $effectivePath'.tl : null,
+        onRestoreDefault: isDesktop && configuredPath.trim().isNotEmpty
+            ? () async {
+                Navigator.of(ctx).pop();
+                await _restoreDefaultDownloadPath();
+              }
+            : null,
         onBrowse: () async {
           final picked = await _pickFolder();
           if (picked != null) {
@@ -4324,6 +4421,30 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
         ),
       ),
     );
+  }
+
+  /// 用户主动「还原默认路径」：清空 `settings[22]`（只改设置，不删任何文件）。
+  ///
+  /// 只从桌面端「本应用下载目录」对话框进入；迁移进行中会被
+  /// [_ensureNoDownloadMigrationInFlight] 拦下。
+  Future<void> _restoreDefaultDownloadPath() async {
+    if (!await _ensureNoDownloadMigrationInFlight()) {
+      return;
+    }
+    final currentRoot = await _resolveCurrentDownloadRoot();
+    final hasExistingDownloads = currentRoot == null
+        ? false
+        : await hasMigratableDownloadContent(currentRoot);
+    if (!mounted) {
+      return;
+    }
+    if (hasExistingDownloads) {
+      final proceed = await _confirmSwitchWithoutMigration();
+      if (!proceed || !mounted) {
+        return;
+      }
+    }
+    await _setDownloadPath('');
   }
 
   /// 「确定」按钮：按是否勾选转移走不同分支。
@@ -4608,17 +4729,36 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
   @override
   Widget build(BuildContext context) {
     final path = appdata.settings[22];
-    final display = path.isEmpty ? '未设置 (应用内)'.tl : path;
-    return buildResponsiveSettingTile(
-      leading: const Icon(Icons.folder),
-      title: Text('本应用下载目录'.tl),
-      subtitle: path.isEmpty
-          ? Text('将使用应用私有目录 (文件管理器不可见)'.tl,
-              style: const TextStyle(fontSize: 12))
-          : null,
-      trailingWidth: 220,
-      onTap: _showBrowseDialog,
-      trailing: _buildPathDisplay(context, display),
+    return FutureBuilder<String>(
+      future: _defaultRootFuture,
+      builder: (context, snapshot) {
+        // 异步默认根：首帧/异常按空串占位，不让异常冒泡到整页。
+        final defaultRoot = snapshot.data ?? '';
+        final view = resolveDownloadDirTileView(
+          configuredPath: path,
+          defaultRoot: defaultRoot,
+          isDesktop: App.isDesktop,
+          isWindows: Platform.isWindows,
+        );
+        return buildResponsiveSettingTile(
+          leading: const Icon(Icons.folder),
+          title: Text('本应用下载目录'.tl),
+          subtitle: view.subtitle.isEmpty
+              ? null
+              : Text(
+                  view.subtitle.tl,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: view.warning
+                        ? Theme.of(context).colorScheme.error
+                        : null,
+                  ),
+                ),
+          trailingWidth: 220,
+          onTap: _showBrowseDialog,
+          trailing: _buildPathDisplay(context, view.display.tl),
+        );
+      },
     );
   }
 }

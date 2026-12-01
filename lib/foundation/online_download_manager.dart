@@ -9,7 +9,6 @@ import 'package:archive/archive_io.dart';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'package:picakeep/base.dart';
@@ -1095,10 +1094,10 @@ class OnlineDownloadManager {
   Future<List<_ChapterRecord>> _chapterRecords(
       String source, List<String> candidateIds, int chapterCount,
       {bool verifyFiles = true}) async {
+    final configuredRoot = effectiveConfiguredDownloadRoot(appdata.settings[22]);
     final roots = <String>{
       await _defaultOnlineDownloadRoot(),
-      if (_testDownloadRoot == null && appdata.settings[22].trim().isNotEmpty)
-        appdata.settings[22].trim(),
+      if (_testDownloadRoot == null && configuredRoot.isNotEmpty) configuredRoot,
       if (_testDownloadRoot == null && DownloadManager().path != null)
         DownloadManager().path!,
     };
@@ -4023,7 +4022,8 @@ class OnlineDownloadManager {
       _openDownloadDb(_testDownloadRoot!).dispose();
       return _testDownloadRoot!;
     }
-    final configured = appdata.settings[22].trim();
+    final configured =
+        effectiveConfiguredDownloadRoot(appdata.settings[22]);
     final fallbackRoot = await _defaultOnlineDownloadRoot();
     final candidates = <String>[
       if (overrideRoot != null && overrideRoot.trim().isNotEmpty)
@@ -4056,8 +4056,7 @@ class OnlineDownloadManager {
 
   Future<String> _defaultOnlineDownloadRoot() async {
     if (_testDownloadRoot != null) return _testDownloadRoot!;
-    return '${(await getApplicationSupportDirectory()).path}'
-        '${Platform.pathSeparator}download';
+    return defaultDownloadRoot();
   }
 
   /// 所有参与"已下载"读取的在线下载根。
@@ -4072,7 +4071,7 @@ class OnlineDownloadManager {
     return {
       ...effectiveDownloadRootsFrom(
           defaultRoot: await _defaultOnlineDownloadRoot(),
-          configuredRoot: appdata.settings[22],
+          configuredRoot: effectiveConfiguredDownloadRoot(appdata.settings[22]),
           pixivRoot: effectivePixivDownloadRoot()),
       for (final root in pixivLibraryRoots(effectivePixivDownloadRoot()))
         ...PixivLibrary(root).folders().map((f) => f.path)

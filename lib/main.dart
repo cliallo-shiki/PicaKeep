@@ -15,6 +15,7 @@ import 'foundation/app.dart';
 import 'foundation/appearance_settings.dart';
 import 'foundation/cover_motion_settings.dart';
 import 'foundation/download_migration_controller.dart';
+import 'foundation/download_path_check.dart';
 import 'foundation/archive/archive_registry.dart';
 import 'foundation/explore/explore_bindings.dart';
 import 'foundation/image_pipeline/background_image_preparer.dart';
@@ -187,6 +188,8 @@ Future<void> _initializeApplication() async {
   ArchiveRegistry.initDefaults();
   // 初始化日志文件服务（每次启动创建新日志文件）
   await LogFileService.instance.init();
+  // 启动路径校验放在日志服务之后，保证 warning 能落盘；仍在下载根被使用前（`_initializeOnlineFoundation` 之前）。
+  await checkDownloadPathOnStartup();
   await initializeCoverLifecycle();
   await _initializeOnlineFoundation();
   if (_shouldLoadTranslationsBeforeRunApp()) {
