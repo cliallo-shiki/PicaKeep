@@ -367,6 +367,37 @@ List<String> localLayoutFixture(String fill) {
     await appdata.readSettings(await SharedPreferences.getInstance());
   }
 
+  /// 构造并导入一份「最终新布局 227 项 + 版本章 '1'」包，返回导入后的
+  /// R18 内置源可见性。用来覆盖 §7.2.4 的导入 OR 四组合。
+  Future<bool> importR18Package({
+    required bool localVisible,
+    required bool packageVisible,
+    bool legacyPackage = false,
+  }) async {
+    final local = List<String>.filled(kSettingsSlotCount, '', growable: true);
+    ComicSourceSettings(r18SourcesVisible: localVisible).writeTo(local);
+    await seedDisk(local);
+
+    final List<String> imported;
+    if (legacyPackage) {
+      // 181 项旧布局包：没有 221 新槽，也没有 r18SourcesVisible 字段。
+      imported = List<String>.filled(181, '');
+    } else {
+      final values = List<String>.filled(kSettingsSlotCount, '');
+      values[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+      ComicSourceSettings(r18SourcesVisible: packageVisible).writeTo(values);
+      imported = values;
+    }
+    final pkg = p.join(workspace.path,
+        'r18_or_${localVisible ? 1 : 0}_${packageVisible ? 1 : 0}_${legacyPackage ? 'legacy' : 'final'}.picadata');
+    await File(pkg).writeAsBytes(buildPackage(settings: imported));
+    // 导入是纯逻辑入口：设置合并与 221 派生都不经过任何 UI 确认/提示，
+    // 直接成功返回即证明「导入引起的 R18 开启不弹提示」。
+    final result = await UserDataTransfer.import(pkg);
+    expect(result.ok, isTrue, reason: result.message);
+    return ComicSourceSettings.fromSettings(diskSettings()).r18SourcesVisible;
+  }
+
   group('导入设置走真实协调器', () {
     test('前缀按包覆盖，受保护 180/182/183 与其它高号槽保本机', () async {
       // 本机：当前布局 227 项（18 计划后本机盘/基座都必须是 227；旧长度会先被迁移）。
@@ -525,6 +556,56 @@ List<String> localLayoutFixture(String fill) {
       expect(
         () => jsonDecode(diskSettings()[comicSourceSettingsIndex]),
         returnsNormally,
+      );
+    });
+
+    test('R18 导入 OR：本机关 + 导入关 = 关', () async {
+      expect(
+        await importR18Package(localVisible: false, packageVisible: false),
+        isFalse,
+      );
+    });
+
+    test('R18 导入 OR：本机关 + 导入开 = 开（导入不弹提示）', () async {
+      expect(
+        await importR18Package(localVisible: false, packageVisible: true),
+        isTrue,
+      );
+    });
+
+    test('R18 导入 OR：本机开 + 导入关 = 开（保持本机）', () async {
+      expect(
+        await importR18Package(localVisible: true, packageVisible: false),
+        isTrue,
+      );
+    });
+
+    test('R18 导入 OR：本机开 + 导入开 = 开', () async {
+      expect(
+        await importR18Package(localVisible: true, packageVisible: true),
+        isTrue,
+      );
+    });
+
+    test('R18 旧包缺字段：本机开保持开', () async {
+      expect(
+        await importR18Package(
+          localVisible: true,
+          packageVisible: false,
+          legacyPackage: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('R18 旧包缺字段：本机关保持关', () async {
+      expect(
+        await importR18Package(
+          localVisible: false,
+          packageVisible: false,
+          legacyPackage: true,
+        ),
+        isFalse,
       );
     });
 

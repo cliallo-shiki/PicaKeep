@@ -13,6 +13,15 @@ const builtInComicSourceKeys = <String>[
   'komiic',
 ];
 
+/// 关闭 R18 内置源可见性时隐藏的内置源 key。
+/// 只包含内置非 Pixiv/Komiic 源；声明式源 key 必须以 `custom_` 开头，不会命中。
+const Set<String> builtInR18ComicSourceKeys = <String>{
+  'picacg',
+  'jm',
+  'ehentai',
+  'nhentai',
+};
+
 class ComicSourceSettings {
   ComicSourceSettings({
     Map<String, bool>? enabled,
@@ -21,6 +30,7 @@ class ComicSourceSettings {
     Map<String, bool>? pageVisibility,
     Map<String, bool>? automaticCheckIn,
     this.picacgDefaultSort = 'dd',
+    this.r18SourcesVisible = false,
   })  : enabled = enabled ?? {},
         pageOrder = pageOrder ?? {},
         pageVisibility = pageVisibility ?? {},
@@ -35,6 +45,12 @@ class ComicSourceSettings {
   /// do not silently grant permission for newly introduced background tasks.
   final Map<String, bool> automaticCheckIn;
   final String picacgDefaultSort;
+
+  /// 是否显示内置 R18 源（picacg / jm / ehentai / nhentai）。
+  ///
+  /// 默认关闭。只控制 UI 可见性，不改变 [isEnabled] 的网络/下载语义。
+  /// 非 final：导入合并（本机已开 OR 导入已开）需要在归一化时改写。
+  bool r18SourcesVisible;
 
   static ComicSourceSettings fromSettings(List<String> settings,
       {bool preferLegacy = false}) {
@@ -131,6 +147,7 @@ class ComicSourceSettings {
     final legacyDefault = int.tryParse(legacyDefaultRaw);
     const oldSearch = ['picacg', 'ehentai', 'jm', 'nhentai'];
     final defaultKey = json?['defaultSearchSource'];
+    final r18Raw = json?['r18SourcesVisible'];
     return ComicSourceSettings(
       enabled: enabled,
       defaultSearchSource: defaultKey is String && defaultKey.isNotEmpty
@@ -149,10 +166,23 @@ class ComicSourceSettings {
       automaticCheckIn: checkIn,
       picacgDefaultSort:
           const ['dd', 'da', 'ld', 'vd'].contains(read(1)) ? read(1) : 'dd',
+      r18SourcesVisible: r18Raw == true,
     );
   }
 
   bool isEnabled(String key) => enabled[key.toLowerCase()] ?? true;
+
+  /// 来源是否应出现在 UI 列表中。
+  ///
+  /// 开关关闭（默认）时，只有四个内置 R18 源隐藏；Pixiv/Komiic 与所有
+  /// 声明式自定义源始终显示。**所有页面必须走这一个谓词，禁止复制 key 集合。**
+  bool isSourceListed(String key) {
+    final k = key.toLowerCase();
+    if (r18SourcesVisible) return true;
+    if (!builtInComicSourceKeys.contains(k)) return true;
+    return !builtInR18ComicSourceKeys.contains(k);
+  }
+
   bool isPageVisible(String section, String key) =>
       pageVisibility['$section/$key'] ??
       pageVisibility['$section/${key.split('/').first}'] ??
@@ -177,6 +207,8 @@ class ComicSourceSettings {
     return list;
   }
 
+  /// 保持 `version: 1`：旧版本 [fromSettings] 只接受 version == 1，
+  /// 升版本会让降级用户丢失全部来源配置；新增字段是加法兼容（旧版本会忽略它）。
   String encode() => jsonEncode({
         'version': 1,
         'enabled': enabled,
@@ -184,6 +216,7 @@ class ComicSourceSettings {
         'pageOrder': pageOrder,
         'pageVisibility': pageVisibility,
         'automaticCheckIn': automaticCheckIn,
+        'r18SourcesVisible': r18SourcesVisible,
       });
   void writeTo(List<String> settings) {
     while (settings.length <= comicSourceSettingsIndex) {

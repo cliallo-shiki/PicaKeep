@@ -42,7 +42,11 @@ const aiImageOnlyUserBridge = '请查看并结合我发送的图片回答。';
 
 const aiResetSourceRestrictionTagName = '不限来源';
 
-/// 固定、只读的可见来源标签名到 `search_online.source` 的协议映射。
+/// 固定、只读的来源标签名到 `search_online.source` 的协议映射。
+///
+/// 映射本身**始终全量**：解析与长期持久化协议不能随 R18 可见性开关漂移。
+/// UI 展示与「实际生效的来源限制」的过滤走 [visibleAiPromptSourceTagNames] /
+/// [filterVisibleAiPromptSources]（由调用方注入 `isSourceListed` 谓词）。
 const aiPromptSourceTagToSource = <String, String>{
   '搜pica': 'picacg',
   '搜jm': 'jm',
@@ -303,6 +307,37 @@ String? aiPromptTagNameForSource(String source) {
     if (entry.value == source) return entry.key;
   }
   return null;
+}
+
+/// 固定来源标签中当前可见的标签名（不含前导 `#`）。
+///
+/// R18 关闭时只返回 pixiv / komiic 对应的标签，供聊天页来源 chips 与设置页
+/// 「固定来源标签（只读）」列表过滤；协议映射 [aiPromptSourceTagToSource]
+/// 保持全量，不走这里改写。[isListed] 生产传
+/// `ComicSourceSettings.fromSettings(appdata.settings).isSourceListed`，
+/// 本文件因此不反向依赖 settings / appdata。
+List<String> visibleAiPromptSourceTagNames(
+  bool Function(String source) isListed,
+) =>
+    <String>[
+      for (final entry in aiPromptSourceTagToSource.entries)
+        if (isListed(entry.value)) entry.key,
+    ];
+
+/// 把来源集合过滤到当前可见来源；过滤后为空返回 `null`（= 无来源限制）。
+///
+/// 用于手输标签解析结果与结构化选中的来源落地：隐藏来源按「未识别」处理，
+/// 不进入实际生效的来源限制，也不抛错。集合值必须是 `search_online.source`
+/// 的规范值（调用方先做归一化）。
+Set<String>? filterVisibleAiPromptSources(
+  Iterable<String> sources,
+  bool Function(String source) isListed,
+) {
+  final filtered = <String>{
+    for (final source in sources)
+      if (isListed(source)) source,
+  };
+  return filtered.isEmpty ? null : filtered;
 }
 
 /// 纯逻辑的一次性初始化决策。非法原始 JSON 会原样保留，只回退为空列表。

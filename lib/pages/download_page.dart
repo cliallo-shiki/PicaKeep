@@ -24,6 +24,7 @@ import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/cover_decode_target.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart';
+import 'package:picakeep/foundation/local_search_core.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/remote_library_event_channel.dart';
@@ -36,6 +37,9 @@ import 'package:picakeep/tools/translations.dart';
 import 'downloading/downloading_page.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/comic_tile.dart';
+import 'package:picakeep/components/local_search/local_search_controller.dart';
+import 'package:picakeep/components/local_search/local_search_field.dart';
+import 'package:picakeep/components/local_search/local_search_suggestion.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/library_view_selector.dart';
@@ -145,98 +149,79 @@ extension ReadComic on DownloadedItem {
   }
 }
 
-Iterable<String> _searchTermsForDownloadedTag(String tag) sync* {
-  final raw = tag.trim();
-  if (raw.isEmpty) {
-    return;
-  }
+/// 远程已下载条目的轻量搜索代理。
+///
+/// `localDownloadedItemSearchTerms` 内部会调 `toJson()`；而
+/// `RemoteLibraryComicItem.toJson()` 会序列化全部 episodes（大条目数百页），
+/// 在每次按键过滤时对列表里的每个远程条目各来一次会明显卡顿，旧实现就为此
+/// 单独绕开了远程条目的全量 JSON。这里只代理搜索需要的字段，并把
+/// `displayId` / `remotePath` 分别映射到共享核心会读取的 `comicId` /
+/// `directory` 键——这两个远程专有标识不在 `localDownloadedItemSearchTerms`
+/// 直接读取的 `DownloadedItem` 字段里。
+///
+/// 只用于 [_matchesDownloadedItemForSearch]，不参与渲染与阅读。
+class _RemoteDownloadedSearchItem extends DownloadedItem {
+  _RemoteDownloadedSearchItem(this._source);
 
-  yield raw.toLowerCase();
+  final RemoteLibraryComicItem _source;
 
-  String normalizeTagLabel(String value) {
-    return value.replaceFirst(' ♀', '').replaceFirst(' ♂', '').trim();
-  }
+  @override
+  DownloadType get type => _source.type;
 
-  if (raw.contains(':')) {
-    final value = raw.split(':').last.trim();
-    if (value.isNotEmpty) {
-      yield value.toLowerCase();
-      yield translatePrefixedTagLabel(value).trim().toLowerCase();
-    }
-    return;
-  }
+  @override
+  String get name => _source.name;
 
-  final normalized = normalizeTagLabel(raw);
-  if (normalized.isNotEmpty) {
-    yield normalized.toLowerCase();
-    yield translatePrefixedTagLabel(normalized).trim().toLowerCase();
-  }
+  @override
+  List<String> get eps => const [];
+
+  @override
+  List<int> get downloadedEps => const [];
+
+  @override
+  String get id => _source.remoteId;
+
+  @override
+  String get subTitle => _source.subTitle;
+
+  @override
+  double? get comicSize => _source.comicSize;
+
+  @override
+  set comicSize(double? value) {}
+
+  @override
+  List<String> get tags => _source.metadataTags;
+
+  @override
+  String get sourceDisplayName => _source.sourceDisplayName;
+
+  @override
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': _source.remoteId,
+        'comicId': _source.displayId,
+        'directory': _source.remotePath,
+        'name': _source.name,
+        'subtitle': _source.subTitle,
+        'tags': _source.metadataTags,
+      };
+
+  @override
+  Widget createReadingPage({int? ep, int? page}) =>
+      throw UnsupportedError('远程搜索代理不用于阅读');
 }
 
-Iterable<String> _searchTermsForDownloadedItem(DownloadedItem item) sync* {
-  yield item.name.toLowerCase();
-  yield resolveDownloadedAuthors(item).join(', ').toLowerCase();
-  yield item.sourceDisplayName.toLowerCase();
-
-  for (final tag in item.tags) {
-    yield* _searchTermsForDownloadedTag(tag)
-        .where((value) => value.isNotEmpty)
-        .map((value) => value.toLowerCase());
-  }
-
-  // 远程条目：toJson() 序列化全量 episodes 极慢，直接返回轻量字段
-  if (item is RemoteLibraryComicItem) {
-    if (item.displayId.isNotEmpty) yield item.displayId.toLowerCase();
-    if (item.remoteId.isNotEmpty) yield item.remoteId.toLowerCase();
-    if (item.remotePath.isNotEmpty) yield item.remotePath.toLowerCase();
-    return;
-  }
-
-  try {
-    final json = item.toJson();
-    for (final key in const [
-      'comicId',
-      'id',
-      'itemId',
-      'link',
-      'favoriteTarget',
-      'directory',
-    ]) {
-      final value = json[key]?.toString().trim();
-      if (value != null && value.isNotEmpty) {
-        yield value.toLowerCase();
-      }
-    }
-  } catch (_) {}
-
-  if (item is LocalLibraryComicItem) {
-    yield item.itemId.toLowerCase();
-    yield item.originalId.toLowerCase();
-    final favoriteTarget = item.favoriteTarget?.trim();
-    if (favoriteTarget != null && favoriteTarget.isNotEmpty) {
-      yield favoriteTarget.toLowerCase();
-    }
-    for (final alias in item.aliases) {
-      final value = alias.trim();
-      if (value.isNotEmpty) {
-        yield value.toLowerCase();
-      }
-    }
-  }
-}
-
-bool _matchesDownloadedKeyword(DownloadedItem item, String keyword) {
-  final words = keyword
-      .trim()
-      .toLowerCase()
-      .split(RegExp(r'\s+'))
-      .where((e) => e.isNotEmpty)
-      .toList();
-  if (words.isEmpty) {
-    return true;
-  }
-  final terms = _searchTermsForDownloadedItem(item).toList();
-  return words.every((word) => terms.any((term) => term.contains(word)));
+/// 下载页搜索的统一入口：本地与远程 item 都走 `matchesLocalDownloadedItem`。
+///
+/// 远程条目先包一层轻量代理，避开 `toJson()` 的全量 episodes 序列化；
+/// 本地条目直接交给共享核心。别名由调用方按关键词反查后传入。
+bool _matchesDownloadedItemForSearch(
+  DownloadedItem item,
+  String keyword,
+  List<String> aliases,
+) {
+  final searchItem =
+      item is RemoteLibraryComicItem ? _RemoteDownloadedSearchItem(item) : item;
+  return matchesLocalDownloadedItem(searchItem, keyword, aliases: aliases);
 }
 
 String _downloadedItemAuthor(DownloadedItem item) {
@@ -505,7 +490,27 @@ class DownloadPageLogic extends StateController {
   bool _pendingCoverRefresh = false;
   bool shizukuRestricted = false;
   Timer? _scrollIdleTimer;
-  Timer? _searchDebounceTimer;
+
+  /// 已下载页搜索控制器（与本地搜索页共用同一实现）。
+  ///
+  /// `debounce` 模式：输入 280ms 后自动过滤；`onSearch` 只负责把关键词交给
+  /// [find]，数据源（本地 + 远程）与 `_searchRevision` 都由本页保持。
+  late final LocalSearchController _searchController = LocalSearchController(
+    triggerMode: LocalSearchTriggerMode.debounce,
+    smartMatchEnabled: () => appdata.localSearchSmartMatch,
+  )..onSearch = _applySharedSearch;
+
+  /// 建议 chips 的缓存来源：`baseComics` 换了一批才重建，避免每次 reload 重扫。
+  List<DownloadedItem>? _searchChipsSource;
+
+  /// 标签翻译表变化监听（中文建议 / 别名反查依赖表就绪）。
+  ///
+  /// 同时充当「页面是否还活着」的标记——[DownloadPageLogic] 是
+  /// `StateController` 不是 `State`，没有 `mounted`；`unbindLocalDataRefresh()`
+  /// 会把它置回 null。见 [ensureSearchTagTranslationsLoaded]。
+  VoidCallback? _searchTagTranslationListener;
+
+  LocalSearchController get searchController => _searchController;
 
   bool loading = true;
   bool selecting = false;
@@ -517,6 +522,10 @@ class DownloadPageLogic extends StateController {
   bool searchInit = false;
   String keyword = "";
   String keyword_ = "";
+
+  /// 搜索过滤任务序号：连续输入时旧任务返回后按此丢弃，防止慢查询覆盖新结果。
+  /// 与 `LocalSearchPage._search` 的 `_searchRevision` 同一模式。
+  int _searchRevision = 0;
   VoidCallback? _localDataListener;
   VoidCallback? _serviceStateListener;
   StreamSubscription<List<FavGroup>>? _favoriteSubscription;
@@ -575,6 +584,8 @@ class DownloadPageLogic extends StateController {
       );
     }
     searchMode = false;
+    _searchController.reset();
+    _searchChipsSource = null;
     selecting = false;
     selectedNum = 0;
     selected = <bool>[];
@@ -597,7 +608,7 @@ class DownloadPageLogic extends StateController {
   void dispose() {
     unbindLocalDataRefresh();
     _scrollIdleTimer?.cancel();
-    _searchDebounceTimer?.cancel();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -742,6 +753,9 @@ class _DownloadPageState extends State<DownloadPage>
           _logic = null;
         }
         logic.unbindLocalDataRefresh();
+        // `DownloadPageLogic.dispose()` 不由 StateBuilder 自动调用；共享搜索
+        // 控制器持有 TextEditingController/Timer，必须在这里显式释放。
+        logic.searchController.dispose();
       },
       builder: (logic) {
         _logic = logic;
@@ -1352,94 +1366,108 @@ class _DownloadPageState extends State<DownloadPage>
     }
   }
 
-  Widget _buildFAB(BuildContext context, DownloadPageLogic logic) =>
-      FloatingActionButton(
-        enableFeedback: true,
-        onPressed: logic.isDeleteOperationRunning
-            ? null
-            : () {
-                if (!logic.selecting) {
-                  logic.selecting = true;
-                  logic.update();
-                } else {
-                  if (logic.selectedNum == 0) return;
-                  showDialog(
-                    context: context,
-                    builder: (dialogContext) {
-                      return AlertDialog(
-                        title: Text(
-                            buildDeleteActionTexts(count: logic.selectedNum)
-                                .title
-                                .tl),
-                        content: Text(
-                            buildDeleteActionTexts(count: logic.selectedNum)
-                                .content
-                                .tl),
-                        actions: [
-                          TextButton(
-                            onPressed: () => App.globalBack(),
-                            child: Text("取消".tl),
-                          ),
-                          TextButton(
-                            onPressed: () async {
-                              App.globalBack();
-                              final items = <DownloadedItem>[];
-                              for (int i = 0; i < logic.selected.length; i++) {
-                                if (logic.selected[i] &&
-                                    logic.canDeleteItem(logic.comics[i])) {
-                                  items.add(logic.comics[i]);
-                                }
+  /// 右下角悬浮按钮。
+  ///
+  /// 非多选态：单个「进入多选」FAB（原行为）。多选态：删除 FAB + 其上方同尺寸
+  /// 「添加至本地收藏」FAB；两个 FAB 必须给不同的 `heroTag`，否则同屏 Hero 冲突。
+  Widget _buildFAB(BuildContext context, DownloadPageLogic logic) {
+    final deleteOrSelectFab = FloatingActionButton(
+      heroTag: 'download-delete-fab',
+      enableFeedback: true,
+      onPressed: logic.isDeleteOperationRunning
+          ? null
+          : () {
+              if (!logic.selecting) {
+                logic.selecting = true;
+                logic.update();
+              } else {
+                if (logic.selectedNum == 0) return;
+                showDialog(
+                  context: context,
+                  builder: (dialogContext) {
+                    return AlertDialog(
+                      title: Text(
+                          buildDeleteActionTexts(count: logic.selectedNum)
+                              .title
+                              .tl),
+                      content: Text(
+                          buildDeleteActionTexts(count: logic.selectedNum)
+                              .content
+                              .tl),
+                      actions: [
+                        TextButton(
+                          onPressed: () => App.globalBack(),
+                          child: Text("取消".tl),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            App.globalBack();
+                            final items = <DownloadedItem>[];
+                            for (int i = 0; i < logic.selected.length; i++) {
+                              if (logic.selected[i] &&
+                                  logic.canDeleteItem(logic.comics[i])) {
+                                items.add(logic.comics[i]);
                               }
-                              if (items.isEmpty) {
-                                return;
-                              }
-                              final error = await logic.deleteItems(items);
-                              if (error != null && context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text(error)),
-                                );
-                                return;
-                              }
-                            },
-                            child: Text(
-                                buildDeleteActionTexts(count: logic.selectedNum)
-                                    .confirmLabel
-                                    .tl),
-                          ),
-                        ],
-                      );
-                    },
-                  );
-                }
-              },
-        child: logic.selecting
-            ? const Icon(Icons.delete_forever_outlined)
-            : const Icon(Icons.checklist_outlined),
-      );
+                            }
+                            if (items.isEmpty) {
+                              return;
+                            }
+                            final error = await logic.deleteItems(items);
+                            if (error != null && context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text(error)),
+                              );
+                              return;
+                            }
+                          },
+                          child: Text(
+                              buildDeleteActionTexts(count: logic.selectedNum)
+                                  .confirmLabel
+                                  .tl),
+                        ),
+                      ],
+                    );
+                  },
+                );
+              }
+            },
+      child: logic.selecting
+          ? const Icon(Icons.delete_forever_outlined)
+          : const Icon(Icons.checklist_outlined),
+    );
+    if (!logic.selecting) {
+      return deleteOrSelectFab;
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FloatingActionButton(
+          key: const ValueKey('download-favorite-fab'),
+          heroTag: 'download-favorite-fab',
+          tooltip: '添加至本地收藏'.tl,
+          onPressed: logic.isDeleteOperationRunning || logic.selectedNum == 0
+              ? null
+              : () => unawaited(_addToLocalFavoriteFolder(context, logic)),
+          child: const Icon(Icons.bookmark_add_outlined),
+        ),
+        const SizedBox(height: 12),
+        deleteOrSelectFab,
+      ],
+    );
+  }
 
   Widget _buildTitle(BuildContext context, DownloadPageLogic logic) {
     if (logic.searchMode && !logic.selecting) {
-      final FocusNode focusNode = FocusNode();
-      focusNode.requestFocus();
-      bool focus = logic.searchInit;
+      final focus = logic.searchInit;
       logic.searchInit = false;
-      return TextField(
-        focusNode: focus ? focusNode : null,
-        decoration: InputDecoration(
-          border: InputBorder.none,
-          hintText: "搜索".tl,
-        ),
-        onChanged: (s) {
-          logic._searchDebounceTimer?.cancel();
-          logic._searchDebounceTimer = Timer(
-            const Duration(milliseconds: 280),
-            () {
-              logic.keyword = s;
-              logic.find();
-              logic.update();
-            },
-          );
-        },
+      return LocalSearchField(
+        controller: logic.searchController,
+        autofocus: focus,
+        hintText: "搜索".tl,
+        showSearchIcon: false,
+        showClearButton: true,
+        onSuggestionTap: (suggestion) =>
+            _applyDownloadSearchSuggestion(logic, suggestion),
       );
     } else {
       final defaultTitle = logic.pageTitle?.trim().isNotEmpty == true
@@ -1461,6 +1489,27 @@ class _DownloadPageState extends State<DownloadPage>
         ],
       );
     }
+  }
+
+  /// 点击已下载页的建议条目：填词并立即按共享控制器规则过滤。
+  ///
+  /// 作者条目无翻译层，显式空别名抑制自动反查；标签条目按
+  /// `appdata.localTagClickMode` 决定填译文还是原文，别名由控制器反查。
+  void _applyDownloadSearchSuggestion(
+    DownloadPageLogic logic,
+    LocalSearchSuggestion suggestion,
+  ) {
+    final prefersRaw = appdata.localTagClickMode == 'raw';
+    final query = suggestion.isAuthor
+        ? suggestion.authorName
+        : (prefersRaw ? suggestion.value : suggestion.preferredText);
+    logic.searchController.setText(query);
+    unawaited(
+      logic.searchController.search(
+        keyword: query,
+        aliases: suggestion.isAuthor ? const <String>[] : null,
+      ),
+    );
   }
 
   Widget _buildAppbar(BuildContext context, DownloadPageLogic logic) {
@@ -1638,6 +1687,17 @@ class _DownloadPageState extends State<DownloadPage>
             },
           ),
         ),
+      // 多选态快捷收藏：紧挨 `...` 更多按钮，点击直接执行、不弹菜单。
+      // 与搜索页 `local_search_page.dart` 的多选顶栏保持同一交互。
+      if (logic.selecting)
+        IconButton(
+          key: const ValueKey('download-appbar-favorite'),
+          tooltip: '添加至本地收藏'.tl,
+          icon: const Icon(Icons.bookmark_add_outlined),
+          onPressed: logic.isDeleteOperationRunning || logic.selectedNum == 0
+              ? null
+              : () => unawaited(_addToLocalFavoriteFolder(context, logic)),
+        ),
       if (logic.selecting)
         Tooltip(
           message: "更多".tl,
@@ -1715,15 +1775,7 @@ class _DownloadPageState extends State<DownloadPage>
           message: "搜索".tl,
           child: IconButton(
             icon: const Icon(Icons.search),
-            onPressed: () {
-              logic.searchMode = !logic.searchMode;
-              logic.searchInit = true;
-              if (!logic.searchMode) {
-                logic.keyword = "";
-                logic.find();
-              }
-              logic.update();
-            },
+            onPressed: logic.toggleSearchMode,
           ),
         )
     ];

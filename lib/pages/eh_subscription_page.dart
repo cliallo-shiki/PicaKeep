@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/cover_identity.dart';
 import 'online_common/online_comic_list_item.dart';
 import 'package:picakeep/components/comic_tile.dart';
@@ -31,8 +33,52 @@ class EhSubscriptionPage extends StatelessWidget {
     );
   }
 
+  /// 来源被隐藏时的页面级空态（旧路由/深链防御）。
+  ///
+  /// 隐藏时不构造 [EhSubscriptionComics]，避免发起无意义的 EH 网络请求。
+  Widget _buildHiddenSourceView(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: Text('EH订阅'.tl)),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.visibility_off_outlined,
+                size: 56,
+                color: colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                '该来源已隐藏'.tl,
+                style: Theme.of(context).textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '请先在设置中开启 R18 内置源'.tl,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    // 正常入口已按 isListed 隐藏；这里是防旧路由/深链的第二道防线。
+    if (!ComicSourceSettings.fromSettings(appdata.settings)
+        .isSourceListed('ehentai')) {
+      return _buildHiddenSourceView(context);
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text('EH订阅'.tl),

@@ -167,7 +167,7 @@ class TapController {
     if (_activePointers.isEmpty) _multiPointerInteraction = false;
     final logic = StateController.findOrNull<ComicReadingPageLogic>();
     logic?.endContinuousChapterGesture(event.pointer, cancelled: true);
-    if (appdata.settings[9] == "4") logic?.scrollManager?.tapCancel();
+    if (logic?.isContinuousPageMode == true) logic?.scrollManager?.tapCancel();
   }
 
   static void onTapDown(PointerDownEvent event, BuildContext context) {
@@ -214,7 +214,7 @@ class TapController {
       });
     }
 
-    if (appdata.settings[9] == "4") {
+    if (logic.isContinuousPageMode) {
       logic.scrollManager!.tapDown(event);
     }
 
@@ -306,7 +306,7 @@ class TapController {
 
     _tapDownPointer = null;
 
-    if (appdata.settings[9] == "4") {
+    if (logic.isContinuousPageMode) {
       if (wasMultiPointer) {
         logic.scrollManager!.tapCancel();
       } else {
@@ -379,7 +379,7 @@ class TapController {
         _longPressTimer = null;
       }
     }
-    if (appdata.settings[9] == "4" && logic.scrollManager!.fingers < 2) {
+    if (logic.isContinuousPageMode && logic.scrollManager!.fingers < 2) {
       logic.scrollManager!.addOffset(event.delta);
     }
   }
@@ -397,9 +397,9 @@ class TapController {
         next ? logic.jumpToNextPage() : logic.jumpToLastPage();
       }
 
-      switch (appdata.settings[9]) {
-        case "1":
-        case "5":
+      switch (logic.readingMethod) {
+        case ReadingMethod.leftToRight:
+        case ReadingMethod.twoPage:
           detail.position.dx > screenSize.width * (1 - range)
               ? updatePageWithSetting(true)
               : flag = true;
@@ -407,8 +407,8 @@ class TapController {
               ? updatePageWithSetting(false)
               : flag2 = true;
           break;
-        case "2":
-        case "6":
+        case ReadingMethod.rightToLeft:
+        case ReadingMethod.twoPageReversed:
           detail.position.dx > screenSize.width * (1 - range)
               ? updatePageWithSetting(false)
               : flag = true;
@@ -416,7 +416,7 @@ class TapController {
               ? updatePageWithSetting(true)
               : flag2 = true;
           break;
-        case "3":
+        case ReadingMethod.topToBottom:
           detail.position.dy > screenSize.height * (1 - range)
               ? updatePageWithSetting(true)
               : flag = true;
@@ -424,7 +424,7 @@ class TapController {
               ? updatePageWithSetting(false)
               : flag2 = true;
           break;
-        case "4":
+        case ReadingMethod.topToBottomContinuously:
           detail.position.dy > screenSize.height * (1 - range)
               ? logic.jumpToNextPage()
               : flag = true;

@@ -58,6 +58,10 @@ void main() {
   });
   setUp(() {
     appdata.settings = Appdata().settings;
+    // 40 计划：本文件验的是 Picacg/E-Hentai/JM/Nhentai 的源管理 UI 工作流；
+    // R18 默认关闭会隐藏这四个源，需要显式开启四源可见。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     for (final source in ComicSource.sources) {
       source.data.clear();
     }

@@ -69,7 +69,12 @@ class ExploreBindings {
   /// `ComicSource.init()` 之后调用；未初始化时调用方必须保持旧的探索实例不变。
   static ExploreBindings install({ExploreRegistry? registry}) {
     final target = registry ?? ExploreRegistry();
-    target.sourceEnabled = (key) => ComicSource.find(key)?.isEnabled ?? false;
+    // 探索页签只展示「已启用且应显示」的源：R18 内置源开关关闭时，
+    // 四个内置 R18 源不出现在探索注册表中（isEnabled 的网络语义不受影响）。
+    target.sourceEnabled = (key) {
+      final source = ComicSource.find(key);
+      return source != null && source.isEnabled && source.isListed;
+    };
     final descriptorCache = <String, (String, ExploreSourceDescriptor)>{};
     target.transformDescriptor = (descriptor) {
       final config = ComicSourceSettings.fromSettings(appdata.settings);

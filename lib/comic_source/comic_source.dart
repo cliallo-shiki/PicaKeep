@@ -87,10 +87,21 @@ class ComicSource {
   /// Installed definitions remain available for accounts and offline records.
   static final List<ComicSource> sources = <ComicSource>[];
   static final ValueNotifier<int> availabilityChanges = ValueNotifier<int>(0);
+
+  /// 只表示「已启用」；UI 是否显示还要看 [isListed]，来源列表请用 [listedSources]。
   static List<ComicSource> get availableSources =>
       sources.where((source) => source.isEnabled).toList(growable: false);
   bool get isEnabled =>
       ComicSourceSettings.fromSettings(appdata.settings).isEnabled(key);
+
+  /// 仅表示「是否应在来源列表中显示」，不影响网络/下载的 [isEnabled] 语义。
+  bool get isListed =>
+      ComicSourceSettings.fromSettings(appdata.settings).isSourceListed(key);
+
+  /// UI 列表用的来源集合：已启用且应显示。
+  static List<ComicSource> get listedSources => availableSources
+      .where((source) => source.isListed)
+      .toList(growable: false);
   int get onlineGeneration => _onlineGeneration;
   int _onlineGeneration = 0;
 

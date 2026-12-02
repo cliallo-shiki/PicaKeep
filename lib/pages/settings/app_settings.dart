@@ -1734,9 +1734,61 @@ Widget buildAppSettings(double width, BuildContext context) {
       subTitle: '如果系统中未设置任何认证方法请勿开启'.tl,
       settingsIndex: 13,
     ),
+    SettingsTitle('本地搜索'.tl),
+    const _LocalSearchSettingsTile(),
     SettingsTitle('其它'.tl),
     const _LanguageSettingTile(),
   ]);
+}
+
+/// 本地搜索体验设置：标签点击填写内容 + 智能匹配开关。
+///
+/// 两项都存**独立 prefs 字段**（`appdata.localTagClickMode` / `localSearchSmartMatch`），
+/// 不占 versioned `settings` 数组——见 `base.dart` 字段注释里的阻断原因。
+class _LocalSearchSettingsTile extends StatefulWidget {
+  const _LocalSearchSettingsTile();
+
+  @override
+  State<_LocalSearchSettingsTile> createState() =>
+      _LocalSearchSettingsTileState();
+}
+
+class _LocalSearchSettingsTileState extends State<_LocalSearchSettingsTile> {
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        ListTile(
+          leading: const Icon(Icons.local_offer_outlined),
+          title: Text('本地标签点击'.tl),
+          subtitle: Text('详情页标签与搜索建议点击后填入搜索框的内容'.tl),
+          trailing: DropdownButton<String>(
+            value: appdata.localTagClickMode == 'raw' ? 'raw' : 'zh',
+            underline: const SizedBox.shrink(),
+            items: [
+              DropdownMenuItem(value: 'zh', child: Text('中文译文'.tl)),
+              DropdownMenuItem(value: 'raw', child: Text('英文原文'.tl)),
+            ],
+            onChanged: (value) async {
+              if (value == null) return;
+              await appdata.setLocalTagClickMode(value);
+              if (mounted) setState(() {});
+            },
+          ),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.manage_search_rounded),
+          title: Text('本地搜索智能匹配'.tl),
+          subtitle: Text('开启后，英文角色名的短形式（如 mari）也会参与中文查询匹配'.tl),
+          value: appdata.localSearchSmartMatch,
+          onChanged: (value) async {
+            await appdata.setLocalSearchSmartMatch(value);
+            if (mounted) setState(() {});
+          },
+        ),
+      ],
+    );
+  }
 }
 
 /// 「修正已下载文件夹名」—— **仅用于修正哔咔（picacg）的历史遗留目录名**。
@@ -3947,11 +3999,10 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
         title: Text('导入用户数据'.tl),
         content: Text(
           '将导入设置、账号资料与登录凭据、历史记录与本地收藏。\n\n'
-                  '· 设置与账号：**以后导入包为准**（设置只覆盖与原项目一致的部分，'
-                  '本应用新增的选项保持不动）；\n'
+                  '· 设置与账号：设置按导入规则覆盖或合并；'
+                  'R18 内置源开关按「本机已开或导入已开」合并，导入成功后立即生效；\n'
                   '· 历史与本地收藏：**合并**，本应用已有的记录不会被删除。\n\n'
-                  '导入完成后不会立即刷新当前运行状态。请彻底关闭应用，再重新打开；'
-                  '重新启动后，账号、凭据和设置才会重新加载。'
+                  '账号、凭据与部分运行状态仍需彻底关闭应用后重新打开才会完整加载。'
               .tl,
         ),
         actions: [
@@ -4005,9 +4056,15 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
       final result = await UserDataTransfer.import(path);
       if (!mounted) return;
       if (result.ok) {
-        await _showDetails('导入完成，请重启应用', result);
+        // 221 已在导入归一化中按「本机已开 OR 导入已开」合并并写回；这里只补
+        // 即时刷新通知，覆盖显示类页面、来源列表监听者与 MaterialApp 外壳。
+        App.notifyDisplaySettingsChanged();
+        ComicSource.notifyAvailabilityChanged();
+        App.updater?.call();
+        await _showDetails('导入完成，设置已生效', result);
         if (!mounted) return;
-        _showSettingMessage(context, '导入已写入。请彻底关闭并重新打开应用后再检查账号状态');
+        _showSettingMessage(
+            context, '导入已写入。R18 内置源开关已按合并规则生效；账号、凭据和登录状态请彻底关闭并重新打开应用后检查。');
       } else {
         await _showDetails('导入失败', result);
       }

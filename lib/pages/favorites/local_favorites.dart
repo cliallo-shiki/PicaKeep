@@ -20,6 +20,7 @@ import 'package:picakeep/components/layout.dart';
 // `_showMoreActionsPanel`）；只读依赖，不改那个文件。
 import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/components/local_favorite_update_dialog.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/components/scrollable.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/components/work_cover.dart';
@@ -65,6 +66,19 @@ import 'package:picakeep/tools/translations.dart';
 // ============================================================
 // OpenFavoriteComicHelper — reusable comic opener
 // ============================================================
+
+/// 收藏 tab 没有 Scaffold：`ScaffoldMessenger` 的 SnackBar 会被根 messenger
+/// 丢弃，或被后注册的「已下载」页 Scaffold 领走（用户报的"提示串到已下载页"）。
+/// 因此收藏页内所有结果提示统一走项目既有 Overlay 轻提示。
+///
+/// [context] 必须位于某个 Overlay entry 的子树内（收藏页路由 / 夹详情路由都满足）；
+/// 不能用 `App.globalContext`——它是 Navigator 自身 context，祖先链上没有 Overlay。
+void _showLocalFavoriteFeedback(BuildContext context, String message,
+    {OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
+  if (!context.mounted) return;
+  showOperationFeedback(context, message,
+      kind: OperationFeedbackKind.localFavorite, status: status);
+}
 
 /// 打开本地收藏条目的目标解析结果。
 ///
@@ -123,6 +137,18 @@ OnlineTargetSpec? resolveOnlineTargetSpec(String target, FavoriteType type) {
         ? OnlineTargetSpec(type, numeric)
         : null;
   }
+  if (isSameFavoriteSource(type, FavoriteType.komiic)) {
+    // Komiic 收藏的 target 是站内作品 id（裸数字）。历史/下载侧还可能出现
+    // `komiic<id>` / `Komiic-<id>` 前缀形态，这里统一剥掉；非纯数字一律
+    // 判为不可用，避免拿坏 id 请求服务端。
+    final lower = raw.toLowerCase();
+    final id = lower.startsWith('komiic')
+        ? raw.substring(6).replaceFirst(RegExp(r'^[-_]+'), '').trim()
+        : raw;
+    return RegExp(r'^\d+$').hasMatch(id)
+        ? OnlineTargetSpec(FavoriteType.komiic, id)
+        : null;
+  }
   if (type == FavoriteType.picacg) {
     return OnlineTargetSpec(type, raw);
   }
@@ -161,6 +187,9 @@ Widget? buildOnlineComicPage(OnlineTargetSpec spec) {
   if (spec.kind == FavoriteType.picacg) return PicacgComicPageV2(spec.id);
   if (spec.kind == FavoriteType.ehentai) return EhentaiComicPageV2(spec.id);
   if (spec.kind == FavoriteType.pixiv) return PixivComicPageV2(spec.id);
+  if (isSameFavoriteSource(spec.kind, FavoriteType.komiic)) {
+    return KomiicComicPageV2(spec.id);
+  }
   return null;
 }
 
@@ -181,17 +210,17 @@ class _LocalFavoriteBatchDownloadPlan {
 }
 
 OnlineTargetSpec? _resolveLocalFavoriteBatchTarget(FavoriteItem comic) {
-  if (comic.type == FavoriteType.komiic) {
+  if (isSameFavoriteSource(comic.type, FavoriteType.komiic)) {
     final raw = comic.target.trim();
     final id =
         raw.startsWith('Komiic-') ? raw.substring('Komiic-'.length) : raw;
-    return id.isEmpty ? null : OnlineTargetSpec(comic.type, id);
+    return id.isEmpty ? null : OnlineTargetSpec(FavoriteType.komiic, id);
   }
   return resolveOnlineTargetSpec(comic.target, comic.type);
 }
 
 Widget? _buildLocalFavoriteBatchPage(OnlineTargetSpec spec) {
-  if (spec.kind == FavoriteType.komiic) {
+  if (isSameFavoriteSource(spec.kind, FavoriteType.komiic)) {
     return KomiicComicPageV2(spec.id);
   }
   return buildOnlineComicPage(spec);
@@ -218,7 +247,7 @@ Future<_LocalFavoriteBatchDownloadPlan> _loadLocalFavoriteBatchDownloadPlan(
     // 逐章筛掉已下载/排队项，不能把“本地存在”误判成“整本已完成”。
     if (comic.type != FavoriteType.picacg &&
         comic.type != FavoriteType.jm &&
-        comic.type != FavoriteType.komiic) {
+        !isSameFavoriteSource(comic.type, FavoriteType.komiic)) {
       throw const _LocalFavoriteBatchDownloadSkip('已下载，已跳过',
           alreadyDownloaded: true);
     }
@@ -233,9 +262,9 @@ Future<_LocalFavoriteBatchDownloadPlan> _loadLocalFavoriteBatchDownloadPlan(
     }
     page = onlinePage;
   } else if (target is FavoriteOpenUnavailable &&
-      comic.type == FavoriteType.komiic) {
-    // Komiic 有在线详情与下载实现，但旧收藏打开解析器尚未登记该来源；
-    // 批量下载在本入口单独桥接，不改变普通点击路由。
+      isSameFavoriteSource(comic.type, FavoriteType.komiic)) {
+    // 兜底：共享解析器已登记 Komiic，但历史 target 形态仍可能被判不可用；
+    // 批量下载入口按自身归一规则再试一次，避免旧收藏直接失败。
     final spec = _resolveLocalFavoriteBatchTarget(comic);
     final onlinePage = spec == null ? null : _buildLocalFavoriteBatchPage(spec);
     if (onlinePage == null) {
@@ -416,6 +445,20 @@ final Map<String, List<String>> _generatedTagsCache = {};
 void clearGeneratedFavoriteTagsCache() => _generatedTagsCache.clear();
 
 class OpenFavoriteComicHelper {
+  /// 当前收藏页宿主的 context：由 [ComicsPageView] 与 [_LocalFavoritesFolderState]
+  /// 在 initState 绑定、dispose 清理。收藏 tab 没有 Scaffold，提示必须从路由
+  /// 内部的 context 插入 Overlay，不能在全局 context 上取 Overlay/Scaffold。
+  static BuildContext? feedbackContext;
+
+  static void bindFeedbackContext(BuildContext context) {
+    feedbackContext = context;
+  }
+
+  /// `identical` 校验：A 路由清理时不能误清 B 路由后绑定的 context。
+  static void clearFeedbackContext(BuildContext context) {
+    if (identical(feedbackContext, context)) feedbackContext = null;
+  }
+
   static Future<DownloadedItem?> _resolveDownloadedItem(
       FavoriteItem comic) async {
     final candidates = comic.candidateDownloadIds();
@@ -482,7 +525,8 @@ class OpenFavoriteComicHelper {
                 comic.type == FavoriteType.nhentai ||
                 comic.type == FavoriteType.picacg ||
                 comic.type == FavoriteType.ehentai ||
-                comic.type == FavoriteType.pixiv
+                comic.type == FavoriteType.pixiv ||
+                isSameFavoriteSource(comic.type, FavoriteType.komiic)
             ? '该条目没有本地下载，且在线标识不可用'
             : '该条目没有本地下载，且其来源暂不支持在线打开',
       );
@@ -496,20 +540,20 @@ class OpenFavoriteComicHelper {
 
   /// 显示失败/降级提示。
   ///
-  /// 走 [App.globalContext]：收藏页与它在同一棵 MaterialApp 下，解析到的是
-  /// **同一个** ScaffoldMessenger，因此提示会显示在当前页面上，与传页面
-  /// context 行为一致；同时避免 `use_build_context_synchronously`
-  /// （本类方法都在 await 之后调用它，传页面 context 必然触发该 lint）。
-  static void _notify(String message) {
-    final ctx = App.globalContext;
+  /// 只走 [feedbackContext]（收藏页路由内部 context）→ Overlay 轻提示；
+  /// 没有宿主时**直接静默**，绝不回退 `ScaffoldMessenger`——回退就是改造前
+  /// 的串页通道（根 messenger 无 Scaffold 承载，已下载页的 Scaffold 会领走队列）。
+  static void _notify(String message,
+      {OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
+    final ctx = feedbackContext;
     if (ctx == null || !ctx.mounted) return;
-    ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    _showLocalFavoriteFeedback(ctx, message, status: status);
   }
 
   /// 供本文件的卡片组件复用（同一套"仍 mounted 的父 context"规则）。
-  static void notify(String message) => _notify(message);
+  static void notify(String message,
+          {OperationFeedbackStatus status = OperationFeedbackStatus.success}) =>
+      _notify(message, status: status);
 
   /// 打开条目：本地优先；本地未命中则进在线详情页；都不可用才提示。
   static Future<void> open(
@@ -554,10 +598,10 @@ class OpenFavoriteComicHelper {
         case FavoriteOpenOnline(:final page):
           App.pushInner(() => page);
         case FavoriteOpenUnavailable(:final reason):
-          _notify(reason);
+          _notify(reason, status: OperationFeedbackStatus.failed);
       }
     } catch (e) {
-      _notify('打开失败: $e');
+      _notify('打开失败: $e', status: OperationFeedbackStatus.failed);
     }
   }
 
@@ -584,10 +628,10 @@ class OpenFavoriteComicHelper {
             App.pushInner(() => page);
           }
         case FavoriteOpenUnavailable(:final reason):
-          _notify(reason);
+          _notify(reason, status: OperationFeedbackStatus.failed);
       }
     } catch (e) {
-      _notify('打开失败: $e');
+      _notify('打开失败: $e', status: OperationFeedbackStatus.failed);
     }
   }
 }
@@ -822,6 +866,9 @@ class LocalFavoriteTile extends StatelessWidget {
           : result.alreadyPresentRelations > 0
               ? '「$target」中已有这本'
               : '已复制到「$target」',
+      status: result.failedRelations > 0
+          ? OperationFeedbackStatus.failed
+          : OperationFeedbackStatus.success,
     );
   }
 
@@ -902,9 +949,8 @@ class LocalFavoriteTile extends StatelessWidget {
                     Center(
                       child: FilledButton(
                         onPressed: () async {
-                          // 先取 messenger 再关对话框：对话框销毁后它的 context
-                          // 不再可用，提示会随之一并消失。
-                          final messenger = ScaffoldMessenger.maybeOf(ctx);
+                          // 对话框 route 关闭后它的 context/Overlay 会一并销毁，
+                          // 提示改经 feedbackContext 在本页 Overlay 发出。
                           Navigator.pop(ctx);
                           try {
                             // 标签写库是持久完成 Future：await 之后才刷新卡片，
@@ -913,8 +959,9 @@ class LocalFavoriteTile extends StatelessWidget {
                                 .editTags(comic.target, folderName, tags);
                             onDelete();
                           } catch (e) {
-                            messenger?.showSnackBar(
-                              SnackBar(content: Text('标签保存失败：$e')),
+                            OpenFavoriteComicHelper.notify(
+                              '标签保存失败：$e',
+                              status: OperationFeedbackStatus.failed,
                             );
                           }
                         },
@@ -1039,7 +1086,8 @@ class LocalFavoriteTile extends StatelessWidget {
     try {
       await LocalFavoritesManager().deleteComic(folderName, comic);
     } catch (e) {
-      OpenFavoriteComicHelper.notify('取消收藏失败：$e');
+      OpenFavoriteComicHelper.notify('取消收藏失败：$e',
+          status: OperationFeedbackStatus.failed);
       return;
     }
     onDelete();
@@ -1301,6 +1349,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
   @override
   void initState() {
     super.initState();
+    OpenFavoriteComicHelper.bindFeedbackContext(context);
     widget.selectionController?._attach(
       onExit: _exitSelectionHandler,
       onProbe: () => _selecting,
@@ -1325,6 +1374,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
 
   @override
   void dispose() {
+    OpenFavoriteComicHelper.clearFeedbackContext(context);
     widget.selectionController?._detach(_exitSelectionHandler);
     _batchDownloadSession.dispose();
     _scrollController.dispose();
@@ -1505,7 +1555,8 @@ class _ComicsPageViewState extends State<ComicsPageView> {
             final message = error is _LocalFavoriteBatchDownloadSkip
                 ? error.message
                 : '读取作品信息失败：$error';
-            OpenFavoriteComicHelper.notify('${comic.name}：$message');
+            OpenFavoriteComicHelper.notify('${comic.name}：$message',
+                status: OperationFeedbackStatus.failed);
           }
           rethrow;
         }
@@ -1564,7 +1615,10 @@ class _ComicsPageViewState extends State<ComicsPageView> {
       if (failures.isNotEmpty) summary.add('失败 ${failures.length} 本');
       final detail = failures.take(2).join('；');
       OpenFavoriteComicHelper.notify(
-          detail.isEmpty ? summary.join('，') : '${summary.join('，')}：$detail');
+          detail.isEmpty ? summary.join('，') : '${summary.join('，')}：$detail',
+          status: failures.isEmpty
+              ? OperationFeedbackStatus.success
+              : OperationFeedbackStatus.partial);
     } finally {
       if (mounted) setState(() => _batchDownloadBusy = false);
     }
@@ -1603,6 +1657,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     if (failures.isNotEmpty) {
       OpenFavoriteComicHelper.notify(
         '有 ${failures.length} 部漫画未能取消收藏，请重试',
+        status: OperationFeedbackStatus.partial,
       );
     }
   }
@@ -1651,8 +1706,12 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     );
     if (!mounted) return;
     if (report != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(buildLocalFavoriteUpdateSummary(report).tl)),
+      _showLocalFavoriteFeedback(
+        context,
+        buildLocalFavoriteUpdateSummary(report).tl,
+        status: report.failed > 0
+            ? OperationFeedbackStatus.failed
+            : OperationFeedbackStatus.success,
       );
     }
     // 已更新条目要立即显示新值；同时退出多选（更新完成即这项操作结束）。
@@ -1729,7 +1788,14 @@ class _ComicsPageViewState extends State<ComicsPageView> {
         _selecting = false;
       });
       LocalFavoriteTile.clearDisplayCaches();
-      OpenFavoriteComicHelper.notify(buildLocalFolderCopySummary(outcome));
+      final copyFailed = outcome.targetFailures.isNotEmpty ||
+          outcome.results.values.any((result) => result.failedRelations > 0);
+      OpenFavoriteComicHelper.notify(
+        buildLocalFolderCopySummary(outcome),
+        status: copyFailed
+            ? OperationFeedbackStatus.failed
+            : OperationFeedbackStatus.success,
+      );
       return;
     }
 
@@ -1771,11 +1837,13 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     if (result.failedRelations > 0) {
       OpenFavoriteComicHelper.notify(
         '有 ${result.failedRelations} 本移动到「$target」失败，请重试',
+        status: OperationFeedbackStatus.failed,
       );
     } else if (removeFailed > 0) {
       OpenFavoriteComicHelper.notify(
         '已移动 ${result.addedRelations + result.alreadyPresentRelations} 本到'
         '「$target」，但有 $removeFailed 本未能从本夹移除，请重试',
+        status: OperationFeedbackStatus.partial,
       );
     } else if (result.alreadyPresentRelations > 0 &&
         result.addedRelations == 0) {
@@ -2080,12 +2148,14 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
   @override
   void initState() {
     super.initState();
+    OpenFavoriteComicHelper.bindFeedbackContext(context);
     App.localDataVersion.addListener(_handleLocalDataRefresh);
     _loadComics();
   }
 
   @override
   void dispose() {
+    OpenFavoriteComicHelper.clearFeedbackContext(context);
     App.localDataVersion.removeListener(_handleLocalDataRefresh);
     // 排序保存**不放在 dispose 里**：页面已销毁时既无法 await 持久完成，
     // 也无法提示失败，用户会以为已保存。改为离开页面时显式保存（见 build 的
@@ -2274,7 +2344,10 @@ class _LocalFavoritesFolderState extends State<LocalFavoritesFolder> {
       _selected = [];
     });
     if (failed > 0) {
-      OpenFavoriteComicHelper.notify('有 $failed 部漫画未能取消收藏，请重试');
+      OpenFavoriteComicHelper.notify(
+        '有 $failed 部漫画未能取消收藏，请重试',
+        status: OperationFeedbackStatus.partial,
+      );
     }
   }
 
@@ -2711,5 +2784,8 @@ Future<void> copyAllTo(String source, List<FavoriteItem> comics) async {
     result.failedRelations > 0
         ? '有 ${result.failedRelations} 项复制失败，请重试'
         : '已复制 ${result.addedComics} 本到「$target」',
+    status: result.failedRelations > 0
+        ? OperationFeedbackStatus.failed
+        : OperationFeedbackStatus.success,
   );
 }

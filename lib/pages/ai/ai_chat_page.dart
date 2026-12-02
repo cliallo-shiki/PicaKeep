@@ -17,6 +17,7 @@ import 'package:photo_view/photo_view.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/components/ai_result_cover.dart';
 import 'package:picakeep/components/scrollable_list/scrollable_positioned_list.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/ai/ai_attachments.dart';
 import 'package:picakeep/foundation/ai/ai_conversation.dart';
 import 'package:picakeep/foundation/ai/balance_client.dart';
@@ -27,6 +28,7 @@ import 'package:picakeep/foundation/ai/ai_result_item.dart';
 import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/ai_sources.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
 import 'package:picakeep/pages/ai/ai_download_list_page.dart';
@@ -236,6 +238,42 @@ class _AiChatPageState extends State<AiChatPage>
 
   static const Map<String, String> _sourceByTagName = aiPromptSourceTagToSource;
 
+  /// 40 号计划 §6.5.7：受「R18 内置源可见性」开关约束的固定来源标签名。
+  ///
+  /// 只影响 UI 展示；发送时的来源过滤与工具裁剪由 foundation 侧统一负责。
+  /// 过滤遍历复用 `ai_prompt_tags.dart` 的 [visibleAiPromptSourceTagNames]，
+  /// 唯一谓词是 [ComicSourceSettings.isSourceListed]（不复制内置源 key 集合）。
+  Set<String> get _visibleSourceTagNames => visibleAiPromptSourceTagNames(
+        ComicSourceSettings.fromSettings(appdata.settings).isSourceListed,
+      ).toSet();
+
+  /// 40 号计划 §6.5.7：R18 开关切换/导入后来源可见性变化，提示词面板 chips 与
+  /// 下载清单 FAB 必须立即刷新——设置页是从侧栏推的非 opaque 路由，返回时下方
+  /// 的 AI tab 不会自动重建，只能靠 [ComicSource.availabilityChanges] 通知。
+  ///
+  /// 同时清掉结构化选中态里刚被隐藏的来源：否则 chip 已不可见、`_selectedSourceChips`
+  /// 仍带着它继续参与发送限制，UI 与真实生效范围会不一致（foundation 侧还会做
+  /// 兜底过滤，但页面不该把「看不见的选中」留在状态里）。
+  void _onSourceVisibilityChanged() {
+    if (!mounted) return;
+    final visible = _visibleSourceTagNames;
+    final hiddenSelectedSources = _sourceByTagName.entries
+        .where((entry) =>
+            !visible.contains(entry.key) &&
+            _selectedSourceChips.contains(entry.value))
+        .map((entry) => entry.value)
+        .toList();
+    if (hiddenSelectedSources.isNotEmpty) {
+      setState(() {
+        _selectedSourceChips.removeAll(hiddenSelectedSources);
+        _resetSourceRestriction = _selectedSourceChips.isEmpty;
+      });
+    } else {
+      setState(() {});
+    }
+    _promptPanelEntry?.markNeedsBuild();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -243,6 +281,7 @@ class _AiChatPageState extends State<AiChatPage>
     _scrollController = ScrollController();
     _queuedScrollController = ScrollController();
     _promptTagSettings.addListener(_onPromptTagSettingsUpdate);
+    ComicSource.availabilityChanges.addListener(_onSourceVisibilityChanged);
     _promptTagSettings.initialize();
     _loadController();
   }
@@ -665,7 +704,7 @@ class _AiChatPageState extends State<AiChatPage>
       _controller?.persistentAllowedSearchSources ?? const {};
 
   Set<String> _sourceTagsInInput() {
-    return _sourceByTagName.keys
+    return _visibleSourceTagNames
         .where((name) => _containsPromptToken(name))
         .toSet();
   }
@@ -674,10 +713,13 @@ class _AiChatPageState extends State<AiChatPage>
     if (_resetSourceRestriction || _containsPromptToken('不限来源')) {
       return const {};
     }
+    final visible = _visibleSourceTagNames;
     // 面板 chip 选中态优先；若有结构化选中来源，直接返回对应 tag 名
     if (_selectedSourceChips.isNotEmpty) {
       return _sourceByTagName.entries
-          .where((entry) => _selectedSourceChips.contains(entry.value))
+          .where((entry) =>
+              visible.contains(entry.key) &&
+              _selectedSourceChips.contains(entry.value))
           .map((entry) => entry.key)
           .toSet();
     }
@@ -687,7 +729,9 @@ class _AiChatPageState extends State<AiChatPage>
     // fallback：会话长期来源限制（只用于 chip 的 selected 展示，不是"真实选中"）
     final persistentSources = _persistentAllowedSources();
     return _sourceByTagName.entries
-        .where((entry) => persistentSources.contains(entry.value))
+        .where((entry) =>
+            visible.contains(entry.key) &&
+            persistentSources.contains(entry.value))
         .map((entry) => entry.key)
         .toSet();
   }
@@ -1234,14 +1278,19 @@ class _AiChatPageState extends State<AiChatPage>
   /// chip 不接受文本输入、无法用退格键从中间删改，只能点击整体移除。
   Widget _buildPendingTagRow(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final visibleSourceTagNames = _visibleSourceTagNames;
     final pendingSourceNames = _sourceByTagName.entries
-        .where((entry) => _selectedSourceChips.contains(entry.value))
+        .where((entry) =>
+            visibleSourceTagNames.contains(entry.key) &&
+            _selectedSourceChips.contains(entry.value))
         .map((entry) => entry.key)
         .toList();
     final persistentTagNames = _persistentPromptTagNames();
     final persistentSources = _persistentAllowedSources();
     final persistentSourceNames = _sourceByTagName.entries
-        .where((entry) => persistentSources.contains(entry.value))
+        .where((entry) =>
+            visibleSourceTagNames.contains(entry.key) &&
+            persistentSources.contains(entry.value))
         .map((entry) => entry.key)
         .toList();
     final persistentLocalOnly = _controller?.effectiveLocalOnly ?? false;
@@ -1347,8 +1396,11 @@ class _AiChatPageState extends State<AiChatPage>
     final persistentTagNames = _persistentPromptTagNames();
     final persistentSources = _persistentAllowedSources();
     final persistentLocalOnly = _controller?.effectiveLocalOnly ?? false;
+    final visibleSourceTagNames = _visibleSourceTagNames;
     final persistentSourceLabels = _sourceByTagName.entries
-        .where((entry) => persistentSources.contains(entry.value))
+        .where((entry) =>
+            visibleSourceTagNames.contains(entry.key) &&
+            persistentSources.contains(entry.value))
         .map((entry) => '#${entry.key}')
         .join('  ');
     // 15轮09号计划：点过「已了解」后这张说明卡片永久不再渲染（长期状态机制不变）。
@@ -1432,7 +1484,7 @@ class _AiChatPageState extends State<AiChatPage>
                       persistentTagNames.map((name) => '#$name').join('  '),
                       style: const TextStyle(fontSize: 12),
                     ),
-                  if (persistentSources.isNotEmpty)
+                  if (persistentSourceLabels.isNotEmpty)
                     Text(
                       '来源：$persistentSourceLabels',
                       style: const TextStyle(fontSize: 12),
@@ -1494,7 +1546,7 @@ class _AiChatPageState extends State<AiChatPage>
                 selected: _selectedSearchByImage,
                 onSelected: (_) => _toggleSearchByImageTag(),
               ),
-              for (final name in _sourceByTagName.keys)
+              for (final name in visibleSourceTagNames)
                 FilterChip(
                   label: Text('#$name'),
                   selected: selectedSources.contains(name),
@@ -1558,6 +1610,7 @@ class _AiChatPageState extends State<AiChatPage>
     _edgeScrollTicker?.dispose();
     _edgeScrollTicker = null;
     _promptTagSettings.removeListener(_onPromptTagSettingsUpdate);
+    ComicSource.availabilityChanges.removeListener(_onSourceVisibilityChanged);
     // 下面只摘除监听、不 dispose controller：否则若该轮 _runLoop() 仍在跑，
     // 之后的 notifyListeners 会命中 ChangeNotifier 的 disposed-assert，
     // 导致该轮对话被中断/丢失。
@@ -2062,6 +2115,11 @@ class _AiChatPageState extends State<AiChatPage>
     );
   }
 
+  /// 40 号计划 §6.5.7：AI 下载清单入口的可见性。
+  ///
+  /// - 开关开启：保持既有「始终显示（含空队列）」行为；
+  /// - 开关关闭：队列里没有任何可见来源条目时没有可展示内容，入口一起隐藏。
+  /// 隐藏只影响入口，不删除队列数据。结果列表页 AppBar 的「下载队列」用同一条件。
   Widget _buildDownloadQueueButton() => Positioned(
         right: 12,
         bottom: 8,
@@ -2070,10 +2128,16 @@ class _AiChatPageState extends State<AiChatPage>
           child: ListenableBuilder(
             listenable: AiDownloadQueue.instance,
             builder: (context, _) {
-              final count = AiDownloadQueue.instance.items.length;
+              final config = ComicSourceSettings.fromSettings(appdata.settings);
+              final visibleCount = AiDownloadQueue.instance.items
+                  .where((item) => config.isSourceListed(item.source))
+                  .length;
+              if (!config.r18SourcesVisible && visibleCount == 0) {
+                return const SizedBox.shrink();
+              }
               return Badge(
-                label: count > 0 ? Text('$count') : null,
-                isLabelVisible: count > 0,
+                label: visibleCount > 0 ? Text('$visibleCount') : null,
+                isLabelVisible: visibleCount > 0,
                 child: FloatingActionButton.small(
                   key: const ValueKey('ai-download-queue'),
                   heroTag: 'ai_download_queue_fab',

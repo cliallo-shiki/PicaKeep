@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'package:picakeep/components/animated_segmented_control.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/foundation/local_favorite_group_models.dart';
 
 /// 收藏分组 UI 的共享动作与小部件。
@@ -518,15 +519,17 @@ String favoriteGroupErrorText(LocalFavoriteGroupException error) {
   return error.retryable ? '$base（可重试）' : base;
 }
 
-void _showMessage(BuildContext context, String message) {
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  messenger?.clearSnackBars();
-  messenger?.showSnackBar(SnackBar(content: Text(message)));
+void _showMessage(BuildContext context, String message,
+    {OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
+  // 收藏 tab 没有 Scaffold，SnackBar 会丢/串到已下载页；统一走 Overlay 轻提示。
+  showOperationFeedback(context, message,
+      kind: OperationFeedbackKind.localFavorite, status: status);
 }
 
 /// 失败提示的公开入口（供本目录内的页面在 `await` 之后调用）。
-void showFavoriteGroupMessage(BuildContext context, String message) =>
-    _showMessage(context, message);
+void showFavoriteGroupMessage(BuildContext context, String message,
+        {OperationFeedbackStatus status = OperationFeedbackStatus.success}) =>
+    _showMessage(context, message, status: status);
 
 /// 名称输入对话框（分组 / 收藏夹的新建与重命名共用）。
 ///

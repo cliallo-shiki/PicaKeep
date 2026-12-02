@@ -11,7 +11,10 @@ class OnlineSearchLogic {
   OnlineSearchLogic();
   static ValueNotifier<int> get historyChanges =>
       QueryCollections.historyChanges;
-  List<ComicSource> get searchableSources => ComicSource.availableSources
+  /// 可搜索的源：只包含已启用且当前应显示（isListed）的源。
+  ///
+  /// R18 内置源开关关闭时，四个内置 R18 源不会出现在在线搜索的源选择里。
+  List<ComicSource> get searchableSources => ComicSource.listedSources
       .where((source) => source.searchPageData != null)
       .toList();
   List<ComicSource> get loggedInSearchableSources =>

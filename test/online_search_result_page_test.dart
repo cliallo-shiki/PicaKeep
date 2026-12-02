@@ -36,6 +36,7 @@ import 'package:picakeep/foundation/work_cover_resolver.dart';
 import 'package:picakeep/foundation/log_file_service.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/nhentai_network/models.dart';
 import 'package:picakeep/network/res.dart';
@@ -301,6 +302,13 @@ void main() {
     await LogFileService.instance.dispose();
     HttpOverrides.global = originalHttpOverrides;
     PathProviderPlatform.instance = originalPaths;
+    // 本文件的封面/搜索封面用 Image.file / 在线图片 provider，widget 测试结束时
+    // `ui.Image`/`ImmutableBuffer` 可能还挂在引擎侧；Windows 上会锁住
+    // `cache/online_images/**`，让 workspace 递归删除撞 errno 32。先释放图片缓存，
+    // 与其它封面测试的 tearDown 同一做法；只清缓存，不跳过删除。
+    PaintingBinding.instance.imageCache
+      ..clear()
+      ..clearLiveImages();
     if (await workspace.exists()) {
       for (var attempt = 0; attempt < 4; attempt++) {
         try {
@@ -323,6 +331,11 @@ void main() {
     appdata.settings[25] = '0';
     appdata.settings[64] = '0';
     appdata.settings[83] = '0';
+    // 40 计划：本文件的切源/契约用例使用 key='ehentai' 的假源；R18 默认关闭
+    // 会把它从源选择中过滤掉。这里统一开启四源可见，默认隐藏由
+    // `r18_source_visibility_pages_test.dart`（新文件）覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
   });
 
   tearDown(() {
@@ -2173,7 +2186,9 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('comic-late'), findsNothing);
-    expect(find.text('该源已停用或登录状态已改变'), findsOneWidget);
+    // 40 计划 §6.5.2：来源身份加入 isListed 后，统一文案扩展为
+    // 「该源已隐藏、停用或登录状态已改变」。
+    expect(find.text('该源已隐藏、停用或登录状态已改变'), findsOneWidget);
   });
   testWidgets(
       'Round 19 mode switch keeps visible work and does not fetch cached pages',
@@ -3092,7 +3107,9 @@ void main() {
 
         await tester.tap(find.widgetWithText(FilledButton, '下载'));
         await tester.pump(const Duration(milliseconds: 250));
-        expect(enqueued, isEmpty, reason: '提交等待尚未完成的详情准备');
+        // `BatchDownloadSession.enqueueAll` 按选择顺序处理：已就绪的前序项先提交，
+        // 遇到仍在准备中的项才停下等待；不是「全部准备完才开始提交」。
+        expect(enqueued, ['1-0'], reason: '提交等待尚未完成的详情准备');
         final submittingButton = tester
             .widget<FilledButton>(find.widgetWithText(FilledButton, '下载'));
         expect(submittingButton.onPressed, isNull, reason: '提交期间按钮置灰，避免重复提交');
@@ -3146,7 +3163,13 @@ void main() {
         expect(find.text('已选 1 项'), findsOneWidget);
         await tester.longPress(find.text('comic-1-1'));
         await tester.pumpAndSettle();
-        expect(find.text('已选 1 项'), findsOneWidget, reason: '取消第二项只移除当前作品');
+        // 17 号计划 §11：准备返回 null 只标记该作品失败并保留选择，等待重试；
+        // 显式反选才移除当前作品，且不影响其他已选项。
+        expect(find.text('已选 2 项'), findsOneWidget,
+            reason: '准备失败不得自动移除选择');
+        await tester.longPress(find.text('comic-1-1'));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1 项'), findsOneWidget, reason: '显式反选只移除当前作品');
 
         await tester.tap(find.text('comic-1-2'));
         await tester.pumpAndSettle();

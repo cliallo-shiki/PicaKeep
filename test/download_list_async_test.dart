@@ -7,10 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/app_runtime_mode.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_list_reader.dart';
+import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/local_trash_store.dart';
 import 'package:picakeep/foundation/lost_downloads.dart';
+import 'package:picakeep/foundation/remote_library_data_source.dart';
+import 'package:picakeep/pages/download_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -106,7 +110,8 @@ void main() {
     await workspace.delete(recursive: true);
   });
 
-  void record(String id, String directory, {String? json, String? databaseRoot}) {
+  void record(String id, String directory,
+      {String? json, String? databaseRoot}) {
     final db = sqlite3.open(p.join(databaseRoot ?? root.path, 'download.db'));
     try {
       db.execute('insert into download values (?,?,?,?,?,?,?)', [
@@ -343,5 +348,56 @@ void main() {
     expect(utf8.encode(sanitizeDownloadDirectoryName('日' * 100)).length, 240);
     expect(downloadRowPriority(' NaN ', 'NaN'), 1,
         reason: '数字判断必须沿用旧double.tryParse语义');
+  });
+
+  // 45 号计划 Step 1：下载页搜索统一走 `local_search_core`，本地与远程 item
+  // 必须共用同一匹配函数；远程条目的 displayId/remotePath（旧实现单独补的
+  // term）仍需可检索。
+  group('下载页搜索匹配统一（45 号 Step 1）', () {
+    test('本地与远程条目共用 matchesLocalDownloadedItem，远程标识仍可检索', () async {
+      final savedAddress = appdata.settings[remoteServerAddressSettingIndex];
+      appdata.settings[remoteServerAddressSettingIndex] = 'http://127.0.0.1:1';
+      try {
+        final local = NhentaiDownloadedComic(
+          comicID: 'nh-1',
+          title: '本地作品',
+          tagList: const ['character:mari iochi'],
+        );
+        final remote = RemoteLibraryComicItem(
+          client: RemoteLibraryClient.fromCurrentSettings(),
+          remoteId: 'remote-1',
+          rootId: 'current_download',
+          title: '远程作品',
+          sourceTitle: 'src',
+          remotePath: '/library/remote-1/book',
+          coverUrl: '',
+          detailUrl: '',
+          episodesData: const <RemoteLibraryEpisode>[],
+          imageCount: 0,
+          totalBytes: 0,
+          displayId: 'display-9',
+          metadataTags: const ['character:mari iochi'],
+        );
+        final logic = DownloadPageLogic();
+        logic.baseComics = <DownloadedItem>[local, remote];
+
+        logic.keyword = 'Characters:"mari iochi"';
+        logic.find();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(logic.comics, <DownloadedItem>[local, remote]);
+
+        logic.keyword = 'display-9';
+        logic.find();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(logic.comics, <DownloadedItem>[remote]);
+
+        logic.keyword = 'book';
+        logic.find();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(logic.comics, <DownloadedItem>[remote]);
+      } finally {
+        appdata.settings[remoteServerAddressSettingIndex] = savedAddress;
+      }
+    });
   });
 }

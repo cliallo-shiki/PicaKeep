@@ -3,6 +3,7 @@ import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart';
 import 'package:picakeep/pages/online_comic/eh_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/jm_comic_page_v2.dart';
+import 'package:picakeep/pages/online_comic/komiic_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/nhentai_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/picacg_comic_page_v2.dart';
 
@@ -78,12 +79,51 @@ void main() {
       expect(resolveOnlineTargetSpec('123', const FavoriteType(3)), isNull);
       expect(resolveOnlineTargetSpec('123', const FavoriteType(4)), isNull);
       expect(resolveOnlineTargetSpec('123', const FavoriteType(7)), isNull);
-      expect(resolveOnlineTargetSpec('123', const FavoriteType(8)), isNull);
+    });
+
+    test('Komiic 裸数字 target 可解析（落库 hash 类型也必须命中）', () {
+      for (final type in <FavoriteType>[
+        FavoriteType.komiic,
+        FavoriteType('Komiic'.hashCode),
+      ]) {
+        final spec = resolveOnlineTargetSpec('123', type);
+        expect(spec, isNotNull, reason: 'type=${type.key} 应能解析 Komiic');
+        expect(spec!.kind, FavoriteType.komiic);
+        expect(spec.id, '123');
+      }
+    });
+
+    test('Komiic 历史前缀形态可归一，非法 id 仍被拦截', () {
+      expect(resolveOnlineTargetSpec('komiic123', FavoriteType.komiic)?.id,
+          '123');
+      expect(resolveOnlineTargetSpec('Komiic-123', FavoriteType.komiic)?.id,
+          '123');
+      for (final bad in const ['abc', 'Komiic-', 'komiic', '12a34']) {
+        expect(resolveOnlineTargetSpec(bad, FavoriteType.komiic), isNull,
+            reason: 'Komiic target=$bad 应被拦截');
+      }
+    });
+  });
+
+  group('FavoriteType 等价判定', () {
+    test('Komiic 运行期常量与落库 hashCode 视为同一来源', () {
+      expect(
+        isSameFavoriteSource(FavoriteType.komiic, FavoriteType('Komiic'.hashCode)),
+        isTrue,
+      );
+      expect(
+        isSameFavoriteSource(FavoriteType('Komiic'.hashCode), FavoriteType.komiic),
+        isTrue,
+      );
+      expect(
+        isSameFavoriteSource(FavoriteType.komiic, FavoriteType.pixiv),
+        isFalse,
+      );
     });
   });
 
   group('U03 在线页构造按源分发', () {
-    test('四个内置源各自构造正确页面', () {
+    test('五个内置源各自构造正确页面', () {
       expect(
         buildOnlineComicPage(OnlineTargetSpec(FavoriteType.jm, '1')),
         isA<JmComicPageV2>(),
@@ -100,6 +140,10 @@ void main() {
         buildOnlineComicPage(OnlineTargetSpec(
             FavoriteType.ehentai, 'https://e-hentai.org/g/1/a/')),
         isA<EhentaiComicPageV2>(),
+      );
+      expect(
+        buildOnlineComicPage(OnlineTargetSpec(FavoriteType.komiic, '123')),
+        isA<KomiicComicPageV2>(),
       );
     });
   });
@@ -144,6 +188,61 @@ void main() {
       );
       final candidates = item.candidateDownloadIds();
       expect(candidates, contains('2009163'));
+    });
+
+    test('Komiic 收藏产出下载记录形态候选（8 与落库 hash 都命中）', () {
+      for (final type in <FavoriteType>[
+        FavoriteType.komiic,
+        FavoriteType('Komiic'.hashCode),
+      ]) {
+        final item = FavoriteItem(
+          target: '123',
+          name: 'n',
+          coverPath: '',
+          author: '',
+          type: type,
+          tags: const [],
+        );
+        final candidates = item.candidateDownloadIds();
+        expect(candidates, contains('komiic123'),
+            reason: 'type=${type.key} 的下载记录 id 是 komiic<id>');
+        expect(candidates, contains('Komiic-123'),
+            reason: 'type=${type.key} 的历史前缀形态也要保留');
+        expect(candidates, contains('123'));
+      }
+    });
+
+    test('Komiic 历史前缀 target 归一后仍产出 komiic<id>', () {
+      final item = FavoriteItem(
+        target: 'Komiic-456',
+        name: 'n',
+        coverPath: '',
+        author: '',
+        type: FavoriteType.komiic,
+        tags: const [],
+      );
+      final candidates = item.candidateDownloadIds();
+      expect(candidates, contains('komiic456'));
+      expect(candidates, contains('Komiic-456'));
+    });
+
+    test('其它来源候选不受 Komiic 分支影响', () {
+      Set<String> candidatesFor(String target, FavoriteType type) => FavoriteItem(
+            target: target,
+            name: 'n',
+            coverPath: '',
+            author: '',
+            type: type,
+            tags: const [],
+          ).candidateDownloadIds().toSet();
+
+      expect(candidatesFor('1472970', FavoriteType.jm),
+          containsAll(<String>['1472970', 'jm1472970']));
+      expect(candidatesFor('123', const FavoriteType(9)),
+          containsAll(<String>['123', 'pixiv123']));
+      expect(candidatesFor('abc', FavoriteType.copyManga),
+          containsAll(<String>['abc', 'copy_manga-abc']));
+      expect(candidatesFor('abc', FavoriteType.hitomi), contains('abc'));
     });
   });
 

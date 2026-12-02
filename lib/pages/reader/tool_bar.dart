@@ -1,9 +1,6 @@
 part of pica_reader;
 
 extension ToolBar on ComicReadingPage {
-  bool get isReversed =>
-      appdata.settings[9] == "2" || appdata.settings[9] == "6";
-
   Future<void> _showLocalAlbumImageSortDialog(
     ComicReadingPageLogic logic,
     BuildContext context,
@@ -73,7 +70,7 @@ extension ToolBar on ComicReadingPage {
                       width: 8,
                     ),
                     IconButton.filledTonal(
-                        onPressed: () => !isReversed
+                        onPressed: () => !logic.isReversedPageMode
                             ? logic.jumpToLastChapter()
                             : logic.jumpToNextChapter(),
                         icon: const Icon(Icons.first_page)),
@@ -81,7 +78,7 @@ extension ToolBar on ComicReadingPage {
                       child: buildSlider(logic),
                     ),
                     IconButton.filledTonal(
-                        onPressed: () => !isReversed
+                        onPressed: () => !logic.isReversedPageMode
                             ? logic.jumpToNextChapter()
                             : logic.jumpToLastChapter(),
                         icon: const Icon(Icons.last_page)),
@@ -288,7 +285,7 @@ extension ToolBar on ComicReadingPage {
       return CustomSlider(
         value: logic.index.toDouble(),
         min: 1,
-        reversed: isReversed,
+        reversed: logic.isReversedPageMode,
         max: logic.urls.length.toDouble(),
         divisions: logic.urls.length - 1,
         onChanged: (i) {
@@ -313,7 +310,7 @@ extension ToolBar on ComicReadingPage {
     final background = _readerBackgroundThemeOf(context);
     if (context.width > context.height &&
         appdata.appSettings.showButtonsInReader) {
-      if (appdata.settings[9] != "4" &&
+      if (!logic.isContinuousPageMode &&
           logic.readingMethod != ReadingMethod.topToBottom) {
         yield Positioned(
           left: 12,
@@ -337,7 +334,7 @@ extension ToolBar on ComicReadingPage {
           ),
         );
       }
-      if (appdata.settings[9] != "4" &&
+      if (!logic.isContinuousPageMode &&
           logic.readingMethod != ReadingMethod.topToBottom) {
         yield Positioned(
           right: 12,

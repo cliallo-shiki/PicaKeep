@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
@@ -44,6 +45,9 @@ void main() {
     // 写回盘，会制造「227 + 空章」阻断态并污染后续用例。
     appdata.settings[kSettingsLayoutVersionSlot] =
         kCurrentSettingsLayoutVersion;
+    // 40 计划：R18 内置源默认关闭会隐藏 picacg，而本文件验的是来源管理/签到主
+    // 链路，需要完整六源可见。默认关闭的反向行为由文件末尾的显式用例覆盖。
+    ComicSourceSettings(r18SourcesVisible: true).writeTo(appdata.settings);
     ComicSourceCheckIn.instance.requestOverride = null;
   });
 
@@ -161,6 +165,31 @@ void main() {
     ComicSourceCheckIn.instance.requestOverride = null;
   });
 
+  test('R18 内置源默认关闭时显式签到返回「该来源已隐藏」且不发起请求', () async {
+    // 反向用例：保持默认 false，不依赖 setUp 的 true 夹具。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings().encode();
+    await ComicSource.init();
+    final source = ComicSource.require('picacg');
+    source.data['token'] = 'fake';
+    source.data['user'] = {'id': 'neutral-a'};
+    var calls = 0;
+    ComicSourceCheckIn.instance.requestOverride = (_) async {
+      calls++;
+      return const Res<bool>(true, subData: 'ok');
+    };
+    addTearDown(() {
+      ComicSourceCheckIn.instance.requestOverride = null;
+      source.data.remove('token');
+      source.data.remove('user');
+    });
+
+    final result = await ComicSourceCheckIn.instance.run(source.key);
+    expect(result.error, isTrue);
+    expect(result.errorMessage, '该来源已隐藏');
+    expect(calls, 0, reason: '隐藏源不得进入请求层，更不能发起签到');
+  });
+
   test(
       'NH full-family cookie action preserves another source and parent domains',
       () {
@@ -269,5 +298,75 @@ void main() {
     expect(jar.loadForRequest(Uri.https('other.net', '/')).single.value,
         'new-other-session');
     jar.dispose();
+  });
+
+  group('40 计划 §7.2.5：R18 隐藏源的自动签到同步', () {
+    test('R18 关闭时 JM 自动签到不再发起前台签到请求', () async {
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings(
+        r18SourcesVisible: false,
+        automaticCheckIn: {'jm': true},
+      ).encode();
+      await ComicSource.init();
+      final source = ComicSource.require('jm');
+      source.data['token'] = 'fake-token';
+      var calls = 0;
+      ComicSourceCheckIn.instance.requestOverride = (_) async {
+        calls++;
+        return const Res<bool>(true, subData: 'ok');
+      };
+      addTearDown(() {
+        ComicSourceCheckIn.instance.requestOverride = null;
+        source.data.remove('token');
+      });
+
+      await ComicSourceCheckIn.instance.synchronize(sourceKey: 'jm');
+
+      expect(calls, 0,
+          reason: 'R18 关闭时隐藏源等同停用后台签到，桌面/前台也不得发起 run()');
+    });
+
+    test('Android：R18 关闭时 JM 自动签到 synchronize 发送 cancel（参数含 jm）', () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(ComicSourceCheckIn.channel,
+          (call) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(
+          () => messenger.setMockMethodCallHandler(ComicSourceCheckIn.channel, null));
+
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings(
+        r18SourcesVisible: false,
+        automaticCheckIn: {'jm': true},
+      ).encode();
+      await ComicSource.init();
+      final source = ComicSource.require('jm');
+      source.data['token'] = 'fake-token';
+      addTearDown(() => source.data.remove('token'));
+
+      await ComicSourceCheckIn.instance.synchronize(sourceKey: 'jm');
+
+      final cancelCalls = calls.where((call) => call.method == 'cancel').toList();
+      expect(cancelCalls, hasLength(1), reason: 'R18 关闭必须取消 JM 的后台排程');
+      expect((cancelCalls.single.arguments as Map)['sourceKey'], 'jm');
+
+      // 正向对照：同一夹具打开 R18 后必须重新 schedule，证明上面的 cancel
+      // 不是“通道根本收不到任何调用”的假绿。
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings(
+        r18SourcesVisible: true,
+        automaticCheckIn: {'jm': true},
+      ).encode();
+      await ComicSourceCheckIn.instance.synchronize(sourceKey: 'jm');
+      expect(calls.where((call) => call.method == 'schedule'), hasLength(1));
+    }, skip: !Platform.isAndroid
+        ? 'ComicSourceCheckIn.synchronize 的 Android 调度分支直接使用 '
+            'dart:io Platform.isAndroid（lib/foundation/comic_source_preferences.dart:154），'
+            'Windows 测试宿主无法进入；需 Android 实机/模拟器执行或给实现补平台注入接缝'
+        : false);
   });
 }

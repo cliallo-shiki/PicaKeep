@@ -1,8 +1,8 @@
 /// 052 · 历史页点击 → 三档打开方式的 Widget 层契约测试。
 ///
 /// 只验"点击历史项后执行了哪个动作 / 把哪个页面交给 push"，**不真正构造阅读器**：
-/// `ComicReadingPage` 构造会 `StateController.put`、临时改 `settings[9]` 并
-/// `unawaited` 观察器（comic_reading_page.dart）。因此用两个既有接缝
+/// `ComicReadingPage` 构造会 `StateController.put`、按来源派生会话内翻页方式
+/// （不写 `settings[9]`）并 `unawaited` 观察器（comic_reading_page.dart）。因此用两个既有接缝
 /// （`debugHistoryPagePusher` / `debugResolveDownloadedItem`）加本轮新增的
 /// `debugHistoryOpenActionObserver` 判定落点。
 ///

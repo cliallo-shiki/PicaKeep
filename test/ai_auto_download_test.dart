@@ -10,6 +10,7 @@ import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/ai_tool.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/ai/tools/download_comic_tool.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 
 class _RecordingDownloadTool extends DownloadComicTool {
   final calls = <Map<String, dynamic>>[];
@@ -57,6 +58,10 @@ void main() {
     savedSettings = List.of(appdata.settings);
     appdata.settings[aiCapabilityDownloadComicSettingIndex] = '1';
     appdata.settings[aiAutoDownloadEnabledSettingIndex] = '1';
+    // 40 计划：download_comic 只服务四个内置 R18 源；默认关闭时该工具整体
+    // 不暴露。本文件验的是自动下载确认链路，需要显式开启四源可见。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     downloader = _RecordingDownloadTool();
     AiCapabilities.registry.register(downloader);
   });
@@ -239,5 +244,23 @@ void main() {
     expectPairedResults(ctrl, ['download-1']);
     expect(ctrl.pendingDownload?.toolCallId, 'download-2');
     expect(ctrl.pendingDownloadQueueLengthForTesting, 1);
+  });
+
+  test('R18 内置源默认关闭时 download_comic 不暴露给模型', () async {
+    // 反向断言：保持默认 false，工具 schema 层必须整体移除 download_comic。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings().encode();
+    final toolNames = <String>[];
+    final ctrl = controller(
+      chat: (messages, {tools, conversationHash, turn, round}) async {
+        toolNames.addAll(tools!.map((tool) => tool['name'].toString()));
+        return const LlmResponse(content: '不需要下载');
+      },
+    );
+
+    await ctrl.runLlmLoopForTesting();
+
+    expect(toolNames, isNot(contains('download_comic')));
+    expect(downloader.calls, isEmpty);
   });
 }

@@ -2,10 +2,12 @@
 
 part of 'settings_page.dart';
 
-/// 搜索页可配置的源。恒为内置四源：来源是内置源注册表，而不是"当前已加载的
-/// 在线源" —— 后者在源未初始化时为空，会让用户进不了配置。
+/// 搜索页可配置的源：内置源；R18 关闭时仅 Pixiv/Komiic。
+///
+/// 来源是内置源注册表，而不是"当前已加载的在线源" —— 后者在源未初始化时为空，
+/// 会让用户进不了配置。`isListed` 只过滤 UI 可见性，不影响源的启用/网络语义。
 List<ComicSource> get _cardDisplaySearchSources =>
-    ComicSource.builtIn.toList(growable: false);
+    ComicSource.builtIn.where((s) => s.isListed).toList(growable: false);
 
 /// 颜色键的中文名。
 ///

@@ -16,6 +16,7 @@ import 'package:picakeep/foundation/ai/ai_sources.dart';
 import 'package:picakeep/foundation/ai/ai_tool.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/ai/ocr_client.dart';
+import '../comic_source_settings.dart';
 import '../image_loader/stream_image_provider.dart';
 
 typedef AiChatRequestForTesting = Future<LlmResponse> Function(
@@ -321,6 +322,27 @@ const _orderedAiSources = <String>[
   aiSourceKomiic,
 ];
 
+/// 当前可见的 AI 来源集合（R18 关闭时只剩 pixiv / komiic）。
+///
+/// AI 工具协议的来源枚举只覆盖 [_orderedAiSources]（固定六个内置源），因此
+/// 直接从这份顺序表过滤；可见性判定统一走 [ComicSourceSettings.isSourceListed]，
+/// 不在 AI 层复制四源字面量。声明式自定义源不在 AI 工具协议内，不参与这里。
+Set<String> _visibleAiSourceKeys() {
+  final config = ComicSourceSettings.fromSettings(appdata.settings);
+  return <String>{
+    for (final source in _orderedAiSources)
+      if (config.isSourceListed(source)) source,
+  };
+}
+
+/// R18 关闭时四个内置 R18 源全部隐藏，`download_comic` 与 `search_by_image`
+/// 都没有可见的输出源。仍从 [builtInR18ComicSourceKeys] 派生，避免复制字面量。
+bool _hasVisibleR18OutputSource(Set<String> visibleSources) =>
+    visibleSources.any(builtInR18ComicSourceKeys.contains);
+
+/// 隐藏来源硬拦截文案（与计划附录 A.4 的防御文案一致）。
+const _unlistedSourceMessage = '该来源已隐藏，请先在设置中开启 R18 内置源';
+
 /// 查询本地设备库/已连接远程库快照的工具名单。`#搜本地`/仅在线范围限定据此过滤。
 /// `get_download_status` 不涉及库内容查询，不属于该名单。
 @visibleForTesting
@@ -368,10 +390,17 @@ const autoDisplayResultToolNames = <String>{
 bool shouldAutoDisplayToolResult(String toolName, bool ok) =>
     ok && autoDisplayResultToolNames.contains(toolName);
 
-/// 深复制并按来源约束收窄 `search_online.source.enum`。
+/// 深复制并按来源约束收窄工具 schema 的来源枚举。
 ///
-/// 无约束时直接返回原 schema 引用，维持改动前行为；有约束时只复制并修改
-/// `search_online`，避免污染工具注册表持有的共享/const 嵌套 Map/List。
+/// 处理三面（约束集合通常已按可见来源过滤好）：
+/// * `search_online` / `get_comic_detail`：收窄 `parameters.properties.source.enum`；
+/// * `download_comic`：其静态 enum 只列四个内置 R18 源，仅当传入的
+///   `orderedAllowed` 是它的子集时才收窄；否则保留静态四源，避免把该工具
+///   实际不支持的 pixiv / komiic 写进 enum；
+/// * `display_result_list`：收窄条目结构 `items.properties.source.enum`。
+///
+/// 无约束时直接返回原 schema 引用，维持改动前行为；有约束时只复制并修改需要
+/// 收窄的 schema，避免污染工具注册表持有的共享/const 嵌套 Map/List。
 @visibleForTesting
 List<Map<String, Object?>> constrainAiToolSchemasBySources(
   Iterable<Map<String, Object?>> schemas,
@@ -386,18 +415,40 @@ List<Map<String, Object?>> constrainAiToolSchemasBySources(
       .toList(growable: false);
 
   return schemas.map((schema) {
-    if (!{'search_online', 'get_comic_detail'}
-        .contains(schema['name']?.toString())) {
-      return schema;
+    final name = schema['name']?.toString();
+    List<String>? sourcePath;
+    switch (name) {
+      case 'search_online':
+      case 'get_comic_detail':
+      case 'download_comic':
+        sourcePath = const <String>['properties', 'source'];
+      case 'display_result_list':
+        // 路径：parameters.properties.items（数组 schema）
+        //       .items（条目对象 schema）.properties.source
+        sourcePath = const <String>[
+          'properties',
+          'items',
+          'items',
+          'properties',
+          'source',
+        ];
+    }
+    if (sourcePath == null) return schema;
+    final source = _nestedSchemaMap(schema, sourcePath);
+    if (source == null) return schema;
+    if (name == 'download_comic') {
+      final staticEnum =
+          (source['enum'] as List?)?.whereType<String>().toList() ??
+              const <String>[];
+      if (staticEnum.isEmpty ||
+          !staticEnum.toSet().containsAll(orderedAllowed)) {
+        return schema;
+      }
     }
     final copied = _deepCopyStringMap(schema);
-    final parameters = copied['parameters'];
-    if (parameters is! Map<String, Object?>) return copied;
-    final properties = parameters['properties'];
-    if (properties is! Map<String, Object?>) return copied;
-    final source = properties['source'];
-    if (source is! Map<String, Object?>) return copied;
-    source['enum'] = orderedAllowed;
+    final copiedSource = _nestedSchemaMap(copied, sourcePath);
+    if (copiedSource == null) return copied;
+    copiedSource['enum'] = orderedAllowed;
     return copied;
   }).toList(growable: false);
 }
@@ -429,6 +480,44 @@ AiToolResult? disallowedSearchSourceResult(
     '当前会话/本轮仅允许：${allowedText.isEmpty ? '无' : allowedText}；'
     '实际传入：${rawSource?.toString() ?? 'null'}',
   );
+}
+
+/// 返回非空表示该次工具调用指向了已隐藏（R18 内置源不可见）的来源。
+///
+/// 与 schema 收窄是两道防线：模型仍可能凭历史上下文或幻觉传入隐藏源，dispatch
+/// 前必须本地拒绝；不能只依赖工具实现——工具本身不知道 UI 可见性开关。
+/// `source` 缺省/非法的调用保持原语义（交给工具自身的 unsupported source 校验），
+/// 这里只拦「能识别但当前不可见」的来源。
+@visibleForTesting
+AiToolResult? disallowedUnlistedSourceResult(
+  String toolName,
+  Map<String, dynamic> arguments,
+) {
+  final config = ComicSourceSettings.fromSettings(appdata.settings);
+  switch (toolName) {
+    case 'search_online':
+    case 'get_comic_detail':
+    case 'download_comic':
+      final source = normalizeAiSource(arguments['source']);
+      if (source == null || config.isSourceListed(source)) return null;
+      return const AiToolResult.failure(_unlistedSourceMessage);
+    case 'display_result_list':
+      final items = arguments['items'];
+      if (items is! List) return null;
+      for (final item in items) {
+        if (item is! Map) continue;
+        final source = normalizeAiSource(item['source']);
+        // source 缺省/空按允许处理，兼容旧格式与本地库条目。
+        if (source == null || config.isSourceListed(source)) continue;
+        return const AiToolResult.failure(_unlistedSourceMessage);
+      }
+      return null;
+    case 'search_by_image':
+      // 以图搜源结果固定来自 nhentai / e-hentai，R18 关闭时没有可见输出源。
+      if (config.r18SourcesVisible) return null;
+      return const AiToolResult.failure(_unlistedSourceMessage);
+  }
+  return null;
 }
 
 /// 返回非空表示该次工具调用因"仅本地"或"仅在线"的有效范围限定被本地拒绝。
@@ -469,6 +558,20 @@ Map<String, Object?> _deepCopyStringMap(Map<Object?, Object?> source) {
   return source.map(
     (key, value) => MapEntry(key.toString(), _deepCopyJsonLike(value)),
   );
+}
+
+/// 读取工具 schema 内多级路径上的 Map（路径从 `parameters` 之后开始）。
+/// 任一层不是 Map 时返回 null，调用方据此跳过该 schema，不猜测结构。
+Map<String, Object?>? _nestedSchemaMap(
+  Map<String, Object?> schema,
+  List<String> path,
+) {
+  Object? node = schema['parameters'];
+  for (final key in path) {
+    if (node is! Map<String, Object?>) return null;
+    node = node[key];
+  }
+  return node is Map<String, Object?> ? node : null;
 }
 
 Object? _deepCopyJsonLike(Object? value) {
@@ -660,14 +763,23 @@ class AiConversationController extends ChangeNotifier {
           ? null
           : Set<String>.unmodifiable(_persistentAllowedSearchSources!);
 
+  /// 本轮/本会话实际生效的来源限制；**返回值已按当前可见来源过滤**。
+  ///
+  /// R18 关闭后，历史会话或旧持久化里的 `#搜jm` 等隐藏来源限制会被滤掉；交集
+  /// 为空时回退 `null`（= 全部可见来源），避免 AI 进入「没有任何可用来源」的
+  /// 死状态，也让 schema 收窄、dispatch 拦截与气泡回显看到同一份来源集合。
   Set<String>? get effectiveAllowedSearchSources {
     final active = _activeTurnContext;
-    if (active != null) {
-      return active.allowedSearchSources == null
-          ? null
-          : Set<String>.unmodifiable(active.allowedSearchSources!);
-    }
-    return persistentAllowedSearchSources;
+    final raw = active != null
+        ? active.allowedSearchSources
+        : _persistentAllowedSearchSources;
+    if (raw == null) return null;
+    final visible = _visibleAiSourceKeys();
+    final filtered = <String>{
+      for (final source in _orderedAiSources)
+        if (raw.contains(source) && visible.contains(source)) source,
+    };
+    return filtered.isEmpty ? null : Set<String>.unmodifiable(filtered);
   }
 
   /// 本轮/本会话是否被限定为"仅本地"（仅本地设备库+已连接远程库快照，不联网）。
@@ -1388,17 +1500,26 @@ class AiConversationController extends ChangeNotifier {
 
     final shouldPersistSelections =
         persistSelections ?? promptTagSettings.longTermEnabled;
-    final parsedSources = _normalizeSourceSet(parsed.sourceTags);
-    final structuredSources = _normalizeSourceSet(allowedSearchSources);
+    // R18 关闭后手输/结构化选中的隐藏来源标签按「未识别」处理：只从实际生效
+    // 的来源限制里滤掉，不改写文本与气泡回显，也不抛错；解析协议仍保持全量。
+    final isSourceVisible =
+        ComicSourceSettings.fromSettings(appdata.settings).isSourceListed;
+    final parsedSources = filterVisibleAiPromptSources(
+      _normalizeSourceSet(parsed.sourceTags) ?? const <String>[],
+      isSourceVisible,
+    );
+    final structuredSources = filterVisibleAiPromptSources(
+      _normalizeSourceSet(allowedSearchSources) ?? const <String>[],
+      isSourceVisible,
+    );
     final selectedSources = <String>{
       ...?parsedSources,
       ...?structuredSources,
     };
     final resetRequested =
         resetSourceRestriction || parsed.resetSourceRestriction;
-    final hasSourceOverride = resetRequested ||
-        allowedSearchSources != null ||
-        parsed.sourceTags.isNotEmpty;
+    final hasSourceOverride =
+        resetRequested || structuredSources != null || parsedSources != null;
     final turnAllowedSources =
         resetRequested || selectedSources.isEmpty ? null : selectedSources;
     final localOnlyRequested = localOnly || parsed.localOnly;
@@ -1970,7 +2091,15 @@ class AiConversationController extends ChangeNotifier {
       // 模型响应或前一本下载入队期间关闭开关后，后续任务仍自动执行。
       final autoDownloadEnabled = isAiCapabilityEnabled('download_comic') &&
           appdata.settings[aiAutoDownloadEnabledSettingIndex] == '1';
+      // R18 隐藏源硬拦截：待确认下载在下面 blockedResult 链之前就会 continue，
+      // 必须单独先拦一次，避免隐藏源绕过确认队列；确认执行时还有第二道防御。
+      final unlistedSourceResult =
+          disallowedUnlistedSourceResult(toolName, toolArgs);
       if (toolName == 'download_comic' && !autoDownloadEnabled) {
+        if (unlistedSourceResult != null) {
+          _appendToolResult(toolCall.id, toolName, unlistedSourceResult);
+          continue;
+        }
         _pendingDownloads.add(
           PendingDownload(
             toolCallId: toolCall.id,
@@ -1990,7 +2119,8 @@ class AiConversationController extends ChangeNotifier {
               toolName == 'manage_tool_plugin' ||
               toolName.startsWith('plugin_')) &&
           !isAiCapabilityEnabled(toolName);
-      final blockedResult = (pluginCapabilityClosed
+      final blockedResult = unlistedSourceResult ??
+          (pluginCapabilityClosed
               ? const AiToolResult.failure('该工具能力已关闭，请先在设置中开启')
               : null) ??
           disallowedScopeResult(
@@ -2416,17 +2546,27 @@ class AiConversationController extends ChangeNotifier {
     if (confirmed && !isAiCapabilityEnabled('download_comic')) {
       result = const AiToolResult.failure('下载漫画能力已关闭，未执行下载');
     } else if (confirmed) {
-      try {
-        result = await AiCapabilities.registry.dispatch(
-          'download_comic',
-          {
-            'source': pending.source,
-            'id': pending.comicId,
-            if (pending.title != null) 'title': pending.title,
-          },
-        );
-      } catch (exception) {
-        result = AiToolResult.failure('下载工具执行失败：$exception');
+      final toolArgs = <String, dynamic>{
+        'source': pending.source,
+        'id': pending.comicId,
+        if (pending.title != null) 'title': pending.title,
+      };
+      // 入队到用户确认之间可能关闭了 R18 开关：dispatch 前再拦一次隐藏源。
+      final unlisted = disallowedUnlistedSourceResult(
+        'download_comic',
+        toolArgs,
+      );
+      if (unlisted != null) {
+        result = unlisted;
+      } else {
+        try {
+          result = await AiCapabilities.registry.dispatch(
+            'download_comic',
+            toolArgs,
+          );
+        } catch (exception) {
+          result = AiToolResult.failure('下载工具执行失败：$exception');
+        }
       }
     } else {
       result = const AiToolResult.failure('用户取消了下载');
@@ -2499,17 +2639,29 @@ class AiConversationController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 获取启用的工具 schema
+  /// 获取启用的工具 schema。
+  ///
+  /// 来源相关能力受两层可见性约束：
+  /// * R18 关闭时 `download_comic`（只支持四个内置 R18 源）与 `search_by_image`
+  ///   （结果固定来自 nhentai / e-hentai）没有任何可见输出源，整体不暴露；
+  /// * 其余工具的来源 enum 按「本轮实际生效限制 ∩ 可见来源」收窄；无来源限制时
+  ///   直接用当前可见来源（R18 关闭后 AI 只看到 pixiv / komiic）。
   Future<List<Map<String, Object?>>> _getEnabledToolSchemas() async {
     await _beforeToolSchemaLoadForTesting?.call();
     await AiToolPluginStore.instance.load();
     AiCapabilities.ensureRegistered();
     final localOnly = effectiveLocalOnly;
     final onlineOnly = effectiveOnlineOnly;
+    final visibleSources = _visibleAiSourceKeys();
+    final r18OutputVisible = _hasVisibleR18OutputSource(visibleSources);
     final enabledSchemas =
         AiCapabilities.registry.toolSchemas().where((schema) {
       final toolName = schema['name']?.toString() ?? '';
       if (!isAiCapabilityEnabled(toolName)) return false;
+      if (!r18OutputVisible &&
+          (toolName == 'download_comic' || toolName == 'search_by_image')) {
+        return false;
+      }
       return isToolAllowedByScope(
         toolName,
         effectiveLocalOnly: localOnly,
@@ -2517,10 +2669,8 @@ class AiConversationController extends ChangeNotifier {
       );
     }).toList();
 
-    return constrainAiToolSchemasBySources(
-      enabledSchemas,
-      effectiveAllowedSearchSources,
-    );
+    final effectiveSources = effectiveAllowedSearchSources ?? visibleSources;
+    return constrainAiToolSchemasBySources(enabledSchemas, effectiveSources);
   }
 }
 

@@ -674,11 +674,12 @@ void main() {
       expect(find.text('parody · 原作'), findsOneWidget);
       expect(find.text('parody:blue archive'), findsNothing);
 
-      // 点击仍按完整 `namespace:value` 搜索，且带翻译别名（行为不变）。
+      // 点击优先用译文作为搜索词（「点了就是翻译的字」），
+      // `_search` 再自动按中文反查英文 key 作为别名。
       await tester.tap(find.text('blue archive'));
       await tester.pump();
-      expect(source.requests.last.keyword, 'parody:blue archive');
-      expect(source.requests.last.aliases, contains('蔚蓝档案'));
+      expect(source.requests.last.keyword, '蔚蓝档案');
+      expect(source.requests.last.aliases, contains('blue archive'));
       expect(tester.takeException(), isNull);
     });
 
@@ -710,6 +711,45 @@ void main() {
 
       expect(source.requests.last.keyword, '蔚蓝档案');
       expect(source.requests.last.aliases, contains('blue archive'));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('V14d 点击标签建议：搜索框与请求都用译文，自动反查英文别名（12.7）',
+        (tester) async {
+      resetTagTranslationsForTesting();
+      setTagTranslationsForTesting(const <String, Map<String, String>>{
+        'character': {'mari iochi': '伊落玛丽'},
+      });
+      final source = _FilteringSource(
+        items: [
+          _DownloadedFixture(
+            id: 'eh-ns-click-1',
+            name: 'Mari work',
+            tags: const ['character:mari iochi'],
+          ),
+        ],
+        chips: const ['character:mari iochi'],
+      );
+      await _openReady(tester, source);
+      await tester.enterText(find.byType(TextField), '伊落');
+      await tester.pump();
+
+      expect(find.text('mari iochi'), findsOneWidget);
+      expect(find.text('伊落玛丽'), findsOneWidget);
+      expect(find.text('character · 角色'), findsOneWidget);
+
+      await tester.tap(find.text('mari iochi'));
+      await tester.pump();
+
+      // 搜索框显示译文，请求关键词也是译文；别名自动反查到英文 key。
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        '伊落玛丽',
+      );
+      expect(source.requests.last.keyword, '伊落玛丽');
+      expect(source.requests.last.aliases, contains('mari iochi'));
+      // 真实过滤链路：中文 + 别名命中英文标签的作品并渲染。
+      expect(find.text('Mari work'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

@@ -9,9 +9,17 @@ Future<void>? _twLoading;
 bool _twReady = false;
 int _tableRevision = 0;
 final _displayTagCache = <String, String>{};
+
+/// [tagAliasesForTag] 的查询缓存（key 为 trim+lower 后的标签词）。
+///
+/// 英文搜索现在也会触发全表遍历（双向反查），命中一次后复用结果避免重复
+/// 扫 1.26MB 的简繁两张表。容量 64，按插入序先进先出淘汰；表替换/重置时
+/// 由 [_tableChanged] 整体清空，保证不会返回旧表的别名。
+final _aliasCache = <String, List<String>>{};
 void _tableChanged() {
   _tableRevision++;
   _displayTagCache.clear();
+  _aliasCache.clear();
 }
 
 const _pathCN = "assets/tags.json";
@@ -340,6 +348,8 @@ const _tagCategoryZh = <String, String>{
 List<String> tagAliasesForTag(String tag) {
   final t = tag.trim().toLowerCase();
   if (t.length < 2) return const [];
+  final cached = _aliasCache[t];
+  if (cached != null) return cached;
   final postColon = t.contains(':') ? t.split(':').last.trim() : '';
   final aliases = <String>{};
   if (postColon.isNotEmpty && postColon != t) aliases.add(postColon);
@@ -359,7 +369,14 @@ List<String> tagAliasesForTag(String tag) {
       }
     }
   }
-  return aliases.take(64).toList(growable: false);
+  // 返回不可变列表：调用方拿到的是缓存引用，必须防止就地修改污染缓存。
+  final out = List<String>.unmodifiable(aliases.take(64));
+  if (_aliasCache.length >= 64) {
+    // 先进先出：LinkedHashMap 保持插入序，淘汰最早一条。
+    _aliasCache.remove(_aliasCache.keys.first);
+  }
+  _aliasCache[t] = out;
+  return out;
 }
 
 /// 简体 + 繁体标签表的统一迭代入口。

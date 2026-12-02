@@ -20,6 +20,7 @@ import 'package:picakeep/foundation/ai/ai_settings.dart';
 import 'package:picakeep/foundation/ai/ai_attachments.dart';
 import 'package:picakeep/foundation/ai/llm_client.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/pages/ai/ai_chat_page.dart';
@@ -341,6 +342,11 @@ void main() {
         kCurrentSettingsLayoutVersion;
     appdata.settings[aiShowReasoningSettingIndex] = '1';
     appdata.settings[aiChineseReasoningSettingIndex] = '0';
+    // 40 计划：本文件多处依赖 #搜jm 来源 chip 与「AI 下载清单」FAB（仅四源
+    // 可见/有可见队列时展示）；统一开启四源可见。默认隐藏由文件末尾的反向
+    // 用例覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     await File('${App.dataPath}/settings')
         .writeAsString(jsonEncode(appdata.settings));
     // 单例控制器必须重新绑定到本轮 Appdata（见 _bindPromptTagSettingsToCurrentAppdata）。
@@ -365,7 +371,8 @@ void main() {
       } on FileSystemException catch (error) {
         if (attempt == attempts - 1) {
           fail('临时数据根在 $attempts 次重试后仍未删净：'
-              '${error.message} (errno=${error.osError?.errorCode})；'
+              '${error.message} (errno=${error.osError?.errorCode}, '
+              'path=${error.path})；'
               '32=句柄未关，145=删除期间仍有写入，都不能当作清理成功');
         }
         await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -1287,9 +1294,19 @@ void main() {
     controller.addListener(onChange);
     addTearDown(() => controller.removeListener(onChange));
     await tester.pumpWidget(_aiSettingsFixture());
+    // `_wait` 的条件一为真就退出、不再 pump；而 issue 行由 `AnimatedBuilder`
+    // 在 notifyListeners 后的下一帧才重建。只等状态会在“状态已真、树还是上一帧”
+    // 时退出，`ensureVisible` 对着 0 个元素抛 Bad state: No element。
+    // 与文件内 `prompt tag marker-only retry ...` 用例同一修法：把“行真的进树”
+    // 也作为等待条件，再用 skipOffstage:false 定位后做真实滚动。
+    const issueKey = ValueKey('ai-prompt-tags-migration-issue');
+    final issue = find.byKey(issueKey, skipOffstage: false);
     await _wait(
-        tester, () => controller.defaultsMigrationBlockedReason != null);
-    final issue = find.byKey(const ValueKey('ai-prompt-tags-migration-issue'));
+      tester,
+      () =>
+          controller.defaultsMigrationBlockedReason != null &&
+          find.byKey(issueKey, skipOffstage: false).evaluate().isNotEmpty,
+    );
     await tester.ensureVisible(issue);
     await _frames(tester);
     expect(find.text('提示词标签尚未就绪'), findsOneWidget);
@@ -1551,6 +1568,88 @@ void main() {
         isTrue);
     gate.complete(const LlmResponse(content: '已按恢复后的标签发出'));
     await _wait(tester, () => !ctrl.isLoading);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _frames(tester, 5);
+    // 发出去的附件图会通过 `Image.file` 解码成 `ImmutableBuffer`（Skia 对 png 做
+    // 内存映射）。用例紧接着收尾时，解码链可能还挂在引擎/fake zone 两侧；只清
+    // `ImageCache` 不会回收尚未完成的那份映射，Windows 删除该 png 就撞 errno 32。
+    // 先用真实事件循环给引擎 IO 一个窗口，再 pump 让 fake zone 的续接到了结。
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await _frames(tester, 5);
+  });
+
+  testWidgets('R18 内置源默认关闭时提示词面板的来源标签只保留 Pixiv/Komiic',
+      (tester) async {
+    // 反向断言：页面 `_visibleSourceTagNames` 使用的就是这条谓词过滤，
+    // 默认关闭时 #搜jm/#搜eh 不应出现在面板里；FAB 的默认隐藏条件
+    // （r18SourcesVisible=false 且无可见队列）由页面代码直接判断。
+    // 本用例临时把 221 改成默认关闭，结束后必须恢复 setUp 的“四源可见”，
+    // 否则会污染 tearDown/tearDownAll 期间的设置排空与后续用例。
+    addTearDown(() {
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings(r18SourcesVisible: true).encode();
+    });
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings().encode();
+    // 纯函数层：可见标签集合本身只含 Pixiv/Komiic。
+    final visible = visibleAiPromptSourceTagNames(
+      ComicSourceSettings.fromSettings(appdata.settings).isSourceListed,
+    );
+    expect(visible, containsAll(<String>['搜pixiv', '搜komiic']));
+    expect(visible, isNot(contains('搜jm')));
+    expect(visible, isNot(contains('搜eh')));
+    expect(visible, isNot(contains('搜nh')));
+
+    // 页面级：真正打开提示词面板，断言 chips 与纯函数看到同一份可见集合。
+    // 只看纯函数无法发现页面层自己复制 key 集合、忘记过滤或缓存了旧 chips。
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const id = 'r18-prompt-panel';
+    final gate = Completer<LlmResponse>();
+    final ctrl = AiConversationController.restoreForTesting({
+      'id': id,
+      'title': id,
+      'version': 2,
+      'displayMessages': <dynamic>[],
+      'history': <dynamic>[],
+    }, chatRequestForTesting: (messages,
+        {tools, conversationHash, turn, round}) async {
+      return const LlmResponse(content: 'unused');
+    });
+    controllers.add(ctrl);
+    _cleanUpControllerAfterTest(tester, ctrl, gate, controllers);
+    AiConversationRegistry.instance.cacheForTesting(ctrl);
+    await tester.runAsync(() => AiConversationStore.saveLastActiveId(id));
+
+    await tester.pumpWidget(const MaterialApp(home: AiChatPage()));
+    final input = find.byKey(const ValueKey('ai-message-input'));
+    await _wait(tester, () => input.evaluate().isNotEmpty);
+    await _frames(tester, 10);
+    // 页面 initState 会触发提示词标签的一次性初始化/补装提交；不等它彻底
+    // 落盘就结束，设置文件会留一个尚未关闭的写句柄，tearDown 删临时数据根
+    // 就会撞 Windows errno 32。这里显式等到标签控制器就绪并按有界方式排空
+    // 设置提交队列。
+    await _wait(
+      tester,
+      () =>
+          AiPromptTagSettingsController.instance.isInitialized ||
+          AiPromptTagSettingsController.instance.defaultsMigrationBlockedReason !=
+              null,
+    );
+
+    await _tap(tester, find.byTooltip('提示词标签'));
+    await _frames(tester, 10);
+
+    expect(find.widgetWithText(FilterChip, '#搜jm'), findsNothing,
+        reason: 'R18 关闭时 #搜jm 不得出现在提示词面板');
+    expect(find.widgetWithText(FilterChip, '#搜eh'), findsNothing,
+        reason: 'R18 关闭时 #搜eh 不得出现在提示词面板');
+    expect(find.widgetWithText(FilterChip, '#搜pixiv'), findsOneWidget);
+    expect(find.widgetWithText(FilterChip, '#搜komiic'), findsOneWidget);
+
+    await _drainSettingsQueue(tester, appdata);
     await tester.pumpWidget(const SizedBox.shrink());
     await _frames(tester, 5);
   });

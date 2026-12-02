@@ -32,14 +32,17 @@ class _ReadingSettingsState extends State<ReadingSettings> {
   bool useVolumeKeyChangePage = appdata.settings[7] == "1";
   bool keepScreenOn = appdata.settings[14] == "1";
   bool lowBrightness = appdata.settings[18] == "1";
-  var value = int.parse(appdata.settings[9]);
   int i = 0;
   double opacityLevel = 1.0;
   bool _nativePixelUnavailable = false;
 
   @override
   Widget build(BuildContext context) {
-    var logic = StateController.find<ComicReadingPageLogic>();
+    // 面板可能在没有 logic 的场景被独立 pump（无阅读器），故用 findOrNull：
+    // 生效模式取 logic 的会话派生值，缺失时回退全局 `settings[9]`。
+    final logic = StateController.findOrNull<ComicReadingPageLogic>();
+    final effectiveMethod = logic?.readingMethod ??
+        ReadingMethod.values[int.parse(appdata.settings[9]) - 1];
     var pages = <Widget>[
       Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -61,13 +64,13 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               "从上至下(连续)".tl,
               "双页".tl,
               "双页(反向)".tl
-            ][int.parse(appdata.settings[9]) - 1]),
+            ][effectiveMethod.index]),
             trailing: const Icon(Icons.arrow_right),
             onTap: () => setState(() {
               i = 1;
             }),
           ),
-          if (appdata.settings[9] == "5" || appdata.settings[9] == "6")
+          if (effectiveMethod.isTwoPage)
             ListTile(
               leading: const Icon(Icons.auto_awesome_motion),
               title: Text("首页显示单张图片".tl),
@@ -75,9 +78,12 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 value: appdata.implicitData[1] == '1',
                 onChanged: (b) {
                   appdata.implicitData[1] = b ? '1' : '0';
-                  appdata.writeData();
+                  // 「首页显示单张图片」落 implicitData[1]；writeData() 只写
+                  // settings/history、不写 implicitData，必须用 writeImplicitData()
+                  // 才会把该值真正持久化（见 base.dart writeImplicitData）。
+                  unawaited(appdata.writeImplicitData());
                   setState(() {});
-                  logic.update();
+                  logic?.update();
                 },
               ),
               onTap: () {},
@@ -93,7 +99,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                   pageChangeValue = b;
                 });
                 appdata.writeData();
-                logic.update();
+                logic?.update();
               },
             ),
             onTap: () {},
@@ -124,7 +130,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                             appdata.settings[40] = v.toInt().toString();
                             appdata.updateSettings();
                             setState(() {});
-                            logic.update();
+                            logic?.update();
                           },
                         ))
                   ],
@@ -160,7 +166,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                   useVolumeKeyChangePage = b;
                 });
                 appdata.writeData();
-                logic.update();
+                logic?.update();
               },
             ),
             onTap: () {},
@@ -232,14 +238,14 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                   lowBrightness = b;
                 });
                 appdata.writeData();
-                logic.update();
+                logic?.update();
               },
             ),
           ),
           // 059：阅读器面板只放跟随深色/黑/白三档，与全局设置共用 settings[81]。
           ReaderBackgroundSettingTile(
             readerPanel: true,
-            onChanged: logic.update,
+            onChanged: logic?.update,
           ),
           if (App.isAndroid)
             ListTile(
@@ -255,7 +261,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 ],
                 onChange: (int i) {
                   appdata.settings[76] = i.toString();
-                  logic.update();
+                  logic?.update();
                   appdata.updateSettings();
                   if (i == 1) {
                     SystemChrome.setPreferredOrientations([
@@ -272,7 +278,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 },
               ),
             ),
-          if (logic.readingMethod != ReadingMethod.topToBottomContinuously)
+          if (effectiveMethod != ReadingMethod.topToBottomContinuously)
             ListTile(
               leading: const Icon(Icons.fit_screen_outlined),
               title: Text("图片缩放".tl),
@@ -283,7 +289,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                 onChange: (int i) {
                   appdata.settings[41] = i.toString();
                   appdata.updateSettings();
-                  logic.photoViewController.resetWithNewBoxFit(switch (i) {
+                  logic?.photoViewController.resetWithNewBoxFit(switch (i) {
                     0 => BoxFit.contain,
                     1 => BoxFit.fitWidth,
                     2 => BoxFit.fitHeight,
@@ -305,12 +311,12 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               // Re-read on every tap: the panel does not listen to
               // nativePixelScales, so a build-time `enabled` snapshot would
               // stay disabled when the page becomes ready while it is open.
-              if (logic.nativePixelScale == null) {
+              if (logic?.nativePixelScale == null) {
                 setState(() => _nativePixelUnavailable = true);
                 return;
               }
               setState(() => _nativePixelUnavailable = false);
-              logic.showNativePixels();
+              logic!.showNativePixels();
               unawaited(Navigator.of(context).maybePop());
             },
           ),
@@ -322,13 +328,13 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               value: appdata.settings[49] == "1",
               onChanged: (value) {
                 appdata.settings[49] = value ? "1" : "0";
-                logic.update();
+                logic?.update();
                 appdata.updateSettings();
                 setState(() {});
               },
             ),
           ),
-          if (logic.readingMethod == ReadingMethod.topToBottomContinuously)
+          if (effectiveMethod == ReadingMethod.topToBottomContinuously)
             Column(
               children: [
                 ListTile(
@@ -339,7 +345,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                     onChanged: (b) => setState(() {
                       appdata.settings[43] = b ? "1" : "0";
                       appdata.updateSettings();
-                      Future.microtask(() => logic.update());
+                      Future.microtask(() => logic?.update());
                     }),
                   ),
                 ),
@@ -373,7 +379,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
                                     v.round().toString();
                                 appdata.updateSettings();
                                 setState(() {});
-                                logic.update();
+                                logic?.update();
                               },
                             ),
                           ),
@@ -399,7 +405,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               onChanged: (b) => setState(() {
                 appdata.settings[55] = b ? "1" : "0";
                 appdata.updateSettings();
-                Future.microtask(() => logic.update());
+                Future.microtask(() => logic?.update());
               }),
             ),
           ),
@@ -411,7 +417,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               onChanged: (b) => setState(() {
                 appdata.settings[57] = b ? "1" : "0";
                 appdata.updateSettings();
-                Future.microtask(() => logic.update());
+                Future.microtask(() => logic?.update());
               }),
             ),
           ),
@@ -424,7 +430,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             trailing: reader_select.Select(
               enabled: false,
               initialValue: readerDisplayMode(
-                sourceKey: logic.data.sourceKey,
+                sourceKey: logic?.data.sourceKey ?? '',
                 pipelineSetting:
                     appdata.settings[readerImagePipelineSettingIndex],
               ).name,
@@ -438,7 +444,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             value: ReaderLargeImagePolicy.strictOriginal,
             onChanged: _ignorePolicy,
           ),
-          if (!logic.data.downloaded)
+          if (!(logic?.data.downloaded ?? true))
             ListTile(
               leading: const Icon(Icons.account_tree_sharp),
               title: Text("设置分流".tl),
@@ -449,7 +455,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
             ),
         ],
       ),
-      buildReadingMethodSetting(),
+      buildReadingMethodSetting(effectiveMethod),
       Column(
         children: [
           SizedBox(
@@ -483,7 +489,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
               child: Text("重启阅读器".tl),
               onPressed: () {
                 unawaited(App.maybePopActiveRoute(context: context));
-                logic.refresh_();
+                logic?.refresh_();
               },
             ),
           ),
@@ -527,19 +533,22 @@ class _ReadingSettingsState extends State<ReadingSettings> {
 
   void setValue(int i) {
     unawaited(App.maybePopActiveRoute(context: context));
-    value = i;
-    appdata.settings[9] = value.toString();
+    appdata.settings[9] = i.toString();
     appdata.writeData();
-    var logic = StateController.find<ComicReadingPageLogic>();
-    logic.tools = false;
-    logic.showSettings = false;
-    logic.index = 1;
-    logic.pageController = PageController(initialPage: 1);
-    logic.clearPhotoViewControllers();
-    logic.update();
+    var readerLogic = StateController.find<ComicReadingPageLogic>();
+    // 用户显式选择：先写全局并提交，再放弃按来源派生的会话模式，
+    // 之后重置控制器/view 并 update()，保证新选择立即生效且不被
+    // 旧会话模式覆盖（顺序敏感，勿调整）。
+    readerLogic.clearSessionPageMode();
+    readerLogic.tools = false;
+    readerLogic.showSettings = false;
+    readerLogic.index = 1;
+    readerLogic.pageController = PageController(initialPage: 1);
+    readerLogic.clearPhotoViewControllers();
+    readerLogic.update();
   }
 
-  Widget buildReadingMethodSetting() {
+  Widget buildReadingMethodSetting(ReadingMethod effectiveMethod) {
     var options = [
       "从左至右".tl,
       "从右至左".tl,
@@ -574,7 +583,7 @@ class _ReadingSettingsState extends State<ReadingSettings> {
           ),
         ),
         RadioGroup<int>(
-          groupValue: value,
+          groupValue: effectiveMethod.index + 1,
           onChanged: (int? i) {
             if (i != null) setValue(i);
           },

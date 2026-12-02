@@ -2,24 +2,38 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/layout.dart';
+import 'package:picakeep/components/local_search/local_search_controller.dart';
+import 'package:picakeep/components/local_search/local_search_selection.dart';
+import 'package:picakeep/components/local_search/local_search_field.dart';
+import 'package:picakeep/components/local_search/local_search_suggestion.dart';
+import 'package:picakeep/foundation/download.dart';
+import 'package:picakeep/foundation/download_export/download_export.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/local_search_cover.dart';
-import 'package:picakeep/foundation/local_search_core.dart';
 import 'package:picakeep/foundation/local_search_data_source.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/foundation/pixiv_local_detail.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/trash.dart';
+import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/online_comic/pixiv_comic_page_v2.dart';
 import 'package:picakeep/pages/online_comic/pixiv_detail_pager.dart';
+import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
+import 'favorites/favorite_export_adapter.dart';
 import 'favorites/local_favorites.dart';
 import 'local_comic_detail_page.dart';
+import 'online_comic/local_favorite_actions.dart';
 
 export 'package:picakeep/foundation/local_search_data_source.dart'
     show LocalSearchType;
@@ -43,32 +57,34 @@ class LocalSearchPage extends StatefulWidget {
 }
 
 class _LocalSearchPageState extends State<LocalSearchPage> {
-  final _controller = TextEditingController();
+  late final LocalSearchController _searchController;
+  TextEditingController get _controller => _searchController.textController;
   List<LocalSearchResult> _results = [];
   late LocalSearchType _scope;
   int _searchRevision = 0;
   int _chipsRevision = 0;
   String? _searchError;
-  String _lastSubmitted = '';
-
-  /// 上一次搜索**调用方原始传入**的别名（null = 调用方要求自动推导）。
-  ///
-  /// 必须保留原始入参而不是 `effectiveAliases`：表晚到时重放要按“当前已加载的
-  /// 简体 + 繁体表”重新推导；存 effective 值会把「表未就绪时算出的空别名」固化，
-  /// 让繁体/中文标签名在冷启动或 initialKeyword 路径上仍然搜不到。
-  List<String>? _lastAliases;
   bool _editing = true;
   bool _hasSearched = false;
   bool _isSearching = false;
-  List<String> _chips = [];
-  bool _chipsReady = false;
-  List<String> _suggestions = [];
-  bool _tagTranslationsReady = false; // 中文标签翻译表是否加载完毕
+
+  /// 多选态：与已下载页同一套状态命名与语义。
+  ///
+  /// `selected` 与 `_results` 按下标一一对应（不是 id 集合）：搜索结果刷新时
+  /// 必须调用 [_resetSelected] 重建同长列表，否则旧下标会越界或错选。
+  bool _selecting = false;
+  int _selectedNum = 0;
+  List<bool> _selected = <bool>[];
+  bool _isDeleting = false;
   late final LocalSearchCoverResolver _covers;
 
   @override
   void initState() {
     super.initState();
+    _searchController = LocalSearchController(
+      triggerMode: LocalSearchTriggerMode.submit,
+      smartMatchEnabled: () => appdata.localSearchSmartMatch,
+    )..onSearch = _performSearch;
     _covers = widget.coverResolver ?? LocalSearchCoverResolver();
     App.localDataVersion.addListener(_onCoverSourcesChanged);
     App.serviceConfigVersion.addListener(_onCoverSourcesChanged);
@@ -80,18 +96,20 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     // 加载失败时静默保持 false，不影响英文直配与热门回退
     loadTagTranslations().then((_) {
       if (!mounted) return;
-      _tagTranslationsReady = true;
-      if (_editing) _updateSuggestions(_controller.text);
+      _searchController.setTagTranslationsReady(
+        true,
+        recomputeSuggestions: _editing,
+      );
     }).catchError((_) {});
     // 繁体表用于「繁体译名反查」（tags_tw.json 约 1.26MB）：不阻塞首帧，
     // 就绪后由 _onTagTableChanged 重放上次搜索。
     unawaited(loadTagTranslationsTW().catchError((_) {}));
     final initialKeyword = widget.initialKeyword.trim();
     if (initialKeyword.isNotEmpty) {
-      _controller.text = initialKeyword;
+      _searchController.setText(initialKeyword);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          _search(initialKeyword);
+          unawaited(_searchController.search(keyword: initialKeyword));
         }
       });
     }
@@ -104,34 +122,131 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     App.serviceConfigVersion.removeListener(_onCoverSourcesChanged);
     App.serviceRuntimeVersion.removeListener(_onCoverSourcesChanged);
     _covers.dispose();
-    _controller.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
   void _onCoverSourcesChanged() {
-    if (!mounted || _editing || _lastSubmitted.isEmpty) return;
-    _search(_lastSubmitted, aliases: _lastAliases);
+    if (!mounted ||
+        _editing ||
+        _searchController.lastSubmittedKeyword == null) {
+      return;
+    }
+    unawaited(_searchController.replayLastSearch());
+  }
+
+  /// 搜索结果整体换批（搜索 / 切 scope / 清空）时重建选中位置。
+  ///
+  /// 与已下载页 `resetSelected` 同义：保留「按下标存」的语义，长度必须与
+  /// `_results` 一致；调用点全部在 `setState` 内，不单独触发重建。
+  void _resetSelected(int count) {
+    _selected = List<bool>.filled(count, false);
+    _selectedNum = 0;
+    _selecting = false;
+  }
+
+  /// 退出多选：清空选择并恢复搜索栏（对齐已下载页 exitSelection）。
+  void _exitSelection() {
+    if (!_selecting && _selectedNum == 0 && _selected.every((v) => !v)) {
+      return;
+    }
+    setState(() {
+      _selecting = false;
+      _selectedNum = 0;
+      for (var i = 0; i < _selected.length; i++) {
+        _selected[i] = false;
+      }
+    });
+  }
+
+  /// 长按 / 桌面右键进入多选并选中该项。
+  void _enterSelection(int index) {
+    if (index < 0 || index >= _results.length) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      if (_selected.length != _results.length) {
+        _selected = List<bool>.filled(_results.length, false);
+      }
+      _selecting = true;
+      if (!_selected[index]) {
+        _selected[index] = true;
+        _selectedNum++;
+      }
+      _selectedNum = _selected.where((v) => v).length;
+    });
+  }
+
+  /// 多选态点击：切换该项；最后一项取消后自动退出多选（同已下载页）。
+  void _toggleSelection(int index) {
+    if (index < 0 || index >= _results.length) return;
+    setState(() {
+      if (_selected.length != _results.length) {
+        _selected = List<bool>.filled(_results.length, false);
+      }
+      _selected[index] = !_selected[index];
+      _selectedNum = _selected.where((v) => v).length;
+      if (_selectedNum == 0) {
+        _selecting = false;
+      }
+    });
+  }
+
+  void _handleResultTap(int index, VoidCallback open) {
+    if (_selecting) {
+      _toggleSelection(index);
+      return;
+    }
+    open();
+  }
+
+  void _handleResultLongPress(int index) {
+    if (_selecting) return;
+    _enterSelection(index);
+  }
+
+  /// 桌面右键与长按同义：进入多选并选中该条；多选态右键也切换。
+  void _handleResultSecondaryTap(int index) {
+    if (_selecting) {
+      _toggleSelection(index);
+      return;
+    }
+    _enterSelection(index);
+  }
+
+  LocalSearchSelectionActions get _selectionActions =>
+      LocalSearchSelectionActions.fromSelection(
+        results: _results,
+        selected: _selected,
+      );
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   /// 标签表（简体 / 繁体）就绪或替换后：重画列表标签，并把上次搜索按当前表重放。
   ///
   /// 为什么必须重放：用户直接回车时别名是「表就绪时现算」的；TW 表晚到后，
   /// 上次算出的别名不含繁体命中，只 setState 会留下「搜不到」的旧结果。
-  /// 为什么用可空 `_lastAliases`：null 表示上次是自动推导，重放才能按新表重算；
+  /// 为什么用可空的 lastAliases：null 表示上次是自动推导，重放才能按新表重算；
   /// 显式空别名（作者路径）则保持空，不被自动推导吃掉。
   ///
   /// 为什么**不**再用 `_hasSearched` 门控：`initialKeyword` 冷启动时首查可能还在
   /// 途（`_hasSearched == false`），此时 CN/TW 大表就绪的广播若被丢弃不会再补发，
-  /// 用户用中文/繁体关键词进页仍有搜不到的风险。在途时重放是安全的：`_search`
+  /// 用户用中文/繁体关键词进页仍有搜不到的风险。在途时重放是安全的：`_performSearch`
   /// 用 `_searchRevision` 取消旧请求，旧响应回来后会被丢弃。
   void _onTagTableChanged() {
     if (!mounted) return;
     // 表可能先于 `loadTagTranslations().then` 就绪（notifier 在置 ready 后同步
-    // 广播）；先同步页面标记，避免重放时按“表未就绪”算出空别名。
-    _tagTranslationsReady = _tagTranslationsReady || tagTranslationsReady;
+    // 广播）；先同步控制器标记，避免重放时按“表未就绪”算出空别名。
+    _searchController.setTagTranslationsReady(
+      _searchController.tagTranslationsReady || tagTranslationsReady,
+      recomputeSuggestions: _editing,
+    );
     setState(() {});
-    if (_editing || _lastSubmitted.isEmpty) return;
-    unawaited(_search(_lastSubmitted, aliases: _lastAliases));
+    if (_editing || _searchController.lastSubmittedKeyword == null) return;
+    unawaited(_searchController.replayLastSearch());
   }
 
   Future<void> _loadChips() async {
@@ -139,45 +254,42 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     try {
       final chips = await widget.dataSource.collectChips(_scope);
       if (!mounted || revision != _chipsRevision) return;
-      setState(() {
-        _chips = chips;
-        _chipsReady = true;
-      });
-      if (_editing) _updateSuggestions(_controller.text);
+      _searchController.setChips(chips, recomputeSuggestions: _editing);
     } catch (_) {
       // Suggestions are optional; a failed suggestion read must not block search.
       if (!mounted || revision != _chipsRevision) return;
-      setState(() {
-        _chips = [];
-        _chipsReady = true;
-      });
+      _searchController.markChipsUnavailable(recomputeSuggestions: _editing);
     }
   }
 
   void _changeScope(LocalSearchType scope) {
     if (_scope == scope) return;
-    // 与 `_search` 的 `_lastSubmitted` 对齐：输入框可能仍是带引号的原始串。
-    final query = normalizeLocalSearchKeyword(_controller.text).trim();
-    final aliases = query == _lastSubmitted ? _lastAliases : const <String>[];
+    // 与提交时的 lastSubmittedKeyword 对齐：输入框可能仍是带引号的原始串。
+    final query = _searchController.normalizedKeyword;
+    final aliases = query == _searchController.lastSubmittedKeyword
+        ? _searchController.lastSubmittedAliases
+        : const <String>[];
     ++_searchRevision;
     _covers.cancelPending();
     setState(() {
       _scope = scope;
       _results = [];
-      _suggestions = [];
-      _chips = [];
-      _chipsReady = false;
       _searchError = null;
       _hasSearched = false;
       _isSearching = false;
       _editing = query.isEmpty;
+      _resetSelected(0);
     });
+    _searchController.clearChips();
     _loadChips();
-    if (query.isNotEmpty) _search(query, aliases: aliases);
+    if (query.isNotEmpty) {
+      unawaited(_searchController.search(keyword: query, aliases: aliases));
+    }
   }
 
   void _onSearchTextChanged(String value) {
     // Editing or clearing a query also invalidates any in-flight search.
+    // 建议刷新由 LocalSearchField/控制器负责，这里只重置结果态。
     ++_searchRevision;
     _covers.cancelPending();
     setState(() {
@@ -186,24 +298,16 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       _hasSearched = false;
       _isSearching = false;
       _searchError = null;
-      _suggestions = [];
+      _resetSelected(0);
     });
-    _updateSuggestions(value);
   }
 
-  /// 执行搜索。
+  /// 执行搜索（由 [LocalSearchController] 在关键词/别名确定后回调）。
   ///
-  /// [aliases] 为 `null` 表示「未指定」：中文输入且翻译表就绪时自动按标签表
-  /// 反查别名（简体 + 繁体）；显式传值（含 `const []`）表示调用方已决定别名，
-  /// 不再自动推导——作者名没有翻译层，必须显式传空抑制自动反查。
-  /// [keyword] 入口即做 [normalizeLocalSearchKeyword]：详情页点标签会带入
-  /// 在线语法的引号/`$`，自动别名反查也必须基于剥壳后的词。
-  Future<void> _search(String keyword, {List<String>? aliases}) async {
-    final normalizedKeyword = normalizeLocalSearchKeyword(keyword).trim();
-    final effectiveAliases = aliases ??
-        (_tagTranslationsReady && _isChineseText(normalizedKeyword)
-            ? tagAliasesForTag(normalizedKeyword)
-            : const <String>[]);
+  /// 别名规则（自动反查、显式空别名抑制、智能匹配拆分）已收敛到控制器；
+  /// 这里只负责页面状态机与数据源调用，并用 `_searchRevision` 丢弃过期响应。
+  Future<void> _performSearch(LocalSearchQuery query) async {
+    final normalizedKeyword = query.keyword;
     final revision = ++_searchRevision;
     _covers.cancelPending();
     if (normalizedKeyword.isEmpty) {
@@ -213,10 +317,6 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     FocusScope.of(context).unfocus();
     setState(() {
       _editing = false;
-      _lastSubmitted = normalizedKeyword;
-      // 存原始入参：null 才能表示“下次重放要按最新表重新推导”。
-      _lastAliases = aliases == null ? null : List.of(aliases);
-      _suggestions = [];
       _searchError = null;
       _isSearching = true;
     });
@@ -224,13 +324,14 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       final results = await widget.dataSource.search(
         normalizedKeyword,
         _scope,
-        aliases: effectiveAliases,
+        aliases: query.aliases,
       );
       if (!mounted || revision != _searchRevision) return;
       setState(() {
         _results = results;
         _hasSearched = true;
         _isSearching = false;
+        _resetSelected(results.length);
       });
     } catch (_) {
       if (!mounted || revision != _searchRevision) return;
@@ -238,6 +339,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
         _results = [];
         _searchError = '读取本地内容失败，请重试';
         _isSearching = false;
+        _resetSelected(0);
       });
     }
   }
@@ -274,12 +376,15 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     return DownloadType.other;
   }
 
-  Widget _buildGridTile(LocalSearchResult result) {
+  Widget _buildGridTile(LocalSearchResult result, int index) {
+    final selected = index >= 0 && index < _selected.length && _selected[index];
     if (result.downloadItem != null) {
       final item = result.downloadItem!;
-      return Padding(
+      return ComicSelectionFrame(
         key: ValueKey(('download', item.id, item.fileSystemPath)),
-        padding: const EdgeInsets.all(2),
+        frameKey: ValueKey('local-search-selection-$index'),
+        selected: selected,
+        radius: kComicSelectionFrameRadius,
         child: DownloadedComicTile(
           name: item.name,
           author: localSearchAuthor(item),
@@ -288,12 +393,10 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
           optimizeCoverDecode: true,
           type: result.sourceLabel,
           tag: _displayTags(item.tags, item.type),
-          onTap: () {
-            _openResult(result);
-          },
+          onTap: () => _handleResultTap(index, () => _openResult(result)),
           size: _formatSize(item.comicSize),
-          onLongTap: () {},
-          onSecondaryTap: (_) {},
+          onLongTap: () => _handleResultLongPress(index),
+          onSecondaryTap: (_) => _handleResultSecondaryTap(index),
         ),
       );
     }
@@ -302,7 +405,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       final favorite = result.favoriteItem!;
       final comic = favorite.comic;
       final localItem = result.localItem;
-      return Padding(
+      return ComicSelectionFrame(
         key: ValueKey((
           'favorite',
           comic.type.key,
@@ -310,7 +413,9 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
           localItem?.id,
           localItem?.fileSystemPath
         )),
-        padding: const EdgeInsets.all(2),
+        frameKey: ValueKey('local-search-selection-$index'),
+        selected: selected,
+        radius: kComicSelectionFrameRadius,
         child: DownloadedComicTile(
           name: comic.name,
           author: comic.author,
@@ -322,7 +427,7 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
             comic.tags,
             _downloadTypeForFavorite(comic.type),
           ),
-          onTap: () {
+          onTap: () => _handleResultTap(index, () {
             if (localItem != null) {
               _openResult(result);
               return;
@@ -333,10 +438,10 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
             }
             App.pushInner(
                 () => LocalFavoritesFolder(folderName: favorite.folder));
-          },
+          }),
           size: localItem != null ? _formatSize(localItem.comicSize) : '未下载'.tl,
-          onLongTap: () {},
-          onSecondaryTap: (_) {},
+          onLongTap: () => _handleResultLongPress(index),
+          onSecondaryTap: (_) => _handleResultSecondaryTap(index),
         ),
       );
     }
@@ -403,200 +508,424 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     }
   }
 
-  /// 根据输入框内容从已收集的 chips（本地标签 + 作者）中过滤出匹配的建议。
+  /// 点击建议条目。
   ///
-  /// 输入为空时清空建议；否则按包含匹配（不区分大小写）过滤，
-  /// 保留 '作者: ' 前缀的完整条目，结果取前 50 条作为上限，防止建议列表过长。
-  /// 本地标签/作者多为日文英文，中文输入通过翻译层（[tags_translation]）逆查
-  /// 命中对应英文标签；没有匹配时保留关键词输入，不展示无关建议。
-  void _updateSuggestions(String input) {
-    // chips（建议数据源）尚未加载完成前不提供建议
-    if (!_chipsReady) return;
-    // 引号/`$` 是详情页带入的在线搜索语法；建议匹配与翻译逆查都按剥壳后的词。
-    final normalizedInput = normalizeLocalSearchKeyword(input).trim();
-    if (normalizedInput.isEmpty) {
-      if (_suggestions.isNotEmpty) setState(() => _suggestions = []);
+  /// 作者条目去掉 `作者: ` 前缀后立即搜索；标签条目按设置
+  /// `appdata.localTagClickMode` 决定填入中文译文（默认）还是英文原文，
+  /// 再由控制器按当前语言自动反查另一语言别名，保证跨语言命中。
+  void _applySuggestion(LocalSearchSuggestion suggestion) {
+    final prefersRaw = appdata.localTagClickMode == 'raw';
+    final query = suggestion.isAuthor
+        ? suggestion.authorName
+        : (prefersRaw ? suggestion.value : suggestion.preferredText);
+    _searchController.setText(query);
+    if (suggestion.isAuthor) {
+      // 作者名没有翻译层，显式传空别名抑制自动反查。
+      unawaited(
+        _searchController.search(keyword: query, aliases: const <String>[]),
+      );
       return;
     }
-    final candidates = _candidatesForInput(normalizedInput);
-    setState(() {
-      _suggestions = candidates.take(50).toList();
-    });
+    // 不显式传 aliases：传 null 才会让控制器按中文输入自动反查英文 key；
+    // 传空列表会抑制反查，中文译文就搜不到了。
+    unawaited(_searchController.search(keyword: query));
   }
 
-  /// 为输入生成建议候选集（保持 chips 频次顺序）。
-  ///
-  /// 两类命中：
-  /// 1. 直配：chips 条目（'作者: ' 前缀先剥离）包含输入关键词（不区分大小写），
-  ///    覆盖英文/日文标签与作者名（含中文作者名/拼音）；
-  /// 2. 翻译层（仅当输入含中文且翻译表就绪）：先一次遍历翻译表逆查
-  ///    「中文译名包含输入」或「中文分类名展开」命中的英文 key 集合，
-  ///    再用该集合一次遍历 chips 匹配（先 O(1) 精确匹配，再包含匹配兜底），
-  ///    避免 O(翻译表×chips) 的嵌套全遍历。
-  List<String> _candidatesForInput(String input) {
-    final keyword = input.toLowerCase();
-    final candidates = <String>[];
-
-    // 中文输入才做翻译逆查；英文/日文输入由直配覆盖
-    final translatedKeys = <String>{};
-    if (_tagTranslationsReady && _isChineseText(input)) {
-      // 中文分类名展开：'女性/画师/标签' 等 → 对应 namespace 下全部英文 key
-      for (final namespace in tagNamespacesForChineseCategory(input)) {
-        tagTranslations[namespace]
-            ?.forEach((englishKey, _) => translatedKeys.add(englishKey));
-      }
-      // 中文译名包含匹配：一次遍历翻译表收集命中英文 key
-      for (final table in tagTranslations.entries) {
-        for (final entry in table.value.entries) {
-          if (entry.value.toLowerCase().contains(keyword)) {
-            translatedKeys.add(entry.key);
-          }
-        }
-      }
-    }
-
-    for (final chip in _chips) {
-      // '作者: ' 前缀只影响展示与点击解前缀，不影响匹配；
-      // 作者条目没有翻译层，但始终参与直配（中文作者名/拼音可命中）
-      final body =
-          chip.startsWith('作者: ') ? chip.substring('作者: '.length).trim() : chip;
-      final bodyLower = body.toLowerCase();
-      if (bodyLower.contains(keyword)) {
-        candidates.add(chip);
-        continue;
-      }
-      // 翻译命中：本地标签包含任一命中英文 key（key 已统一小写）
-      if (translatedKeys.isNotEmpty &&
-          (translatedKeys.contains(bodyLower) ||
-              translatedKeys.any((k) => bodyLower.contains(k)))) {
-        candidates.add(chip);
-      }
-    }
-    return candidates;
-  }
-
-  /// 输入是否包含中文字符（决定是否启用翻译表逆查）。
-  bool _isChineseText(String input) => RegExp(r'[一-鿿]').hasMatch(input);
-
-  /// 构建占满内容区的建议列表（在线搜索样式）。
-  ///
-  /// 顶栏为「建议」标题 + 关闭按钮，下方 Divider 分隔后是建议 ListView；
-  /// 作者条目保持完整条目（含 '作者: ' 前缀）、subtitle「作者」；标签条目标题只
-  /// 显示值，subtitle 为译文（有则显示）+ `namespace · 分类标题` 两行。
-  /// 点击条目：作者条目去掉 '作者: ' 前缀后填入搜索框并立即搜索；标签条目按
-  /// 完整 `namespace:value` 搜索（与旧行为一致）。
-  Widget _buildSuggestionList() {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Column(
-      children: [
-        SizedBox(
-          height: 48,
-          child: Row(
-            children: [
-              const SizedBox(width: 20),
-              Text(
-                '建议',
-                style: Theme.of(context)
-                    .textTheme
-                    .labelLarge
-                    ?.copyWith(color: colorScheme.onSurfaceVariant),
-              ),
-              const Spacer(),
-              IconButton(
-                icon: const Icon(Icons.close, size: 18),
-                tooltip: '关闭建议',
-                onPressed: () => setState(() => _suggestions = []),
-              ),
-              const SizedBox(width: 8),
-            ],
-          ),
+  List<Widget> _buildSelectionActions(BuildContext context) {
+    final actions = _selectionActions;
+    return [
+      IconButton(
+        key: const ValueKey('local-search-appbar-favorite'),
+        tooltip: '添加至本地收藏'.tl,
+        icon: const Icon(Icons.bookmark_add_outlined),
+        onPressed: actions.canAddToLocalFavorites && !_isDeleting
+            ? () => unawaited(_addSelectedToLocalFavorites())
+            : null,
+      ),
+      Tooltip(
+        message: '更多'.tl,
+        child: IconButton(
+          key: const ValueKey('local-search-selection-more'),
+          icon: const Icon(Icons.more_horiz),
+          onPressed: _isDeleting ? null : () => _showSelectionMenu(context),
         ),
-        const Divider(height: 1),
-        Expanded(
-          child: ListView.builder(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            itemCount: _suggestions.length,
-            itemBuilder: (context, index) {
-              final label = _suggestions[index];
-              final isAuthor = label.startsWith('作者: ');
-              if (isAuthor) {
-                return ListTile(
-                  dense: true,
-                  title: Text(label),
-                  subtitle: Text(
-                    '作者',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  onTap: () {
-                    // 作者条目去掉 "作者: " 前缀，填入原始作者名以匹配 _matches() 逻辑
-                    final query = label.substring('作者: '.length).trim();
-                    _controller.text = query;
-                    _controller.selection = TextSelection.fromPosition(
-                      TextPosition(offset: query.length),
-                    );
-                    setState(() => _suggestions = []);
-                    // 作者名无翻译层，显式传空别名抑制
-                    _search(query, aliases: const []);
-                  },
-                );
-              }
-              // 标签建议与在线搜索保持同一三行结构：值 / 译文（有则显示）/
-              // `namespace · 分类标题`。第一个 `:` 前视为 namespace（无则 tags，
-              // 与 `translatePrefixedTagLabel` 的拆前缀规则一致）。
-              final separator = label.indexOf(':');
-              final namespace =
-                  separator > 0 ? label.substring(0, separator).trim() : 'tags';
-              final value =
-                  separator > 0 ? label.substring(separator + 1).trim() : label;
-              final cn = tagTranslateWithNs(value, namespace);
-              return ListTile(
-                dense: true,
-                title: Text(value),
-                subtitle: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (cn.isNotEmpty && cn != value)
-                      Text(
-                        cn,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    Text(
-                      '$namespace · ${tagTranslateCategory(namespace)}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colorScheme.outline.withValues(alpha: 0.7),
-                      ),
-                    ),
-                  ],
-                ),
-                onTap: () {
-                  // 点击仍按完整 `namespace:value` 搜索（与旧行为一致）；
-                  // 标签建议附带翻译表别名（跨语言命中：如 milf ↔ 熟女）。
-                  _controller.text = label;
-                  _controller.selection = TextSelection.fromPosition(
-                    TextPosition(offset: label.length),
-                  );
-                  setState(() => _suggestions = []);
-                  _search(
-                    label,
-                    aliases: _tagTranslationsReady
-                        ? tagAliasesForTag(label)
-                        : const [],
-                  );
-                },
-              );
-            },
+      ),
+    ];
+  }
+
+  /// 多选态 `...` 菜单：按计划 §4 第 9 条表分派可用性。
+  ///
+  /// `enabled: false` 的项仍显示（用户能看到「为什么没有」），但不可触发：
+  /// 纯已下载的「批量下载」、纯收藏的「添加至本地收藏」都走这里置灰。
+  void _showSelectionMenu(BuildContext context) {
+    final actions = _selectionActions;
+    showMenu<void>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        MediaQuery.of(context).size.width - 60,
+        50,
+        MediaQuery.of(context).size.width - 60,
+        50,
+      ),
+      items: [
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-select-all'),
+          height: kMinInteractiveDimension,
+          onTap: _selectAll,
+          child: Text('全选'.tl),
+        ),
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-export'),
+          height: kMinInteractiveDimension,
+          enabled: actions.canExport,
+          onTap: () => unawaited(_exportSelection(includeContent: true)),
+          child: Text('导出'.tl),
+        ),
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-export-manifest'),
+          height: kMinInteractiveDimension,
+          enabled: actions.canExportManifest,
+          onTap: () => unawaited(_exportSelection(includeContent: false)),
+          child: Text('导出清单'.tl),
+        ),
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-view-detail'),
+          height: kMinInteractiveDimension,
+          enabled: actions.canViewDetail,
+          onTap: _viewSelectedDetail,
+          child: Text('查看漫画详情'.tl),
+        ),
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-batch-download'),
+          height: kMinInteractiveDimension,
+          enabled: actions.canBatchDownload,
+          onTap: () => unawaited(_batchDownloadSelected()),
+          child: Text('批量下载'.tl),
+        ),
+        PopupMenuItem<void>(
+          key: const ValueKey('local-search-menu-add-favorite'),
+          height: kMinInteractiveDimension,
+          enabled: actions.canAddToLocalFavorites,
+          onTap: () => Future<void>.delayed(
+            const Duration(milliseconds: 200),
+            () => _addSelectedToLocalFavorites(),
           ),
+          child: Text('添加至本地收藏'.tl),
         ),
       ],
     );
+  }
+
+  void _selectAll() {
+    if (_results.isEmpty) return;
+    setState(() {
+      _selected = List<bool>.filled(_results.length, true);
+      _selectedNum = _results.length;
+      _selecting = true;
+    });
+  }
+
+  /// 右下角两个 FAB：删除在下、收藏在上，均只在多选态显示。
+  ///
+  /// `heroTag` 必须不同（已下载页同款要求）：两个 FAB 同屏出现时默认 tag
+  /// 会触发 Hero 冲突。
+  Widget? _buildSelectionFabs() {
+    if (!_selecting) return null;
+    final actions = _selectionActions;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FloatingActionButton(
+          key: const ValueKey('local-search-favorite-fab'),
+          heroTag: 'local-search-favorite-fab',
+          tooltip: '添加至本地收藏'.tl,
+          onPressed: actions.canAddToLocalFavorites && !_isDeleting
+              ? () => unawaited(_addSelectedToLocalFavorites())
+              : null,
+          child: const Icon(Icons.bookmark_add_outlined),
+        ),
+        const SizedBox(height: 12),
+        FloatingActionButton(
+          key: const ValueKey('local-search-delete-fab'),
+          heroTag: 'local-search-delete-fab',
+          tooltip: '删除'.tl,
+          onPressed: actions.canDelete && !_isDeleting
+              ? () => unawaited(_confirmDeleteSelected())
+              : null,
+          child: _isDeleting
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.4),
+                )
+              : const Icon(Icons.delete_forever_outlined),
+        ),
+      ],
+    );
+  }
+
+  bool _canDeleteDownloadedCopy(DownloadedItem item) {
+    if (item is LocalLibraryComicItem) {
+      return item.canDelete &&
+          (item.fileSystemPath?.trim().isNotEmpty ?? false);
+    }
+    return item.canDelete;
+  }
+
+  Future<void> _confirmDeleteSelected() async {
+    final targets = <DownloadedItem>[
+      for (final item in _selectionActions.downloadedCopies)
+        if (_canDeleteDownloadedCopy(item)) item,
+    ];
+    if (targets.isEmpty) {
+      _showMessage('选中的条目没有可删除的本地内容'.tl);
+      return;
+    }
+    final texts = buildDeleteActionTexts(count: targets.length);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(texts.title.tl),
+        content: Text(texts.content.tl),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text('取消'.tl),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(texts.confirmLabel.tl),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _isDeleting = true);
+    App.beginNavigationLock();
+    App.temporaryDisablePopGesture = true;
+    String? error;
+    try {
+      for (final item in targets) {
+        final result = await TrashManager.instance.deleteItem(item);
+        if (!result.ok) {
+          error = deleteFailureMessage(result.error).tl;
+          break;
+        }
+      }
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      App.temporaryDisablePopGesture = false;
+      App.endNavigationLock();
+    }
+    if (!mounted) return;
+    setState(() => _isDeleting = false);
+    if (error != null) {
+      _showMessage(error);
+    }
+    _exitSelection();
+    unawaited(_searchController.replayLastSearch());
+  }
+
+  /// 添加至本地收藏：只处理下载结果（纯收藏 / 混合时的收藏子集不参与）。
+  Future<void> _addSelectedToLocalFavorites() async {
+    final targets = _selectionActions.downloadsForFavorite;
+    if (targets.isEmpty) {
+      _showMessage('仅已下载的漫画可以添加到本地收藏'.tl);
+      return;
+    }
+    final items = <FavoriteItem>[];
+    try {
+      for (final comic in targets) {
+        final item = FavoriteItem.fromDownloadedItem(
+          comic,
+          coverPath: await _favoriteCoverPathFor(comic),
+        );
+        item.tags = List.unmodifiable(item.tags);
+        if (item.target.isEmpty) throw StateError('漫画没有可用的收藏标识');
+        items.add(item);
+      }
+    } catch (e) {
+      _showMessage('无法添加到收藏：$e');
+      return;
+    }
+    if (!mounted) return;
+    final result = await showAddToLocalFavoriteFolders(
+      context,
+      List.unmodifiable(items),
+    );
+    if (!mounted || result == null) return;
+    if (result.allCompleted) {
+      _exitSelection();
+    }
+    if (mounted) {
+      showLocalFavoriteResultFeedback(context, result, batch: true);
+    }
+  }
+
+  /// 收藏卡片封面的 best-effort 路径：managed 本地源用惰性解析，旧下载用
+  /// DownloadManager 的封面文件。解析失败不阻断收藏（留空由收藏页兜底）。
+  Future<String> _favoriteCoverPathFor(DownloadedItem item) async {
+    if (item is LocalLibraryComicItem) {
+      final cached = item.localCoverPath?.trim();
+      if (cached != null &&
+          cached.isNotEmpty &&
+          cached != LocalLibraryManager.noCoverSentinel) {
+        return cached;
+      }
+      try {
+        return await LocalLibraryManager().resolveCoverPathForItem(item) ?? '';
+      } catch (_) {
+        return '';
+      }
+    }
+    final localPath = item.localCoverPath?.trim();
+    if (localPath != null && localPath.isNotEmpty) return localPath;
+    return DownloadManager().getCover(item.id).path;
+  }
+
+  String _downloadPathFor(DownloadedItem item) {
+    final fsPath = item.fileSystemPath?.trim();
+    if (fsPath != null && fsPath.isNotEmpty) return fsPath;
+    return '${DownloadManager().path}/${item.directory ?? ''}';
+  }
+
+  Future<void> _exportSelection({required bool includeContent}) async {
+    final selected = _selectionActions.selected;
+    if (selected.isEmpty) return;
+    final requests = <DownloadExportRequest>[];
+    try {
+      for (final result in selected) {
+        final download = result.downloadItem ?? result.localItem;
+        if (download != null) {
+          requests.add(await DownloadExportRequestFactory.fromItem(
+            download,
+            fallbackPath: _downloadPathFor(download),
+            translateTag: translatePrefixedTagLabel,
+          ));
+          continue;
+        }
+        final favorite = result.favoriteItem;
+        if (favorite != null) {
+          requests.addAll(await buildLocalFavoriteExportRequests(
+            [favorite.comic],
+            translateTag: translatePrefixedTagLabel,
+          ));
+        }
+      }
+    } catch (error) {
+      _showMessage('无法准备导出：$error');
+      return;
+    }
+    if (!mounted) return;
+    if (requests.isEmpty) {
+      _showMessage('没有可导出的条目'.tl);
+      return;
+    }
+    final prefs = await readDownloadExportPreferences();
+    if (!mounted) return;
+    final page = includeContent
+        ? DownloadExportProgressPage(
+            requests: requests,
+            fields: DownloadExportFieldConfiguration.compact(),
+            includeContent: true,
+            style: prefs.style,
+          )
+        : DownloadExportFieldConfigPage(
+            requests: requests,
+            initialFields: prefs.defaultFields,
+            style: prefs.style,
+          );
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => page),
+    );
+  }
+
+  /// 查看漫画详情：仅单条可用（多选时菜单项已置灰）。
+  void _viewSelectedDetail() {
+    final selected = _selectionActions.selected;
+    if (selected.length != 1) return;
+    final result = selected.single;
+    final favorite = result.favoriteItem;
+    if (favorite != null &&
+        result.downloadItem == null &&
+        result.localItem == null) {
+      unawaited(OpenFavoriteComicHelper.open(favorite.comic));
+      return;
+    }
+    unawaited(_openResult(result));
+  }
+
+  String? _sourceKeyForFavoriteType(FavoriteType type) {
+    if (type == FavoriteType.picacg) return 'picacg';
+    if (type == FavoriteType.ehentai) return 'ehentai';
+    if (type == FavoriteType.jm) return 'jm';
+    if (type == FavoriteType.nhentai) return 'nhentai';
+    if (type == FavoriteType.pixiv) return 'pixiv';
+    if (isSameFavoriteSource(type, FavoriteType.komiic)) return 'Komiic';
+    return null;
+  }
+
+  /// 批量下载只处理「收藏且尚无本地副本」的条目；混合选择中的已下载项跳过。
+  Future<void> _batchDownloadSelected() async {
+    final targets = _selectionActions.downloadableFavorites;
+    if (targets.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    var queued = 0;
+    final failures = <String>[];
+    for (final result in targets) {
+      if (!mounted || !_selecting) return;
+      final comic = result.favoriteItem!.comic;
+      try {
+        final spec = resolveOnlineTargetSpec(comic.target, comic.type);
+        final sourceKey = _sourceKeyForFavoriteType(comic.type);
+        final source = sourceKey == null ? null : ComicSource.find(sourceKey);
+        if (spec == null || source == null) {
+          failures.add('${comic.name}：该来源暂不支持批量下载');
+          continue;
+        }
+        if (!source.isEnabled) {
+          failures.add('${comic.name}：来源已停用');
+          continue;
+        }
+        final key = '${comic.type.key}:${comic.target}';
+        final plan = await prepareOnlineBatchDownloadPlan(
+          source: source,
+          comic: CustomComic(
+            comic.name,
+            comic.author,
+            comic.coverPath,
+            spec.id,
+            comic.tags,
+            '',
+            source.key,
+          ),
+          key: key,
+          isCurrent: () => mounted && _selecting,
+        );
+        if (plan == null) continue;
+        if (!mounted) return;
+        final entry = await plan.selectForEnqueue(
+          context,
+          () => mounted && _selecting,
+        );
+        if (entry == null) continue;
+        final enqueueResult = await entry.enqueue();
+        if (enqueueResult.error) {
+          failures
+              .add('${comic.name}：${enqueueResult.errorMessageWithoutNull}');
+        } else if (enqueueResult.dataOrNull == true) {
+          queued++;
+        }
+      } catch (error) {
+        failures.add('${comic.name}：$error');
+      }
+    }
+    if (!mounted) return;
+    final message = failures.isEmpty
+        ? '已加入下载队列 $queued 本'.tl
+        : '已加入 $queued 本，${failures.length} 本失败：${failures.first}'.tl;
+    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
   Widget _buildScopeSelector() {
@@ -633,7 +962,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
                         LocalSearchType.all => '全部',
                       }),
                       selected: _scope == scope,
-                      onSelected: (_) => _changeScope(scope),
+                      onSelected:
+                          _selecting ? null : (_) => _changeScope(scope),
                       showCheckmark: false,
                       materialTapTargetSize: MaterialTapTargetSize.padded,
                     ),
@@ -666,7 +996,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
               Text(_searchError!, textAlign: TextAlign.center),
               const SizedBox(height: 12),
               FilledButton.tonalIcon(
-                onPressed: () => _search(_lastSubmitted, aliases: _lastAliases),
+                onPressed: () =>
+                    unawaited(_searchController.replayLastSearch()),
                 icon: const Icon(Icons.refresh),
                 label: const Text('重试'),
               ),
@@ -677,104 +1008,118 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    final page = Scaffold(
+      floatingActionButton: _buildSelectionFabs(),
       appBar: AppBar(
-        title: TextField(
-          controller: _controller,
-          autofocus: widget.initialKeyword.trim().isEmpty,
-          decoration: InputDecoration(
-            hintText: switch (_scope) {
-              LocalSearchType.favoritesOnly => '搜索收藏',
-              LocalSearchType.downloadsOnly => '搜索已下载',
-              LocalSearchType.all => '搜索本地内容',
-            },
-            border: InputBorder.none,
-            prefixIcon: const Icon(Icons.search),
-          ),
-          textInputAction: TextInputAction.search,
-          onSubmitted: _search,
-          onChanged: _onSearchTextChanged,
-        ),
-        actions: [
-          if (_controller.text.isNotEmpty)
-            IconButton(
-              tooltip: '清空搜索',
-              icon: const Icon(Icons.clear),
-              onPressed: () {
-                _controller.clear();
-                _onSearchTextChanged('');
-              },
-            ),
-        ],
+        leading: _selecting
+            ? IconButton(
+                key: const ValueKey('local-search-selection-close'),
+                tooltip: '退出多选'.tl,
+                icon: const Icon(Icons.close),
+                onPressed: _exitSelection,
+              )
+            : null,
+        title: _selecting
+            ? Text(
+                '已选择 @num 个项目'.tlParams({'num': _selectedNum.toString()}),
+              )
+            : LocalSearchField(
+                controller: _searchController,
+                autofocus:
+                    widget.initialKeyword.trim().isEmpty && !_hasSearched,
+                hintText: switch (_scope) {
+                  LocalSearchType.favoritesOnly => '搜索收藏',
+                  LocalSearchType.downloadsOnly => '搜索已下载',
+                  LocalSearchType.all => '搜索本地内容',
+                },
+                onChanged: _onSearchTextChanged,
+                onSuggestionTap: _applySuggestion,
+              ),
+        actions: _selecting
+            ? _buildSelectionActions(context)
+            : [
+                if (_controller.text.isNotEmpty)
+                  IconButton(
+                    tooltip: '清空搜索',
+                    icon: const Icon(Icons.clear),
+                    onPressed: () {
+                      _controller.clear();
+                      _searchController.clearSuggestions();
+                      _onSearchTextChanged('');
+                    },
+                  ),
+              ],
       ),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _buildScopeSelector(),
           Expanded(
-            // 输入框有内容且有匹配建议时，建议列表占满内容区（在线搜索模式）；
-            // 输入清空或建议清空时，回到正常的搜索结果区
-            child: _controller.text.isNotEmpty && _suggestions.isNotEmpty
-                ? _buildSuggestionList()
-                : _isSearching
-                    ? const Center(child: CircularProgressIndicator())
-                    : _searchError != null
-                        ? _buildSearchError()
-                        : !_hasSearched
-                            ? Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.search,
-                                      size: 64,
-                                      color:
-                                          Theme.of(context).colorScheme.outline,
-                                    ),
-                                    const SizedBox(height: 16),
-                                    Text(
-                                      _scope == LocalSearchType.favoritesOnly
-                                          ? '输入关键词搜索收藏夹漫画'
-                                          : _scope ==
-                                                  LocalSearchType.downloadsOnly
-                                              ? '输入关键词搜索本地已下载漫画'
-                                              : '输入关键词搜索本地收藏和下载',
-                                      style: TextStyle(
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .outline,
-                                      ),
-                                    ),
-                                  ],
+            child: _isSearching
+                ? const Center(child: CircularProgressIndicator())
+                : _searchError != null
+                    ? _buildSearchError()
+                    : !_hasSearched
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.search,
+                                  size: 64,
+                                  color: Theme.of(context).colorScheme.outline,
                                 ),
-                              )
-                            : _results.isEmpty
-                                ? const Center(child: Text('未找到匹配的漫画'))
-                                : CoverMotionPageHost(
-                                    itemScopeKey: Object.hash(
-                                      _scope,
-                                      Object.hashAll(_results.map(
-                                        (result) =>
-                                            result.downloadItem?.id ??
-                                            result.localItem?.id ??
-                                            result.favoriteItem?.comic.target ??
-                                            result.title,
-                                      )),
-                                    ),
-                                    child: GridView.builder(
-                                      key: ValueKey(
-                                          'local-search-results-${_scope.name}'),
-                                      padding: const EdgeInsets.all(4),
-                                      gridDelegate:
-                                          SliverGridDelegateWithComics(),
-                                      itemCount: _results.length,
-                                      itemBuilder: (ctx, i) =>
-                                          _buildGridTile(_results[i]),
-                                    ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  _scope == LocalSearchType.favoritesOnly
+                                      ? '输入关键词搜索收藏夹漫画'
+                                      : _scope == LocalSearchType.downloadsOnly
+                                          ? '输入关键词搜索本地已下载漫画'
+                                          : '输入关键词搜索本地收藏和下载',
+                                  style: TextStyle(
+                                    color:
+                                        Theme.of(context).colorScheme.outline,
                                   ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : _results.isEmpty
+                            ? const Center(child: Text('未找到匹配的漫画'))
+                            : CoverMotionPageHost(
+                                itemScopeKey: Object.hash(
+                                  _scope,
+                                  Object.hashAll(_results.map(
+                                    (result) =>
+                                        result.downloadItem?.id ??
+                                        result.localItem?.id ??
+                                        result.favoriteItem?.comic.target ??
+                                        result.title,
+                                  )),
+                                ),
+                                child: GridView.builder(
+                                  key: ValueKey(
+                                      'local-search-results-${_scope.name}'),
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 4),
+                                  gridDelegate: SliverGridDelegateWithComics(),
+                                  itemCount: _results.length,
+                                  itemBuilder: (ctx, i) =>
+                                      _buildGridTile(_results[i], i),
+                                ),
+                              ),
           ),
         ],
       ),
+    );
+    // 返回键优先级与已下载页一致：多选中先退出多选，不 pop 页面。
+    return PopScope(
+      canPop: !_selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_selecting) _exitSelection();
+      },
+      child: page,
     );
   }
 }

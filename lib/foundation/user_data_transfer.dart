@@ -1371,6 +1371,10 @@ class UserDataTransfer {
             .addAll(previousSourceConfig.automaticCheckIn);
       }
     }
+    // R18 内置源可见性：本机已开 OR 导入已开 = 最终开。
+    // 旧包不含该字段时 fromSettings 默认为 false，因此本机已开不会被旧包关掉。
+    sourceConfig.r18SourcesVisible = previousSourceConfig.r18SourcesVisible ||
+        sourceConfig.r18SourcesVisible;
     ensureLength(comicSourceSettingsIndex);
     merged[comicSourceSettingsIndex] = sourceConfig.encode();
 

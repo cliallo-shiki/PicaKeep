@@ -7,6 +7,7 @@ import 'package:picakeep/components/history_cover.dart';
 import 'package:picakeep/components/work_cover_image.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_runtime_mode.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -178,6 +179,11 @@ class _MePageState extends State<MePage> {
     App.serviceConfigVersion.addListener(_handleServiceStateChanged);
     App.serviceRuntimeVersion.addListener(_handleServiceStateChanged);
     App.toolDisplayConfigVersion.addListener(_handleToolDisplayConfigChanged);
+    // 我页的账号卡与在线工具 sheet 都按 `isListed` 过滤；开关切换或导入配置
+    // 后必须立即重建，不能只在进入页面时算一次。
+    ComicSource.availabilityChanges
+        .addListener(_handleSourceAvailabilityChanged);
+    App.displaySettingsVersion.addListener(_handleDisplaySettingsChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppStartupTrace.log('MePage.firstPostFrame');
       if (!mounted) {
@@ -198,6 +204,9 @@ class _MePageState extends State<MePage> {
     App.serviceRuntimeVersion.removeListener(_handleServiceStateChanged);
     App.toolDisplayConfigVersion
         .removeListener(_handleToolDisplayConfigChanged);
+    ComicSource.availabilityChanges
+        .removeListener(_handleSourceAvailabilityChanged);
+    App.displaySettingsVersion.removeListener(_handleDisplaySettingsChanged);
     _pageController.dispose();
     _readingPreviewController.dispose();
     super.dispose();
@@ -308,6 +317,22 @@ class _MePageState extends State<MePage> {
   }
 
   void _handleToolDisplayConfigChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+  }
+
+  /// 来源可见性变化（R18 开关、源启停、导入配置）后重建账号卡与工具入口。
+  void _handleSourceAvailabilityChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {});
+  }
+
+  /// 纯显示设置变化后重建，保证切换后账号卡/工具入口立即生效。
+  void _handleDisplaySettingsChanged() {
     if (!mounted) {
       return;
     }
@@ -530,6 +555,13 @@ class _MePageState extends State<MePage> {
   }
 
   void _showOnlineToolsSheet(BuildContext context) {
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final ehentaiVisible = config.isSourceListed('ehentai');
+    final jmVisible = config.isSourceListed('jm');
+    // 「打开链接」对话框只识别 EH/NH/JM 链接；四个内置 R18 源任一可见就保留
+    // 入口，具体链接所属源是否可见在提交时按 isListed 拒绝（防旧路由/深链）。
+    final openLinkVisible =
+        builtInR18ComicSourceKeys.any((key) => config.isSourceListed(key));
     showModalBottomSheet(
       context: context,
       builder: (sheetCtx) => SafeArea(
@@ -539,14 +571,15 @@ class _MePageState extends State<MePage> {
             ListTile(
               title: Text('工具'.tl),
             ),
-            ListTile(
-              leading: const Icon(Icons.subscriptions),
-              title: Text('EH订阅'.tl),
-              onTap: () {
-                Navigator.pop(sheetCtx);
-                App.pushInner(() => const EhSubscriptionPage());
-              },
-            ),
+            if (ehentaiVisible)
+              ListTile(
+                leading: const Icon(Icons.subscriptions),
+                title: Text('EH订阅'.tl),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  App.pushInner(() => const EhSubscriptionPage());
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.image_search_outlined),
               title: Text('图片搜索 [搜图bot酱]'.tl),
@@ -571,26 +604,43 @@ class _MePageState extends State<MePage> {
                     ));
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.link),
-              title: Text('打开链接'.tl),
-              onTap: () {
-                Navigator.pop(sheetCtx);
-                _showOpenLinkSheet(context);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.numbers),
-              title: Text('禁漫漫画ID'.tl),
-              onTap: () {
-                Navigator.pop(sheetCtx);
-                _showJmIdSheet(context);
-              },
-            ),
+            if (openLinkVisible)
+              ListTile(
+                leading: const Icon(Icons.link),
+                title: Text('打开链接'.tl),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _showOpenLinkSheet(context);
+                },
+              ),
+            if (jmVisible)
+              ListTile(
+                leading: const Icon(Icons.numbers),
+                title: Text('禁漫漫画ID'.tl),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _showJmIdSheet(context);
+                },
+              ),
           ],
         ),
       ),
     );
+  }
+
+  /// 链接/工具入口的来源可见性防御。
+  ///
+  /// 入口可能已按 `isListed` 隐藏，但旧路由、已弹出的 sheet 或系统返回仍可能
+  /// 把一个隐藏来源的链接带到这里；提交时再拦一次，避免「入口没了但深链仍能
+  /// 打开」。
+  bool _ensureSourceListed(BuildContext context, String sourceKey) {
+    final listed = ComicSourceSettings.fromSettings(appdata.settings)
+        .isSourceListed(sourceKey);
+    if (listed) return true;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('该来源已隐藏，请先在设置中开启 R18 内置源'.tl)),
+    );
+    return false;
   }
 
   Future<void> _showOpenLinkSheet(BuildContext context) async {
@@ -630,18 +680,25 @@ class _MePageState extends State<MePage> {
     if (host.contains('e-hentai.org') || host.contains('exhentai.org')) {
       final segs = uri.pathSegments;
       if (segs.length >= 3 && segs[0] == 'g') {
+        if (!_ensureSourceListed(context, 'ehentai')) return;
         App.pushInner(() => EhentaiComicPageV2(result));
       }
     } else if (host.contains('nhentai')) {
       final m = RegExp(r'/g/(\d+)').firstMatch(uri.path);
-      if (m != null) App.pushInner(() => NhentaiComicPageV2(m.group(1)!));
+      if (m != null) {
+        if (!_ensureSourceListed(context, 'nhentai')) return;
+        App.pushInner(() => NhentaiComicPageV2(m.group(1)!));
+      }
     } else if (host.contains('18comic') ||
         host.contains('jmcomic') ||
         result.toLowerCase().contains('jm')) {
       final m = RegExp(r'/album/(\d+)|/(\d+)').firstMatch(uri.path);
       if (m != null) {
         final id = m.group(1) ?? m.group(2);
-        if (id != null) App.pushInner(() => JmComicPageV2(id));
+        if (id != null) {
+          if (!_ensureSourceListed(context, 'jm')) return;
+          App.pushInner(() => JmComicPageV2(id));
+        }
       }
     }
   }
@@ -1429,10 +1486,14 @@ class _MePageCard extends StatelessWidget {
   }
 }
 
-/// 具备账号能力且当前已登录的源，顺序沿用注册表。
+/// 具备账号能力、当前已登录且来源应显示的源，顺序沿用注册表。
 ///
 /// 我页「账号管理」卡片的数量与标签都取自这一个来源，保证二者不会分叉。
+/// `isListed` 过滤与账号页保持一致：R18 开关关闭时隐藏源账号不在这里计数。
 @visibleForTesting
 List<ComicSource> loggedInAccountSources() => ComicSource.sources
-    .where((source) => source.account != null && source.isLoggedIn)
+    .where(
+      (source) =>
+          source.account != null && source.isLoggedIn && source.isListed,
+    )
     .toList(growable: false);

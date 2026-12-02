@@ -51,11 +51,15 @@ class LocalFavoriteUpdateReport {
   bool get isEmpty => total == 0;
 }
 
-/// 四源「来源类型 key → 源 key」映射。
+/// 「来源类型 key → 源 key」映射。
 ///
-/// 只映射有网络层、且实现了 `FavoriteData.loadComicInfo` 的四个源；其余来源
-/// （hitomi / htmanga / copymanga / komiic / 自定义源）没有详情能力，归入
+/// 只映射有网络层、且实现了 `FavoriteData.loadComicInfo` 的六个源
+/// （Picacg / E-Hentai / JM / NHentai / Komiic / Pixiv）；其余来源
+/// （hitomi / htmanga / copymanga / 自定义源）没有详情能力，归入
 /// `unsupported`，不发起任何请求。
+///
+/// Komiic 需要同时认运行期常量 8 与落库的 `'Komiic'.hashCode`（[FavoriteType]
+/// 按 key 比较，两者不相等）；Pixiv 同理兼容 9 与 `'pixiv'.hashCode` 旧别名。
 String? favoriteSourceKeyForType(int typeKey) {
   switch (typeKey) {
     case 0:
@@ -66,7 +70,13 @@ String? favoriteSourceKeyForType(int typeKey) {
       return 'jm';
     case 6:
       return 'nhentai';
+    case 8:
+      return 'komiic';
+    case 9:
+      return 'pixiv';
     default:
+      if (typeKey == 'Komiic'.hashCode) return 'komiic';
+      if (typeKey == 'pixiv'.hashCode) return 'pixiv';
       return null;
   }
 }
@@ -208,7 +218,8 @@ Future<LocalFavoriteUpdateReport> updateLocalFavoritesCardInfo(
 String buildLocalFavoriteUpdateSummary(LocalFavoriteUpdateReport report) {
   if (report.isEmpty) return '没有需要更新的条目';
   if (report.unsupported == report.total && report.updated == 0) {
-    return '这 ${report.total} 条都不支持更新（仅支持 Picacg / 禁漫 / E-Hentai / NHentai）';
+    return '这 ${report.total} 条都不支持更新'
+        '（仅支持 Picacg / 禁漫 / E-Hentai / NHentai / Komiic / Pixiv）';
   }
   final parts = <String>['已更新 ${report.updated} 条'];
   if (report.unsupported > 0) parts.add('${report.unsupported} 条来源不支持');

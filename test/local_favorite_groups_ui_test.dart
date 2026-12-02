@@ -18,6 +18,7 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -144,6 +145,33 @@ void main() {
       await tester.tap(find.text('Pixiv 收藏'));
       await tester.pumpAndSettle();
       expect(tapped, 'g-pixiv', reason: '点击必须回传 groupId，不是下标');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('桌面端右键分组页签等价长按（弹组菜单）', (tester) async {
+      _size(tester, const Size(360, 640));
+      FavoriteGroupTab? menuGroup;
+      Offset? menuPosition;
+      await tester.pumpWidget(_host(
+        FavoriteGroupTabStrip(
+          groups: _tabs,
+          selectedGroupId: 'g-jm',
+          onSelected: (_) {},
+          onLongPressGroup: (group, position) {
+            menuGroup = group;
+            menuPosition = position;
+          },
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 桌面端（Windows / Linux / macOS）没有"长按"这个直觉：右键必须与长按
+      // 走**同一个** `onLongPressGroup` 回调，菜单在鼠标落点弹出。
+      await tester.tap(find.text('Pixiv 收藏'), buttons: kSecondaryButton);
+      await tester.pumpAndSettle();
+      expect(menuGroup?.groupId, 'g-pixiv',
+          reason: '右键必须弹对应分组的菜单（不能被忽略，否则桌面端没有组管理入口）');
+      expect(menuPosition, isNotNull, reason: '右键要给出落点坐标，菜单靠它定位');
       expect(tester.takeException(), isNull);
     });
 

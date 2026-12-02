@@ -220,8 +220,12 @@ Future<void> _initializeOnlineFoundation() async {
   // tags 翻译数据：非阻塞预热，搜索/详情页翻译按需使用。
   unawaited(_warmTagTranslations());
   // jm 启动预热：活域名重选 + 已登录则用存储账密重换新鲜会话 cookie。
-  // 必须在 ComicSource.init() 之后（账密已读回内存）。
-  if (ComicSource.find('jm')?.isEnabled == true) JmNetwork().warmUpOnStartup();
+  // 必须在 ComicSource.init() 之后（账密已读回内存）。R18 关闭时 JM 已隐藏，
+  // 这里也不发起任何网络请求（与自动签到同一口径：隐藏源等同停用后台能力）。
+  final jmSource = ComicSource.find('jm');
+  if (jmSource != null && jmSource.isEnabled && jmSource.isListed) {
+    JmNetwork().warmUpOnStartup();
+  }
   unawaited(ComicSourceCheckIn.instance.synchronize());
 }
 

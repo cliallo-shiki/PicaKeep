@@ -298,7 +298,9 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       source.key,
       identical(ComicSource.find(source.key), source),
       source.onlineGeneration,
-      source.isEnabled,
+      // 可见性与启用状态共同构成源身份：R18 开关切换后本页要立即重算/回退，
+      // 不能只删除列表而让当前结果继续停留在隐藏源上。
+      source.isEnabled && source.isListed,
       searchSourceLoginDigest(source),
       source.key == 'ehentai' ? appdata.settings[20] : '');
 
@@ -335,7 +337,13 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     ComicSource.availabilityChanges.addListener(_availabilityChanged);
     App.displaySettingsVersion.addListener(_displayChanged);
     tagTranslationChanges.addListener(_displayChanged);
-    _search();
+    // 旧路由/深链进入时源可能已被 R18 可见性开关隐藏：直接显示空态+提示，
+    // 不发起搜索请求（入口正常时不会走到这个分支）。
+    if (_source.isListed) {
+      _search();
+    } else {
+      _error = '该来源已隐藏，请先在设置中开启 R18 内置源';
+    }
   }
 
   @override
@@ -429,12 +437,13 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     final registered = ComicSource.find(_source.key);
     if (registered == null ||
         !registered.isEnabled ||
+        !registered.isListed ||
         (registered.requiresLogin && !registered.isLoggedIn)) {
       setState(() {
         _loading = false;
         _items.clear();
         _rawPages.clear();
-        _error = '该源已停用或登录状态已改变';
+        _error = '该源已隐藏、停用或登录状态已改变';
       });
     } else {
       _source = registered;
@@ -538,6 +547,16 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
 
     // 快照本次请求的全部归属,await 之后不再读取可变的页面配置。
     final source = _source;
+    if (!source.isListed) {
+      // 防御旧路由/深链：源被 R18 可见性开关隐藏后不再发起任何搜索请求。
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '该来源已隐藏，请先在设置中开启 R18 内置源';
+        });
+      }
+      return;
+    }
     final identity = _sourceIdentity(source);
     final oldPage = _page;
     if (!loadMore && identity != _identity) _clearBatchSelection();
@@ -872,10 +891,14 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       );
       if (!mounted || picked == null) return;
 
-      // 弹窗关闭后重新校验:期间源可能被移除或登录态失效。
+      // 弹窗关闭后重新校验:期间源可能被移除、被隐藏或登录态失效。
       final target = ComicSource.find(picked);
       if (target == null || target.searchPageData == null) {
         _showMessage('该源当前不可搜索');
+        return;
+      }
+      if (!target.isListed) {
+        _showMessage('该来源已隐藏，请先在设置中开启 R18 内置源');
         return;
       }
       if (!target.isEnabled || (target.requiresLogin && !target.isLoggedIn)) {
@@ -1601,7 +1624,10 @@ class _SourcePickerDialogState extends State<_SourcePickerDialog> {
 
   ComicSource? _resolve(String key) {
     final source = ComicSource.find(key);
-    if (source == null || !source.isEnabled || source.searchPageData == null) {
+    if (source == null ||
+        !source.isEnabled ||
+        !source.isListed ||
+        source.searchPageData == null) {
       return null;
     }
     return source;
