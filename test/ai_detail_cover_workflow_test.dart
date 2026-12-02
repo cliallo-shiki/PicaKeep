@@ -234,7 +234,10 @@ void main() {
     builtin.picacg.data.clear();
     builtin.picacg.data['token'] = 'neutral-account-A';
     appdata.settings[82] = '111111';
-    appdata.settings[comicSourceSettingsIndex] = '{}';
+    // 40 计划：本文件验 picacg 详情/封面主链路，R18 默认关闭会隐藏 picacg，
+    // get_comic_detail 调用会被隐藏源拦截；默认关闭的反向断言由专门用例覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     appdata.settings[aiCapabilityGetComicDetailSettingIndex] = '1';
     appdata.settings[aiModelSupportsVisionSettingIndex] = '1';
     appdata.settings[aiMaxToolRoundsSettingIndex] = '8';

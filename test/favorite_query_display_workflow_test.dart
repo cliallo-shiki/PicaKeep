@@ -121,8 +121,11 @@ void main() {
     appdata.settings[20] = '0';
     appdata.settings[25] = '1';
     // 18 计划真映射：漫画源派生槽旧 171 → 新 221；显示顺序旧 173 → 新 137。
+    // 40 计划：本文件验 JM 收藏/搜索主链路，R18 默认关闭会隐藏 jm；默认关闭的
+    // 反向断言由专门用例覆盖。
     appdata.settings[comicSourceSettingsIndex] =
-        '{"version":1,"defaultSearchSource":"jm"}';
+        ComicSourceSettings(defaultSearchSource: 'jm', r18SourcesVisible: true)
+            .encode();
     appdata.settings[favoriteQueryDisplayOrderSettingIndex] =
         'type-content-source';
     ComicSource.sources.clear();

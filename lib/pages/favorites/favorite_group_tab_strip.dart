@@ -819,8 +819,16 @@ class _FavoriteGroupTabCell extends StatelessWidget {
     // 两个手势类型不同（tap vs long press），`GestureDetector` 包 `InkWell`
     // 不会竞争；因此 `InkWell` 上**不要**再设 `onLongPress`，否则两个长按
     // 识别器会互相抢（表现为"长按有时弹菜单、有时没反应"）。
+    //
+    // 桌面端（Windows / Linux / macOS）没有"长按"这个直觉，**右键等价于长按**：
+    // 两者都进同一个 `onLongPress(globalPosition)` 回调，菜单在鼠标位置弹出。
+    // 收藏页其它长按入口（夹卡片 `main_favorites_page.dart`、漫画卡片
+    // `comic_tile.dart`）已经是这个口径，这里补齐分组页签。
     return GestureDetector(
       onLongPressStart: onLongPress == null
+          ? null
+          : (details) => onLongPress!(details.globalPosition),
+      onSecondaryTapDown: onLongPress == null
           ? null
           : (details) => onLongPress!(details.globalPosition),
       child: Material(

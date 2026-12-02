@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
@@ -69,6 +71,11 @@ void main() {
     var accountClosed = false;
     var submissions = 0;
     var browserRoutesCreated = 0;
+
+    // 40 计划：本文件验 nhentai 账号登录路由，R18 默认关闭会隐藏 nhentai，
+    // 账号页列表为空；默认关闭的反向断言由专门用例覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
 
     ComicSource.sources
       ..clear()

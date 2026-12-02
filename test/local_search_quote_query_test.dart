@@ -9,6 +9,9 @@
 // V13 用真实 SQLite 收藏库（临时受管根）验证 `LocalFavoritesManager.search`
 // 的完整读取路径，而不是只测纯函数；fixture 比 UI 测试轻，但走真实的
 // `_matchesFavoriteKeyword` + `getAllComics`。
+//
+// 12.7 追加 namespace 复数/大小写归一：外部来源常写 `Characters:"mari iochi"`，
+// 本地标签以单数 `character:` 存储，必须归一到同一 namespace 才能命中。
 
 import 'dart:ffi';
 import 'dart:io';
@@ -170,6 +173,108 @@ void main() {
     });
   });
 
+  group('namespace 复数归一化（12.7）', () {
+    test('复数 namespace 转单数，引号内的值保持原样', () {
+      expect(
+        normalizeLocalSearchKeyword('Characters:"mari iochi"'),
+        'character:mari iochi',
+      );
+      expect(
+        normalizeLocalSearchKeyword('Artists:"foo bar"'),
+        'artist:foo bar',
+      );
+      expect(
+        normalizeLocalSearchKeyword('Parodies:"blue archive"'),
+        'parody:blue archive',
+      );
+      expect(normalizeLocalSearchKeyword('Groups:"x"'), 'group:x');
+      expect(
+        normalizeLocalSearchKeyword('Languages:"chinese"'),
+        'language:chinese',
+      );
+    });
+
+    test('categories 映射为 reclass，tags 保持 tags', () {
+      expect(
+        normalizeLocalSearchKeyword('Categories:"doujinshi"'),
+        'reclass:doujinshi',
+      );
+      expect(normalizeLocalSearchKeyword('Tags:"x"'), 'tags:x');
+    });
+
+    test('单数大写 namespace 也转小写', () {
+      expect(normalizeLocalSearchKeyword('Character:"x"'), 'character:x');
+    });
+
+    test('已规范或无冒号串保持不变', () {
+      expect(
+        normalizeLocalSearchKeyword('parody:blue archive'),
+        'parody:blue archive',
+      );
+      expect(normalizeLocalSearchKeyword('blue archive'), 'blue archive');
+    });
+
+    test('只归一第一个冒号前的 head，值内的冒号保留', () {
+      expect(
+        normalizeLocalSearchKeyword('character:foo:bar'),
+        'character:foo:bar',
+      );
+      expect(
+        normalizeLocalSearchKeyword('Characters:foo:bar'),
+        'character:foo:bar',
+      );
+    });
+
+    test('与全角引号、\$ 精确后缀叠加时仍归一', () {
+      expect(
+        normalizeLocalSearchKeyword('Characters:“mari iochi”'),
+        'character:mari iochi',
+      );
+      expect(
+        normalizeLocalSearchKeyword('Characters:"mari iochi\$"'),
+        'character:mari iochi',
+      );
+    });
+
+    test('matchesLocalDownloadedItem 接受 Characters 复数引号查询', () {
+      final item = _DownloadedFixture(
+        id: 'eh-ns-1',
+        name: 'Mari work',
+        tags: const ['character:mari iochi'],
+      );
+
+      expect(
+        matchesLocalDownloadedItem(item, 'Characters:"mari iochi"'),
+        isTrue,
+      );
+      expect(matchesLocalDownloadedItem(item, 'character:mari iochi'), isTrue);
+      expect(
+        matchesLocalDownloadedItem(item, 'Characters:"nonexistent"'),
+        isFalse,
+      );
+    });
+
+    test('中文查询 + 翻译别名命中英文标签（点了就是译文也能搜到）', () {
+      final item = _DownloadedFixture(
+        id: 'eh-ns-2',
+        name: 'Mari work',
+        tags: const ['character:mari iochi'],
+      );
+
+      // 模拟 `_search('伊落玛丽')` 自动反查得到的英文 key 别名。
+      expect(
+        matchesLocalDownloadedItem(
+          item,
+          '伊落玛丽',
+          aliases: const ['mari iochi'],
+        ),
+        isTrue,
+      );
+      // 无别名时中文不会凭空命中英文标签，证明命中来自别名链路。
+      expect(matchesLocalDownloadedItem(item, '伊落玛丽'), isFalse);
+    });
+  });
+
   group('LocalFavoritesManager.search 接受引号查询（V13）', () {
     final manager = LocalFavoritesManager();
     late Directory root;
@@ -213,6 +318,24 @@ void main() {
       expect(manager.search('parody:"blue archive"'), hasLength(1));
       expect(manager.search('parody:blue archive'), hasLength(1));
       expect(manager.search('parody:"nonexistent"'), isEmpty);
+    });
+
+    test('namespace 复数大写同样命中（Characters）', () async {
+      await manager.addComic(
+        'A',
+        FavoriteItem(
+          target: 'fav-ns-1',
+          name: 'Mari work',
+          coverPath: '',
+          author: 'Fixture',
+          type: FavoriteType.ehentai,
+          tags: const ['character:mari iochi'],
+        ),
+      );
+
+      expect(manager.search('Characters:"mari iochi"'), hasLength(1));
+      expect(manager.search('character:mari iochi'), hasLength(1));
+      expect(manager.search('Characters:"nonexistent"'), isEmpty);
     });
   });
 }

@@ -7,6 +7,7 @@ library;
 import 'dart:io';
 import 'dart:ui' show SemanticsAction;
 
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -383,8 +384,12 @@ void main() {
     appdata.settings[69] = '0';
     appdata.settings[83] = '0';
     // 18 计划真映射：漫画源派生槽旧 171 → 新 221；显示顺序旧 173 → 新 137。
+    // 40 计划：本文件验 EH 搜索主链路，R18 默认关闭会隐藏 ehentai；默认关闭
+    // 的反向断言由专门用例覆盖。只写最小 JSON：ComicSourceSettings.encode()
+    // 会把空 enabled/pageOrder 写进 221，fromSettings 读回时不再从 legacy
+    // 82/67/68/77 派生；最小 JSON 保留这些既有派生路径。
     appdata.settings[comicSourceSettingsIndex] =
-        '{"version":1,"defaultSearchSource":"ehentai"}';
+        '{"version":1,"r18SourcesVisible":true,"defaultSearchSource":"ehentai"}';
     appdata.settings[favoriteQueryDisplayOrderSettingIndex] =
         'type-content-source';
     appdata.searchHistory = ['history fixture query'];
@@ -805,8 +810,12 @@ void main() {
 
               // Real production card -> block menu -> persisted matcher -> common
               // placeholder -> production management deletion restores raw page.
-              await tester.longPress(find.text('Fixture work 1'));
+              // 51f232e 起搜索结果卡片长按改为批量多选入口（现行生产行为），
+              // 屏蔽对话框由卡片右键/次要点击的上下文菜单进入，测试按现行路径走。
+              await tester.tap(find.text('Fixture work 1'),
+                  buttons: kSecondaryButton);
               await tester.pumpAndSettle();
+              await _activate(tester, find.text('屏蔽作品关键词'));
               expect(find.text('全局关键词屏蔽'), findsOneWidget);
               final blockDialog = find.byType(AlertDialog);
               await _activate(

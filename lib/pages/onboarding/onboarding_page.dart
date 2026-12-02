@@ -22,11 +22,13 @@
 /// 每次按住 ≥2 秒（从手指按下起算，不是 Flutter 默认长按识别后再算）即把
 /// 倒计时置 0；**仅供测试**，界面上不做任何提示（不弹 SnackBar / 不显示
 /// 「已长按一次」），普通用户不会感知。上线若要去掉，删
-/// `_skipNoticeCountdownForTesting` 与 `_buildNoticeAckRow` 里的 `Listener` 即可。
+/// `_skipNoticeCountdownForTesting` 与传给 [ConsentAckRow] 的 pointer 回调即可。
 ///
-/// 计时器清理：离开该步（返回 / 继续）即取消，`dispose` 再兜一次；重新进入该步
-/// 倒计时与勾选状态都从头开始（简单一致，避免「回来了却停在半途」的中间态，
-/// 也避免「上一轮已勾选所以不用再等」被当成绕过门禁的路径）。
+/// 倒计时/勾选状态由共享的 [ConsentGateController] 维护（组件见
+/// `components/consent_gate.dart`）；离开该步（返回 / 继续）即 `stop`，`dispose`
+/// 时释放控制器。重新进入该步倒计时与勾选状态都从头开始（简单一致，避免
+/// 「回来了却停在半途」的中间态，也避免「上一轮已勾选所以不用再等」被当成
+/// 绕过门禁的路径）。
 ///
 /// ## 外观：主题走弹窗，其余 4 项双列独立流动（受控草稿）
 ///
@@ -108,6 +110,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/components/consent_gate.dart';
 import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/log.dart';
@@ -182,17 +185,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
 
   // ── 使用须知门禁（30 秒倒计时 + 勾选） ──────────────────────────────────
 
-  /// 是否已勾选「我已阅读并知晓」。
-  bool _noticeAcknowledged = false;
-
-  /// 倒计时是否已结束（结束后复选框才可点）。
-  bool _noticeCountdownDone = false;
-
-  /// 剩余秒数（从 [_noticeCountdownSeconds] 递减到 0）。
-  int _noticeRemainingSeconds = _noticeCountdownSeconds;
-
-  /// 每秒递减的计时器；离开该步 / dispose 时必须取消（见文件头「计时器清理」）。
-  Timer? _noticeCountdownTimer;
+  /// 倒计时 + 勾选状态控制器（共享实现见 `components/consent_gate.dart`）。
+  ///
+  /// 每次进入「使用须知」步由 [_syncNoticeCountdown] 调 `start()` 重置；页面
+  /// 监听它刷新底部「继续」按钮，勾选行自身由 [ConsentAckRow] 内部订阅。
+  late final ConsentGateController _noticeGate;
 
   // ── 长按两次跳过倒计时（仅供测试，见文件头） ────────────────────────────
 
@@ -213,8 +210,23 @@ class _OnboardingPageState extends State<OnboardingPage> {
   int _noticeSkipLongPresses = 0;
 
   @override
+  void initState() {
+    super.initState();
+    _noticeGate = ConsentGateController(
+      countdown: const Duration(seconds: _noticeCountdownSeconds),
+    );
+    _noticeGate.addListener(_handleNoticeGateChanged);
+  }
+
+  /// 控制器状态变化时刷新页面：勾选后底部「继续」按钮要跟着可用。
+  void _handleNoticeGateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
-    _noticeCountdownTimer?.cancel();
+    _noticeGate.removeListener(_handleNoticeGateChanged);
+    _noticeGate.dispose();
     _resetNoticeHold();
     _controller.dispose();
     super.dispose();
@@ -311,7 +323,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
 
   /// 只有「使用须知」步未勾选时拦住前进，其余步不受影响。
   bool get _noticeGateSatisfied =>
-      _step != _noticeStep || _noticeAcknowledged;
+      _step != _noticeStep || _noticeGate.acknowledged;
 
   bool get _canGoNext => !_submitting && _noticeGateSatisfied;
 
@@ -332,39 +344,14 @@ class _OnboardingPageState extends State<OnboardingPage> {
   /// 每次进入该步都重置：剩余 30 秒、未勾选、长按计数清零。用户返回上一步再
   /// 进来看到的是一模一样的初始态（见文件头「简单一致」）。
   void _startNoticeCountdown() {
-    _stopNoticeCountdown();
-    setState(() {
-      _noticeRemainingSeconds = _noticeCountdownSeconds;
-      _noticeCountdownDone = false;
-      _noticeAcknowledged = false;
-      _noticeSkipLongPresses = 0;
-      _noticeHoldReachedThreshold = false;
-    });
-    _noticeCountdownTimer =
-        Timer.periodic(const Duration(seconds: 1), _onNoticeCountdownTick);
-  }
-
-  void _onNoticeCountdownTick(Timer timer) {
-    if (!mounted) {
-      timer.cancel();
-      return;
-    }
-    if (_noticeRemainingSeconds <= 1) {
-      timer.cancel();
-      _noticeCountdownTimer = null;
-      setState(() {
-        _noticeRemainingSeconds = 0;
-        _noticeCountdownDone = true;
-      });
-      return;
-    }
-    setState(() => _noticeRemainingSeconds -= 1);
+    _resetNoticeHold();
+    _noticeSkipLongPresses = 0;
+    _noticeGate.start();
   }
 
   void _stopNoticeCountdown() {
-    _noticeCountdownTimer?.cancel();
-    _noticeCountdownTimer = null;
     _resetNoticeHold();
+    _noticeGate.stop();
   }
 
   /// 把倒计时直接置 0 并解锁复选框——**仅供测试**（见文件头）。
@@ -372,13 +359,8 @@ class _OnboardingPageState extends State<OnboardingPage> {
   /// 不做任何提示：SnackBar / 文字 / 进度都刻意没有，避免把测试后门变成用户
   /// 可发现的「跳过」入口（产品上仍然要求等满 30 秒）。
   void _skipNoticeCountdownForTesting() {
-    _noticeCountdownTimer?.cancel();
-    _noticeCountdownTimer = null;
     _noticeSkipLongPresses = 0;
-    setState(() {
-      _noticeRemainingSeconds = 0;
-      _noticeCountdownDone = true;
-    });
+    _noticeGate.skipCountdownForTesting();
   }
 
   /// 按下「我已阅读并知晓」行时开始计按住时长。
@@ -390,7 +372,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
   ///   影响 [Checkbox] 的普通点击勾选。
   /// `behavior: HitTestBehavior.opaque` 保证 Row 的透明区域也能收到事件。
   void _onNoticePointerDown(PointerDownEvent event) {
-    if (_noticeCountdownDone || _submitting) return;
+    if (_noticeGate.countdownDone || _submitting) return;
     if (_noticeHoldPointer != null) return; // 多指时只跟踪第一根手指。
     _noticeHoldPointer = event.pointer;
     _noticeHoldTimer?.cancel();
@@ -405,7 +387,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
     if (event.pointer != _noticeHoldPointer) return;
     final reached = _noticeHoldReachedThreshold;
     _resetNoticeHold();
-    if (!reached || _noticeCountdownDone || _submitting) return;
+    if (!reached || _noticeGate.countdownDone || _submitting) return;
     _noticeSkipLongPresses += 1;
     if (_noticeSkipLongPresses >= _noticeSkipLongPressCount) {
       _skipNoticeCountdownForTesting();
@@ -426,11 +408,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
   }
 
   void _setNoticeAcknowledged(bool value) {
-    if (!_noticeCountdownDone || _submitting) return;
-    setState(() {
-      _noticeAcknowledged = value;
-      _errorText = null;
-    });
+    if (_submitting || !_noticeGate.countdownDone) return;
+    _noticeGate.setAcknowledged(value);
+    if (_errorText != null) {
+      setState(() => _errorText = null);
+    }
   }
 
   // ── 完成动作 ─────────────────────────────────────────────────────────────
@@ -725,7 +707,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
   // ── 第 2 步：使用须知 ────────────────────────────────────────────────────
 
   Widget _buildNoticeStep(BuildContext context) {
-    final theme = Theme.of(context);
     // 文案取自 Kazumi 的免责声明结构（用户指定的参考），已适配 PicaKeep；
     // 第 7 条必须同时涵盖「本地数据」与「在线源账号/内容」，别只写本地。
     const notices = <String>[
@@ -745,34 +726,9 @@ class _OnboardingPageState extends State<OnboardingPage> {
           context,
           '开始前请先阅读以下内容。这不需要逐项确认，勾选下方「我已阅读并知晓」即可继续。',
         ),
-        for (var index = 0; index < notices.length; index++)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 26,
-                  child: Text(
-                    '${index + 1}.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      height: 1.5,
-                      fontWeight: FontWeight.w600,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: Text(
-                    notices[index].tl,
-                    style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
-                  ),
-                ),
-              ],
-            ),
-          ),
+        const ConsentNoticeList(notices: notices),
         const SizedBox(height: 4),
-        _buildNoticeAckRow(context),
+        _buildNoticeAckRow(),
       ],
     );
   }
@@ -781,54 +737,21 @@ class _OnboardingPageState extends State<OnboardingPage> {
   ///
   /// 长按区域就是这一行（复选框 + 文案），不扩大到整页，避免误触；长按回调只
   /// 服务于 [_skipNoticeCountdownForTesting]，选中仍由 Checkbox 自己处理。
-  /// 用 [Listener]（而非 GestureDetector 的长按）从 pointer down 起算 2 秒，
-  /// 且不参与手势竞技场，不抢 Checkbox 的点击。
-  Widget _buildNoticeAckRow(BuildContext context) {
-    final theme = Theme.of(context);
-    final enabled = _noticeCountdownDone && !_submitting;
-    final mutedColor = theme.colorScheme.onSurfaceVariant;
-    return Align(
-      alignment: Alignment.centerRight,
-      child: Listener(
-        key: const ValueKey('onboarding-notice-ack-row'),
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: _onNoticePointerDown,
-        onPointerUp: _onNoticePointerUp,
-        onPointerCancel: _onNoticePointerCancel,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Flexible(
-              child: Text(
-                '我已阅读并知晓'.tl,
-                key: const ValueKey('onboarding-notice-ack-label'),
-                textAlign: TextAlign.end,
-                style: theme.textTheme.bodyLarge?.copyWith(
-                  color: enabled ? null : mutedColor,
-                ),
-              ),
-            ),
-            if (!_noticeCountdownDone)
-              Padding(
-                padding: const EdgeInsets.only(left: 6),
-                child: Text(
-                  '（${_noticeRemainingSeconds}s）',
-                  key: const ValueKey('onboarding-notice-countdown'),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: mutedColor,
-                  ),
-                ),
-              ),
-            Checkbox(
-              key: const ValueKey('onboarding-notice-ack'),
-              value: _noticeAcknowledged,
-              onChanged: enabled
-                  ? (value) => _setNoticeAcknowledged(value ?? false)
-                  : null,
-            ),
-          ],
-        ),
-      ),
+  /// [ConsentAckRow] 用 [Listener]（而非 GestureDetector 的长按）从 pointer down
+  /// 起算 2 秒，且不参与手势竞技场，不抢 Checkbox 的点击。
+  Widget _buildNoticeAckRow() {
+    return ConsentAckRow(
+      controller: _noticeGate,
+      ackLabel: '我已阅读并知晓',
+      rowKey: const ValueKey('onboarding-notice-ack-row'),
+      labelKey: const ValueKey('onboarding-notice-ack-label'),
+      countdownKey: const ValueKey('onboarding-notice-countdown'),
+      checkboxKey: const ValueKey('onboarding-notice-ack'),
+      interactive: !_submitting,
+      onAcknowledgedChanged: _setNoticeAcknowledged,
+      onPointerDown: _onNoticePointerDown,
+      onPointerUp: _onNoticePointerUp,
+      onPointerCancel: _onNoticePointerCancel,
     );
   }
 
@@ -1012,8 +935,8 @@ class _OnboardingPageState extends State<OnboardingPage> {
     if (availableWidth < _appearanceTwoColumnMinWidth) return false;
     final columnWidth = (availableWidth - _appearanceColumnGap) / 2;
     final labelWidth = columnWidth - _appearanceCompactTileFixedWidth;
-    final scaledFontSize = MediaQuery.textScalerOf(context)
-        .scale(_appearanceCompactLabelFontSize);
+    final scaledFontSize =
+        MediaQuery.textScalerOf(context).scale(_appearanceCompactLabelFontSize);
     return labelWidth >=
         scaledFontSize * _appearanceCompactLabelMaxCharacters + 4;
   }
@@ -1689,8 +1612,7 @@ class _OnboardingSettingOption {
 ///
 /// 主题选项不配 `icon`：左侧图标块里放的是色点（见 `_buildThemeOptionTile`），
 /// 配了图标也用不上，只会误导后来人以为图标参与渲染。
-const List<_OnboardingSettingOption> _themeOptions =
-    <_OnboardingSettingOption>[
+const List<_OnboardingSettingOption> _themeOptions = <_OnboardingSettingOption>[
   _OnboardingSettingOption(value: '0', label: 'dynamic'),
   _OnboardingSettingOption(value: '1', label: 'red'),
   _OnboardingSettingOption(value: '2', label: 'pink'),

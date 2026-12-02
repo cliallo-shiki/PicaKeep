@@ -207,52 +207,24 @@ class ComicReadingPage extends StatelessWidget {
 
   ComicReadingPage(this.readingData, this.initialPage, this.initialEp,
       {super.key}) {
+    // 按来源派生会话内有效阅读方式（不写全局 `settings[9]`，见
+    // [readerSessionPageModeFor]）；`null` 表示沿用用户全局值。
+    final sessionPageMode = readerSessionPageModeFor(
+      comicType: readingData.comicType,
+      sourceKey: readingData.sourceKey,
+      hasEp: readingData.hasEp,
+      eps: readingData.eps,
+      globalPageMode: appdata.settings[9],
+    );
     final logic = ComicReadingPageLogic(
         initialEp,
         readingData,
         initialPage,
         () => _updateHistory(
-            StateController.find<ComicReadingPageLogic>(), false));
+            StateController.find<ComicReadingPageLogic>(), false),
+        sessionPageMode: sessionPageMode);
     StateController.put(logic);
-    _applyDefaultPageModeForSource(logic);
     unawaited(_observeUntranslatedTagsForReader());
-  }
-
-  /// 让 Pixiv 与本地/图集类作品**默认以单页打开**。
-  ///
-  /// 理由：Pixiv 是单图或少量图的作品，本地图集也没有固定版式，"从上至下（连续）"
-  /// 或"双页"用在它们身上都别扭。命中时**临时**覆盖 `settings[9]`，原值记在
-  /// [ComicReadingPageLogic.overriddenPageMode] 上，退出阅读器时还原
-  /// （见 `_restoreOverriddenPageMode`）—— 所以**不改动用户的全局设置**，
-  /// 用户在阅读器里手动切换也照常生效。
-  void _applyDefaultPageModeForSource(ComicReadingPageLogic logic) {
-    final type = readingData.comicType;
-    final preferSinglePage = type == ComicType.pixiv || type == ComicType.other;
-    if (!preferSinglePage) {
-      return;
-    }
-    final current = appdata.settings[9];
-    // '1' / '2' 本就是单页（从左向右 / 从右向左），没什么可覆盖的。
-    if (current == '1' || current == '2') {
-      return;
-    }
-    logic.overriddenPageMode = current;
-    appdata.settings[9] = '1';
-  }
-
-  /// 还原 [_applyDefaultPageModeForSource] 的临时覆盖。
-  ///
-  /// 判据是"`settings[9]` 是否仍等于我们设的 `'1'`"：若用户中途在阅读器里手动
-  /// 调过，值就不是 `'1'` 了，那说明他确实想用新的 —— 此时保留用户的选择，不还原。
-  void _restoreOverriddenPageMode(ComicReadingPageLogic logic) {
-    final previous = logic.overriddenPageMode;
-    if (previous == null) {
-      return;
-    }
-    logic.overriddenPageMode = null;
-    if (appdata.settings[9] == '1') {
-      appdata.settings[9] = previous;
-    }
   }
 
   Future<void> _observeUntranslatedTagsForReader() async {
@@ -398,8 +370,6 @@ class ComicReadingPage extends StatelessWidget {
       }
       logic.runningAutoPageTurning = false;
       ComicImage.clear();
-      // 还原按来源做的翻页方式临时覆盖（用户在阅读中手动调过则保留其选择）。
-      _restoreOverriddenPageMode(logic);
       StateController.remove<ComicReadingPageLogic>();
       // 更新本地收藏
       LocalFavoritesManager()
@@ -494,7 +464,7 @@ class ComicReadingPage extends StatelessWidget {
                       logic.listenVolume = null;
                     }
 
-                    if (appdata.settings[9] == "4") {
+                    if (logic.isContinuousPageMode) {
                       logic.scrollManager ??= ScrollManager(logic);
                     }
 

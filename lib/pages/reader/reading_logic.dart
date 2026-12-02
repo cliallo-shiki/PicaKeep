@@ -192,15 +192,10 @@ class ComicReadingPageLogic extends StateController {
   int? previousImageCacheMaximumSizeBytes;
   int? previousImageCacheMaximumSize;
 
-  /// 进入阅读器时若按来源临时覆盖了翻页方式（`settings[9]`），这里存原值。
-  ///
-  /// 为什么需要它：翻页方式被十几处直接读 `appdata.settings[9]`
-  /// （image_view / tool_bar / touch_control …），逐一改成"按来源解析"既容易漏，
-  /// 也会让各处判断不一致。所以改为**临时改那一个值**，退出时还原 ——
-  /// 期间所有读取点自动一致，且不动用户的全局设置。
-  ///
-  /// `null` 表示本次没有覆盖过。
-  String? overriddenPageMode;
+  /// 本次阅读会话内的有效阅读模式（'1'..'6'）；`null` 表示沿用全局
+  /// `appdata.settings[9]`。只在构造时按来源派生，**绝不写全局设置**：
+  /// 写全局会被 settings 提交链把临时值落盘（旧实现的缺陷）。
+  String? sessionPageMode;
 
   final imageAbortSignal = StreamImageAbortSignal();
 
@@ -471,8 +466,8 @@ class ComicReadingPageLogic extends StateController {
 
   var focusNode = FocusNode();
 
-  static int _getIndex(int initPage) {
-    if (appdata.settings[9] == "5" || appdata.settings[9] == "6") {
+  static int _getIndex(int initPage, String pageMode) {
+    if (pageMode == "5" || pageMode == "6") {
       if (appdata.implicitData[1] == '1') {
         return initPage <= 1 ? 1 : (initPage.isEven ? initPage : initPage - 1);
       }
@@ -482,8 +477,8 @@ class ComicReadingPageLogic extends StateController {
     }
   }
 
-  static int _getPage(int initPage) {
-    if (appdata.settings[9] == "5" || appdata.settings[9] == "6") {
+  static int _getPage(int initPage, String pageMode) {
+    if (pageMode == "5" || pageMode == "6") {
       return appdata.implicitData[1] == '1'
           ? (initPage + 2) ~/ 2
           : (initPage + 1) ~/ 2;
@@ -493,12 +488,15 @@ class ComicReadingPageLogic extends StateController {
   }
 
   ComicReadingPageLogic(
-      this.order, this.data, int initialPage, this.updateHistory) {
+      this.order, this.data, int initialPage, this.updateHistory,
+      {this.sessionPageMode}) {
     if (initialPage <= 0) {
       initialPage = 1;
     }
-    pageController = PageController(initialPage: _getPage(initialPage));
-    _index = _getIndex(initialPage);
+    final effectiveMode = sessionPageMode ?? appdata.settings[9];
+    pageController =
+        PageController(initialPage: _getPage(initialPage, effectiveMode));
+    _index = _getIndex(initialPage, effectiveMode);
     if (order <= 0) order = 1;
     itemScrollListener.itemPositions.addListener(() {
       final visible = itemScrollListener.itemPositions.value
@@ -597,7 +595,21 @@ class ComicReadingPageLogic extends StateController {
   }
 
   ReadingMethod get readingMethod =>
-      ReadingMethod.values[int.parse(appdata.settings[9]) - 1];
+      ReadingMethod.values[int.parse(sessionPageMode ?? appdata.settings[9]) - 1];
+
+  /// 翻页方向是否反向（'2' 从右至左 / '6' 双页反向）。
+  bool get isReversedPageMode =>
+      readingMethod == ReadingMethod.rightToLeft ||
+      readingMethod == ReadingMethod.twoPageReversed;
+
+  /// 是否为从上至下（连续）模式（'4'）。
+  bool get isContinuousPageMode =>
+      readingMethod == ReadingMethod.topToBottomContinuously;
+
+  /// 用户在设置面板显式选择后调用：放弃按来源派生的会话模式，回到全局值。
+  void clearSessionPageMode() {
+    sessionPageMode = null;
+  }
 
   void jumpToNextPage() {
     if (readingMethod.index < 3) {
@@ -876,7 +888,7 @@ class ComicReadingPageLogic extends StateController {
 
   void handleKeyboard(KeyEvent event) {
     if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      bool reverse = appdata.settings[9] == "2" || appdata.settings[9] == "6";
+      bool reverse = isReversedPageMode;
       switch (event.logicalKey) {
         case LogicalKeyboardKey.arrowDown:
         case LogicalKeyboardKey.arrowRight:

@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import '../../base.dart';
 import '../../components/ai_result_cover.dart';
 import '../../components/progress_bar.dart';
 import '../../foundation/ai/ai_download_queue.dart';
 import '../../foundation/ai/ai_result_item.dart';
+import '../../foundation/app.dart';
+import '../../foundation/comic_source_settings.dart';
 import '../../foundation/cover_lifecycle_store.dart';
 import '../../foundation/online_download_manager.dart';
 
@@ -31,6 +34,41 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
   final Set<String> _selectedTaskIds = {};
 
   static String _itemKey(AiResultItem item) => AiDownloadQueue.itemKey(item);
+
+  /// 40 号计划 §6.5.7：清单只展示来源可见的队列条目。
+  ///
+  /// 过滤只影响展示，不删除队列数据、也不取消已开始的任务；R18 开关切换或
+  /// `.picadata` 导入后由 [App.displaySettingsVersion] 触发重建重算。
+  List<AiResultItem> _visibleQueueItems(ComicSourceSettings config) =>
+      AiDownloadQueue.instance.items
+          .where((item) => config.isSourceListed(item.source))
+          .toList(growable: false);
+
+  @override
+  void initState() {
+    super.initState();
+    App.displaySettingsVersion.addListener(_onDisplaySettingsChanged);
+  }
+
+  @override
+  void dispose() {
+    App.displaySettingsVersion.removeListener(_onDisplaySettingsChanged);
+    super.dispose();
+  }
+
+  /// 40 号计划 §6.5.7：来源可见性变化会改变清单里实际渲染的条目集合。
+  /// 多选集合必须同步收缩，否则顶栏会显示「已选 N 项」而列表里看不到对应条目，
+  /// 批量删除还会命中不可见条目；这里只清选择态，不删队列数据。
+  void _onDisplaySettingsChanged() {
+    if (!mounted) return;
+    setState(() {
+      final visibleKeys = _visibleQueueItems(
+        ComicSourceSettings.fromSettings(appdata.settings),
+      ).map(_itemKey).toSet();
+      _selectedQueueKeys.removeWhere((key) => !visibleKeys.contains(key));
+      if (_selectedQueueKeys.isEmpty) _selectingQueue = false;
+    });
+  }
 
   // ────────────────────────────────────────────────────────
   //  多选：待下载列表
@@ -128,6 +166,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
 
   @override
   Widget build(BuildContext context) {
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
     return Scaffold(
       body: CustomScrollView(
         slivers: [
@@ -186,8 +225,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                         ListenableBuilder(
                           listenable: AiDownloadQueue.instance,
                           builder: (context, _) {
-                            final isEmpty =
-                                AiDownloadQueue.instance.items.isEmpty;
+                            final isEmpty = _visibleQueueItems(config).isEmpty;
                             return IconButton(
                               onPressed: isEmpty ? null : _startAll,
                               icon: const Icon(
@@ -210,8 +248,8 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                                 !t.cancelled &&
                                 !t.paused &&
                                 t.error == null);
-                            final hasFinished = tasks
-                                .any((t) => t.completed || t.cancelled);
+                            final hasFinished =
+                                tasks.any((t) => t.completed || t.cancelled);
 
                             return Row(
                               mainAxisSize: MainAxisSize.min,
@@ -223,10 +261,10 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                                         : Icons.play_arrow_outlined),
                                     tooltip: hasRunning ? '全部暂停' : '全部继续',
                                     onPressed: hasRunning
-                                        ? OnlineDownloadManager.instance
-                                            .pauseAll
-                                        : OnlineDownloadManager.instance
-                                            .resumeAll,
+                                        ? OnlineDownloadManager
+                                            .instance.pauseAll
+                                        : OnlineDownloadManager
+                                            .instance.resumeAll,
                                   ),
                                 if (hasFinished)
                                   IconButton(
@@ -258,13 +296,13 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
           ListenableBuilder(
             listenable: AiDownloadQueue.instance,
             builder: (context, _) {
-              final items = AiDownloadQueue.instance.items;
+              final items = _visibleQueueItems(config);
               if (items.isEmpty) {
                 return const SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                     child: Text(
-                      '队列为空',
+                      '暂无可显示的下载',
                       style: TextStyle(color: Colors.grey),
                     ),
                   ),
@@ -280,8 +318,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                     final isSelected = _selectedQueueKeys.contains(key);
                     return GestureDetector(
                       onLongPress: () => _onQueueLongPress(item),
-                      onTap:
-                          _selectingQueue ? () => _onQueueTap(item) : null,
+                      onTap: _selectingQueue ? () => _onQueueTap(item) : null,
                       child: Container(
                         color: isSelected
                             ? Theme.of(context)
@@ -312,8 +349,7 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
                                   ? const SizedBox(
                                       width: 24,
                                       height: 24,
-                                      child: CircularProgressIndicator
-                                          .adaptive(
+                                      child: CircularProgressIndicator.adaptive(
                                         strokeWidth: 2,
                                       ),
                                     )
@@ -445,172 +481,170 @@ class _AiDownloadListPageState extends State<AiDownloadListPage> {
       onLongPress: () => _onTaskLongPress(task),
       onTap: _selectingTasks ? () => _onTaskTap(task) : null,
       child: Container(
-        color: isSelected
-            ? colorScheme.primary.withValues(alpha: 0.12)
-            : null,
+        color: isSelected ? colorScheme.primary.withValues(alpha: 0.12) : null,
         child: Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-      child: SizedBox(
-        height: 114,
-        child: Row(
-          children: [
-            // 封面（多选态显示选中态勾选图标覆盖）
-            Stack(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+          child: SizedBox(
+            height: 114,
+            child: Row(
               children: [
-                Container(
-                  width: 84,
-                  height: 114,
-                  decoration: BoxDecoration(
-                    color: colorScheme.secondaryContainer,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: AiResultCover(
-                    item: AiResultItem(
-                      id: task.taskId,
-                      source: task.sourceKey,
-                      title: task.taskTitle,
-                      author: '',
-                      coverUrl: task.taskCover,
-                      tags: const [],
-                      availability: const {},
+                // 封面（多选态显示选中态勾选图标覆盖）
+                Stack(
+                  children: [
+                    Container(
+                      width: 84,
+                      height: 114,
+                      decoration: BoxDecoration(
+                        color: colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: AiResultCover(
+                        item: AiResultItem(
+                          id: task.taskId,
+                          source: task.sourceKey,
+                          title: task.taskTitle,
+                          author: '',
+                          coverUrl: task.taskCover,
+                          tags: const [],
+                          availability: const {},
+                        ),
+                        width: 84,
+                        height: 114,
+                        requestCategory: CoverOwnerKind.aiDownloadQueue,
+                        headersBuilder: () => task.taskCoverHeaders,
+                      ),
                     ),
-                    width: 84,
-                    height: 114,
-                    requestCategory: CoverOwnerKind.aiDownloadQueue,
-                    headersBuilder: () => task.taskCoverHeaders,
+                    if (_selectingTasks)
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: Icon(
+                          isSelected
+                              ? Icons.check_circle
+                              : Icons.radio_button_unchecked,
+                          size: 20,
+                          color:
+                              isSelected ? colorScheme.primary : Colors.white,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(width: 12),
+                // 中间信息
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        task.taskTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 14, fontWeight: FontWeight.w500),
+                      ),
+                      if (task.totalEps > 1 && !finished)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            '第 ${task.currentEp}/${task.totalEps} 章：${task.currentEpName}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11, color: colorScheme.primary),
+                          ),
+                        ),
+                      const Spacer(),
+                      if (progressText.isNotEmpty)
+                        Text(
+                          progressText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: task.error != null
+                                ? colorScheme.error
+                                : colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      const SizedBox(height: 4),
+                      // 066 A2：与下载管理器 A1 **同源同批**（同一份
+                      // `OnlineDownloadTask.progress`、同一个表达式），避免同一份
+                      // 数据出现两种视觉。只换控件，布局不动。
+                      PkProgressBar(
+                        value:
+                            task.completed ? 1 : task.progress.clamp(0.0, 1.0),
+                      ),
+                    ],
                   ),
                 ),
-                if (_selectingTasks)
-                  Positioned(
-                    top: 4,
-                    right: 4,
-                    child: Icon(
-                      isSelected
-                          ? Icons.check_circle
-                          : Icons.radio_button_unchecked,
-                      size: 20,
-                      color: isSelected
-                          ? colorScheme.primary
-                          : Colors.white,
+                // 右侧操作区（多选态隐藏，避免误触）
+                if (!_selectingTasks)
+                  SizedBox(
+                    width: 44,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (task.error != null)
+                          IconButton(
+                            icon: const Icon(Icons.refresh, color: Colors.red),
+                            tooltip: '重试',
+                            iconSize: 20,
+                            padding: EdgeInsets.zero,
+                            onPressed: () =>
+                                OnlineDownloadManager.instance.retry(task.id),
+                          )
+                        else if (task.completed)
+                          Icon(Icons.check_circle_outline,
+                              size: 20, color: colorScheme.primary)
+                        // 003：取消态与下载页保持同一语义——有可恢复进度的取消
+                        // 给重试入口（retry() 能正确清 cancelled/paused/error），
+                        // 无进度的取消才显示叉号。
+                        else if (task.cancelled && task.hasRecoverableProgress)
+                          IconButton(
+                            icon: const Icon(Icons.refresh),
+                            tooltip: '重试',
+                            iconSize: 20,
+                            padding: EdgeInsets.zero,
+                            onPressed: () =>
+                                OnlineDownloadManager.instance.retry(task.id),
+                          )
+                        else if (task.cancelled)
+                          Icon(Icons.cancel_outlined,
+                              size: 20, color: colorScheme.onSurfaceVariant)
+                        else if (task.paused)
+                          IconButton(
+                            icon: const Icon(Icons.play_circle_outline),
+                            tooltip: '继续',
+                            iconSize: 20,
+                            padding: EdgeInsets.zero,
+                            onPressed: () => OnlineDownloadManager.instance
+                                .resumeOne(task.id),
+                          )
+                        else ...[
+                          IconButton(
+                            icon: const Icon(Icons.pause_circle_outline),
+                            tooltip: '暂停',
+                            iconSize: 20,
+                            padding: EdgeInsets.zero,
+                            onPressed: () => OnlineDownloadManager.instance
+                                .pauseOne(task.id),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.vertical_align_top),
+                            tooltip: '置顶',
+                            iconSize: 18,
+                            padding: EdgeInsets.zero,
+                            onPressed: () => OnlineDownloadManager.instance
+                                .moveToFront(task.id),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
               ],
             ),
-            const SizedBox(width: 12),
-            // 中间信息
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    task.taskTitle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w500),
-                  ),
-                  if (task.totalEps > 1 && !finished)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        '第 ${task.currentEp}/${task.totalEps} 章：${task.currentEpName}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: 11, color: colorScheme.primary),
-                      ),
-                    ),
-                  const Spacer(),
-                  if (progressText.isNotEmpty)
-                    Text(
-                      progressText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: task.error != null
-                            ? colorScheme.error
-                            : colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  const SizedBox(height: 4),
-                  // 066 A2：与下载管理器 A1 **同源同批**（同一份
-                  // `OnlineDownloadTask.progress`、同一个表达式），避免同一份
-                  // 数据出现两种视觉。只换控件，布局不动。
-                  PkProgressBar(
-                    value: task.completed ? 1 : task.progress.clamp(0.0, 1.0),
-                  ),
-                ],
-              ),
-            ),
-            // 右侧操作区（多选态隐藏，避免误触）
-            if (!_selectingTasks)
-              SizedBox(
-                width: 44,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    if (task.error != null)
-                      IconButton(
-                        icon: const Icon(Icons.refresh, color: Colors.red),
-                        tooltip: '重试',
-                        iconSize: 20,
-                        padding: EdgeInsets.zero,
-                        onPressed: () =>
-                            OnlineDownloadManager.instance.retry(task.id),
-                      )
-                    else if (task.completed)
-                      Icon(Icons.check_circle_outline,
-                          size: 20, color: colorScheme.primary)
-                    // 003：取消态与下载页保持同一语义——有可恢复进度的取消
-                    // 给重试入口（retry() 能正确清 cancelled/paused/error），
-                    // 无进度的取消才显示叉号。
-                    else if (task.cancelled && task.hasRecoverableProgress)
-                      IconButton(
-                        icon: const Icon(Icons.refresh),
-                        tooltip: '重试',
-                        iconSize: 20,
-                        padding: EdgeInsets.zero,
-                        onPressed: () =>
-                            OnlineDownloadManager.instance.retry(task.id),
-                      )
-                    else if (task.cancelled)
-                      Icon(Icons.cancel_outlined,
-                          size: 20, color: colorScheme.onSurfaceVariant)
-                    else if (task.paused)
-                      IconButton(
-                        icon: const Icon(Icons.play_circle_outline),
-                        tooltip: '继续',
-                        iconSize: 20,
-                        padding: EdgeInsets.zero,
-                        onPressed: () =>
-                            OnlineDownloadManager.instance.resumeOne(task.id),
-                      )
-                    else ...[
-                      IconButton(
-                        icon: const Icon(Icons.pause_circle_outline),
-                        tooltip: '暂停',
-                        iconSize: 20,
-                        padding: EdgeInsets.zero,
-                        onPressed: () =>
-                            OnlineDownloadManager.instance.pauseOne(task.id),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.vertical_align_top),
-                        tooltip: '置顶',
-                        iconSize: 18,
-                        padding: EdgeInsets.zero,
-                        onPressed: () =>
-                            OnlineDownloadManager.instance.moveToFront(task.id),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-          ],
-        ),
-      ),
+          ),
         ),
       ),
     );

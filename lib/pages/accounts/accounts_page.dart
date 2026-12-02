@@ -29,8 +29,10 @@ class _AccountsPageState extends State<AccountsPage> {
   bool _loadingMode = true;
   bool _savingMode = false;
 
-  Iterable<ComicSource> get _accountSources =>
-      ComicSource.sources.where((source) => source.account != null);
+  /// 账号页只列出当前应显示的源；R18 内置源开关关闭时，
+  /// 其账号入口与登录态一并隐藏（数据本身不删除）。
+  Iterable<ComicSource> get _accountSources => ComicSource.sources
+      .where((source) => source.account != null && source.isListed);
 
   @override
   void initState() {

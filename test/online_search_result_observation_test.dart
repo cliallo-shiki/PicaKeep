@@ -6,8 +6,10 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_store.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
@@ -50,11 +52,30 @@ class _FakeHttpClient implements HttpClient {
   bool autoUncompress = true;
 
   @override
-  Future<HttpClientRequest> getUrl(Uri url) async => _FakeHttpRequest(url);
+  Duration? connectionTimeout;
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      throw UnsupportedError('HttpClient.${invocation.memberName}');
+  Duration idleTimeout = const Duration(seconds: 15);
+
+  @override
+  int? maxConnectionsPerHost = 8;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async => _FakeHttpRequest(url);
+
+  /// dio 的 IOHttpClientAdapter 走 [openUrl]（不是 getUrl），还会设置
+  /// connectionTimeout/idleTimeout/maxConnectionsPerHost 等客户端属性。
+  /// 这些成员缺失会让每个封面请求抛 UnsupportedError 并进入 dio 的 1s
+  /// 重试定时器，测试结束时留下 pending timer。
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async =>
+      _FakeHttpRequest(url);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 class _FakeHttpRequest implements HttpClientRequest {
@@ -67,19 +88,39 @@ class _FakeHttpRequest implements HttpClientRequest {
   final HttpHeaders headers = _FakeHttpHeaders();
 
   @override
+  bool followRedirects = true;
+
+  @override
+  int maxRedirects = 5;
+
+  @override
+  bool persistentConnection = true;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) => stream.drain<void>();
+
+  @override
+  void abort([Object? exception, StackTrace? stackTrace]) {}
+
+  @override
   Future<HttpClientResponse> close() async => _FakeHttpResponse();
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      throw UnsupportedError('HttpClientRequest.${invocation.memberName}');
+  dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 class _FakeHttpHeaders implements HttpHeaders {
+  @override
+  void forEach(void Function(String name, List<String> values) action) {}
+
   @override
   dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 class _FakeHttpResponse implements HttpClientResponse {
+  @override
+  final HttpHeaders headers = _FakeHttpHeaders();
+
   @override
   int get statusCode => HttpStatus.ok;
 
@@ -89,6 +130,21 @@ class _FakeHttpResponse implements HttpClientResponse {
   @override
   HttpClientResponseCompressionState get compressionState =>
       HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  bool get isRedirect => false;
+
+  @override
+  List<RedirectInfo> get redirects => const <RedirectInfo>[];
+
+  @override
+  String get reasonPhrase => 'OK';
+
+  @override
+  Future<Socket> detachSocket() async => _FakeSocket();
+
+  @override
+  Stream<S> cast<S>() => Stream<List<int>>.value(_transparentPng).cast<S>();
 
   @override
   StreamSubscription<List<int>> listen(
@@ -106,8 +162,15 @@ class _FakeHttpResponse implements HttpClientResponse {
   }
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      throw UnsupportedError('HttpClientResponse.${invocation.memberName}');
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _FakeSocket implements Socket {
+  @override
+  void destroy() {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
 }
 
 EhGalleryBrief _ehItem(String id, List<String> tags) => EhGalleryBrief(
@@ -191,6 +254,11 @@ void main() {
     workspace = await Directory.systemTemp.createTemp('picakeep_search_obs_');
     PathProviderPlatform.instance = _Paths(workspace.path);
     await App.init(dataPathOverride: '${workspace.path}/data');
+    // 40 计划：本文件验 ehentai 标签采集主链路，R18 默认关闭会隐藏 ehentai，
+    // OnlineSearchResultPage 直接进入空态且不发起搜索；默认关闭的反向断言由
+    // 专门用例覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     HttpOverrides.global = _FakeHttpOverrides();
     SharedPreferences.setMockInitialValues(<String, Object>{});
     // 空翻译表 = 所有标签都算"未翻译",从而进入采集链路。
@@ -378,5 +446,10 @@ void main() {
     // 过期响应同样不得改变屏幕内容
     expect(find.text('title-999'), findsNothing);
     expect(find.text('title-222'), findsOneWidget);
+
+    // 主动卸载页面释放图片流/页面监听，避免 fake-async 区域在测试收尾时
+    // 还挂着未释放的异步任务。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 }

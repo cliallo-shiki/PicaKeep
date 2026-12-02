@@ -19,6 +19,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_comic/pixiv_author_page_v2.dart';
@@ -101,6 +102,10 @@ void main() {
     setTagTranslationsForTesting(<String, Map<String, String>>{}, ready: true);
     originalSources = List<ComicSource>.of(ComicSource.sources);
     appdata.searchHistory.clear();
+    // 40 计划：本文件验的是 jm/nhentai 等内置源的 ID chip 契约；R18 默认关闭会
+    // 隐藏它们。默认关闭的反向断言由 A03 的专门用例覆盖。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
   });
 
   tearDown(() {
@@ -257,6 +262,30 @@ void main() {
       expect(find.text('打开漫画: Komiic  123456'), findsOneWidget);
       expect(find.textContaining('打开作者页'), findsNothing);
       expect(find.byIcon(Icons.person_outline), findsNothing);
+    });
+
+    testWidgets('R18 内置源默认关闭时只显示 Komiic 的「打开漫画」chip', (tester) async {
+      // 反向断言：默认 false 时 jm/nhentai 被隐藏，只剩 Komiic。
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings().encode();
+      final sources = <ComicSource>[
+        builtInSource('jm'),
+        builtInSource('nhentai'),
+        builtInSource('komiic'),
+      ];
+      for (final source in sources) {
+        markLoggedIn(source);
+      }
+      useSources(sources);
+
+      await pumpSearchPage(tester);
+      await enterId(tester, '123456');
+
+      expect(find.textContaining('打开漫画'), findsOneWidget);
+      expect(find.textContaining('打开漫画: 禁漫'), findsNothing);
+      expect(find.text('打开漫画: Nhentai  123456'), findsNothing);
+      expect(find.text('打开漫画: Komiic  123456'), findsOneWidget);
+      expect(find.textContaining('打开作者页'), findsNothing);
     });
 
     testWidgets('声明了 idMatcher 但没声明钩子的源不产生该 chip', (tester) async {

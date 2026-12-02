@@ -27,10 +27,15 @@ Widget _buildDownloadSettings(double width) {
         // 这里原有一条 `const Divider()`：32 号给 `SettingsTitle` 统一加了主分割线
         // （见 `settings_common_widgets.dart` 的 `SettingsSectionDivider`），
         // 留着就会紧挨着出现两条线。删掉这一条，分区线由那套机制统一出。
-        SettingsTitle('禁漫 (jm) 网络'.tl),
-        const _JmApiDomainsTile(),
-        const _JmDownloadImageEncodingTile(),
-        const _JmRecombineMemoryTile(),
+        // 40 号计划 §5.4 #8：R18 内置源关闭时整段 JM 网络设置不渲染；
+        // 开启后这些配置原样回来（不删任何数据、不改变 isEnabled 语义）。
+        if (ComicSourceSettings.fromSettings(appdata.settings)
+            .isSourceListed('jm')) ...[
+          SettingsTitle('禁漫 (jm) 网络'.tl),
+          const _JmApiDomainsTile(),
+          const _JmDownloadImageEncodingTile(),
+          const _JmRecombineMemoryTile(),
+        ],
         SettingsTitle('Pixiv'.tl),
         const _PixivDirNameTemplateTile(),
         const Divider(),

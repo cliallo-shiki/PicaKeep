@@ -8,6 +8,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
@@ -119,6 +120,10 @@ void main() {
   testWidgets('EH site bypass switch writes the shared source data key',
       (tester) async {
     appdata.settings = Appdata().settings;
+    // 40 计划：E-Hentai 是 R18 内置源，默认关闭时源设置页不渲染它；
+    // 本用例验的是 EH 开关写入链路，需要显式开启四源可见。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
     ComicSource.sources
       ..clear()
       ..addAll(ComicSource.builtIn);
@@ -154,6 +159,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(source.data[ehSiteFilterBypassDataKey], '0');
     expect(readEhSiteFilterBypass(source: source), isFalse);
+  });
+
+  testWidgets('R18 内置源默认关闭时源设置不显示 E-Hentai', (tester) async {
+    // 反向断言：默认 false 时四个内置 R18 源不渲染，Pixiv/Komiic 仍在。
+    appdata.settings = Appdata().settings;
+    ComicSource.sources
+      ..clear()
+      ..addAll(ComicSource.builtIn);
+    tester.view.physicalSize = const ui.Size(800, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(
+            body: SingleChildScrollView(child: ComicSourcesSettings()))));
+    await tester.pumpAndSettle();
+    expect(find.text('E-Hentai'), findsNothing);
+    expect(find.text('Picacg'), findsNothing);
+    // Pixiv 会同时出现在「默认搜索源」选项与源列表里，只要求至少存在。
+    expect(find.text('Pixiv'), findsWidgets);
+    expect(find.text('Komiic'), findsWidgets);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('profile loading can retry and choose do-not-modify durably',

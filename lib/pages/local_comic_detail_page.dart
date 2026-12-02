@@ -257,8 +257,12 @@ String? resolveEhGalleryLink(DownloadedItem comic) {
   return link;
 }
 
-/// 本地详情标签的显示值与源站原始值。显示文本只用于界面；搜索必须使用
-/// [rawText]/[rawNamespace]，不能拿翻译后的 [displayText] 反查。
+/// 本地详情标签的显示值与源站原始值。
+///
+/// 搜索词默认（`appdata.localTagClickMode == 'zh'`）使用 [displayText]（译文）；
+/// 「英文原文」模式使用 [rawValue]（缺省回退 [displayText]）。[rawText] 只
+/// 保留源站原始文本，[rawNamespace] 只用于防御性剥掉残留的 `namespace:`
+/// 前缀，二者都不参与搜索词拼接。
 class LocalDetailTagDisplayValue {
   const LocalDetailTagDisplayValue({
     required this.displayText,
@@ -439,8 +443,13 @@ enum LocalDetailInfoRole {
 
 const localDetailDownloadTimeLabel = '下载时间';
 
-/// A value keeps its source-search representation separate from its display
-/// text, so translated EH/NH tags never change the recommendation query.
+/// A local-detail information value with display text and optional raw source
+/// values.
+///
+/// Search follows `appdata.localTagClickMode`: the default `'zh'` mode searches
+/// [displayText] (the translation), while `'raw'` mode searches
+/// [effectiveRawValue] with a fallback to [displayText]. [rawNamespace] is only
+/// used to strip a leftover `namespace:` prefix in raw mode.
 class LocalDetailInfoValue {
   const LocalDetailInfoValue({
     required this.displayText,
@@ -452,14 +461,17 @@ class LocalDetailInfoValue {
   final String displayText;
 
   /// Legacy name retained for callers/tests that still provide the original
-  /// flat tag. New source-aware groups should pass [rawValue] instead, because
-  /// [rawNamespace] is appended by the local search keyword builder.
+  /// flat tag. New source-aware groups should pass [rawValue] instead;
+  /// [rawNamespace] is never appended to the search keyword.
   final String? rawTagSearchValue;
 
   /// Raw source value without its namespace (for example `foo bar`, not
-  /// `artist:foo bar`). This is intentionally separate from display text so a
-  /// translated label is never sent back to the source search.
+  /// `artist:foo bar`). Used in `'raw'` mode; the default `'zh'` mode searches
+  /// [displayText] instead.
   final String? rawValue;
+
+  /// Original tag namespace; only used to strip a leftover `namespace:` prefix
+  /// from [effectiveRawValue] in raw mode.
   final String rawNamespace;
 
   String? get effectiveRawValue => rawValue ?? rawTagSearchValue;
@@ -814,36 +826,34 @@ DownloadedItem? buildUpdatedDownloadedRecord(
   }
 }
 
-/// Builds the raw keyword used when a local-detail information value is
-/// searched. EH/NH tags keep their namespace and quote values containing
-/// whitespace, while metadata and non-EH/NH values remain plain text.
+/// Builds the keyword used when a local-detail information value is searched.
 ///
-/// [rawValue] is normally the value without a namespace. The legacy flat form
-/// (`namespace:value`) is accepted defensively so old callers cannot produce a
-/// duplicated `namespace:namespace:value` query.
+/// **契约变更（2026-12-02，32 号计划 §13）**：旧行为对 EH/NH 拼
+/// `namespace:"value"`（如 `character:"mari iochi"`），已被本需求**显式推翻**。
+/// 现在统一只用标签字段本身：不带 namespace、不带引号；EH/NH 与其它源无差别。
+///
+/// [preferTranslated] 为 true（默认）时按用户设置填中文译文（[displayText]）；
+/// 为 false 时填英文原文（[rawValue]，缺省回退 [displayText]）。
+///
+/// [rawValue] 通常是不含 namespace 的值；旧调用方可能传扁平形式
+/// （`namespace:value`），这里会防御性剥掉一层前缀，避免原文模式搜出
+/// `character:mari iochi` 这种带前缀词。
 String buildLocalInfoSearchKeyword({
-  required DownloadType source,
   required String displayText,
   String? rawValue,
   String rawNamespace = '',
+  bool preferTranslated = true,
 }) {
   var raw = (rawValue ?? displayText).trim();
   if (raw.isEmpty) return '';
-  final namespace = rawNamespace.trim();
-  if ((source == DownloadType.ehentai || source == DownloadType.nhentai) &&
-      namespace.isNotEmpty) {
-    final prefix = '${namespace.toLowerCase()}:';
-    if (raw.toLowerCase().startsWith(prefix)) {
-      raw = raw.substring(prefix.length).trim();
-    }
-    if (raw.isEmpty) return '';
-    final alreadyQuoted =
-        raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"');
-    final quoted =
-        alreadyQuoted || !RegExp(r'\s').hasMatch(raw) ? raw : '"$raw"';
-    return '$namespace:$quoted';
+  if (preferTranslated) {
+    return displayText.trim(); // 译文；不带 namespace、不带引号
   }
-  return raw;
+  final prefix = rawNamespace.trim().toLowerCase();
+  if (prefix.isNotEmpty && raw.toLowerCase().startsWith('$prefix:')) {
+    raw = raw.substring(prefix.length + 1).trim();
+  }
+  return raw; // 原文；不带 namespace、不带引号
 }
 
 class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
@@ -2711,11 +2721,13 @@ class _LocalComicDetailPageState extends State<LocalComicDetailPage> {
     String? rawSearchValue,
     String rawNamespace = '',
   }) {
+    // appdata.localTagClickMode: 'raw' = 英文原文；其余（含默认 'zh'）= 中文译文。
+    final prefersRaw = appdata.localTagClickMode == 'raw';
     return buildLocalInfoSearchKeyword(
-      source: _comic.type,
       displayText: displayText,
       rawValue: rawSearchValue,
       rawNamespace: rawNamespace,
+      preferTranslated: !prefersRaw,
     );
   }
 

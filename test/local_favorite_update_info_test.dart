@@ -231,20 +231,28 @@ void main() {
       expect(normalizeEhGalleryLink(''), isNull);
     });
 
-    test('只有四源被认为支持更新', () {
+    test('支持更新的来源含 Komiic/Pixiv', () {
       expect(favoriteSourceKeyForType(FavoriteType.jm.key), 'jm');
       expect(favoriteSourceKeyForType(FavoriteType.nhentai.key), 'nhentai');
       expect(favoriteSourceKeyForType(FavoriteType.picacg.key), 'picacg');
       expect(favoriteSourceKeyForType(FavoriteType.ehentai.key), 'ehentai');
+      // Komiic：运行期常量 8 与本应用落库的 `'Komiic'.hashCode` 都必须映射；
+      // Pixiv：稳定 key 9 与历史 `'pixiv'.hashCode` 别名同理。
+      expect(favoriteSourceKeyForType(FavoriteType.komiic.key), 'komiic');
+      expect(favoriteSourceKeyForType('Komiic'.hashCode), 'komiic');
+      expect(favoriteSourceKeyForType(FavoriteType.pixiv.key), 'pixiv');
+      expect(favoriteSourceKeyForType('pixiv'.hashCode), 'pixiv');
       for (final type in <FavoriteType>[
         FavoriteType.hitomi,
         FavoriteType.htManga,
         FavoriteType.copyManga,
-        FavoriteType.komiic,
       ]) {
         expect(favoriteSourceKeyForType(type.key), isNull);
         expect(supportsFavoriteInfoUpdate(type.key), isFalse);
       }
+      // 未知 key 也不能被默认分支误放行。
+      expect(favoriteSourceKeyForType(12345), isNull);
+      expect(supportsFavoriteInfoUpdate(12345), isFalse);
     });
   });
 

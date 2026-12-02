@@ -4,6 +4,10 @@ import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+// 40 号计划 §6.4：R18 内置源开关行与来源可见性谓词（`explore_settings.dart`
+// 是 part 文件，import 只能落在本库根）。
+import 'package:picakeep/components/consent_gate.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 // 066：`PkProgressBar` 原由本库 import 供 part 文件共用；077 起 M1/M2/M4 的
 // 进行态统一到 `MigrationProgressView`（它在自己的文件里 import

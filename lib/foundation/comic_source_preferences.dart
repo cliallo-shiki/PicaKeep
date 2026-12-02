@@ -144,7 +144,10 @@ class ComicSourceCheckIn {
     for (final key in ['picacg', 'jm']
         .where((key) => sourceKey == null || sourceKey == key)) {
       final source = ComicSource.find(key);
-      final enabled = config.automaticCheckIn[key] == true &&
+      // R18 隐藏源等同停用其后台签到：关闭时 Android 分支走 `cancel`
+      // 取消已排程，桌面/前台也不再主动发起签到请求。
+      final enabled = config.isSourceListed(key) &&
+          config.automaticCheckIn[key] == true &&
           source != null &&
           source.isEnabled &&
           source.isLoggedIn;
@@ -184,6 +187,10 @@ class ComicSourceCheckIn {
     final source = ComicSource.find(key);
     if (source == null) {
       return const Res.error('请启用并登录该源后签到');
+    }
+    // 手动/后台入口的双重防御：隐藏源不得被旧路由、深链或后台排程绕过。
+    if (!source.isListed) {
+      return const Res.error('该来源已隐藏');
     }
     // Use a separate state file and an OS lock. A headless worker must never
     // rewrite its stale credential snapshot after a foreground logout, and two

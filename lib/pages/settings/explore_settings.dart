@@ -214,7 +214,114 @@ Widget buildExploreSettings(double width, BuildContext context) {
       title: "检查剪切板中的链接".tl,
       settingsIndex: 61,
     ),
+    // 40 号计划 §6.4：「R18（18+）内置源」开关必须是「其它」分区的最后一项。
+    // 开启前必须走同意门（30 秒 + 勾选），关闭不弹提示；落盘走
+    // `ComicSourcePreferences.saveConfig` 以复用 221 派生归一化与通知链。
+    const _R18SourceVisibilitySetting(
+      key: ValueKey('r18-source-visibility-setting'),
+    ),
   ]);
+}
+
+/// 「R18（18+）内置源」设置行（40 号计划 §6.4 / 附录 A）。
+///
+/// ## 为什么不用 `SwitchSetting`
+///
+/// `SwitchSetting` 的 `onChanged` 会先把值写进 `appdata.settings` 再回调，
+/// 无法拦截「开启前确认」：用户点开又在提示里选择「保持隐藏」时，值已经被
+/// 写脏。本行自己持有 [Switch]，只有同意门返回 `true` 后才写盘。
+///
+/// ## 行为契约
+///
+/// * 开启：每次手动打开都弹 [showConsentGateDialog]；返回 `true` 才写
+///   `settings[221]`，`false`/`null`（跳过、系统返回、遮罩）一律保持关闭且不写盘。
+/// * 关闭：不弹提示，直接写 false。
+/// * 落盘：`ComicSourcePreferences.saveConfig` 内部会重新归一化 221，并发出
+///   `ComicSource.notifyAvailabilityChanged` / `App.notifyDisplaySettingsChanged`
+///   与签到同步通知；**不要**直接改 `appdata.settings[221]` 再 `updateSettings`。
+class _R18SourceVisibilitySetting extends StatefulWidget {
+  const _R18SourceVisibilitySetting({super.key});
+
+  @override
+  State<_R18SourceVisibilitySetting> createState() =>
+      _R18SourceVisibilitySettingState();
+}
+
+class _R18SourceVisibilitySettingState
+    extends State<_R18SourceVisibilitySetting> {
+  bool _busy = false;
+
+  /// 每次 build 都从 221 读：导入或别处保存后能即时反映，不维护第二份缓存。
+  bool get _enabled =>
+      ComicSourceSettings.fromSettings(appdata.settings).r18SourcesVisible;
+
+  Future<void> _onChanged(bool next) async {
+    if (_busy) return;
+    if (!next) {
+      // 关闭不需要确认（计划 §2.2 C），直接写盘。
+      await _save(false);
+      return;
+    }
+    // 每次手动开启都弹（不是只弹一次）；`?? false` 覆盖系统返回的 null。
+    final confirmed = await showConsentGateDialog(
+      context: context,
+      title: '开启 R18（18+）内置源'.tl,
+      intro: ('开启后，下列内置源会重新出现在探索、在线搜索、账号管理、网络收藏、'
+              '漫画源设置和 AI 来源列表中。此开关只控制来源入口的显示，'
+              '不会改变已下载内容、历史记录或本地收藏。')
+          .tl,
+      notices: const [
+        '本应用不提供、不托管任何内容；在线内容由对应站点提供，请自行判断是否适合浏览。',
+        '请确认您已年满 18 周岁，并遵守所在国家或地区的法律法规。',
+        '开启后显示 PicACG、禁漫、E-Hentai、nhentai 四个内置来源；'
+            'Pixiv 与 Komiic 始终显示，自行添加的声明式来源不受影响。',
+        '每次手动开启都会再次显示本提示；关闭开关不需要确认，也不会删除任何数据。',
+      ],
+      ackLabel: '我已阅读并知晓上述内容，并确认已年满 18 周岁'.tl,
+      confirmLabel: '确认开启'.tl,
+      skipLabel: '保持隐藏（跳过）'.tl,
+      // 计划附录 A.2：点遮罩不能误关，系统返回等价「保持隐藏」。
+      barrierDismissible: false,
+    ) ??
+        false;
+    if (!mounted || !confirmed) return;
+    await _save(true);
+  }
+
+  Future<void> _save(bool value) async {
+    setState(() => _busy = true);
+    try {
+      final config = ComicSourceSettings.fromSettings(appdata.settings);
+      config.r18SourcesVisible = value;
+      await ComicSourcePreferences.saveConfig(config);
+    } catch (error) {
+      if (mounted) _showSettingMessage(context, '保存失败：$error');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return buildResponsiveSettingTile(
+      leading: const Icon(Icons.visibility_outlined),
+      title: Text('R18（18+）内置源'.tl),
+      subtitle: Text(
+        ('在来源和扩展列表中显示。默认关闭；关闭时隐藏 PicACG、禁漫、E-Hentai、'
+                'nhentai 及其入口，Pixiv、Komiic 与自定义来源不受影响。')
+            .tl,
+      ),
+      trailingWidth: 60,
+      trailing: Semantics(
+        label: '开启或关闭 R18 内置源的显示'.tl,
+        child: Switch(
+          key: const ValueKey('r18-source-visibility-switch'),
+          value: _enabled,
+          onChanged: _busy ? null : _onChanged,
+        ),
+      ),
+    );
+  }
 }
 
 class _PixivDetailFeedCountTile extends StatefulWidget {

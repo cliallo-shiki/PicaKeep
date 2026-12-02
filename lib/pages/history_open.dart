@@ -143,8 +143,8 @@ Future<DownloadedItem?> Function(History item)? debugResolveDownloadedItem;
 /// 测试接缝：观察"这一跳决定执行了什么动作"，**不改变**执行结果。
 ///
 /// Widget 测试用它判定"进阅读器还是详情页"，从而不必真的构造阅读器
-/// （`ComicReadingPage` 构造会 `StateController.put`、临时改 `settings[9]`、
-/// 并 `unawaited` 观察器，见 `comic_reading_page.dart`）。
+/// （`ComicReadingPage` 构造会 `StateController.put`、按来源派生会话内翻页方式
+/// （不写 `settings[9]`）、并 `unawaited` 观察器，见 `comic_reading_page.dart`）。
 @visibleForTesting
 void Function(HistoryOpenAction action)? debugHistoryOpenActionObserver;
 

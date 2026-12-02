@@ -61,6 +61,15 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
         AiToolPluginStore.instance.maintenanceEnabled;
   }
 
+  /// 40 号计划 §6.5.7：固定来源标签（只读）列表按当前可见源过滤。
+  ///
+  /// `aiPromptSourceTagToSource` 是协议常量，映射本身不能改；过滤遍历复用
+  /// [visibleAiPromptSourceTagNames]，唯一谓词是 [ComicSourceSettings.isSourceListed]。
+  List<String> get _visiblePromptSourceTagNames =>
+      visibleAiPromptSourceTagNames(
+        ComicSourceSettings.fromSettings(appdata.settings).isSourceListed,
+      );
+
   void _setSetting(int index, String value) {
     setState(() {
       appdata.settings[index] = value;
@@ -914,7 +923,7 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
                   runSpacing: 8,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    for (final name in aiPromptSourceTagToSource.keys)
+                    for (final name in _visiblePromptSourceTagNames)
                       InputChip(
                         label: Text("#$name"),
                         onPressed: null,

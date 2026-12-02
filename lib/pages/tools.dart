@@ -7,6 +7,7 @@ import 'package:picakeep/base.dart' hide eraseCache;
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/archive/archive_memory_cache.dart';
 import 'package:picakeep/foundation/archive/archive_reading_service.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/cache_file_inventory.dart';
 import 'package:picakeep/foundation/cache_size_refresh.dart';
@@ -337,6 +338,30 @@ class _ToolsPageState extends State<ToolsPage> {
     }
   }
 
+  /// 工具入口的来源可见性防御。
+  ///
+  /// 卡片/子项按 `isListed` 隐藏，但外显工具、已弹出的入口或旧路由仍可能
+  /// 直接调到 [_openTool]；进入页面前再拦一次，避免「入口没了仍能打开」。
+  bool _ensureSourceListed(BuildContext context, String sourceKey) {
+    final listed = ComicSourceSettings.fromSettings(appdata.settings)
+        .isSourceListed(sourceKey);
+    if (listed) return true;
+    _showSourceHiddenHint(context);
+    return false;
+  }
+
+  void _showSourceHiddenHint(BuildContext context) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('该工具对应的来源已隐藏，请先在设置中开启 R18 内置源'.tl)),
+    );
+  }
+
+  /// 「打开链接」按四个内置 R18 源任一可见决定是否可用（总开关语义下四源同显隐）。
+  bool _openLinkAvailable() {
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    return builtInR18ComicSourceKeys.any((key) => config.isSourceListed(key));
+  }
+
   Future<void> _openTool(BuildContext context, String id) {
     switch (id) {
       case serviceInfoToolId:
@@ -380,6 +405,9 @@ class _ToolsPageState extends State<ToolsPage> {
           MaterialPageRoute(builder: (_) => const IconMotionLabPage()),
         );
       case ehSubscriptionToolId:
+        if (!_ensureSourceListed(context, 'ehentai')) {
+          return Future.value();
+        }
         return Navigator.of(context).push(
           MaterialPageRoute(builder: (_) => const EhSubscriptionPage()),
         );
@@ -388,8 +416,15 @@ class _ToolsPageState extends State<ToolsPage> {
       case imageSearchSauceToolId:
         return _openWebview(context, 'https://saucenao.com/', 'SauceNAO');
       case openLinkToolId:
+        if (!_openLinkAvailable()) {
+          _showSourceHiddenHint(context);
+          return Future.value();
+        }
         return _showOpenLinkDialog(context);
       case jmComicIdToolId:
+        if (!_ensureSourceListed(context, 'jm')) {
+          return Future.value();
+        }
         return _showJmIdDialog(context);
       default:
         return Future.value();
@@ -564,12 +599,13 @@ class _ToolsPageState extends State<ToolsPage> {
       return;
     }
 
-    // 根据域名判断来源
+    // 根据域名判断来源；链接所属源已隐藏时拒绝打开（入口隐藏之外的第二道防线）。
     final host = uri.host.toLowerCase();
     if (host.contains('e-hentai.org') || host.contains('exhentai.org')) {
       // EH链接：https://e-hentai.org/g/123456/abcdef/
       final pathSegments = uri.pathSegments;
       if (pathSegments.length >= 3 && pathSegments[0] == 'g') {
+        if (!_ensureSourceListed(context, 'ehentai')) return;
         App.pushInner(() => EhentaiComicPageV2(result));
         return;
       }
@@ -578,6 +614,7 @@ class _ToolsPageState extends State<ToolsPage> {
       final match = RegExp(r'/g/(\d+)').firstMatch(uri.path);
       if (match != null) {
         final id = match.group(1)!;
+        if (!_ensureSourceListed(context, 'nhentai')) return;
         App.pushInner(() => NhentaiComicPageV2(id));
         return;
       }
@@ -590,6 +627,7 @@ class _ToolsPageState extends State<ToolsPage> {
       if (match != null) {
         final id = match.group(1) ?? match.group(2);
         if (id != null) {
+          if (!_ensureSourceListed(context, 'jm')) return;
           App.pushInner(() => JmComicPageV2(id));
           return;
         }
@@ -808,6 +846,13 @@ class _ToolsPageState extends State<ToolsPage> {
 
   Widget _buildOnlineToolsCard(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final ehentaiVisible = config.isSourceListed('ehentai');
+    final jmVisible = config.isSourceListed('jm');
+    // 四个内置 R18 源任一可见即保留「打开链接」；具体链接所属源是否可见在
+    // 提交时再按 isListed 拒绝，防止从剪切板/旧弹层带进隐藏源链接。
+    final openLinkVisible =
+        builtInR18ComicSourceKeys.any((key) => config.isSourceListed(key));
     return Card.outlined(
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
@@ -830,13 +875,14 @@ class _ToolsPageState extends State<ToolsPage> {
             secondChild: Column(
               children: [
                 Divider(height: 1, color: colorScheme.outlineVariant),
-                ListTile(
-                  leading: const Icon(Icons.subscriptions_outlined),
-                  title: Text('EH订阅'.tl),
-                  subtitle: Text('订阅 EHentai 标签、上传者并在首页展示'.tl),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _openTool(context, ehSubscriptionToolId),
-                ),
+                if (ehentaiVisible)
+                  ListTile(
+                    leading: const Icon(Icons.subscriptions_outlined),
+                    title: Text('EH订阅'.tl),
+                    subtitle: Text('订阅 EHentai 标签、上传者并在首页展示'.tl),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _openTool(context, ehSubscriptionToolId),
+                  ),
                 ListTile(
                   leading: const Icon(Icons.image_search),
                   title: Text('搜图bot酱'.tl),
@@ -851,20 +897,22 @@ class _ToolsPageState extends State<ToolsPage> {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => _openTool(context, imageSearchSauceToolId),
                 ),
-                ListTile(
-                  leading: const Icon(Icons.link),
-                  title: Text('打开链接'.tl),
-                  subtitle: Text('输入 EH/NH/Hitomi/JM 链接跳转到详情页'.tl),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _openTool(context, openLinkToolId),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.tag),
-                  title: Text('禁漫漫画ID'.tl),
-                  subtitle: Text('输入禁漫天堂漫画 ID 跳转到详情页'.tl),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _openTool(context, jmComicIdToolId),
-                ),
+                if (openLinkVisible)
+                  ListTile(
+                    leading: const Icon(Icons.link),
+                    title: Text('打开链接'.tl),
+                    subtitle: Text('输入 EH/NH/Hitomi/JM 链接跳转到详情页'.tl),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _openTool(context, openLinkToolId),
+                  ),
+                if (jmVisible)
+                  ListTile(
+                    leading: const Icon(Icons.tag),
+                    title: Text('禁漫漫画ID'.tl),
+                    subtitle: Text('输入禁漫天堂漫画 ID 跳转到详情页'.tl),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _openTool(context, jmComicIdToolId),
+                  ),
               ],
             ),
             crossFadeState: _onlineToolsExpanded

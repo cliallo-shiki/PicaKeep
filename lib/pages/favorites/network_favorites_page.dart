@@ -387,7 +387,8 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
           return plan;
         } catch (error) {
           if (isCurrent()) {
-            _showBatchMessage('读取作品信息失败：$error');
+            _showBatchMessage('读取作品信息失败：$error',
+                status: OperationFeedbackStatus.failed);
           } else {
             discardIfStale();
           }
@@ -430,9 +431,14 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         .firstOrNull;
     final message =
         existing == 0 ? '已加入下载队列 $added 项' : '新增 $added 项，已存在 $existing 项';
-    _showBatchMessage(failed == 0
-        ? message
-        : '$message，失败 $failed 项：${firstFailure ?? '请重试'}');
+    _showBatchMessage(
+      failed == 0
+          ? message
+          : '$message，失败 $failed 项：${firstFailure ?? '请重试'}',
+      status: failed == 0
+          ? OperationFeedbackStatus.success
+          : OperationFeedbackStatus.failed,
+    );
   }
 
   /// 26 号计划 C2：把当前多选的网络收藏导出成清单。
@@ -466,11 +472,12 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     ));
   }
 
-  void _showBatchMessage(String message) {
+  void _showBatchMessage(String message,
+      {OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    // 收藏 tab 没有 Scaffold，SnackBar 会丢/串到已下载页；统一走 Overlay。
+    showOperationFeedback(context, message,
+        kind: OperationFeedbackKind.localFavorite, status: status);
   }
 
   void _showComicMenu(BaseComic comic, bool canRemove) {
@@ -829,7 +836,8 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       if (res.data.isEmpty) _maxPage = _page;
     });
     if (manualRefreshFailed) {
-      _showBatchMessage('刷新失败：${res.errorMessageWithoutNull}');
+      _showBatchMessage('刷新失败：${res.errorMessageWithoutNull}',
+          status: OperationFeedbackStatus.failed);
       return;
     }
     // 只投递**本次新增**的条目：传整个 `_items` 会让第 1 页每个标签在第 2、3 页
@@ -1807,14 +1815,42 @@ class NetworkFavoritesPage extends StatefulWidget {
 class _NetworkFavoritesPageState extends State<NetworkFavoritesPage> {
   late ComicSource? _source;
 
+  /// 只含「应显示」且有网络收藏数据的源；R18 开关关闭时四个内置源不出现。
+  ///
+  /// 可见性按计划 §6.5.3 只过滤 [ComicSource.isListed]，**不叠加 `isEnabled`**：
+  /// 停用源仍要能查看其网络收藏（停用只影响网络/下载能力，不隐藏历史数据）。
   Iterable<ComicSource> get _favoriteSources =>
-      ComicSource.sources.where((s) => s.favoriteData != null);
+      ComicSource.sources.where((s) => s.favoriteData != null && s.isListed);
 
   @override
   void initState() {
     super.initState();
+    ComicSource.availabilityChanges
+        .addListener(_handleSourceAvailabilityChanged);
     final sources = _favoriteSources.toList(growable: false);
     _source = sources.isEmpty ? null : sources.first;
+  }
+
+  @override
+  void dispose() {
+    ComicSource.availabilityChanges
+        .removeListener(_handleSourceAvailabilityChanged);
+    super.dispose();
+  }
+
+  /// 来源可见性变化后重建源切换 chips；当前源被隐藏/停用时回退到首个可见源，
+  /// 全部不可见则清空（build 显示既有空态），不留下「chips 没有它、内容还是它」。
+  void _handleSourceAvailabilityChanged() {
+    if (!mounted) return;
+    final sources = _favoriteSources.toList(growable: false);
+    final current = _source;
+    final keepCurrent =
+        current != null && sources.any((s) => s.key == current.key);
+    setState(() {
+      if (!keepCurrent) {
+        _source = sources.isEmpty ? null : sources.first;
+      }
+    });
   }
 
   @override

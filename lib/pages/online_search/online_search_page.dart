@@ -83,6 +83,13 @@ String _stripIdPrefix(String text) {
   return m?.group(1) ?? text;
 }
 
+/// 查询收藏是否应在当前可见性下展示。
+///
+/// `source == null` 的「源不可用」项保留（显示原有提示，便于用户清理）；
+/// 源已安装但被 R18 可见性开关隐藏的项不展示，避免从收藏回放绕过入口。
+bool _isFavoriteVisible(FavoriteQuery favorite) =>
+    favorite.source == null || favorite.source!.isListed;
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  OnlineSearchPage
 // ─────────────────────────────────────────────────────────────────────────────
@@ -122,7 +129,25 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
     }).catchError((_) {});
   }
 
+  /// 当前选中源失效（被隐藏 / 停用 / 登录失效）时，回退到可见的默认源。
+  ///
+  /// 源列表本身已按 `isListed` 过滤；这里兜底的是「切换 R18 可见性时当前
+  /// `_source` 正好是被隐藏源」的场景，避免页面停在空白或残留不可用页签。
+  void _ensureAvailableSource() {
+    final sources = _logic.loggedInSearchableSources;
+    if (_source == null) {
+      if (sources.isNotEmpty) _source = _logic.defaultSource;
+    } else if (!sources.any((s) => s.key == _source!.key)) {
+      _source = _logic.defaultSource;
+    }
+    final current = _source;
+    if (current != null) {
+      _source = sources.where((s) => s.key == current.key).firstOrNull;
+    }
+  }
+
   void _changed() {
+    _ensureAvailableSource();
     // 设置页改了开关 → 源可用性广播 → 页面上仍留存的 EH 草稿要跟随持久化值，
     // 否则内联选项会显示旧值。
     final source = _source;
@@ -174,6 +199,10 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
     final source = _source;
     if (source == null) {
       _message('请选择可用的目标源');
+      return;
+    }
+    if (!source.isListed) {
+      _message('该来源已隐藏，请先在设置中开启 R18 内置源');
       return;
     }
     SearchQuery query;
@@ -322,6 +351,10 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
       _message('收藏所属源尚未安装或已不可用');
       return;
     }
+    if (!source.isListed) {
+      _message('该来源已隐藏，请先在设置中开启 R18 内置源');
+      return;
+    }
     if (!source.isEnabled) {
       _message('收藏所属源已停用，请在漫画源设置中启用');
       return;
@@ -413,17 +446,8 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
     final sources = _logic.searchableSources;
     final loggedInSources = _logic.loggedInSearchableSources;
 
-    // 源失效兜底
-    if (_source == null && loggedInSources.isNotEmpty) {
-      _source = _logic.defaultSource;
-    } else if (_source != null &&
-        !loggedInSources.any((s) => s.key == _source!.key)) {
-      _source = _logic.defaultSource;
-    }
-
-    if (_source != null) {
-      _source = loggedInSources.where((s) => s.key == _source!.key).firstOrNull;
-    }
+    // 源失效兜底：切换 R18 可见性后当前源可能被隐藏，回退到可见默认源。
+    _ensureAvailableSource();
     final showSuggestions = _suggestions.isNotEmpty &&
         _keywordController.text.isNotEmpty &&
         !_keywordController.text.endsWith(' ');
@@ -558,13 +582,33 @@ class _IdNavigationHints extends StatelessWidget {
           final text = value.text.trim();
           if (text.isEmpty) return const SizedBox.shrink();
           final matches = <({ComicSource source, String cleanId})>[];
+          var hasHiddenMatch = false;
           for (final s in ComicSource.availableSources) {
-            if (s.idMatcher?.hasMatch(text) == true &&
-                s.comicPageBuilder != null) {
-              matches.add((source: s, cleanId: _stripIdPrefix(text)));
+            if (s.idMatcher?.hasMatch(text) != true ||
+                s.comicPageBuilder == null) {
+              continue;
             }
+            if (!s.isListed) {
+              // 隐藏源不渲染可点击 chip（默认关闭时源名不应再出现在入口里），
+              // 只在没有任何可见匹配时给一句通用提示，避免用户以为 ID 无效。
+              hasHiddenMatch = true;
+              continue;
+            }
+            matches.add((source: s, cleanId: _stripIdPrefix(text)));
           }
-          if (matches.isEmpty) return const SizedBox.shrink();
+          if (matches.isEmpty) {
+            return hasHiddenMatch
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      '该来源已隐藏，请先在设置中开启 R18 内置源',
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.outline),
+                    ),
+                  )
+                : const SizedBox.shrink();
+          }
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Wrap(
@@ -654,6 +698,11 @@ class _SearchConfigContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final reduced = MediaQuery.disableAnimationsOf(context);
+    // 查询收藏列表与「全部查询收藏」弹窗共用同一份可见性过滤，
+    // 防止隐藏源从收藏入口被回放，也保证两处条目数量一致。
+    final visibleFavorites = QueryCollections.favorites
+        .where(_isFavoriteVisible)
+        .toList(growable: false);
     return ListView(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 104),
         children: [
@@ -720,7 +769,7 @@ class _SearchConfigContent extends StatelessWidget {
             TextButton(
                 onPressed: () => onDeleteFavorite(), child: const Text('清空'))
           ]),
-          for (final favorite in QueryCollections.favorites.take(12))
+          for (final favorite in visibleFavorites.take(12))
             ListTile(
                 key: ValueKey(('search-favorite', favorite.storedValue)),
                 title: Text(
@@ -734,7 +783,7 @@ class _SearchConfigContent extends StatelessWidget {
                     tooltip: '删除查询收藏',
                     icon: const Icon(Icons.delete_outline),
                     onPressed: () => onDeleteFavorite(favorite.storedValue))),
-          if (QueryCollections.favorites.length > 12)
+          if (visibleFavorites.length > 12)
             TextButton(
                 onPressed: () => showDialog<void>(
                     context: context,
@@ -744,9 +793,9 @@ class _SearchConfigContent extends StatelessWidget {
                             width: 480,
                             height: 420,
                             child: ListView.builder(
-                                itemCount: QueryCollections.favorites.length,
+                                itemCount: visibleFavorites.length,
                                 itemBuilder: (c, i) {
-                                  final f = QueryCollections.favorites[i];
+                                  final f = visibleFavorites[i];
                                   return ListTile(
                                       key: ValueKey(
                                           ('search-favorite', f.storedValue)),

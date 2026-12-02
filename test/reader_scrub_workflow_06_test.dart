@@ -1268,14 +1268,13 @@ void main() {
     await gesture.up();
   });
 
-  testWidgets('Pixiv 类来源被强制单页时，必须按实际模式断言而不是按设置', (tester) async {
-    // 记录"为什么会有假覆盖"：settings[9] 写 '5'（双页），但 ComicType.pixiv
-    // 会被 _applyDefaultPageModeForSource 临时改成 '1'。所以任何双页断言都必须
-    // 先读 logic.readingMethod，不能只信设置值。
+  testWidgets('Pixiv 类来源按会话内派生单页，不写全局 settings[9]', (tester) async {
+    // 会话派生：settings[9] 写 '5'（双页），ComicType.pixiv 会派生出单页
+    // 会话模式（不再临时改全局），所以 readingMethod 是 leftToRight 而
+    // settings[9] 仍是用户值 '5'。双页断言必须先读 logic.readingMethod。
     await mount(tester, mode: '5', pages: 8, type: ComicType.pixiv);
-    expect(appdata.settings[9], '1', reason: 'pixiv 来源会把翻页方式临时覆盖成单页');
+    expect(appdata.settings[9], '5', reason: 'pixiv 不再临时覆盖全局设置');
     expect(logic.readingMethod, ReadingMethod.leftToRight);
-    expect(logic.overriddenPageMode, '5');
 
     final gesture =
         await beginScrub(tester, pages: 8, reversed: false, from: 1);

@@ -151,8 +151,9 @@ extension ImageExt on ComicReadingPage {
         });
 
     Widget single() => LayoutBuilder(builder: (context, constraints) {
-          final axis =
-              appdata.settings[9] == "3" ? Axis.vertical : Axis.horizontal;
+          final axis = logic.readingMethod == ReadingMethod.topToBottom
+              ? Axis.vertical
+              : Axis.horizontal;
           return DecoratedBox(
               decoration: decoration,
               child: Center(
@@ -163,7 +164,7 @@ extension ImageExt on ComicReadingPage {
                     key: ValueKey(
                         'single:${logic.order}:${logic.readingMethod.index}'),
                     controller: logic.pageController,
-                    reverse: appdata.settings[9] == "2",
+                    reverse: logic.readingMethod == ReadingMethod.rightToLeft,
                     scrollDirection: axis,
                     itemCount: logic.urls.length + 2,
                     itemBuilder: (_, index) {

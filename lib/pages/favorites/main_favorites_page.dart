@@ -10,6 +10,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/components/local_favorite_update_dialog.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/components/layout.dart';
 import 'package:picakeep/components/library_view_selector.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -344,7 +345,10 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   void _handleSourceAvailability() {
     if (!mounted) return;
     setState(() {
-      if (_selectedNetworkSource?.isEnabled == false) {
+      // 源可能被停用，也可能因 R18 开关关闭而不再列出；两种情况都要清理当前
+      // 选择并回退到网络源列表，不能留下「列表没有该源、内容区还显示它」。
+      if (_selectedNetworkSource?.isEnabled == false ||
+          _selectedNetworkSource?.isListed == false) {
         _selectedNetworkSource = null;
       }
     });
@@ -979,12 +983,12 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
       List<String> folderNames, String targetGroupId) async {
     final snapshot = _snapshot;
     if (snapshot == null || folderNames.isEmpty) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void showCopyMessage(String message) {
-      if (messenger == null || !messenger.mounted) return;
-      messenger
-        ..clearSnackBars()
-        ..showSnackBar(SnackBar(content: Text(message)));
+    void showCopyMessage(String message,
+        {OperationFeedbackStatus status = OperationFeedbackStatus.success}) {
+      if (!mounted) return;
+      // 收藏 tab 没有 Scaffold，SnackBar 会丢/串到已下载页；统一走 Overlay。
+      showOperationFeedback(context, message,
+          kind: OperationFeedbackKind.localFavorite, status: status);
     }
 
     final targetName = snapshot.groupById(targetGroupId)?.displayName ?? '目标分组';
@@ -1079,9 +1083,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
         } on LocalFavoriteGroupException catch (e) {
           showCopyMessage(
             '复制「$folder」失败：${favoriteGroupErrorText(e)}',
+            status: OperationFeedbackStatus.failed,
           );
         } catch (e) {
-          showCopyMessage('复制「$folder」失败：$e');
+          showCopyMessage('复制「$folder」失败：$e',
+              status: OperationFeedbackStatus.failed);
         } finally {
           closeProgressDialog();
         }
@@ -1121,6 +1127,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     } else {
       showCopyMessage(
         '有 ${failures.length} 个收藏夹未复制成功：${failures.join('、')}',
+        status: OperationFeedbackStatus.failed,
       );
     }
     if (created.isNotEmpty) {
@@ -1151,7 +1158,6 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   Future<void> _deleteFolders(List<String> folderNames) async {
     if (folderNames.isEmpty || _groupStructureBusy) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1199,17 +1205,13 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
             ? '已删除收藏夹'
             : '已删除 ${folderNames.length} 个收藏夹')
         : '${failures.length} 个收藏夹未删除：${failures.join('、')}';
-    if (!mounted) {
-      if (messenger?.mounted == true) {
-        messenger!
-          ..clearSnackBars()
-          ..showSnackBar(SnackBar(content: Text(message)));
-      }
-      return;
-    }
+    if (!mounted) return;
     final snapshot = FavoriteGroupUiBridge.snapshot;
     if (snapshot != null) _applyGroupsSnapshot(snapshot);
-    showFavoriteGroupMessage(context, message);
+    showFavoriteGroupMessage(context, message,
+        status: failures.isEmpty
+            ? OperationFeedbackStatus.success
+            : OperationFeedbackStatus.failed);
   }
 
   Future<void> _renameFolder(String folderName) async {
@@ -1359,7 +1361,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   bool get _hasAnyItems =>
       _folders.isNotEmpty ||
       (_snapshot?.folders.isNotEmpty ?? false) ||
-      ComicSource.availableSources.any((s) => s.favoriteData != null);
+      ComicSource.listedSources.any((s) => s.favoriteData != null);
 
   void _toggleFolders() {
     // 本地视图恒展开，顶栏的展开/收起不再有效（本地也没有"收起"这一态）。
@@ -1707,6 +1709,20 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     if (ok && mounted) showFavoriteGroupMessage(context, '收藏夹顺序已保存');
   }
 
+  /// 操作区「排序」：排**当前选中分组**里的收藏夹。
+  ///
+  /// 分组排序已改由分组页签长按菜单触发（`_GroupManageAction.reorderGroups`），
+  /// 所以操作区这个入口只负责收藏夹排序。空组的情况由
+  /// [_openFolderReorderPage] 自己提示，这里只兜「还没有任何分组」。
+  Future<void> _reorderFoldersInSelectedGroup() async {
+    final groupId = _selectedGroupId;
+    if (groupId == null) {
+      showFavoriteGroupMessage(context, '还没有可排序的分组');
+      return;
+    }
+    await _openFolderReorderPage(groupId);
+  }
+
   /// 「更新卡片信息」入口（操作区）。
   ///
   /// 操作区在文件夹列表页（`_currentFolder == null`），所以这里先让用户选收藏夹
@@ -1827,9 +1843,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
               reports,
               unprocessedFolders: unprocessed,
             );
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message.tl)),
-      );
+      showOperationFeedback(context, message.tl,
+          kind: OperationFeedbackKind.localFavorite,
+          status: reports.any((report) => report.failed > 0)
+              ? OperationFeedbackStatus.failed
+              : OperationFeedbackStatus.success);
     }
     // 兜底刷新：批量流程也会经文件夹流通知一次，这里保证界面一定拿到新值。
     unawaited(_loadFolders());
@@ -1938,7 +1956,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
     final networkSources = ComicSourceSettings.fromSettings(appdata.settings)
         .orderPages(
             'favorites',
-            ComicSource.availableSources.where((s) => s.favoriteData != null),
+            ComicSource.listedSources.where((s) => s.favoriteData != null),
             (source) => source.key);
 
     return Material(
@@ -2020,8 +2038,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                           FavoritesActionItem(
                             icon: Icons.reorder,
                             label: '排序'.tl,
-                            tooltip: '分组与收藏夹排序'.tl,
-                            onTap: _reorderGroups,
+                            // 分组排序已移到分组页签的长按菜单
+                            // （`_GroupManageAction.reorderGroups`）；操作区这个
+                            // 入口专门用于排**当前分组**的收藏夹。
+                            tooltip: '收藏夹排序'.tl,
+                            onTap: _reorderFoldersInSelectedGroup,
                           ),
                           FavoritesActionItem(
                             icon: Icons.cloud_sync_outlined,
@@ -3013,27 +3034,26 @@ class _RemoteFavoriteTile extends StatelessWidget {
       // which tears down the current route — the user sees "tap does nothing,
       // then bounced to the me-page". Surface the real reason instead.
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message)),
-        );
+        showOperationFeedback(context, e.message,
+            kind: OperationFeedbackKind.localFavorite,
+            status: OperationFeedbackStatus.failed);
       }
       return;
     } catch (e) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('打开失败：$e')),
-        );
+        showOperationFeedback(context, '打开失败：$e',
+            kind: OperationFeedbackKind.localFavorite,
+            status: OperationFeedbackStatus.failed);
       }
       return;
     }
     final resolvedItem = resolved;
     if (resolvedItem == null) {
-      // Use the tile's BuildContext (which has a Scaffold ancestor) — the
-      // global root context does not, and ScaffoldMessenger.of would assert.
+      // 收藏 tab 没有 Scaffold，不能用 ScaffoldMessenger；这里走 Overlay 轻提示。
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('该漫画在服务端不可定位'.tl)),
-        );
+        showOperationFeedback(context, '该漫画在服务端不可定位'.tl,
+            kind: OperationFeedbackKind.localFavorite,
+            status: OperationFeedbackStatus.failed);
       }
       return;
     }

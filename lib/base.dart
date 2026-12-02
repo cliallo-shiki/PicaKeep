@@ -55,6 +55,20 @@ class Appdata {
   Set<String> favoriteTags = {};
   Map<String, FavoriteQueryMetadata> favoriteQueryMetadata = {};
 
+  /// 本地标签点击后填入搜索框的内容：`'zh'` = 中文译文（默认），`'raw'` = 英文原文。
+  ///
+  /// **不放进 `settings` 数组**：settings 是版本化布局（`kSettingsSlotCount = 227`），
+  /// 在尾部追加槽位会改变 live 长度、触发 `settings_layout_migration` 的永久阻断
+  /// （`liveSettings.length != kSettingsSlotCount`），并让导出/导入的布局判读失效。
+  /// 这里沿用 [searchHistory] / [favoriteTags] 的「独立 prefs 字段」模式。
+  String localTagClickMode = 'zh';
+
+  /// 本地搜索智能匹配（英文别名拆分）：默认关。
+  ///
+  /// 开启后 `tagAliasesForTag` 的结果会额外补上「每个别名的首词」（如 `mari iochi`
+  /// → `mari`），让中文查询也能命中标题只有英文短名的作品；代价是结果变宽。
+  bool localSearchSmartMatch = false;
+
   var history = HistoryManager();
 
   List<String> settings = [
@@ -871,6 +885,20 @@ class Appdata {
     await writeHistory();
   }
 
+  /// 写入「本地标签点击模式」(`'zh'` / `'raw'`)：独立 prefs，不动 versioned settings。
+  Future<void> setLocalTagClickMode(String value) async {
+    localTagClickMode = value == 'raw' ? 'raw' : 'zh';
+    final s = await SharedPreferences.getInstance();
+    await s.setString("localTagClickMode", localTagClickMode);
+  }
+
+  /// 写入「本地搜索智能匹配」开关：独立 prefs，不动 versioned settings。
+  Future<void> setLocalSearchSmartMatch(bool value) async {
+    localSearchSmartMatch = value;
+    final s = await SharedPreferences.getInstance();
+    await s.setBool("localSearchSmartMatch", value);
+  }
+
   Future<bool> readEssentialData({
     SettingsCommitResetToken? resetToken,
   }) async {
@@ -907,6 +935,9 @@ class Appdata {
               s.getStringList(QueryCollections.metadataPreferenceKey) ?? []),
           favoriteTags);
       blockingKeyword = s.getStringList("blockingKeyword") ?? [];
+      // 本地搜索偏好：独立 prefs 字段，不进 versioned settings 数组（见字段注释）。
+      localTagClickMode = s.getString("localTagClickMode") ?? 'zh';
+      localSearchSmartMatch = s.getBool("localSearchSmartMatch") ?? false;
       readImplicitData();
       AppStartupTrace.log('appdata.readDeferredData.done');
     } catch (e) {

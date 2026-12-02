@@ -294,8 +294,9 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
             title: Text('漫画源'),
             subtitle: Text('停用源会暂停未完成联网下载，保留账号、设置与离线资料。重新启用后手动继续下载。')),
         _select('默认搜索源', _config.defaultSearchSource, {
-          for (final source
-              in ComicSource.sources.where((s) => s.searchPageData != null))
+          // 40 号计划 §5.4 #5：只列可见源；隐藏源不应作为默认搜索源选项出现。
+          for (final source in ComicSource.sources.where(
+              (s) => s.searchPageData != null && s.isListed))
             source.key: source.name
         }, (value) async {
           final config = _config;
@@ -309,7 +310,9 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
                 context,
                 MaterialPageRoute(
                     builder: (_) => const ComicSourcePagesSettingsPage()))),
-        for (final source in ComicSource.builtIn)
+        // R18 关闭时隐藏源的整块（含启用、账号管理、签到、JM 域名等）都不渲染；
+        // 声明式自定义源走下方独立入口，不受影响（计划 §5.4 #5）。
+        for (final source in ComicSource.builtIn.where((s) => s.isListed))
           ExpansionTile(
             title: Text(source.name),
             subtitle: Text(source.isEnabled ? '已启用' : '已停用'),
@@ -441,16 +444,17 @@ class _ComicSourcePagesSettingsPageState
   ComicSourceSettings get _config =>
       ComicSourceSettings.fromSettings(appdata.settings);
   List<(String, String)> get _pages {
+    // 40 号计划 §5.4 #6：关联页面管理只列可见源，避免从管理页重新暴露隐藏源。
     if (_section == 'favorites') {
       return [
-        for (final source in ComicSource.sources)
+        for (final source in ComicSource.sources.where((s) => s.isListed))
           if (source.favoriteData != null) (source.key, source.name)
       ];
     }
     final registry = ExploreBindings.instance?.registry;
     if (registry == null) return [];
     return [
-      for (final source in ComicSource.sources)
+      for (final source in ComicSource.sources.where((s) => s.isListed))
         for (final entry
             in registry.providerOf(source.key)?.descriptor.entries ??
                 <ExploreEntry>[])

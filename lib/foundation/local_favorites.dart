@@ -92,6 +92,14 @@ Set<int> _equivalentFavoriteTypeKeys(int type) {
   return keys;
 }
 
+/// 判断两个 [FavoriteType] 是否指向同一来源。
+///
+/// Komiic 由本应用写入时落库 `'Komiic'.hashCode`、运行期常量为 8；
+/// `==` 按 key 比较会把两者判成不同源。页面层一律用它，不要直接 `==`。
+bool isSameFavoriteSource(FavoriteType a, FavoriteType b) =>
+    _equivalentFavoriteTypeKeys(a.key).contains(b.key) ||
+    _equivalentFavoriteTypeKeys(b.key).contains(a.key);
+
 String _canonicalFavoriteTypeIdentity(int type) {
   if (type == FavoriteType.pixiv.key || type == 'pixiv'.hashCode) {
     return 'type:${FavoriteType.pixiv.key}';
@@ -152,6 +160,23 @@ List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
         .add(declarativeLocalId(declared.installationId, declared.comicId));
   }
   _addCandidate(candidates, target);
+
+  // Komiic 的运行期常量是 8，但本应用写入的收藏落库 type 是 `'Komiic'.hashCode`
+  // （`fromRow` 不归一，两者按 key 比较不相等），所以这里用来源等价判定而不是
+  // `case 8`。Komiic 下载记录的 id 形如 `komiic<id>`（小写前缀、无连字符），
+  // 缺这一项时已下载的 Komiic 收藏会被误判为「没有本地下载」。
+  if (isSameFavoriteSource(FavoriteType(type), FavoriteType.komiic)) {
+    final raw = target.trim();
+    final id = raw.toLowerCase().startsWith('komiic')
+        ? raw.substring(6).replaceFirst(RegExp(r'^[-_]+'), '').trim()
+        : raw;
+    if (id.isNotEmpty) {
+      _addCandidate(candidates, 'komiic$id');
+      _addCandidate(candidates, 'Komiic-$id');
+      // 历史/自定义键前缀形态也保留，避免只改了新形态而漏掉旧记录。
+      _addCustomFavoriteCandidates(candidates, id, 'Komiic');
+    }
+    return candidates.toList();  }
 
   switch (type) {
     case 1:

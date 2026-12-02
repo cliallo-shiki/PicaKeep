@@ -74,8 +74,8 @@ class _LocalFavoriteUpdateDialogState
           Text('正在处理 $_completed / $_total 条…'.tl),
           const SizedBox(height: 8),
           Text(
-            '仅支持 Picacg / 禁漫 / E-Hentai / NHentai；其余来源会跳过，'
-                    '单条失败不影响整批。'
+            '仅支持 Picacg / 禁漫 / E-Hentai / NHentai / Komiic / Pixiv；'
+                    '其余来源会跳过，单条失败不影响整批。'
                 .tl,
             style: const TextStyle(fontSize: 12),
           ),

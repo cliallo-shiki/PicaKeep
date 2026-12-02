@@ -28,6 +28,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/pages/settings/settings_common_widgets.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
@@ -334,6 +335,13 @@ void main() {
 
     testWidgets('三个分区 → 恰好 3 条线（原来手写在标题前的细线已删掉）',
         (tester) async {
+      // 40 计划：下载页的 JM 网络段按 R18 内置源可见性条件渲染；本用例验的是
+      // 三个分区（含 JM）的分割线数量，需要显式开启四源可见。
+      final previous = appdata.settings[comicSourceSettingsIndex];
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings(r18SourcesVisible: true).encode();
+      addTearDown(() => appdata.settings[comicSourceSettingsIndex] = previous);
+
       await tester.pumpWidget(_settingsPage(page: 8));
       await tester.pump();
 
@@ -344,6 +352,25 @@ void main() {
       expect(find.byType(SettingsTitle), findsNWidgets(3));
       // 关键：不能是 4（原来那两条手写 Divider + 两条主分割线）
       expect(find.byType(SettingsSectionDivider), findsNWidgets(3));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('R18 内置源默认关闭时下载页不渲染 JM 网络段（2 个分区 / 2 条线）',
+        (tester) async {
+      // 反向断言：默认关闭 = 只保留 Pixiv 与导出清单两个分区。
+      final previous = appdata.settings[comicSourceSettingsIndex];
+      appdata.settings[comicSourceSettingsIndex] =
+          ComicSourceSettings().encode();
+      addTearDown(() => appdata.settings[comicSourceSettingsIndex] = previous);
+
+      await tester.pumpWidget(_settingsPage(page: 8));
+      await tester.pump();
+
+      expect(find.text('禁漫 (jm) 网络'), findsNothing);
+      expect(find.text('Pixiv'), findsOneWidget);
+      expect(find.text('导出清单'), findsOneWidget);
+      expect(find.byType(SettingsTitle), findsNWidgets(2));
+      expect(find.byType(SettingsSectionDivider), findsNWidgets(2));
       expect(tester.takeException(), isNull);
     });
   });
