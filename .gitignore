@@ -131,3 +131,6 @@ _ui.xml
 
 # 计划执行前的源码备份与补丁（可重新生成，不入库）
 .plan-backup/
+
+# DSH「Dart 预览台」插件铺进设计目录的放映壳（工具生成，可随时重建）
+design/*/dart-preview/

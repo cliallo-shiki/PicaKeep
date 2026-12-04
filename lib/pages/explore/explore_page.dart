@@ -3,11 +3,14 @@ library;
 
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/components/batch_download_controls.dart';
+import 'package:picakeep/components/batch_download_operation_queue.dart';
+import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/batch_download_session.dart';
@@ -81,6 +84,17 @@ class _ExplorePageState extends State<ExplorePage>
   final _sourceContexts = <String, (String, bool)>{};
   final _sourcePanes = <String, _SourceExplorePane>{};
   final _batchDownloadSession = BatchDownloadSession();
+  final _operationQueue = OperationQueueController();
+  final _queueHighlight = OperationQueueHighlightController();
+  final _queueToast = OperationQueueToastController();
+  final _queueTargetKeys = OperationQueueTargetKeys();
+
+  /// 通知点击后的定位请求：由页面转发给当前激活的 `_ExploreFeed`。
+  ///
+  /// 键 = `BatchDownloadSession` 的 session key（`sourceKey:comicId`）；token 每次
+  /// 点击递增，feed 只在 token 变化时处理，避免重建/切页时重复滚动。
+  final _queueReveal = ValueNotifier<({String key, int token})?>(null);
+  int _queueRevealSequence = 0;
   final _pendingBatchKeys = <String>{};
   final _batchRequestVersions = <String, int>{};
   int _batchContextGeneration = 0;
@@ -103,6 +117,10 @@ class _ExplorePageState extends State<ExplorePage>
     WidgetsBinding.instance.removeObserver(this);
     ComicSource.availabilityChanges.removeListener(_verifyContext);
     exploreCachePolicyVersion.removeListener(_onCachePolicyChanged);
+    _operationQueue.dispose();
+    _queueHighlight.dispose();
+    _queueToast.dispose();
+    _queueReveal.dispose();
     _batchDownloadSession.dispose();
     super.dispose();
   }
@@ -329,9 +347,7 @@ class _ExplorePageState extends State<ExplorePage>
           }
           return plan;
         } catch (error) {
-          if (isCurrent()) {
-            _showBatchMessage('读取作品信息失败：$error');
-          } else {
+          if (!isCurrent()) {
             discardIfStale();
           }
           rethrow;
@@ -348,34 +364,21 @@ class _ExplorePageState extends State<ExplorePage>
   }
 
   Future<void> _enqueueBatchSelection() async {
-    final results = await _batchDownloadSession.enqueueAll(context: context);
-    if (!mounted || results.isEmpty) return;
-    final added = results.where((result) => result.wasEnqueued).length;
-    final alreadyPresent =
-        results.where((result) => result.alreadyPresent).length;
-    final failed = results.where((result) => !result.succeeded).length;
-    final firstFailure = results
-        .where((result) => !result.succeeded)
-        .map((result) => result.result.errorMessageWithoutNull)
-        .firstOrNull;
-    if (alreadyPresent == 0) {
-      _showBatchMessage(failed == 0
-          ? '已加入下载队列 $added 项'
-          : '已加入 $added 项，失败 $failed 项：${firstFailure ?? '请重试'}');
-      return;
-    }
-    final summary = <String>[];
-    if (added > 0) summary.add('已加入下载队列 $added 项');
-    summary.add('已存在 $alreadyPresent 项，未重复添加');
-    if (failed > 0) summary.add('失败 $failed 项');
-    final detail = failed > 0 ? '：${firstFailure ?? '请重试'}' : '';
-    _showBatchMessage('${summary.join('，')}$detail');
+    // 53 号计划 C3/C6：逐条准备/提交反馈由 `BatchDownloadOperationQueueBinding`
+    // 投影；页面不再弹旧的汇总 SnackBar，避免同屏双通道。
+    await _batchDownloadSession.enqueueAll(context: context);
   }
 
-  void _showBatchMessage(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
+  /// 点击队列条目：先弹轻提示（失败带原因），再转发页内定位请求。
+  void _handleQueueTaskTap(OperationQueueTask task) {
+    final detail = task.detail;
+    _queueToast.show(
+      detail == null || detail.isEmpty ? task.text : '${task.text} · $detail',
+      task.status,
     );
+    final key = task.targetKey;
+    if (key == null) return;
+    _queueReveal.value = (key: key, token: ++_queueRevealSequence);
   }
 
   void _selectKind(ExploreTabKind kind) {
@@ -485,6 +488,9 @@ class _ExplorePageState extends State<ExplorePage>
       batchDownloadSession: _batchDownloadSession,
       onSelectBatchComic: _toggleBatchSelection,
       onSelectionContextChanged: _clearBatchSelection,
+      queueHighlight: _queueHighlight,
+      queueTargetKeys: _queueTargetKeys,
+      queueReveal: _queueReveal,
     );
   }
 
@@ -493,12 +499,26 @@ class _ExplorePageState extends State<ExplorePage>
     return Material(
       child: Column(
         children: [
-          Expanded(child: _buildPage(context)),
+          Expanded(
+            child: BatchDownloadOperationQueueBinding(
+              session: _batchDownloadSession,
+              queue: _operationQueue,
+              child: OperationQueueFeedbackHost(
+                controller: _operationQueue,
+                toastController: _queueToast,
+                bottomOffset: 12,
+                includeSafeArea: false,
+                onTapTask: _handleQueueTaskTap,
+                child: _buildPage(context),
+              ),
+            ),
+          ),
           BatchDownloadActionBar(
             session: _batchDownloadSession,
             onCancel: _clearBatchSelection,
             onDownload: _enqueueBatchSelection,
             disableDownloadWhileResolving: true,
+            disableLegacyFeedback: true,
           ),
         ],
       ),
@@ -607,7 +627,10 @@ class _SourceExplorePane extends StatefulWidget {
       required this.onAccountsChanged,
       required this.batchDownloadSession,
       required this.onSelectBatchComic,
-      required this.onSelectionContextChanged});
+      required this.onSelectionContextChanged,
+      required this.queueHighlight,
+      required this.queueTargetKeys,
+      required this.queueReveal});
   final ExploreRegistry registry;
   final ExploreSourceDescriptor descriptor;
   final bool loggedIn;
@@ -620,6 +643,9 @@ class _SourceExplorePane extends StatefulWidget {
   final Future<void> Function(ComicSource source, BaseComic comic)
       onSelectBatchComic;
   final VoidCallback onSelectionContextChanged;
+  final OperationQueueHighlightController queueHighlight;
+  final OperationQueueTargetKeys queueTargetKeys;
+  final ValueNotifier<({String key, int token})?> queueReveal;
   @override
   State<_SourceExplorePane> createState() => _SourceExplorePaneState();
 }
@@ -717,6 +743,9 @@ class _SourceExplorePaneState extends State<_SourceExplorePane> {
       options: options,
       batchDownloadSession: widget.batchDownloadSession,
       onSelectBatchComic: widget.onSelectBatchComic,
+      queueHighlight: widget.queueHighlight,
+      queueTargetKeys: widget.queueTargetKeys,
+      queueReveal: widget.queueReveal,
     );
   }
 
@@ -1430,7 +1459,10 @@ class _ExploreFeed extends StatefulWidget {
       required this.onContextChanged,
       required this.options,
       required this.batchDownloadSession,
-      required this.onSelectBatchComic});
+      required this.onSelectBatchComic,
+      required this.queueHighlight,
+      required this.queueTargetKeys,
+      required this.queueReveal});
   final ExploreRegistry registry;
   final ExploreSourceDescriptor descriptor;
   final ExploreEntry entry;
@@ -1440,6 +1472,9 @@ class _ExploreFeed extends StatefulWidget {
   final BatchDownloadSession batchDownloadSession;
   final Future<void> Function(ComicSource source, BaseComic comic)
       onSelectBatchComic;
+  final OperationQueueHighlightController queueHighlight;
+  final OperationQueueTargetKeys queueTargetKeys;
+  final ValueNotifier<({String key, int token})?> queueReveal;
   @override
   State<_ExploreFeed> createState() => _ExploreFeedState();
 }
@@ -1459,6 +1494,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   bool _loading = true;
   int _generation = 0;
   int _presentationRevision = 0;
+  int _lastRevealToken = 0;
 
   /// 是否已尝试过快照恢复。只允许**首次** load 尝试一次，刷新一律走网络。
   ///
@@ -1594,6 +1630,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    _lastRevealToken = widget.queueReveal.value?.token ?? 0;
+    widget.queueReveal.addListener(_handleQueueReveal);
     App.displaySettingsVersion.addListener(_onDisplaySettingsChanged);
     QueryCollections.changes.addListener(_onBlockingChanged);
     tagTranslationChanges.addListener(_onBlockingChanged);
@@ -1617,9 +1655,117 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     }
   }
 
+  /// 处理页面转发的定位请求：只由当前激活的 feed 消费。
+  ///
+  /// 非激活 pane 不滚动隐藏列表；token 去重保证同一请求不会被重建/切页重放。
+  void _handleQueueReveal() {
+    final request = widget.queueReveal.value;
+    if (request == null || request.token == _lastRevealToken) return;
+    _lastRevealToken = request.token;
+    if (!mounted || !widget.active) return;
+    unawaited(_revealBatchItem(request.key));
+  }
+
+  String _batchKeyOf(ComicSource source, BaseComic comic) =>
+      '${source.key}:${comic.id}';
+
+  /// 把 session key 定位到当前 feed 的列表或瀑布流分支（53 号计划 D2/D5）。
+  ///
+  /// - 非 Pixiv 概览（多 section）：按实际渲染行 index 估算，header 高度未知，
+  ///   只承诺滚到分区附近（不承诺条目级精度）；
+  /// - 非 Pixiv 单列表：按 `onlineComicHeight + 8` 累加精确偏移（起始 8）；
+  /// - Pixiv 瀑布流：`SliverMasonryGrid` 无 index→offset，交给
+  ///   [revealLazyItem] 估算 + 有限微调；
+  /// - 无论是否确认构建都 `flash`：2.4s 窗口内目标一旦构建仍可起播。
+  Future<bool> _revealBatchItem(String sessionKey) async {
+    if (!mounted || !widget.active) return false;
+    final source = ComicSource.find(widget.descriptor.sourceKey);
+    if (source == null) return false;
+
+    final overview = _overview;
+    if (overview != null && !_usesPixivWaterfall) {
+      final index = _overviewRows.indexWhere((row) {
+        final comic = row.comic;
+        return comic != null && _batchKeyOf(source, comic) == sessionKey;
+      });
+      if (index < 0) return false;
+      final targetComic = _overviewRows[index].comic;
+      if (targetComic != null) {
+        final blockedBy = buildExploreBlockingResolver()?.call(targetComic);
+        if (blockedBy != null &&
+            blockedBy != blockingTranslationPending &&
+            readHideBlockedComics()) {
+          return false;
+        }
+      }
+      final revealed = await revealLazyItem(
+        controller: _scroll,
+        index: index,
+        itemCount: _overviewRows.length,
+        targetKey: sessionKey,
+        isVisible: () => widget.queueTargetKeys.isBuilt(sessionKey),
+        contextOf: () => widget.queueTargetKeys.contextFor(sessionKey),
+      );
+      // 目标可能在滚动帧内才完成构建；等这一帧结束再发 token，避免高亮层
+      // 的 State 在 flash 之后才 init（S6 规定首次构建不补播）。
+      await SchedulerBinding.instance.endOfFrame;
+      widget.queueHighlight.flash(sessionKey);
+      return revealed;
+    }
+
+    final items = overview != null
+        ? <({BaseComic comic, String? blockedBy})>[
+            for (final section in overview.sections)
+              ..._recommendItems(section.items),
+          ]
+        : _recommendItems(
+            (_retainedRecommendationState ??
+                    _controller?.state ??
+                    const ExploreListState())
+                .items
+                .map((item) => item.comic),
+          );
+    final index = items.indexWhere(
+      (item) => _batchKeyOf(source, item.comic) == sessionKey,
+    );
+    if (index < 0 || items[index].blockedBy != null) return false;
+
+    double? exactOffset;
+    if (!_usesPixivWaterfall && overview == null) {
+      var offset = 8.0;
+      var exact = true;
+      for (var i = 0; i < index; i++) {
+        if (items[i].blockedBy != null) {
+          exact = false;
+          break;
+        }
+        offset += onlineComicHeight(context, items[i].comic) + 8;
+      }
+      if (exact) exactOffset = offset;
+    }
+
+    final revealed = await revealLazyItem(
+      controller: _scroll,
+      index: index,
+      itemCount: items.length,
+      exactOffset: exactOffset,
+      targetKey: sessionKey,
+      isVisible: () => widget.queueTargetKeys.isBuilt(sessionKey),
+      contextOf: () => widget.queueTargetKeys.contextFor(sessionKey),
+    );
+    await SchedulerBinding.instance.endOfFrame;
+    widget.queueHighlight.flash(sessionKey);
+    return revealed;
+  }
+
   @override
   void didUpdateWidget(covariant _ExploreFeed oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.queueReveal, widget.queueReveal)) {
+      oldWidget.queueReveal.removeListener(_handleQueueReveal);
+      _lastRevealToken = widget.queueReveal.value?.token ?? 0;
+      widget.queueReveal.addListener(_handleQueueReveal);
+    }
     if (widget.options != oldWidget.options) {
       if (_scroll.hasClients) _scroll.jumpTo(0);
       // 榜单首帧 options 为空时读不中快照（见 `_snapshotOptionReady()`），
@@ -1639,6 +1785,7 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   @override
   void dispose() {
     _generation++;
+    widget.queueReveal.removeListener(_handleQueueReveal);
     App.displaySettingsVersion.removeListener(_onDisplaySettingsChanged);
     QueryCollections.changes.removeListener(_onBlockingChanged);
     tagTranslationChanges.removeListener(_onBlockingChanged);
@@ -1896,6 +2043,14 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       body = _message(const Center(child: Text('源未注册')));
     } else if (_overview != null) {
       final sections = _overview!.sections;
+      // 同一作品可能在多个分区重复出现；GlobalKey 只挂到第一个渲染行。
+      final firstIndexByBatchKey = <String, int>{};
+      for (var i = 0; i < _overviewRows.length; i++) {
+        final comic = _overviewRows[i].comic;
+        if (comic != null) {
+          firstIndexByBatchKey.putIfAbsent(_batchKeyOf(source, comic), () => i);
+        }
+      }
       body = sections.isEmpty
           ? _message(const Center(child: Text('没有推荐内容')))
           : _usesPixivWaterfall
@@ -1917,7 +2072,10 @@ class _ExploreFeedState extends State<_ExploreFeed> {
                               : 0),
                       child: comic == null
                           ? _sectionMessage(row.section)
-                          : _comic(source, comic),
+                          : _comic(source, comic,
+                              attachTargetKey: firstIndexByBatchKey[
+                                      _batchKeyOf(source, comic)] ==
+                                  i),
                     );
                   });
     } else {
@@ -1992,7 +2150,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   }
 
   Widget _recommendCard(ComicSource source,
-      List<({BaseComic comic, String? blockedBy})> items, int index) {
+      List<({BaseComic comic, String? blockedBy})> items, int index,
+      {bool attachTargetKey = true}) {
     final item = items[index];
     if (item.blockedBy == blockingTranslationPending) {
       return const TagBlockingPendingPlaceholder();
@@ -2032,9 +2191,19 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     // `Padding(all: 3)`，覆盖层同量内缩才贴住卡片内容矩形（封面圆角 8）；
     // 不分档。几何表见 26 号计划 §7 E2。
     final coverGeometry = SelectionCoverGeometry.forWaterfallCard();
+    final highlightedCard = OperationQueueItemHighlight(
+      key: widget.active && attachTargetKey
+          ? widget.queueTargetKeys.keyFor(key)
+          : null,
+      controller: widget.queueHighlight,
+      targetKey: key,
+      radius: coverGeometry.radius,
+      inset: coverGeometry.inset,
+      child: card,
+    );
     return AnimatedBuilder(
       animation: widget.batchDownloadSession,
-      child: card,
+      child: highlightedCard,
       builder: (context, child) => BatchDownloadSelectionMarker(
         selected: widget.batchDownloadSession.contains(key),
         inset: coverGeometry.inset,
@@ -2047,9 +2216,17 @@ class _ExploreFeedState extends State<_ExploreFeed> {
 
   Widget _recommendGrid(
       ComicSource source, List<({BaseComic comic, String? blockedBy})> items,
-      {bool completeSection = false}) {
+      {bool completeSection = false,
+      Map<String, int>? firstIndexByBatchKey,
+      int itemBaseIndex = 0}) {
     final columns = normalizeIllustWaterfallColumns(
         appdata.settings[illustWaterfallColumnsSettingIndex]);
+    bool attachForKey(int index) {
+      if (firstIndexByBatchKey == null) return true;
+      return firstIndexByBatchKey[_batchKeyOf(source, items[index].comic)] ==
+          itemBaseIndex + index;
+    }
+
     if (completeSection) {
       // Overview prefixes can scroll completely out of the leading cache while
       // later sections remain visible. Masonry 0.7.0 then loses column anchors
@@ -2065,7 +2242,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
               for (var index = 0; index < items.length; index++)
                 StaggeredGridTile.fit(
                   crossAxisCellCount: 1,
-                  child: _recommendCard(source, items, index),
+                  child: _recommendCard(source, items, index,
+                      attachTargetKey: attachForKey(index)),
                 ),
             ],
           ),
@@ -2077,7 +2255,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       sliver: SliverMasonryGrid.count(
         crossAxisCount: columns,
         childCount: items.length,
-        itemBuilder: (_, index) => _recommendCard(source, items, index),
+        itemBuilder: (_, index) => _recommendCard(source, items, index,
+            attachTargetKey: attachForKey(index)),
       ),
     );
   }
@@ -2116,6 +2295,24 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   }
 
   Widget _recommendOverview(ComicSource source, List<ExploreSection> sections) {
+    // 同一作品可能在多个分区重复出现；GlobalKey 只允许挂到第一个 occurrence。
+    // 先按完整数据算稳定首现 index，itemBuilder 每帧用同一判据，避免滚动重建时
+    // key 在 GlobalKey/null 之间切换导致高亮 State 被重建（闪光丢失）。
+    final firstIndexByBatchKey = <String, int>{};
+    final sectionBaseIndexes = <int, int>{};
+    var base = 0;
+    for (var index = 0; index < sections.length; index++) {
+      sectionBaseIndexes[index] = base;
+      if (sections[index].error != null || sections[index].items.isEmpty) {
+        continue;
+      }
+      final items = _recommendItems(sections[index].items);
+      for (var i = 0; i < items.length; i++) {
+        firstIndexByBatchKey.putIfAbsent(
+            _batchKeyOf(source, items[i].comic), () => base + i);
+      }
+      base += items.length;
+    }
     return CustomScrollView(
       key: const Key('explore-recommend-scroll'),
       controller: _scroll,
@@ -2128,7 +2325,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
             SliverToBoxAdapter(child: _sectionMessage(sections[index]))
           else
             _recommendGrid(source, _recommendItems(sections[index].items),
-                completeSection: index < sections.length - 1),
+                completeSection: index < sections.length - 1,
+                firstIndexByBatchKey: firstIndexByBatchKey,
+                itemBaseIndex: sectionBaseIndexes[index]!),
           const SliverToBoxAdapter(child: SizedBox(height: 8)),
         ],
         const SliverToBoxAdapter(child: SizedBox(height: 12)),
@@ -2137,21 +2336,28 @@ class _ExploreFeedState extends State<_ExploreFeed> {
   }
 
   Widget _recommendList(ComicSource source, ExploreListState state) {
+    final items = _recommendItems(state.items.map((item) => item.comic));
+    final firstIndexByBatchKey = <String, int>{};
+    for (var i = 0; i < items.length; i++) {
+      firstIndexByBatchKey.putIfAbsent(
+          _batchKeyOf(source, items[i].comic), () => i);
+    }
     return CustomScrollView(
       key: const Key('explore-recommend-scroll'),
       controller: _scroll,
       physics: const AlwaysScrollableScrollPhysics(),
       slivers: [
         const SliverToBoxAdapter(child: SizedBox(height: 4)),
-        _recommendGrid(
-            source, _recommendItems(state.items.map((item) => item.comic))),
+        _recommendGrid(source, items,
+            firstIndexByBatchKey: firstIndexByBatchKey),
         SliverToBoxAdapter(child: _footer(state)),
         const SliverToBoxAdapter(child: SizedBox(height: 12)),
       ],
     );
   }
 
-  Widget _comic(ComicSource source, BaseComic comic) {
+  Widget _comic(ComicSource source, BaseComic comic,
+      {bool attachTargetKey = true}) {
     final blockedBy = buildExploreBlockingResolver()?.call(comic);
     if (blockedBy == blockingTranslationPending) {
       return const TagBlockingPendingPlaceholder();
@@ -2210,7 +2416,16 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: AnimatedBuilder(
         animation: widget.batchDownloadSession,
-        child: card,
+        child: OperationQueueItemHighlight(
+          key: widget.active && attachTargetKey
+              ? widget.queueTargetKeys.keyFor(key)
+              : null,
+          controller: widget.queueHighlight,
+          targetKey: key,
+          radius: coverGeometry.radius,
+          inset: coverGeometry.inset,
+          child: card,
+        ),
         builder: (context, child) => BatchDownloadSelectionMarker(
           selected: widget.batchDownloadSession.contains(key),
           inset: coverGeometry.inset,

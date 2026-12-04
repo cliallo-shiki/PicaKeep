@@ -134,6 +134,7 @@ class BatchDownloadActionBar extends StatelessWidget {
     required this.onCancel,
     required this.onDownload,
     this.disableDownloadWhileResolving = false,
+    this.disableLegacyFeedback = false,
     this.onExportManifest,
     this.exportLabel = '导出清单',
   });
@@ -142,6 +143,12 @@ class BatchDownloadActionBar extends StatelessWidget {
   final VoidCallback onCancel;
   final VoidCallback onDownload;
   final bool disableDownloadWhileResolving;
+
+  /// 是否关闭 ActionBar 自带的旧 Overlay 轻提示（「正在准备下载…」等）。
+  ///
+  /// 53 号计划 C6：接入通用「操作任务队列」的页面传 `true`，由队列逐条投影
+  /// 准备/提交状态；默认 `false` 保持其它页面与本组件旧测试的行为不变。
+  final bool disableLegacyFeedback;
 
   /// 26 号计划：可选的「导出清单」入口。
   ///
@@ -156,71 +163,72 @@ class BatchDownloadActionBar extends StatelessWidget {
   final String exportLabel;
 
   @override
-  Widget build(BuildContext context) => BatchDownloadFeedbackBinding(
-      session: session,
-      child: AnimatedBuilder(
-        animation: session,
-        builder: (context, child) {
-          if (!session.isActive) return const SizedBox.shrink();
-          final colors = Theme.of(context).colorScheme;
-          return Material(
-            color: colors.surfaceContainer,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                  border:
-                      Border(top: BorderSide(color: colors.outlineVariant))),
-              child: SafeArea(
-                top: false,
-                child: SizedBox(
-                  height: 64,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      children: [
-                        Text('已选 ${session.selectedCount} 项'),
-                        const Spacer(),
-                        // 26 号计划：可选导出入口（仅网络收藏页传入）。
-                        // C5（icon-only 兜底）：F6 实测「图标 + 导出清单」文字版在
-                        // 1 倍字号下 390dp 就溢出 30px，故入口只保留图标，完整语义
-                        // 交给 tooltip（可达性），禁用条件照旧；间距由 8 收到 4
-                        // （IconButton 自带内边距，8 会额外占宽）。
-                        // 布局顺序：已选计数 → Spacer → [导出] + 4 → 取消 → 8 → 下载。
-                        if (onExportManifest != null) ...[
-                          IconButton(
-                            tooltip: exportLabel,
-                            onPressed: session.selectedCount == 0 ||
-                                    session.isSubmitting
-                                ? null
-                                : onExportManifest,
-                            icon: const Icon(Icons.assignment_outlined),
-                          ),
-                          const SizedBox(width: 4),
-                        ],
-                        TextButton.icon(
-                          onPressed: onCancel,
-                          icon: const Icon(Icons.close),
-                          label: const Text('取消'),
+  Widget build(BuildContext context) {
+    final bar = AnimatedBuilder(
+      animation: session,
+      builder: (context, child) {
+        if (!session.isActive) return const SizedBox.shrink();
+        final colors = Theme.of(context).colorScheme;
+        return Material(
+          color: colors.surfaceContainer,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: colors.outlineVariant))),
+            child: SafeArea(
+              top: false,
+              child: SizedBox(
+                height: 64,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      Text('已选 ${session.selectedCount} 项'),
+                      const Spacer(),
+                      // 26 号计划：可选导出入口（仅网络收藏页传入）。
+                      // C5（icon-only 兜底）：F6 实测「图标 + 导出清单」文字版在
+                      // 1 倍字号下 390dp 就溢出 30px，故入口只保留图标，完整语义
+                      // 交给 tooltip（可达性），禁用条件照旧；间距由 8 收到 4
+                      // （IconButton 自带内边距，8 会额外占宽）。
+                      // 布局顺序：已选计数 → Spacer → [导出] + 4 → 取消 → 8 → 下载。
+                      if (onExportManifest != null) ...[
+                        IconButton(
+                          tooltip: exportLabel,
+                          onPressed:
+                              session.selectedCount == 0 || session.isSubmitting
+                                  ? null
+                                  : onExportManifest,
+                          icon: const Icon(Icons.assignment_outlined),
                         ),
-                        const SizedBox(width: 8),
-                        FilledButton.icon(
-                          onPressed: session.selectedCount == 0 ||
-                                  session.isSubmitting ||
-                                  (disableDownloadWhileResolving &&
-                                      session.isResolvingSelection)
-                              ? null
-                              : onDownload,
-                          icon: const Icon(Icons.download_outlined),
-                          label: const Text('下载'),
-                        ),
+                        const SizedBox(width: 4),
                       ],
-                    ),
+                      TextButton.icon(
+                        onPressed: onCancel,
+                        icon: const Icon(Icons.close),
+                        label: const Text('取消'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        onPressed: session.selectedCount == 0 ||
+                                session.isSubmitting ||
+                                (disableDownloadWhileResolving &&
+                                    session.isResolvingSelection)
+                            ? null
+                            : onDownload,
+                        icon: const Icon(Icons.download_outlined),
+                        label: const Text('下载'),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
-          );
-        },
-      ));
+          ),
+        );
+      },
+    );
+    if (disableLegacyFeedback) return bar;
+    return BatchDownloadFeedbackBinding(session: session, child: bar);
+  }
 }
 
 /// 批量下载多选的**选中标记**：卡片内容 + 一层不参与布局的描边覆盖层。

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:picakeep/components/batch_download_controls.dart';
+import 'package:picakeep/components/batch_download_operation_queue.dart';
+import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/components/comics_page_selector.dart';
 import 'package:picakeep/foundation/batch_download_session.dart';
@@ -201,6 +203,14 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   final _pendingBatchKeys = <String>{};
   final _batchRequestVersions = <String, int>{};
 
+  /// 操作任务队列（53 号计划 C5）：多选准备/提交的统一反馈。
+  final _operationQueue = OperationQueueController();
+  final _queueHighlight = OperationQueueHighlightController();
+  final _queueToast = OperationQueueToastController();
+
+  /// sessionKey -> GlobalKey；供点击通知后判断条目是否已构建并 ensureVisible。
+  final _queueTargetKeys = OperationQueueTargetKeys();
+
   /// 真实边界锚（067）：只服务 Pixiv 瀑布流分支。
   ///
   /// 注入页面的 `_scrollController` 而不是自建 —— 本页的触底续页、
@@ -361,6 +371,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     // `shared()` 共享的只是 `PixivBookmarkStateStore`，controller 本身是新实例
     // 且构造时 addListener，不释放会留监听与状态条目（探索页/作者页都显式释放）。
     _bookmarks.dispose();
+    // 队列控制器先于会话销毁：会话 dispose 会清空条目并 notify，桥接层已随
+    // 子树先卸载；这里先取消队列自己的计时器，避免页面已销毁但完成项 2s
+    // 计时器仍在跑（与网络收藏页同序）。
+    _operationQueue.dispose();
+    _queueHighlight.dispose();
+    _queueToast.dispose();
     _batchDownloadSession.dispose();
     _scrollController.dispose();
     _keywordController.dispose();
@@ -1128,12 +1144,10 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             return null;
           }
           return plan;
-        } catch (error) {
-          if (isCurrent()) {
-            _showMessage('读取作品信息失败：$error');
-          } else {
-            discardIfStale();
-          }
+        } catch (_) {
+          // 逐条准备失败由 `BatchDownloadOperationQueueBinding` 投影为常驻队列
+          // 项（带条目标题与原因），页面不再弹旧 SnackBar（53 号计划 C5/C6-11）。
+          if (!isCurrent()) discardIfStale();
           rethrow;
         } finally {
           if (mounted && _batchRequestVersions[key] == requestVersion) {
@@ -1148,28 +1162,64 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   }
 
   Future<void> _enqueueBatchSelection() async {
-    final results = await _batchDownloadSession.enqueueAll(context: context);
-    if (!mounted || results.isEmpty) return;
-    final added = results.where((result) => result.wasEnqueued).length;
-    final alreadyPresent =
-        results.where((result) => result.alreadyPresent).length;
-    final failed = results.where((result) => !result.succeeded).length;
-    final firstFailure = results
-        .where((result) => !result.succeeded)
-        .map((result) => result.result.errorMessageWithoutNull)
-        .firstOrNull;
-    if (alreadyPresent == 0) {
-      _showMessage(failed == 0
-          ? '已加入下载队列 $added 项'
-          : '已加入 $added 项，失败 $failed 项：${firstFailure ?? '请重试'}');
-      return;
+    // 53 号计划 C5/C6：逐条准备/提交反馈由 `BatchDownloadOperationQueueBinding`
+    // 投影；页面不再弹旧的汇总 SnackBar，避免同屏双通道。
+    await _batchDownloadSession.enqueueAll(context: context);
+  }
+
+  /// 点击队列条目：先弹轻提示（失败带原因），再做页内定位 + 呼吸闪烁。
+  ///
+  /// 轻提示与定位都只是增强体验：定位失败（条目已不在当前列表/换源）不弹错、
+  /// 不改变选中态；胶囊内没有按钮，重试 = 取消选中再重新选中。
+  void _handleQueueTaskTap(OperationQueueTask task) {
+    final detail = task.detail;
+    _queueToast.show(
+      detail == null || detail.isEmpty ? task.text : '${task.text} · $detail',
+      task.status,
+    );
+    final key = task.targetKey;
+    if (key == null) return;
+    unawaited(_revealBatchItem(key));
+  }
+
+  /// 把 session key 定位到当前列表分支的条目（53 号计划 D2/D4）。
+  ///
+  /// - 普通列表：按「顶部 padding 8 + 目标之前各条 [_itemHeight] 累加」计算
+  ///   精确偏移；目标之前若有屏蔽占位（高度不固定）则放弃精确值，交给
+  ///   [revealLazyItem] 估算 + 微调；
+  /// - Pixiv 瀑布流：`SliverMasonryGrid` 无 index→offset API，直接估算 + 微调；
+  /// - 无论是否确认构建都 `flash`：2.4s 窗口内目标一旦构建仍可起播。
+  Future<bool> _revealBatchItem(String sessionKey) async {
+    if (!mounted) return false;
+    final items = _lastRenderedItems;
+    final index =
+        items.indexWhere((comic) => _batchKey(_source, comic) == sessionKey);
+    if (index < 0) return false;
+    double? exactOffset;
+    if (!_isPixivWaterfall) {
+      var offset = 8.0; // 与 `_captureAnchor` 的 listPadding 同源。
+      var exact = true;
+      for (var i = 0; i < index; i++) {
+        final comic = items[i];
+        if (_blocking(comic) != null) {
+          exact = false;
+          break;
+        }
+        offset += _itemHeight(comic);
+      }
+      exactOffset = exact ? offset : null;
     }
-    final summary = <String>[];
-    if (added > 0) summary.add('已加入下载队列 $added 项');
-    summary.add('已存在 $alreadyPresent 项，未重复添加');
-    if (failed > 0) summary.add('失败 $failed 项');
-    final detail = failed > 0 ? '：${firstFailure ?? '请重试'}' : '';
-    _showMessage('${summary.join('，')}$detail');
+    final revealed = await revealLazyItem(
+      controller: _scrollController,
+      index: index,
+      itemCount: items.length,
+      exactOffset: exactOffset,
+      targetKey: sessionKey,
+      isVisible: () => _queueTargetKeys.isBuilt(sessionKey),
+      contextOf: () => _queueTargetKeys.contextFor(sessionKey),
+    );
+    _queueHighlight.flash(sessionKey);
+    return revealed;
   }
 
   /// 顶栏入口:宽屏两个图标(切源 + 选项),窄屏折叠为"更多"菜单。
@@ -1258,6 +1308,13 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     for (var i = 0; i < items.length; i++) {
       keyIndex[ValueKey(itemKeyOf(i))] = i;
     }
+    // 队列高亮 GlobalKey 只挂 sessionKey 的首次出现：连续模式跨页可能返回同一
+    // 作品，两条都挂同一个 GlobalKey 会直接抛 duplicate GlobalKey（53 号计划
+    // D1a）；与上方锚点「只挂首条」同一口径。
+    final firstIndexByBatchKey = <String, int>{};
+    for (var i = 0; i < items.length; i++) {
+      firstIndexByBatchKey.putIfAbsent(_batchKey(source, items[i]), () => i);
+    }
     // 锚点 GlobalKey **只挂在每个 id 的首次出现**上：
     // `_illustAnchor.keyFor(id)` 对同一 id 恒返回同一实例，若两条同 id 条目都
     // 挂它，依旧会 `Multiple widgets used the same GlobalKey`。只挂首条，
@@ -1285,8 +1342,17 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
               gridDelegate: SliverSimpleGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: columns),
               delegate: SliverChildBuilderDelegate(
-                (context, index) => _pixivWaterfallItem(
-                    source, items[index], itemKeyOf(index), anchorKeyAt[index]),
+                (context, index) {
+                  final batchKey = _batchKey(source, items[index]);
+                  return _pixivWaterfallItem(
+                    source,
+                    items[index],
+                    itemKeyOf(index),
+                    anchorKeyAt[index],
+                    queueTargetKey:
+                        firstIndexByBatchKey[batchKey] == index ? batchKey : null,
+                  );
+                },
                 childCount: items.length,
                 // `SliverMasonryGrid.count` 没有 findChildIndexCallback
                 // （0.7.0 源码 39-53 行），所以这里用主构造 + 显式回调；
@@ -1309,7 +1375,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   }
 
   Widget _pixivWaterfallItem(ComicSource source, BaseComic comic,
-      String itemKey, GlobalKey? anchorKey) {
+      String itemKey, GlobalKey? anchorKey,
+      {String? queueTargetKey}) {
     // 外层：唯一 key（含索引），防同 id 重复条目撞 GlobalKey。
     // 里层：`anchorKey` —— 只有该 id **首次出现**的那一条会拿到非空 GlobalKey，
     // 因此锚点仍然按 id 找首个匹配，且不会出现"两条挂同一个 GlobalKey"。
@@ -1340,9 +1407,21 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     // Pixiv 搜索结果瀑布流：卡片根有 `Padding(all: 3)`，覆盖层同量内缩才
     // 贴住卡片内容矩形（封面圆角 8）；不分档。几何表见 26 号计划 §7 E2。
     final coverGeometry = SelectionCoverGeometry.forWaterfallCard();
+    // 53 号计划 D1a：GlobalKey 必须挂在 item 树内层；同一 sessionKey 只挂首个
+    // occurrence（`queueTargetKey == null` 表示重复条目，不挂，避免冲突）。
+    final highlightedContent = queueTargetKey == null
+        ? content
+        : OperationQueueItemHighlight(
+            key: _queueTargetKeys.keyFor(queueTargetKey),
+            controller: _queueHighlight,
+            targetKey: queueTargetKey,
+            radius: coverGeometry.radius,
+            inset: coverGeometry.inset,
+            child: content,
+          );
     final markedContent = AnimatedBuilder(
       animation: _batchDownloadSession,
-      child: content,
+      child: highlightedContent,
       builder: (context, child) => BatchDownloadSelectionMarker(
         selected: _batchDownloadSession.contains(batchKey),
         inset: coverGeometry.inset,
@@ -1385,6 +1464,13 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
       for (var i = 0; i < visibleItems.length; i++)
         'online-search-${_source.key}-${visibleItems[i].id}': i,
     };
+    // 同一作品跨页重复出现时，队列高亮 GlobalKey 只挂第一个 occurrence；
+    // 两条都挂同一个 GlobalKey 会抛 duplicate GlobalKey（53 号计划 D1a）。
+    final firstIndexByBatchKey = <String, int>{};
+    for (var i = 0; i < visibleItems.length; i++) {
+      firstIndexByBatchKey.putIfAbsent(
+          _batchKey(_source, visibleItems[i]), () => i);
+    }
     final searchBarHeight =
         (MediaQuery.textScalerOf(context).scale(20) + 24).clamp(56.0, 112.0);
     _lastRenderedItems = List<BaseComic>.of(visibleItems);
@@ -1427,6 +1513,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
             onCancel: _clearBatchSelection,
             onDownload: _enqueueBatchSelection,
             disableDownloadWhileResolving: true,
+            disableLegacyFeedback: true,
           ),
           // 主行动(提交/重跑搜索)。视觉与「在线搜索」页的提交 FAB 一致:
           // 不写 backgroundColor/foregroundColor,主行动靠主题默认色区分于
@@ -1443,7 +1530,19 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                 onPressed: _submitFromFab,
                 child: const Icon(Icons.search)),
           ),
-          body: Column(
+          // 53 号计划 C5：Scaffold 的 `bottomNavigationBar` 在 body 之外，body
+          // 天然不含底栏高度（不写死 92）；宿主只留 12dp 间隙，includeSafeArea
+          // 置 false 避免与 ActionBar 自带 SafeArea 双算。
+          body: BatchDownloadOperationQueueBinding(
+            session: _batchDownloadSession,
+            queue: _operationQueue,
+            child: OperationQueueFeedbackHost(
+              controller: _operationQueue,
+              toastController: _queueToast,
+              bottomOffset: 12,
+              includeSafeArea: false,
+              onTapTask: _handleQueueTaskTap,
+              child: Column(
             children: [
               if (_error != null)
                 Padding(
@@ -1562,13 +1661,34 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                                               onBatchDownload: () =>
                                                   _toggleBatchSelection(comic),
                                             );
+                                            // 53 号计划 D1a：与 Pixiv 分支同口径，
+                                            // GlobalKey 只挂 `_batchKey` 在当前可见列表的
+                                            // 首个 occurrence —— 连续模式跨页可能返回同一
+                                            // 作品，两条都挂同一个 GlobalKey 会抛
+                                            // duplicate GlobalKey。
+                                            final highlightedCard =
+                                                firstIndexByBatchKey[key] ==
+                                                        index
+                                                    ? OperationQueueItemHighlight(
+                                                        key: _queueTargetKeys
+                                                            .keyFor(key),
+                                                        controller:
+                                                            _queueHighlight,
+                                                        targetKey: key,
+                                                        radius: coverGeometry
+                                                            .radius,
+                                                        inset: coverGeometry
+                                                            .inset,
+                                                        child: card,
+                                                      )
+                                                    : card;
                                             // 根节点挂稳定 key，配合上面的 findChildIndexCallback 按作品复用；
                                             // 否则 AnimatedBuilder 无 key，中部增删会错配重建（§39/§40）。
                                             return KeyedSubtree(
                                               key: itemKey,
                                               child: AnimatedBuilder(
                                                 animation: _batchDownloadSession,
-                                                child: card,
+                                                child: highlightedCard,
                                                 builder: (context, child) =>
                                                     BatchDownloadSelectionMarker(
                                                   selected: _batchDownloadSession
@@ -1610,6 +1730,8 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                     onNext: () => _goPage(_page + 1),
                     onJump: _goPage),
             ],
+          ),
+            ),
           ),
         );
       },

@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:picakeep/components/batch_download_controls.dart';
+import 'package:picakeep/components/batch_download_operation_queue.dart';
 import 'package:picakeep/components/operation_feedback.dart';
+import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 
@@ -240,6 +243,28 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   /// `ScrollController` 的持有成本可以忽略，比"按源条件建/销毁"稳。
   final _scrollController = ScrollController();
 
+  /// 非 Pixiv 六源网格的滚动控制器（53 号计划 C2/D3）。
+  ///
+  /// 该分支此前没有 controller（只靠 NotificationListener 触底续页）；点击
+  /// 通知定位必须能主动滚动，所以补一个。`GridView.builder` 显式传它不影响
+  /// 既有触底与下拉刷新。
+  final _gridScrollController = ScrollController();
+
+  /// `_buildSharedComicGrid` 内 `LayoutBuilder` 记录的网格交叉轴宽度。
+  ///
+  /// 已减去 GridView 左右各 4dp 的 padding；[SliverGridDelegateWithComics.resolveMetrics]
+  /// 需要的是 sliver 内部宽度。首帧 LayoutBuilder 之前为 null，定位时退化为
+  /// 按 MediaQuery 宽度估算，下一帧即被记录值覆盖。
+  double? _gridCrossAxisExtent;
+
+  /// 操作任务队列（53 号计划 A/B 组组件）：多选准备/提交与导出前置的统一反馈。
+  final _operationQueue = OperationQueueController();
+  final _queueHighlight = OperationQueueHighlightController();
+  final _queueToast = OperationQueueToastController();
+
+  /// sessionKey -> GlobalKey；供点击通知后判断条目是否已构建并 ensureVisible。
+  final _queueTargetKeys = OperationQueueTargetKeys();
+
   /// 缺宽高条目的封面头探测（067 §5.4 分支 B）。
   ///
   /// **按需创建**（可空 + getter）：非 Pixiv 源走的是共用网格分支，永远不会
@@ -456,20 +481,82 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         if (_batchDownloadSession.contains(_batchEntryKey(comic))) comic,
     ];
     if (selected.isEmpty) return;
-    final requests = await buildNetworkFavoriteExportRequests(
-      source: widget.source,
-      comics: selected,
-      translateTag: translateOnlineTag,
+    // 53 号计划 C6-12：导出前置只包一层聚合任务（等待→完成/失败常驻），
+    // 不接管导出页内部进度/复制/分享；失败原因经轻提示展示。
+    final taskId = _operationQueue.begin(text: '正在准备导出清单…');
+    try {
+      final requests = await buildNetworkFavoriteExportRequests(
+        source: widget.source,
+        comics: selected,
+        translateTag: translateOnlineTag,
+      );
+      final prefs = await readDownloadExportPreferences();
+      if (!mounted) {
+        _operationQueue.dismiss(taskId);
+        return;
+      }
+      _operationQueue.complete(taskId, text: '导出清单已准备');
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => DownloadExportFieldConfigPage(
+          requests: requests,
+          initialFields: prefs.defaultFields,
+          style: prefs.style,
+        ),
+      ));
+    } catch (error) {
+      _operationQueue.fail(taskId, text: '导出清单准备失败', detail: '$error');
+    }
+  }
+
+  /// 点击队列条目：先弹轻提示（失败带原因），再做页内定位 + 呼吸闪烁。
+  ///
+  /// 轻提示与定位都只是增强体验：定位失败（条目已不在当前列表/换源）不弹错、
+  /// 不改变选中态；胶囊内没有按钮，重试 = 取消选中再重新选中。
+  void _handleQueueTaskTap(OperationQueueTask task) {
+    final detail = task.detail;
+    _queueToast.show(
+      detail == null || detail.isEmpty ? task.text : '${task.text} · $detail',
+      task.status,
     );
-    final prefs = await readDownloadExportPreferences();
-    if (!mounted) return;
-    await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => DownloadExportFieldConfigPage(
-        requests: requests,
-        initialFields: prefs.defaultFields,
-        style: prefs.style,
-      ),
-    ));
+    final key = task.targetKey;
+    if (key == null) return;
+    unawaited(_revealBatchItem(key));
+  }
+
+  /// 把会话 key 定位到当前列表分支的条目（53 号计划 D3/D4）。
+  ///
+  /// - 非 Pixiv 六源网格：`_items` 反查 index，按 delegate 的
+  ///   `resolveMetrics` 算「行 × 行高 + GridView 顶部 padding 4」的精确偏移；
+  /// - Pixiv 瀑布流：`SliverMasonryGrid` 无 index→offset API，交给
+  ///   [revealLazyItem] 估算 + 有限微调；
+  /// - 无论是否确认构建都 `flash`：2.4s 窗口内目标一旦构建仍可起播。
+  Future<bool> _revealBatchItem(String sessionKey) async {
+    if (!mounted) return false;
+    final index =
+        _items.indexWhere((comic) => _batchEntryKey(comic) == sessionKey);
+    if (index < 0) return false;
+    final waterfall = _isPixivWaterfall;
+    final controller = waterfall ? _scrollController : _gridScrollController;
+    double? exactOffset;
+    if (!waterfall) {
+      final crossAxisExtent =
+          _gridCrossAxisExtent ?? (MediaQuery.sizeOf(context).width - 8);
+      final metrics =
+          SliverGridDelegateWithComics().resolveMetrics(crossAxisExtent);
+      final row = index ~/ metrics.crossAxisCount;
+      exactOffset = 4.0 + row * metrics.mainAxisStride;
+    }
+    final revealed = await revealLazyItem(
+      controller: controller,
+      index: index,
+      itemCount: _items.length,
+      exactOffset: exactOffset,
+      targetKey: sessionKey,
+      isVisible: () => _queueTargetKeys.isBuilt(sessionKey),
+      contextOf: () => _queueTargetKeys.contextFor(sessionKey),
+    );
+    _queueHighlight.flash(sessionKey);
+    return revealed;
   }
 
   void _showBatchMessage(String message,
@@ -541,7 +628,17 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         child: Stack(
           clipBehavior: Clip.none,
           children: [
-            child,
+            // 53 号计划 C2/D3：高亮层包在卡片内容外层、选中覆盖层之内
+            // （marker → Stack → highlight → 卡片），零几何变化；GlobalKey 挂在
+            // 同一层，供 `isBuilt`/`ensureVisible` 判断该卡是否已被懒构建。
+            OperationQueueItemHighlight(
+              key: _queueTargetKeys.keyFor(key),
+              controller: _queueHighlight,
+              targetKey: key,
+              radius: geometry.radius,
+              inset: geometry.inset,
+              child: child,
+            ),
             if (_pendingBatchKeys.contains(key))
               PositionedDirectional(
                 top: 12,
@@ -647,6 +744,12 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   @override
   void dispose() {
     _cancelPendingBatchRequests();
+    // 队列控制器先于会话销毁：会话 dispose 会清空条目并 notify，桥接层已随
+    // 子树先卸载，不依赖会话通知；这里先取消队列自己的计时器，避免测试/真机上
+    // 出现「页面已销毁但完成项 2s 计时器还在跑」。
+    _operationQueue.dispose();
+    _queueHighlight.dispose();
+    _queueToast.dispose();
     _batchDownloadSession.dispose();
     ComicSource.availabilityChanges.removeListener(
       _handleSourceAvailabilityChanged,
@@ -659,6 +762,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     _coverRenditions.clear();
     _coverRenditionScope = null;
     _scrollController.dispose();
+    _gridScrollController.dispose();
     super.dispose();
   }
 
@@ -1165,24 +1269,33 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   }
 
   Widget _buildBody() {
+    final Widget content;
     if (widget.source.key != 'pixiv') {
-      return _multiFolder && _currentFolderId == null
+      content = _multiFolder && _currentFolderId == null
           ? _buildFolderList()
           : _buildComicList();
+    } else {
+      content = PixivBookmarkFeedbackHost(
+        identity: (
+          widget.source.key,
+          pixivDetailAccountIdentity(widget.source),
+          _currentFolderId,
+          _generation
+        ),
+        child: Builder(builder: (context) {
+          _feedback = PixivBookmarkFeedbackHost.maybeOf(context);
+          return _multiFolder && _currentFolderId == null
+              ? _buildFolderList()
+              : _buildComicList();
+        }),
+      );
     }
-    return PixivBookmarkFeedbackHost(
-      identity: (
-        widget.source.key,
-        pixivDetailAccountIdentity(widget.source),
-        _currentFolderId,
-        _generation
-      ),
-      child: Builder(builder: (context) {
-        _feedback = PixivBookmarkFeedbackHost.maybeOf(context);
-        return _multiFolder && _currentFolderId == null
-            ? _buildFolderList()
-            : _buildComicList();
-      }),
+    // 53 号计划 B1/C2：整页只挂一个桥接层，把会话逐条投影到队列；它只返回
+    // child，不参与布局，包在 folder/comic 两个分支外层可避免切分支时重建。
+    return BatchDownloadOperationQueueBinding(
+      session: _batchDownloadSession,
+      queue: _operationQueue,
+      child: content,
     );
   }
 
@@ -1227,21 +1340,30 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.only(bottom: 80, top: 8),
-      itemCount: folders.length,
-      itemBuilder: (context, index) {
-        final entry = folders.entries.elementAt(index);
-        return ListTile(
-          leading: Icon(
-            Icons.folder_outlined,
-            color: Theme.of(context).colorScheme.primary,
-          ),
-          title: Text(entry.value),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _selectFolder(entry.key),
-        );
-      },
+    // 无底栏分支：安全区 + 24dp（53 号计划 §7 A3）。这里没有 ActionBar，
+    // includeSafeArea 置 true 由宿主自己吃掉底部 inset，避免胶囊贴到系统导航条。
+    return OperationQueueFeedbackHost(
+      controller: _operationQueue,
+      toastController: _queueToast,
+      bottomOffset: 24,
+      includeSafeArea: true,
+      onTapTask: _handleQueueTaskTap,
+      child: ListView.builder(
+        padding: const EdgeInsets.only(bottom: 80, top: 8),
+        itemCount: folders.length,
+        itemBuilder: (context, index) {
+          final entry = folders.entries.elementAt(index);
+          return ListTile(
+            leading: Icon(
+              Icons.folder_outlined,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            title: Text(entry.value),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _selectFolder(entry.key),
+          );
+        },
+      ),
     );
   }
 
@@ -1343,7 +1465,15 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         if (_multiFolder && folderName != null)
           _FolderHeader(name: folderName, onBack: _backToFolders),
         Expanded(
-          child: NotificationListener<ScrollNotification>(
+          child: OperationQueueFeedbackHost(
+            controller: _operationQueue,
+            toastController: _queueToast,
+            // 有 ActionBar 的页面：底栏由 Column 自然扣除，这里只留 12dp
+            // 间隙；includeSafeArea=false 避免与 ActionBar 的 SafeArea 双算。
+            bottomOffset: 12,
+            includeSafeArea: false,
+            onTapTask: _handleQueueTaskTap,
+            child: NotificationListener<ScrollNotification>(
             onNotification: (n) {
               if (n is ScrollEndNotification &&
                   n.metrics.pixels >= n.metrics.maxScrollExtent - 200) {
@@ -1362,9 +1492,19 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
                 builder: (context, _, __) => CoverMotionPageHost(
                   itemScopeKey: _coverMotionScopeKey,
                   presentationScopeKey: _presentationRevision,
-                  child: GridView.builder(
-                    padding: const EdgeInsets.only(
-                        bottom: 80, left: 4, right: 4, top: 4),
+                  child: LayoutBuilder(builder: (context, constraints) {
+                    // GridView 左右各 4dp padding：sliver 交叉轴宽度 = 可用宽 - 8。
+                    // 记录后供点击通知定位按同一 delegate 精确算行偏移。
+                    _gridCrossAxisExtent =
+                        math.max(0.0, constraints.maxWidth - 8);
+                    return GridView.builder(
+                      controller: _gridScrollController,
+                      // 显式 controller 会让 ScrollView 不再自动取
+                      // AlwaysScrollableScrollPhysics（primary 分支）；不补这一行，
+                      // 内容不足一屏时下拉刷新会静默失效（本页 1 条收藏即触发）。
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: const EdgeInsets.only(
+                          bottom: 80, left: 4, right: 4, top: 4),
                     gridDelegate: SliverGridDelegateWithComics(),
                     findChildIndexCallback: (key) => itemIndices[key],
                     itemCount: _items.length + (_loading ? 1 : 0),
@@ -1431,10 +1571,12 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
                         ),
                       );
                     },
-                  ),
+                    );
+                  }),
                 ),
               ),
             ),
+          ),
           ),
         ),
         BatchDownloadActionBar(
@@ -1442,6 +1584,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
           onCancel: _cancelBatchSelection,
           onDownload: _enqueueBatchSelection,
           onExportManifest: _exportSelectedFavoritesManifest,
+          // 53 号计划 C6：旧「正在准备/提交下载…」浮层由新的操作任务队列接管，
+          // 关闭旧 binding 避免双通道同屏（与探索/搜索结果页同款）。
+          disableLegacyFeedback: true,
         ),
       ],
     );
@@ -1480,7 +1625,13 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         // Pixiv `multiFolder: false`（`built_in/pixiv.dart`），本方法里**无需**
         // `_FolderHeader`；文件夹层只存在于 multiFolder 源（走另一分支）。
         Expanded(
-          child: NotificationListener<ScrollNotification>(
+          child: OperationQueueFeedbackHost(
+            controller: _operationQueue,
+            toastController: _queueToast,
+            bottomOffset: 12,
+            includeSafeArea: false,
+            onTapTask: _handleQueueTaskTap,
+            child: NotificationListener<ScrollNotification>(
             onNotification: (n) {
               // 原样保留触底续页。
               if (n is ScrollEndNotification &&
@@ -1539,12 +1690,15 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
               ),
             ),
           ),
+          ),
         ),
         BatchDownloadActionBar(
           session: _batchDownloadSession,
           onCancel: _cancelBatchSelection,
           onDownload: _enqueueBatchSelection,
           onExportManifest: _exportSelectedFavoritesManifest,
+          // 53 号计划 C6：旧浮层由操作任务队列接管，关闭旧 binding 避免双通道。
+          disableLegacyFeedback: true,
         ),
       ]);
     });

@@ -398,7 +398,9 @@ void main() {
     expect(selected, hasLength(1), reason: '长按应进入多选');
 
     // 再点一次同一条目 = 取消选中；多选态本身保留（工具栏还在），只是选中数归零。
-    await tester.tap(find.text('收藏条目 1472970'));
+    // 53 号计划 C1 起，多选会同时出现同标题的队列通知胶囊；按卡片 Key 点击，避免
+    // `find.text` 命中胶囊正文产生歧义。
+    await tester.tap(find.byKey(const ValueKey('9999_1472970')));
     await _flush(tester, 20);
     expect(selected, isEmpty, reason: '再次点击应取消选中');
     expect(find.byIcon(Icons.more_horiz), findsOneWidget,

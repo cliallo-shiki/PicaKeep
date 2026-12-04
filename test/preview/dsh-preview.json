@@ -1,0 +1,7 @@
+{
+  "操作任务队列预览": {
+    "target": "test/preview/feedback_queue/preview.dart",
+    "kind": "app",
+    "size": "390x844"
+  }
+}

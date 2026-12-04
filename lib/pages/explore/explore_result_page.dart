@@ -8,8 +8,11 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/batch_download_controls.dart';
+import 'package:picakeep/components/batch_download_operation_queue.dart';
+import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
 import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
 import 'package:picakeep/network/base_comic.dart';
@@ -57,10 +60,18 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     with WidgetsBindingObserver, ExploreRouteRestoreMixin<ExploreResultPage> {
   final _scrollController = ScrollController();
   final _batchDownloadSession = BatchDownloadSession();
+  final _operationQueue = OperationQueueController();
+  final _queueHighlight = OperationQueueHighlightController();
+  final _queueToast = OperationQueueToastController();
+  final _queueTargetKeys = OperationQueueTargetKeys();
   final _pendingBatchKeys = <String>{};
   final _batchRequestVersions = <String, int>{};
   int _batchContextGeneration = 0;
   ExploreListController? _controller;
+
+  /// 最近一次渲染的列表条目：点击队列通知时按 session key 反查 index，
+  /// 懒加载列表里未构建的条目只能靠这份数据算滚动位置（53 号计划 D2）。
+  List<ExploreListItem> _lastRenderedItems = const <ExploreListItem>[];
 
   late ExploreOptions _options = widget.options;
   String? _error;
@@ -85,6 +96,9 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     _scrollController.dispose();
     _controller?.releaseSession();
     _controller?.dispose();
+    _operationQueue.dispose();
+    _queueHighlight.dispose();
+    _queueToast.dispose();
     _batchDownloadSession.dispose();
     QueryCollections.changes.removeListener(_applyBlocking);
     tagTranslationChanges.removeListener(_applyBlocking);
@@ -264,12 +278,24 @@ class _ExploreResultPageState extends State<ExploreResultPage>
             ),
         ],
       ),
-      body: _buildBody(context, descriptor, entry, needsLogin),
+      body: BatchDownloadOperationQueueBinding(
+        session: _batchDownloadSession,
+        queue: _operationQueue,
+        child: OperationQueueFeedbackHost(
+          controller: _operationQueue,
+          toastController: _queueToast,
+          bottomOffset: 12,
+          includeSafeArea: false,
+          onTapTask: _handleQueueTaskTap,
+          child: _buildBody(context, descriptor, entry, needsLogin),
+        ),
+      ),
       bottomNavigationBar: BatchDownloadActionBar(
         session: _batchDownloadSession,
         onCancel: _clearBatchSelection,
         onDownload: _enqueueBatchSelection,
         disableDownloadWhileResolving: true,
+        disableLegacyFeedback: true,
       ),
     );
   }
@@ -300,6 +326,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
       return const Center(child: CircularProgressIndicator());
     }
     final state = controller.state;
+    _lastRenderedItems = state.items;
     final source = _source!;
 
     return CoverMotionPageHost(
@@ -403,7 +430,14 @@ class _ExploreResultPageState extends State<ExploreResultPage>
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
           child: AnimatedBuilder(
             animation: _batchDownloadSession,
-            child: card,
+            child: OperationQueueItemHighlight(
+              key: _queueTargetKeys.keyFor(key),
+              controller: _queueHighlight,
+              targetKey: key,
+              radius: coverGeometry.radius,
+              inset: coverGeometry.inset,
+              child: card,
+            ),
             builder: (context, child) => BatchDownloadSelectionMarker(
               selected: _batchDownloadSession.contains(key),
               inset: coverGeometry.inset,
@@ -525,9 +559,7 @@ class _ExploreResultPageState extends State<ExploreResultPage>
           }
           return plan;
         } catch (error) {
-          if (isCurrent()) {
-            _showBatchMessage('读取作品信息失败：$error');
-          } else {
+          if (!isCurrent()) {
             discardIfStale();
           }
           rethrow;
@@ -544,34 +576,63 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   }
 
   Future<void> _enqueueBatchSelection() async {
-    final results = await _batchDownloadSession.enqueueAll(context: context);
-    if (!mounted || results.isEmpty) return;
-    final added = results.where((result) => result.wasEnqueued).length;
-    final alreadyPresent =
-        results.where((result) => result.alreadyPresent).length;
-    final failed = results.where((result) => !result.succeeded).length;
-    final firstFailure = results
-        .where((result) => !result.succeeded)
-        .map((result) => result.result.errorMessageWithoutNull)
-        .firstOrNull;
-    if (alreadyPresent == 0) {
-      _showBatchMessage(failed == 0
-          ? '已加入下载队列 $added 项'
-          : '已加入 $added 项，失败 $failed 项：${firstFailure ?? '请重试'}');
-      return;
-    }
-    final summary = <String>[];
-    if (added > 0) summary.add('已加入下载队列 $added 项');
-    summary.add('已存在 $alreadyPresent 项，未重复添加');
-    if (failed > 0) summary.add('失败 $failed 项');
-    final detail = failed > 0 ? '：${firstFailure ?? '请重试'}' : '';
-    _showBatchMessage('${summary.join('，')}$detail');
+    // 53 号计划 C4/C6：逐条准备/提交反馈由 `BatchDownloadOperationQueueBinding`
+    // 投影；页面不再弹旧的汇总 SnackBar，避免同屏双通道。
+    await _batchDownloadSession.enqueueAll(context: context);
   }
 
-  void _showBatchMessage(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
+  /// 点击队列条目：先弹轻提示（失败带原因），再做页内定位 + 呼吸闪烁。
+  void _handleQueueTaskTap(OperationQueueTask task) {
+    final detail = task.detail;
+    _queueToast.show(
+      detail == null || detail.isEmpty ? task.text : '${task.text} · $detail',
+      task.status,
     );
+    final key = task.targetKey;
+    if (key == null) return;
+    unawaited(_revealBatchItem(key));
+  }
+
+  /// 把 session key 定位到定高列表条目（53 号计划 D2）。
+  ///
+  /// 起始 offset 12 = ListView 上下 padding 8 + item 外层 vertical 4；之后按
+  /// 目标之前的条目高度累加。目标之前若存在屏蔽/翻译占位（高度不固定），
+  /// 放弃精确 offset 交给 [revealLazyItem] 估算 + 微调。
+  Future<bool> _revealBatchItem(String sessionKey) async {
+    if (!mounted) return false;
+    final source = _source;
+    if (source == null) return false;
+    final items = _lastRenderedItems;
+    final index = items.indexWhere(
+      (item) => _batchKey(source, item.comic) == sessionKey,
+    );
+    if (index < 0) return false;
+
+    var exactOffset = 12.0;
+    var exact = true;
+    for (var i = 0; i < index; i++) {
+      final item = items[i];
+      if (item.blockedBy != null) {
+        exact = false;
+        break;
+      }
+      exactOffset += onlineComicHeight(context, item.comic) + 8;
+    }
+
+    final revealed = await revealLazyItem(
+      controller: _scrollController,
+      index: index,
+      itemCount: items.length,
+      exactOffset: exact ? exactOffset : null,
+      targetKey: sessionKey,
+      isVisible: () => _queueTargetKeys.isBuilt(sessionKey),
+      contextOf: () => _queueTargetKeys.contextFor(sessionKey),
+    );
+    // 目标可能在滚动帧内才完成构建；等这一帧结束再发 token，避免高亮层
+    // 的 State 在 flash 之后才 init（S6 规定首次构建不补播）。
+    await SchedulerBinding.instance.endOfFrame;
+    _queueHighlight.flash(sessionKey);
+    return revealed;
   }
 
   Future<void> _openComic(ComicSource source, BaseComic comic) async {
