@@ -64,15 +64,47 @@ const int _coverProviderCacheLimit = 128;
 @visibleForTesting
 void clearOnlineCoverProviderCache() => _coverProviderCache.clear();
 
+/// 偏好类 cookie：会影响站点行为/内容警告，但不改变作品身份。
+///
+/// EH 的 `getCookies()` 会在每次 HTML 请求前后把 `nw` 写成 0/1（`sp` 随用户
+/// 内容过滤设置），若把它们算进封面身份摘要，滚动到分页边界时一次页面重建
+/// 就会让所有可见封面换身份、整块重建并闪一下（2026-12-03，16 号 §39/§40）。
+const Set<String> _volatileIdentityCookies = {'nw', 'sp'};
+
+/// 身份摘要用的请求头哈希（不用于实际请求）。
+///
+/// 与原始头不同，这里对 `Cookie` 头做稳定化：按 `name=value` 拆分、剔除
+/// [volatileIdentityCookies]、排序后再哈希；其余头按名称排序。实际发送的
+/// 请求头保持原样，鉴权不受影响。
 String _headersKey(Map<String, String> headers) {
-  final entries = headers.entries.toList()
-    ..sort((a, b) => a.key.compareTo(b.key));
-  return sha256
-      .convert(utf8.encode(jsonEncode([
-        for (final entry in entries) [entry.key, entry.value],
-      ])))
-      .toString();
+  final entries = <List<String>>[];
+  for (final entry in headers.entries) {
+    if (entry.key.toLowerCase() != 'cookie') {
+      entries.add([entry.key, entry.value]);
+      continue;
+    }
+    final pairs = <String>[];
+    for (final raw in entry.value.split(';')) {
+      final part = raw.trim();
+      if (part.isEmpty) continue;
+      final index = part.indexOf('=');
+      if (index <= 0) continue;
+      final name = part.substring(0, index).trim();
+      if (_volatileIdentityCookies.contains(name)) continue;
+      pairs.add('$name=${part.substring(index + 1).trim()}');
+    }
+    pairs.sort();
+    entries.add(['cookie', pairs.join('; ')]);
+  }
+  entries.sort((a, b) => a[0].compareTo(b[0]));
+  return sha256.convert(utf8.encode(jsonEncode(entries))).toString();
 }
+
+/// 测试用：暴露身份摘要算法，验证偏好 cookie/顺序不影响结果。
+@visibleForTesting
+String debugOnlineCoverHeadersKey(Map<String, String> headers) =>
+    _headersKey(headers);
+
 
 ImageProvider _cachedCoverProvider(String key, ImageProvider Function() build) {
   final cached = _coverProviderCache[key];
@@ -361,19 +393,11 @@ class OnlineComicListItem extends StatelessWidget {
         : Map<String, String>.unmodifiable(
             source.imageHeadersBuilder?.call(comic) ??
                 const <String, String>{});
-    // Local-data invalidation changes resolution, not the identity of the visible work.
-    final coverContentIdentity = [
-      source.key,
-      comic.id,
-      coverUrl,
-      coverAccount,
-      _headersKey(coverHeaders),
-      runtime?.scope,
-      requestCategory?.name,
-      CoverCache.instance.viewRevision,
-      App.serviceConfigVersion.value,
-      App.serviceRuntimeVersion.value,
-    ].join('|');
+    // 容器 key 只做「几何锚点」：用稳定作品键，不把请求头/版本等展示身份串
+    // 挂到 Container 上，否则任何身份抖动都会把整个封面子树（含 gapless/动效
+    // 状态）销毁重建（2026-12-03，16 号 §39/§40）。
+    final coverAnchorKey =
+        ValueKey<String>('online-cover-${source.key}-${comic.id}');
     String? observedBranch;
     final observationId = CoverObservation.enabled
         ? onlineCoverObservationId(source, comic)
@@ -422,7 +446,7 @@ class OnlineComicListItem extends StatelessWidget {
       imagePath: File(''),
       imageProvider: coverProvider,
       // Resolution may refresh after a download while this visible work keeps its frame identity.
-      coverKey: ValueKey<String>('online-cover-$coverContentIdentity'),
+      coverKey: coverAnchorKey,
       gaplessCoverPlayback: true,
       onCoverError: (error, _) =>
           reportOnlineCoverFailure(source, comic, error),

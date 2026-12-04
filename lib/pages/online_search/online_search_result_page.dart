@@ -1379,6 +1379,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final visibleItems = _visibleItems;
+    // 列表按「来源 + 作品 id」复用元素：屏蔽词过滤/切页导致中部增删时，
+    // 没有这份索引就会按位置错配、从变化点起整段重建封面（2026-12-03，16 号 §39/§40）。
+    final visibleIndexById = <String, int>{
+      for (var i = 0; i < visibleItems.length; i++)
+        'online-search-${_source.key}-${visibleItems[i].id}': i,
+    };
     final searchBarHeight =
         (MediaQuery.textScalerOf(context).scale(20) + 24).clamp(56.0, 112.0);
     _lastRenderedItems = List<BaseComic>.of(visibleItems);
@@ -1504,6 +1510,12 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                                               vertical: 8),
                                           itemCount: visibleItems.length +
                                               (_loading ? 1 : 0),
+                                          findChildIndexCallback: (key) {
+                                            if (key is ValueKey<String>) {
+                                              return visibleIndexById[key.value];
+                                            }
+                                            return null;
+                                          },
                                           itemBuilder: (context, index) {
                                             if (index >= visibleItems.length) {
                                               return const Padding(
@@ -1539,7 +1551,6 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                                                   downloadedTileIsDetailedMode,
                                             );
                                             final card = OnlineComicListItem(
-                                              key: itemKey,
                                               source: _source,
                                               comic: comic,
                                               onTap: () => _batchDownloadSession
@@ -1551,18 +1562,23 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
                                               onBatchDownload: () =>
                                                   _toggleBatchSelection(comic),
                                             );
-                                            return AnimatedBuilder(
-                                              animation: _batchDownloadSession,
-                                              child: card,
-                                              builder: (context, child) =>
-                                                  BatchDownloadSelectionMarker(
-                                                selected: _batchDownloadSession
-                                                    .contains(key),
-                                                inset: coverGeometry.inset,
-                                                radius: coverGeometry.radius,
-                                                coverKey:
-                                                    kBatchDownloadSelectionCoverKey,
-                                                child: child!,
+                                            // 根节点挂稳定 key，配合上面的 findChildIndexCallback 按作品复用；
+                                            // 否则 AnimatedBuilder 无 key，中部增删会错配重建（§39/§40）。
+                                            return KeyedSubtree(
+                                              key: itemKey,
+                                              child: AnimatedBuilder(
+                                                animation: _batchDownloadSession,
+                                                child: card,
+                                                builder: (context, child) =>
+                                                    BatchDownloadSelectionMarker(
+                                                  selected: _batchDownloadSession
+                                                      .contains(key),
+                                                  inset: coverGeometry.inset,
+                                                  radius: coverGeometry.radius,
+                                                  coverKey:
+                                                      kBatchDownloadSelectionCoverKey,
+                                                  child: child!,
+                                                ),
                                               ),
                                             );
                                           },
