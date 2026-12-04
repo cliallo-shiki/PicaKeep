@@ -13,10 +13,11 @@
 ///    且只有原 167/177 空占位的落点（新 222/109）落在预留区；
 /// 6. 语义抽查（不靠数字直觉）：标签族 / 漫画源派生槽 / 阅读器图像组 / 封面
 ///    动效组 / 95、96 原位 / 167、177 转预留，逐项按语义名断言；
-/// 7. `base.dart` 默认数组：227 项、226 为 `''`、43 个预留位为 `''`，并按映射
-///    抽样验证「值随语义搬到新位置、旧位置不再保留旧值」；版本常量在阶段二
-///    收尾已切到最终章 `'1'`，`'a1'` 仅作为历史过渡章保留（供迁移模块识别并
-///    升级阶段一产物）。
+/// 7. `base.dart` 默认数组：231 项、226 为 `''`、43 个预留位为 `''`、
+///    扩展槽 227..230 取默认值，并按映射
+///    抽样验证「值随语义搬到新位置、旧位置不再保留旧值」；57 计划把布局从 227
+///    扩到 231（版本章 `'2'`，扩展段 227..230）：14 段与 90 条映射不变，
+///    只追加扩展段与升章；`'a1'`/`'1'` 仅作为历史章保留（供迁移模块识别升级）。
 ///
 /// ## 来源与维护
 ///
@@ -275,13 +276,19 @@ void main() {
   });
 
   group('默认数组按映射搬值（base.dart）', () {
-    test('⑦ 227 项、版本槽为空、预留位为空、值随语义搬到新索引', () {
+    test('⑦ 231 项、版本槽为空、预留位为空、扩展槽取默认值、值随语义搬到新索引', () {
       final defaults = Appdata.defaultSettingsValues;
       expect(defaults, hasLength(kSettingsSlotCount));
       expect(defaults[kSettingsLayoutVersionSlot], '',
           reason: '默认数组 226 必须是空哨兵；写成当前章会让旧盘在补齐时被静默盖章');
       expect(defaults[95], '0', reason: '旧 95 保持新 95');
       expect(defaults[96], '0', reason: '旧 96 保持新 96');
+      // 57 计划扩展槽 227..230：默认值就是拍板值，且 209 预留仍为空。
+      expect(defaults[227], '0', reason: '227 计数行显示默认关');
+      expect(defaults[228], '0', reason: '228 单条文案显示默认关');
+      expect(defaults[229], '2000', reason: '229 完成停留默认 2000ms');
+      expect(defaults[230], '0', reason: '230 位置偏移默认 0dp');
+      expect(defaults[209], '', reason: '209 仍是外观与卡片段预留，不得被占用');
 
       // 抽样 14 项：新索引的默认值必须等于旧布局下对应旧索引的默认值。
       // 记录形式 (旧索引, 新索引, 期望默认值)，同时验证映射落点与搬值结果。
@@ -326,19 +333,106 @@ void main() {
     });
   });
 
-  group('布局常量（阶段二收尾）', () {
-    test('⑧ 227 槽 / 版本槽 226 / 当前章已切到最终章 "1"', () {
-      expect(kSettingsSlotCount, 227);
-      expect(kSettingsLayoutVersionSlot, 226);
+  group('扩展段（57 计划：226 版本槽之后的 227..230）', () {
+    test('⑨ 恰好 1 段：操作队列通知 227..230，4 活 + 0 预留', () {
+      expect(kSettingsLayoutExtensionSegments, hasLength(1));
+      final segment = kSettingsLayoutExtensionSegments.single;
+      expect(segment.name, '操作队列通知');
+      expect(segment.startSlot, 227);
+      expect(segment.endSlot, 230);
+      expect(segment.activeSlots, 4);
+      expect(segment.reservedSlots, 0);
+      expect(segment.length, 4);
+      expect(segment.activeEndSlot, 230,
+          reason: '4 个扩展槽全部在用，活槽区结束于 230');
+      expect(segment.reservedStartSlot, 231,
+          reason: '无预留段：reservedStartSlot = endSlot + 1，仅用于算术');
+      // 扩展段必须紧随版本槽、且不得与 14 段重叠。
+      expect(segment.startSlot, kSettingsLayoutVersionSlot + 1,
+          reason: '扩展段从版本槽 226 的下一位 227 开始');
+      expect(segment.endSlot, kSettingsSlotCount - 1,
+          reason: '扩展段结尾 = 总长 231 - 1');
+      for (final core in kSettingsLayoutSegments) {
+        expect(segment.startSlot > core.endSlot, isTrue,
+            reason: '扩展段不得与 14 段 ${core.name} 重叠');
+      }
+      // 扩展槽没有旧值来源，也不能被当成预留区。
+      for (var slot = 227; slot <= 230; slot++) {
+        expect(oldIndexOfNewSettingSlot(slot), isNull,
+            reason: '扩展槽 $slot 是 57 计划新增，没有旧索引来源');
+        expect(isSettingsLayoutReservedSlot(slot), isFalse,
+            reason: '扩展槽 $slot 是正式在用槽，不属于任何预留区');
+      }
+    });
+  });
 
-      // 阶段二收尾：当前章 = 最终章 '1'。`'a1'` 只作为历史过渡章保留，供迁移
-      // 模块识别阶段一产物并升级（计划 §6.2 补充规则 ④），本版不再产出。
-      expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV1);
-      expect(kCurrentSettingsLayoutVersion, '1');
+  group('覆盖判据（旧 227 包 vs 新 231 包）', () {
+    test('⑩ 旧 227 包对扩展槽 false；231 新包对扩展槽 true；226/209 恒 false',
+        () {
+      // 旧最终包（227+'1'）：covers 只认 ≤186 与 227 两个旧长度；扩展槽没有旧
+      // 索引来源 → false（导入时保本机）。
+      for (var slot = 227; slot <= 230; slot++) {
+        expect(
+          settingsPackageCoversNewSlot(slot, 227, isFinalNewLayout: false),
+          isFalse,
+          reason: '旧 227 最终包不得覆盖扩展槽 $slot',
+        );
+      }
+      // 当前新包（231+'2'）：rawLen 231 > 槽索引 → true。
+      for (var slot = 227; slot <= 230; slot++) {
+        expect(
+          settingsPackageCoversNewSlot(slot, kSettingsSlotCount,
+              isFinalNewLayout: true),
+          isTrue,
+          reason: '231 新包可以覆盖扩展槽 $slot',
+        );
+      }
+      // 版本槽 226 与 209 预留恒 false（任何包都不覆盖）。
+      expect(
+          settingsPackageCoversNewSlot(
+              kSettingsLayoutVersionSlot, kSettingsSlotCount),
+          isFalse);
+      expect(settingsPackageCoversNewSlot(209, 231), isFalse);
+      expect(settingsPackageCoversNewSlot(227, 186, isFinalNewLayout: false),
+          isFalse,
+          reason: '旧布局包（≤186）不得覆盖扩展槽');
+      // 旧 227 包对「有旧索引来源」的活槽仍按旧语义覆盖（不得整包跳过）。
+      expect(
+          settingsPackageCoversNewSlot(108, 227, isFinalNewLayout: false),
+          isTrue,
+          reason: '新 108 来自旧 172，227 项旧包仍有该旧槽');
+      expect(
+          settingsPackageCoversNewSlot(95, 227, isFinalNewLayout: false), isTrue,
+          reason: '前缀 0..94 任何旧包都恒等覆盖');
+      // 228..230 不是已知布局长度，防御性 false。
+      for (final badLen in <int>[187, 226, 228, 229, 230]) {
+        expect(settingsPackageCoversNewSlot(108, badLen), isFalse,
+            reason: '未知长度 $badLen 不得判为覆盖');
+      }
+    });
+  });
+
+  group('布局常量（57 计划：231 / 226 / "2"）', () {
+    test('⑧ 231 槽 / 版本槽固定 226 / 当前章 "2" / 历史章 "1" 与 "a1"', () {
+      expect(kSettingsSlotCount, 231);
+      expect(kSettingsLayoutVersionSlot, 226);
+      // 57 计划：当前章 = '2'；'1' 是 18 计划旧最终章（必须升级）；'a1' 是
+      // 阶段一历史过渡章。
+      expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV2);
+      expect(kCurrentSettingsLayoutVersion, '2');
+      expect(kSettingsLayoutVersionV1, '1');
+      expect(kSettingsLayoutVersionV2, '2');
+      expect(kSettingsLayoutPreviousSlotCount, 227);
       expect(kSettingsLayoutVersionIdentity, 'a1');
       expect(kCurrentSettingsLayoutVersion,
           isNot(kSettingsLayoutVersionIdentity),
           reason: '当前章与过渡章必须可区分：同值会让阶段二误把 a1 盘当最终布局跳过');
+      expect(kCurrentSettingsLayoutVersion, isNot(kSettingsLayoutVersionV1),
+          reason: '当前章必须与旧最终章可区分，否则 227 旧盘会被当当前布局跳过');
+      // 槽位结构：前缀 95 + 重排区 131 + 版本槽 1 + 扩展段 4 = 231。
+      expect(kSettingsLayoutPrefixLength, 95);
+      expect(kSettingsLayoutVersionSlot - kSettingsLayoutPrefixLength, 131);
+      expect(kSettingsSlotCount - kSettingsLayoutVersionSlot - 1, 4);
     });
   });
 }

@@ -2,7 +2,7 @@
 ///
 /// 验收语义：设置页各改一项 → 真实写盘 → 重启（重新 `readSettings`）→ 值保持。
 /// 本文件按**新布局索引**断言，并在用例名/注释里标出旧索引，覆盖跨模块的代表性
-/// 槽位；每个用例都额外断言布局仍是「227 项 + 版本章 `'1'`」。
+/// 槽位；每个用例都额外断言布局仍是「231 项 + 版本章 `'2'`」。
 ///
 /// ## 为什么走真实 `Appdata.readSettings` / `updateSettings` + 真实文件
 ///
@@ -15,7 +15,7 @@
 ///
 /// * `App.dataPath` / `cachePath` 是 `late final`，一个 isolate 只能初始化一次，
 ///   所以 `App.init(dataPathOverride:)` 放 `setUpAll`，每个用例由 `setUp` 清空
-///   数据根并重写一份「当前布局」磁盘夹具（227 项 + 226 == `'1'`）；
+///   数据根并重写一份「当前布局」磁盘夹具（231 项 + 226 == `'2'`）；
 /// * prefs 用 `SharedPreferences.setMockInitialValues` 的 InMemory store；
 ///   「重启」= `SettingsCommitCoordinator.debugResetAllPathState()` +
 ///   `SharedPreferences.resetStatic()`（保留 InMemory 镜像数据）+ 新建
@@ -36,6 +36,7 @@ import 'package:picakeep/foundation/explore/explore_cache_policy.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
@@ -45,10 +46,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 String _settingsPath() => '${App.dataPath}/settings';
 
-/// 「当前布局」磁盘夹具：227 项默认值 + 226 盖当前章 `'1'`。
+/// 「当前布局」磁盘夹具：231 项默认值 + 226 盖当前章 `'2'`。
 ///
 /// 18 计划后不能直接把 `Appdata().settings` 写盘：它的 226 是空串，冷读会判成
-/// 「227 + 空章」阻断态（计划 §6.2 表第 7 行）。本文件模拟的是「已完成迁移的
+/// 「231 + 空章」阻断态（计划 §6.2 表第 7 行）。本文件模拟的是「已完成迁移的
 /// 老用户盘」，正是冒烟要覆盖的起点。
 List<String> _currentLayoutFixture() {
   final values = List<String>.of(Appdata.defaultSettingsValues);
@@ -80,7 +81,7 @@ Future<Appdata> _restart() async {
   return _coldStart();
 }
 
-/// 布局终态断言：live 与磁盘都是 227 项 + 版本章 `'1'`。
+/// 布局终态断言：live 与磁盘都是 231 项 + 版本章 `'2'`。
 void _expectCurrentLayout(Appdata data) {
   expect(data.settings.length, kSettingsSlotCount);
   expect(data.settings[kSettingsLayoutVersionSlot],
@@ -163,8 +164,49 @@ void main() {
   });
 
   // ══════════════════════════════════════════════════════════════════════
-  // B. 阅读设置 reading_settings：阅读最大显示宽度（新 127 / 旧 116）
+  // F6. 操作队列通知 4 个扩展槽（227..230）：改值 → 写盘 → 重启保持
   // ══════════════════════════════════════════════════════════════════════
+
+  test('F6 操作队列通知四槽：改值 → 写盘 → 重启保持（默认关/关/2000/0）',
+      () async {
+    // 出厂默认值断言（57 计划 §3.2：计数行关、单条文案关、停留 2000ms、偏移 0）。
+    final fixture = _currentLayoutFixture();
+    expect(fixture[operationQueueShowCountsSettingIndex], '0');
+    expect(fixture[operationQueueShowSingleTextSettingIndex], '0');
+    expect(fixture[operationQueueCompletedRetentionSettingIndex], '2000');
+    expect(fixture[operationQueueBottomOffsetSettingIndex], '0');
+
+    final data = await _coldStart();
+    expect(data.settings.length, kSettingsSlotCount, reason: '231 项');
+    data.settings[operationQueueShowCountsSettingIndex] = '1';
+    data.settings[operationQueueShowSingleTextSettingIndex] = '1';
+    data.settings[operationQueueCompletedRetentionSettingIndex] = '5000';
+    data.settings[operationQueueBottomOffsetSettingIndex] = '16';
+    await data.updateSettings();
+    _expectCurrentLayout(data);
+
+    final disk = _readDiskSettings();
+    expect(disk[operationQueueShowCountsSettingIndex], '1');
+    expect(disk[operationQueueShowSingleTextSettingIndex], '1');
+    expect(disk[operationQueueCompletedRetentionSettingIndex], '5000');
+    expect(disk[operationQueueBottomOffsetSettingIndex], '16');
+
+    final restarted = await _restart();
+    expect(restarted.settings[operationQueueShowCountsSettingIndex], '1');
+    expect(restarted.settings[operationQueueShowSingleTextSettingIndex], '1');
+    expect(
+        restarted.settings[operationQueueCompletedRetentionSettingIndex], '5000');
+    expect(restarted.settings[operationQueueBottomOffsetSettingIndex], '16');
+
+    // 归一化：白名单外的时长脏值在写盘/冷读时回落 2000。
+    restarted.settings[operationQueueCompletedRetentionSettingIndex] = '9999';
+    await restarted.updateSettings();
+    expect(
+        _readDiskSettings()[operationQueueCompletedRetentionSettingIndex],
+        '2000',
+        reason: '白名单外时长在写盘前归一化回默认 2000');
+    _expectCurrentLayout(restarted);
+  });
 
   test('B reading_settings 阅读宽度（新 127 / 旧 116）：滑到 1400px → 写盘 → 重启保持',
       () async {
@@ -348,7 +390,7 @@ void main() {
   // H. 版本槽 226：任何普通 updateSettings 都不会改它
   // ══════════════════════════════════════════════════════════════════════
 
-  test('H 版本槽 226：连续多次普通写盘只写本次改动槽，版本章恒为 "1"', () async {
+  test('H 版本槽 226：连续多次普通写盘只写本次改动槽，版本章恒为当前章 "2"', () async {
     final data = await _coldStart();
     final before = _readDiskSettings();
     expect(before[kSettingsLayoutVersionSlot],

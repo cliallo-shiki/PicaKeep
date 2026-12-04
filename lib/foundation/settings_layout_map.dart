@@ -1,19 +1,28 @@
 /// 设置槽位布局的**唯一真相**：槽数 / 版本槽 / 旧→新真映射 / 反向表 /
-/// 14 段区划 / 43 个预留槽登记（18 计划：旧布局 185 → 新布局 227）。
+/// 14 段区划 / 43 个预留槽登记 / 226 之后的扩展段（18 计划：旧布局 185 → 新布局
+/// 227；57 计划：227 → **231**，新增扩展段 227..230「操作队列通知」）。
 ///
-/// ## 阶段归属（18 计划阶段二收尾，重要）
+/// ## 阶段归属（18 计划阶段二收尾 + 57 计划扩展，重要）
 ///
-/// 本文件是**阶段二的最终落码结果**：
-/// * [kOldToNewSettingsSlot] 是设计稿 §3 的 90 条**真映射**（不再是阶段一的
-///   占位表）；[kNewToOldSettingsSlot]、[kSettingsLayoutSegments]、
-///   [kSettingsLayoutReservedRanges] 同批落码；
-/// * `lib/base.dart` 的默认数组已按同一张表搬值（新索引 0..226 的完整新布局，
-///   值随语义移动、预留位与版本槽为 `''`）；
-/// * [kCurrentSettingsLayoutVersion] 已切到**最终章 `'1'`**
-///   （[kSettingsLayoutVersionV1]）：本版本产出的盘 = 227 项 + 已重排值 + `'1'`。
-///   阶段一过渡章 `'a1'`（[kSettingsLayoutVersionIdentity]）只作为**历史章保留**，
-///   供迁移模块识别阶段一产物并执行「真映射重排 + 盖 `'1'`」的唯一升级路径
-///   （计划 §6.2 补充规则 ④）。
+/// * [kOldToNewSettingsSlot] 是设计稿 §3 的 90 条**真映射**；
+///   [kNewToOldSettingsSlot]、[kSettingsLayoutSegments]、
+///   [kSettingsLayoutReservedRanges] 同批落码。**57 计划不改这四张表**：
+///   14 段仍是 95..225 的 88 活 + 43 预留，90 条映射与 43 个预留槽一项未动；
+/// * `lib/base.dart` 的默认数组按同一张表搬值，并在版本槽 226 之后**追加 4 个
+///   扩展槽**（227..230），总长 **231**；
+/// * [kCurrentSettingsLayoutVersion] = **`'2'`**（[kSettingsLayoutVersionV2]）：
+///   本版本产出的盘 = 231 项 + 已重排值 + `'2'`；
+/// * `'1'`（[kSettingsLayoutVersionV1]）是 18 计划产出的**旧最终布局**（227 项），
+///   必须由迁移模块识别并升级：它是 [kSettingsLayoutPreviousSlotCount] 项 + `'1'`；
+/// * 阶段一过渡章 `'a1'`（[kSettingsLayoutVersionIdentity]）只作为**历史章保留**，
+///   供迁移模块识别阶段一产物并执行「真映射重排 + 盖当前章」的唯一升级路径
+///   （18 计划 §6.2 补充规则 ④）。
+///
+/// ## 槽位结构（231 项）
+///
+/// 前缀 0..94（冻结，95 项）+ 重排区 95..225（131 项）+ 版本槽 226（1 项）+
+/// 扩展段 227..230（4 项）= 231。**版本槽固定 226、不随扩展后移**（57 计划拍板）；
+/// 因此「越界」一律按 `>= kSettingsSlotCount` 判断，并单独排除 226 这个版本槽。
 ///
 /// ## 来源（改表前必须对照）
 ///
@@ -22,18 +31,24 @@
 /// * §3.1「反向对照」→ [kNewToOldSettingsSlot]；
 /// * §2「新区划总表」→ [kSettingsLayoutSegments]；
 /// * §5「预留槽登记表」→ [kSettingsLayoutReservedRanges]。
+/// 扩展段（227..230）的来源是 `docs/计划/round-01/56-调研-操作通知设置项取号与落点.md`
+/// §9.2/§9.3 与 `57-计划-操作队列通知设置项.md` §7 A1。
 /// 默认值（各槽具体取值）的唯一权威是 `lib/base.dart`，本文件不重复登记默认值。
 ///
 /// ## 维护规则（057 R12，必须遵守）
 ///
 /// * 重排区 95..225 内，新功能**只能**占用本模块段尾的预留槽（模块内从低索引向
-///   高索引依次占用，保持尾部连续空位）；**不得跨模块插队**、**不得**追加到
-///   版本槽 226 之后（057 R6/R7/R8 的单模块取号规则受 R12 布局变更流程约束）；
+///   高索引依次占用，保持尾部连续空位）；**不得跨模块插队**、**不得**私开新槽
+///   （057 R6/R7/R8 的单模块取号规则受 R12 布局变更流程约束）；
+/// * **版本槽固定 226，扩展区 227..230 追加在其后；未来扩展继续向后追加**。
+///   新增扩展槽必须走一次布局版本变更（版本章递增）、在
+///   [kSettingsLayoutExtensionSegments] 登记，并同步 `kSettingsSlotCount`；
+///   扩展段不参与 14 段 95..225 的算术；
 /// * 预留耗尽 → 按 057 R12 重新走一次布局变更（整段扩容、版本章递增
 ///   `'2'`/`'3'`…），或优先把多项合并进一个版本化 JSON 槽，不得私开新槽；
 /// * 占用预留前，先在 057 登记表登记「索引 / 键名 / 默认值 / 类型 / 归属计划 /
 ///   状态」（R7/R1/R9），再改代码；未登记的占用视为违规；
-/// * 任何槽位增删都必须同步本文件的四张表、`lib/base.dart` 默认数组与
+/// * 任何槽位增删都必须同步本文件的表、`lib/base.dart` 默认数组与
 ///   `test/settings_layout_map_test.dart`（正反表互逆 + 段表算术会拦下漏改）；
 /// * 前缀 0..94 是冻结区：索引、语义、默认值一律不动，也不经过映射表；
 /// * 「某个旧布局/迁移动视图的包是否包含某新槽」**只能**用
@@ -42,31 +57,50 @@
 ///   反向逻辑（审查 M3）。
 library;
 
-/// 设置槽位总数（18 计划：185 → 227）。
+/// 设置槽位总数（18 计划：185 → 227；57 计划：227 → 231）。
 ///
-/// 布局 = 前缀 0..94（冻结，95 项）+ 重排区 95..225（131 项）+ 版本槽 226。
-/// 226 之后不允许再追加；预留耗尽须按 057 R12 重新走一次布局变更。
-const int kSettingsSlotCount = 227;
+/// 布局 = 前缀 0..94（冻结，95 项）+ 重排区 95..225（131 项）+ 版本槽 226
+/// （1 项）+ 扩展段 227..230（4 项）= 231。版本槽固定 226，扩展槽追加在其后；
+/// 再要新增槽位须按 057 R12 重新走一次布局变更（版本章递增）。
+const int kSettingsSlotCount = 231;
 
-/// layoutVersion 槽位索引（永远是数组最后一位）。
+/// 18 计划产出的**旧最终布局**长度（227 项，值已在新索引、版本章 `'1'`）。
+///
+/// 57 计划把总长扩到 231 后，现网用户盘仍是「227 项 + `'1'`」。迁移模块必须
+/// 把它识别为 [SettingsPackageLayout.previousFinalLayout] 并升级为 231 + `'2'`，
+/// **不能当未知长度阻断**（否则所有老用户无法启动）。导入侧也用它区分
+/// 「旧最终 227 包」（4 个扩展槽保本机）与「新 231 包」（4 槽可覆盖）。
+const int kSettingsLayoutPreviousSlotCount = 227;
+
+/// layoutVersion 槽位索引（**固定 226，不随扩展后移**）。
+///
+/// 57 计划起布局 = 版本槽 226 + 扩展段 227..230，因此本槽不再是数组最后一位。
+/// 所有「越界」判断必须用 `>= kSettingsSlotCount`（231）并**单独排除**本槽；
+/// 用 `>= kSettingsLayoutVersionSlot` 会把扩展槽误判成越界（57 计划 §9 风险 1）。
 ///
 /// **只有布局迁移模块可以写这个槽**：`readSettings` / `updateSettings` /
 /// `readDataFromJson` / 导入导出 / 任何归一化与补齐一律不得写它（计划 §6.1 步骤
 /// 1.3 与 §6.2 补充规则 ⑦）。默认值 `''` 表示「未盖章」，不是任何合法版本。
 const int kSettingsLayoutVersionSlot = 226;
 
-/// 最终新布局版本章（阶段二起 = [kCurrentSettingsLayoutVersion]）。
+/// 旧最终布局版本章（18 计划产出，227 项；**本版必须升级**）。
 ///
-/// 磁盘数组为 227 项且版本槽 == `'1'` 时，表示已按 90 条真映射完成重排。
-/// 阶段二起本文件不再声明「未来章」：任何既非 `''`、也非 `'a1'`/`'1'` 的版本
-/// 值都按未知版本阻断留证（计划 §6.2 表第 8 行）。
+/// 磁盘数组为 227 项且版本槽 == `'1'` 时，表示已按 90 条真映射完成重排，但还
+/// 缺少 4 个扩展槽（227..230）且版本章未升级。57 计划起它不再是当前布局，
+/// 迁移模块必须识别并升级为 231 + `'2'`（[kCurrentSettingsLayoutVersion]）。
 const String kSettingsLayoutVersionV1 = '1';
+
+/// 当前布局版本章（57 计划起 = `'2'`；231 项）。
+///
+/// 磁盘数组为 [kSettingsSlotCount]（231）项且版本槽 == `'2'` 时才是当前布局。
+/// 版本章与长度必须成对判读：231 + `'1'`/`'a1'`/`''` 等组合一律非法。
+const String kSettingsLayoutVersionV2 = '2';
 
 /// 阶段一过渡章（**历史章，本版本不再产出**）：磁盘 227 项、但值仍在旧索引位置。
 ///
-/// 保留它只为让迁移模块**识别阶段一产物**并升级：阶段二首次启动读到
-/// `227 + 'a1'` 时必须按 [kOldToNewSettingsSlot] 真映射重排、盖
-/// [kSettingsLayoutVersionV1] 并写备份（计划 §6.2 表 `'a1'` 行 / 补充规则 ④）。
+/// 保留它只为让迁移模块**识别阶段一产物**并升级：读到 `227 + 'a1'` 时必须按
+/// [kOldToNewSettingsSlot] 真映射重排、盖 [kCurrentSettingsLayoutVersion] 并写
+/// 备份（18 计划 §6.2 表 `'a1'` 行 / 补充规则 ④）。
 /// 若把 `'a1'` 当成「已是当前布局」跳过，90 个旧值就会留在旧索引被新常量静默
 /// 错读——这正是阶段一必须用过渡章而不是直接盖 `'1'` 的原因（审查 M1）。
 /// **最终盘不得停留在该章**。
@@ -94,19 +128,21 @@ const int kSettingsGuideCompletionSlot = 223;
 
 /// 当前构建使用的布局版本章（阶段切换的唯一开关，迁移模块的盖章与判读只认它）。
 ///
-/// **阶段二起 = [kSettingsLayoutVersionV1]（`'1'`）**：90 条真映射已在
-/// `lib/base.dart` 默认数组与各 `*SettingIndex` 常量中落定，本版本产出的盘就是
-/// 「227 项 + 已重排值 + `'1'`」的最终布局。
+/// **当前 = [kSettingsLayoutVersionV2]（`'2'`）**：57 计划把布局从 227 扩到 231
+/// （版本槽 226 之后追加扩展段 227..230），90 条真映射与 14 段维持不变。本版本
+/// 产出的盘就是「231 项 + 已重排值 + 扩展槽默认值 + `'2'`」。
 ///
-/// 为什么阶段一曾用 [kSettingsLayoutVersionIdentity]（`'a1'`）：阶段一的默认
-/// 数组还是「旧值原位」的恒等布局，若当时直接盖 `'1'`，阶段二的判读会把
-/// 「227 + `'1'`」当成最终布局跳过重排 → 90 个旧值留在旧索引被新常量静默错读
-/// （审查 M1）。过渡章让「恒等布局」与「最终布局」在盘上可区分。
+/// 历史章：
+/// * [kSettingsLayoutVersionV1]（`'1'`）= 18 计划的旧最终布局（227 项），**必须
+///   升级**为 231 + `'2'`（长度 [kSettingsLayoutPreviousSlotCount]，不是未知布局）；
+/// * [kSettingsLayoutVersionIdentity]（`'a1'`）是阶段一恒等过渡章；阶段一的默认
+///   数组是「旧值原位」布局，若当时直接盖 `'1'`，阶段二的判读会把「227 + `'1'`」
+///   当成最终布局跳过重排 → 90 个旧值留在旧索引被新常量静默错读（审查 M1）。
+///   过渡章让「恒等布局」与「最终布局」在盘上可区分，本版仍要把它升级到 `'2'`。
 ///
-/// 现在切换为 `'1'` 之后：`'a1'` 只作为**历史过渡章**留在
-/// [kSettingsLayoutVersionIdentity]，由迁移模块识别阶段一产物并执行「真映射
-/// 重排 + 盖 `'1'`」的唯一升级路径（计划 §6.2 表 `'a1'` 行 / 补充规则 ④）。
-const String kCurrentSettingsLayoutVersion = kSettingsLayoutVersionV1;
+/// 版本章与数组长度必须**成对判读**：231 只认 `'2'`；227 认 `'1'`（旧最终）与
+/// `'a1'`（过渡）；其余长度 + 章节组合一律阻断留证。
+const String kCurrentSettingsLayoutVersion = kSettingsLayoutVersionV2;
 
 /// 旧索引 → 新索引（设计稿 §3 的 90 条**真映射**，旧索引升序排列）。
 ///
@@ -196,6 +232,9 @@ const Map<int, int> kNewToOldSettingsSlot = <int, int>{
 /// 落在同一段内。段表只描述**新布局**区划，不参与索引映射，用途是：
 /// * 作为「新功能只能占本模块预留、不得插队」的维护依据；
 /// * 作为 `test/settings_layout_map_test.dart` 的段算术校验输入。
+///
+/// 57 计划起的 226 扩展段（[kSettingsLayoutExtensionSegments]）复用同一类型，
+/// 但它们不参与 14 段的 88/43/131 算术。
 class SettingsLayoutSegment {
   const SettingsLayoutSegment({
     required this.name,
@@ -214,16 +253,19 @@ class SettingsLayoutSegment {
   /// 段结束新索引（含）。
   final int endSlot;
 
-  /// 本段在用槽数（已落语义的槽；14 段合计必须为 88）。
+  /// 本段在用槽数（已落语义的槽；14 段合计必须为 88，扩展段不计入）。
   final int activeSlots;
 
-  /// 本段可占用预留槽数（含原空占位转正；14 段合计必须为 43）。
+  /// 本段可占用预留槽数（含原空占位转正；14 段合计必须为 43，扩展段不计入）。
   final int reservedSlots;
 
   /// 段长（= 结束 - 起始 + 1，必须等于 [activeSlots] + [reservedSlots]）。
   int get length => endSlot - startSlot + 1;
 
   /// 本段预留区起始索引（预留区连续排在段尾）。
+  ///
+  /// 无预留段（扩展段）该值为 `endSlot + 1`，例如 227..230 的扩展段得到 231
+  /// ——只用于算术一致性断言，不代表 231 是存在的槽。
   int get reservedStartSlot => endSlot - reservedSlots + 1;
 
   /// 本段在用槽区结束索引（含）。预留区从它的下一位开始。
@@ -236,7 +278,8 @@ class SettingsLayoutSegment {
 /// * 活槽合计 88 = 90 旧槽 - 旧 167/177 两个空占位；旧 95/96 虽索引不变，仍
 ///   属于本表第 1 段（95..107）的在用槽；
 /// * 预留合计 43 = 新增 41 + 原空占位转正 2（177→109、167→222）；
-/// * 88 + 43 = 131 = 95..225 的槽数；版本槽 226 不属于任何段。
+/// * 88 + 43 = 131 = 95..225 的槽数；版本槽 226 与扩展段 227..230 都不属于
+///   本表（57 计划把 4 个扩展槽登记在 [kSettingsLayoutExtensionSegments]）。
 ///
 /// 第 1 段名称带括号说明（含权限/目录用法），是为了与设计稿 §2 / §5 的口径一致：
 /// 旧 101/102/151 并入本地库模块，不单独成段。
@@ -339,6 +382,27 @@ const List<SettingsLayoutSegment> kSettingsLayoutSegments =
     endSlot: 225,
     activeSlots: 3,
     reservedSlots: 4,
+  ),
+];
+
+/// **226 版本槽之后**的扩展段（不属于 14 段 95..225 的模块区划）。
+///
+/// 57 计划把布局从 227 扩到 231：版本槽固定 226，4 个「操作队列通知」槽追加为
+/// 扩展段 227..230（4 活 + 0 预留）。扩展段的语义与 [kSettingsLayoutSegments]
+/// 相同（段内活槽连续排在段首、预留连续排在段尾），但**不参与** 14 段的算术
+/// 校验（14 段仍是 88 活 + 43 预留 = 131，覆盖 95..225），也不出现在
+/// [kSettingsLayoutReservedRanges]（无预留槽）。
+///
+/// 维护规则：新增扩展槽必须走一次布局版本变更（`kSettingsSlotCount` + 版本章递增）、
+/// 在这里登记，并同步 `lib/base.dart` 默认数组；不得私开未登记槽位（057 R12）。
+const List<SettingsLayoutSegment> kSettingsLayoutExtensionSegments =
+    <SettingsLayoutSegment>[
+  SettingsLayoutSegment(
+    name: '操作队列通知',
+    startSlot: 227,
+    endSlot: 230,
+    activeSlots: 4,
+    reservedSlots: 0,
   ),
 ];
 
@@ -496,12 +560,20 @@ const List<SettingsLayoutReservedRange> kSettingsLayoutReservedRanges =
 /// * 重排区：查 [kNewToOldSettingsSlot]；
 /// * 预留槽（含 109 / 222 两个「空占位转正」）：`null` —— 它们业务上是预留位，
 ///   反查表里的 109→177 / 222→167 只为与正向表严格互逆，**不得**当成旧值来源；
-/// * 版本槽 226 与越界索引：`null`（版本章不是设置值，也没有旧来源）。
+/// * 版本槽 226：`null`（版本章不是设置值，也没有旧来源）；
+/// * 扩展段 227..230：`null` —— 它们是 57 计划新增的槽，`kNewToOldSettingsSlot`
+///   里没有对应键（`Map<int, int>` 缺失键自动返回 null），本函数只是提前判越界；
+/// * 越界索引：`null`。
+///
+/// **越界上界是 [kSettingsSlotCount]（231）而不是版本槽 226**：版本槽固定在 226、
+/// 扩展槽在其后，用 `>= kSettingsLayoutVersionSlot` 会把 227..230 误判成越界
+/// （57 计划 §9 风险 1）。所以这里必须显式单独排除 226。
 ///
 /// 计划 §6.3 步骤 2.1 要求本函数只允许以本表为唯一来源：导入覆盖判据
 /// （[settingsPackageCoversNewSlot]）与后续 journal 旧家族映射都复用它。
 int? oldIndexOfNewSettingSlot(int newIndex) {
-  if (newIndex < 0 || newIndex >= kSettingsLayoutVersionSlot) return null;
+  if (newIndex < 0 || newIndex >= kSettingsSlotCount) return null;
+  if (newIndex == kSettingsLayoutVersionSlot) return null;
   if (newIndex < kSettingsLayoutPrefixLength) return newIndex;
   if (isSettingsLayoutReservedSlot(newIndex)) return null;
   return kNewToOldSettingsSlot[newIndex];
@@ -525,7 +597,7 @@ bool isSettingsLayoutReservedSlot(int newIndex) {
 /// ## 判据只用「原始包长度 + 索引查表」
 ///
 /// **为什么不能用 `mapped.length`**：旧包（95 / 177 / 179 / 181 / 185 等历史长度）
-/// 生成新布局取值视图后一律被补成 227 项，`mapped.length > newIndex` 会恒真——
+/// 生成新布局取值视图后一律被补成 231 项，`mapped.length > newIndex` 会恒真——
 /// 白名单高号槽会被默认值覆盖本机、短包保护也会全部失效（审查 M3）。原始长度
 /// 才保留「包里到底有没有这一项」的语义；取值走新布局视图 `mapped[newIndex]`。
 /// **两者严格分开，任何「包内是否包含」的判断都不得看视图长度。**
@@ -534,24 +606,27 @@ bool isSettingsLayoutReservedSlot(int newIndex) {
 /// * 前缀 0..94（冻结区）：任何布局都索引恒等 → `importedRawLen > newIndex`；
 /// * 预留槽（[isSettingsLayoutReservedSlot]）与版本槽 226：`false`（没有可导入
 ///   语义，默认值恒为 `''`）；
-/// * 旧布局（≤185 / 186 引导标记盘 / `isFinalNewLayout: false` 的 `'a1'` 过渡包）：
-///   [newIndex] 经反向表找旧索引；没有旧来源（新布局新增槽）→ `false`；否则
-///   `importedRawLen > 旧索引`（例如新 108 对应旧 172，181 项包 → `181 > 172`）；
-/// * 最终新布局包（227 + `'1'`）：`importedRawLen > newIndex`。注意是 `>` 不是
-///   `>=`：227 项包里 226 是版本槽，最后一个设置槽是 225。
+/// * 旧布局（≤185 / 186 引导标记盘 / `isFinalNewLayout: false` 的 `'a1'` 过渡包
+///   与 `227+'1'` 旧最终包）：[newIndex] 经反向表找旧索引；没有旧来源（新布局
+///   新增槽、57 计划扩展槽 227..230）→ `false`；否则 `importedRawLen > 旧索引`
+///   （例如新 108 对应旧 172，181 项包 → `181 > 172`）；
+/// * 当前新布局包（231 + `'2'`）：`importedRawLen > newIndex`。注意是 `>` 不是
+///   `>=`：231 项包里 226 是版本槽、最后一个设置槽是 230。
 ///
-/// [isFinalNewLayout] 省略时按长度推断（`importedRawLen >= 227` 视为最终新布局）。
-/// **`'a1'` 过渡包长度同样是 227、但值仍在旧索引位置，调用方必须显式传 `false`**，
-/// 否则新布局新增的预留槽会被误判成「包内已有」。
+/// [isFinalNewLayout] 省略时按长度推断（`importedRawLen >= kSettingsSlotCount`
+/// 视为当前新布局）。**长度 227 的两种包（`'a1'` 过渡包与 `'1'` 旧最终包）值语义
+/// 完全不同，调用方必须显式传 `false`**，否则扩展槽/预留槽会被误判成「包内已有」。
 ///
-/// 187..226 不是任何已知历史布局能产生的长度（调用方应先拒绝该包）；这里与
-/// 其它无法证明的输入一样防御性返回 `false`，绝不猜覆盖关系。
+/// 旧包分支允许的长度只有 ≤186 与 227；187..226 / 228..230 / >231 都不是任何
+/// 已知历史布局能产生的长度（调用方应先拒绝该包）；这里与其它无法证明的输入一样
+/// 防御性返回 `false`，绝不猜覆盖关系。
 bool settingsPackageCoversNewSlot(
   int newIndex,
   int importedRawLen, {
   bool? isFinalNewLayout,
 }) {
-  if (newIndex < 0 || newIndex >= kSettingsLayoutVersionSlot) return false;
+  if (newIndex < 0 || newIndex >= kSettingsSlotCount) return false;
+  if (newIndex == kSettingsLayoutVersionSlot) return false;
   if (newIndex < kSettingsLayoutPrefixLength) return importedRawLen > newIndex;
   if (isSettingsLayoutReservedSlot(newIndex)) return false;
 
@@ -559,8 +634,11 @@ bool settingsPackageCoversNewSlot(
   if (finalNew) {
     return importedRawLen >= kSettingsSlotCount && importedRawLen > newIndex;
   }
-  // 旧布局 / 186 / 'a1'：只认识 ≤186 与 227 两个长度；187..226 防御性拒绝。
+  // 旧布局 / 186 / `'a1'`（227）/ 旧最终 227：只认识 ≤186 与 227 两个长度。
+  // 227 旧最终包没有扩展槽 227..230（oldIndex 为 null → false），因此 4 个
+  // 操作队列通知槽保持本机值；其余旧槽仍按旧索引表判覆盖。
   if (importedRawLen > kSettingsLegacyWithGuideMarkerLength &&
+      importedRawLen != kSettingsLayoutPreviousSlotCount &&
       importedRawLen != kSettingsSlotCount) {
     return false;
   }

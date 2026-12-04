@@ -72,6 +72,7 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_library_settings.dart'
     show localComicPathsSettingIndex, originalDownloadDirSettingIndex;
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
@@ -159,6 +160,13 @@ List<String> _localFixture() {
   values[205] = 'local-reserved-205'; // 封面动效段预留槽（不在白名单）
   values[kSettingsGuideCompletionSlot] = 'local-guide-223'; // 223 = 引导标记落点
   values[aiIndexUserOnlySettingIndex] = '0'; // 185 = AI 消息索引槽（默认 '1'）
+
+  // 57 计划扩展槽四槽（227..230）：与默认值不同 → 旧 227 包不得覆盖它们，
+  // 231 新包才可覆盖；「保本机 / 生效」两侧都有鉴别力。
+  values[operationQueueShowCountsSettingIndex] = '1'; // 默认 '0'
+  values[operationQueueShowSingleTextSettingIndex] = '1'; // 默认 '0'
+  values[operationQueueCompletedRetentionSettingIndex] = '5000'; // 默认 '2000'
+  values[operationQueueBottomOffsetSettingIndex] = '16'; // 默认 '0'
   return values;
 }
 
@@ -382,6 +390,10 @@ void _expectHighSlotsKept(List<String> settings, List<String> local) {
     185, // AI 消息索引（旧 141；186 分支修复的哨兵）
     223, // 引导完成标记落点（导入侧不导入）
     205, // 封面动效段预留槽
+    227, // 57 计划扩展槽：旧包没有这些槽 → 保本机
+    228,
+    229,
+    230,
   ];
   for (final index in <int>[
     ...slots,
@@ -534,9 +546,9 @@ void main() {
       );
       expect(
         kUserDataImportableHighSettings.keys.toSet(),
-        <int>{108, 137, 191},
+        <int>{108, 137, 191, 227, 228, 229, 230},
         reason: 'JM 编码 108（旧 172）/ 收藏查询顺序 137（旧 173）/ '
-            '中文思考 191（旧 174）',
+            '中文思考 191（旧 174）+ 57 计划操作队列通知四槽 227..230',
       );
       expect(kPicacomicSettingsPrefixLength, kSettingsLayoutPrefixLength);
       expect(kSettingsLayoutPrefixLength, 95);
@@ -555,11 +567,17 @@ void main() {
       // 前缀恒等。
       expect(oldIndexOfNewSettingSlot(0), 0);
       expect(oldIndexOfNewSettingSlot(94), 94);
-      // 预留槽 / 版本槽没有可导入语义。
+      // 预留槽 / 版本槽没有可导入语义；57 计划扩展槽没有旧值来源。
       expect(oldIndexOfNewSettingSlot(109), isNull);
       expect(oldIndexOfNewSettingSlot(222), isNull);
       expect(oldIndexOfNewSettingSlot(223), isNull);
       expect(oldIndexOfNewSettingSlot(kSettingsLayoutVersionSlot), isNull);
+      for (final slot in <int>[227, 228, 229, 230]) {
+        expect(oldIndexOfNewSettingSlot(slot), isNull,
+            reason: '57 计划扩展槽 $slot 没有旧索引来源（旧包不得覆盖）');
+      }
+      expect(oldIndexOfNewSettingSlot(kSettingsSlotCount), isNull,
+          reason: '越界上界必须是 kSettingsSlotCount（231），不是版本槽 226');
     });
 
     test('95 短包对白名单/派生槽没有覆盖权（若用 mapped.length 会恒真 → M3 回归）',
@@ -603,39 +621,55 @@ void main() {
         settingsPackageCoversNewSlot(95, 95, isFinalNewLayout: false),
         isFalse,
       );
-      // 227 最终新包按新索引判断；版本槽 / 预留槽永不覆盖。
+      // 231 当前新包按新索引判断；版本槽 / 预留槽 / 扩展槽边界。
       expect(
-        settingsPackageCoversNewSlot(221, 227, isFinalNewLayout: true),
+        settingsPackageCoversNewSlot(221, kSettingsSlotCount,
+            isFinalNewLayout: true),
         isTrue,
       );
       expect(
-        settingsPackageCoversNewSlot(kSettingsLayoutVersionSlot, 227,
-            isFinalNewLayout: true),
+        settingsPackageCoversNewSlot(kSettingsLayoutVersionSlot,
+            kSettingsSlotCount, isFinalNewLayout: true),
         isFalse,
       );
       expect(
-        settingsPackageCoversNewSlot(109, 227, isFinalNewLayout: true),
+        settingsPackageCoversNewSlot(109, kSettingsSlotCount,
+            isFinalNewLayout: true),
         isFalse,
         reason: '109 = 原 177 空占位转预留，不得被包内默认值覆盖',
       );
       expect(
-        settingsPackageCoversNewSlot(222, 227, isFinalNewLayout: true),
+        settingsPackageCoversNewSlot(222, kSettingsSlotCount,
+            isFinalNewLayout: true),
         isFalse,
         reason: '222 = 原 167 空占位转预留，不得被包内默认值覆盖',
       );
-      // 187..226 不是已知历史布局能产生的长度：防御性 false（调用方先拒绝）。
-      expect(
-        settingsPackageCoversNewSlot(221, 200, isFinalNewLayout: false),
-        isFalse,
-      );
-      expect(
-        settingsPackageCoversNewSlot(221, 226, isFinalNewLayout: false),
-        isFalse,
-      );
+      // 57 计划：扩展槽 227..230 对 231 新包 true、对旧 227 最终包 false。
+      for (final slot in <int>[227, 228, 229, 230]) {
+        expect(
+          settingsPackageCoversNewSlot(slot, kSettingsSlotCount,
+              isFinalNewLayout: true),
+          isTrue,
+          reason: '231 新包覆盖扩展槽 $slot',
+        );
+        expect(
+          settingsPackageCoversNewSlot(slot, kSettingsLayoutPreviousSlotCount,
+              isFinalNewLayout: false),
+          isFalse,
+          reason: '227 旧最终包不得覆盖扩展槽 $slot（保本机）',
+        );
+      }
+      // 187..226 / 228..230 不是已知历史布局能产生的长度：防御性 false。
+      for (final badLen in <int>[200, 226, 228, 229, 230]) {
+        expect(
+          settingsPackageCoversNewSlot(221, badLen, isFinalNewLayout: false),
+          isFalse,
+        );
+      }
     });
 
-    test('§6.2/§6.3 包布局判读：95/186 → 旧布局，227+"1" → 最终，227+""/187..226/>227 → null',
-        () {
+    test('§6.2/§6.3 包布局判读：95/186 → 旧，227+"1" → 旧最终，227+"a1" → 过渡，'
+        '231+"2" → 当前；其余 null', () {
       expect(inspectSettingsPackageLayout(_legacyFixture(95)),
           SettingsPackageLayout.legacy);
       expect(inspectSettingsPackageLayout(_legacyFixture(181)),
@@ -649,29 +683,57 @@ void main() {
                   guideMarker: '1')),
           SettingsPackageLayout.legacyWithGuideMarker);
 
+      // 231 + '2' = 当前布局（新包）。
       final finalNew = _defaults()
-        ..[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1;
+        ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+      expect(finalNew, hasLength(kSettingsSlotCount));
       expect(inspectSettingsPackageLayout(finalNew),
           SettingsPackageLayout.finalNewLayout);
 
-      final transition = _legacyFixture(185)
-        ..addAll(List<String>.filled(kSettingsSlotCount - kSettingsLegacyLayoutLength,
-            ''))
+      // 227 + '1' = 18 计划旧最终布局（57 计划新增识别；否则旧备份整包被跳过）。
+      final previousFinal = _defaults()
+          .take(kSettingsLayoutPreviousSlotCount)
+          .toList()
+        ..[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1;
+      expect(previousFinal, hasLength(kSettingsLayoutPreviousSlotCount));
+      expect(inspectSettingsPackageLayout(previousFinal),
+          SettingsPackageLayout.previousFinalLayout);
+
+      // 227 + 'a1' = 阶段一恒等过渡盘（构造 227 项再盖章，避免旧「185+41=226」差一错误）。
+      final transition = _defaults()
+          .take(kSettingsLayoutPreviousSlotCount)
+          .toList()
         ..[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionIdentity;
-      expect(transition, hasLength(kSettingsSlotCount));
+      expect(transition, hasLength(kSettingsLayoutPreviousSlotCount));
       expect(inspectSettingsPackageLayout(transition),
           SettingsPackageLayout.transitionIdentity);
 
-      // 未盖章 / 未知章 / 187..226 / >227 一律 null（调用方告警并保留本机）。
+      // 未盖章 / 未知章 / 长度与章错配 / 187..226 / 228..230 / >231 → null。
       expect(
           inspectSettingsPackageLayout(
               _defaults()..[kSettingsLayoutVersionSlot] = ''),
-          isNull);
+          isNull,
+          reason: '231 + 空章非法');
       expect(
           inspectSettingsPackageLayout(
               _defaults()..[kSettingsLayoutVersionSlot] = 'future'),
           isNull);
-      for (final length in <int>[187, 200, 226, 228]) {
+      expect(
+          inspectSettingsPackageLayout(
+              _defaults()..[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1),
+          isNull,
+          reason: '231 + "1" 是长度与章错配，必须拒绝');
+      expect(
+          inspectSettingsPackageLayout(previousFinal
+            ..[kSettingsLayoutVersionSlot] = ''),
+          isNull,
+          reason: '227 + 空章非法');
+      expect(
+          inspectSettingsPackageLayout(previousFinal
+            ..[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion),
+          isNull,
+          reason: '227 + "2" 是长度与章错配，必须拒绝');
+      for (final length in <int>[187, 200, 226, 228, 230]) {
         expect(
           inspectSettingsPackageLayout(List<String>.filled(length, '')),
           isNull,
@@ -1053,7 +1115,11 @@ void main() {
   group('E. 227 项新包', () {
     test('A5⑤ 227+"1" 导出→导入 roundtrip：导出 227 项含版本章；覆盖域字段一致、226 保持本机',
         () async {
-      final original = _localFixture();
+      final original = _localFixture()
+        ..[operationQueueShowCountsSettingIndex] = '1'
+        ..[operationQueueShowSingleTextSettingIndex] = '1'
+        ..[operationQueueCompletedRetentionSettingIndex] = '5000'
+        ..[operationQueueBottomOffsetSettingIndex] = '16';
       await _writeLocalDisk(original);
 
       final exportPath = p.join(_packageDir!.path, 'roundtrip.picadata');
@@ -1063,14 +1129,18 @@ void main() {
 
       final exported = _packageSettings(await File(exportPath).readAsBytes());
       expect(exported, hasLength(kSettingsSlotCount),
-          reason: '导出侧不做转换：新备份永远 227 项');
-      expect(exported[kSettingsLayoutVersionSlot], kSettingsLayoutVersionV1,
-          reason: '新备份自带版本章 "1"');
+          reason: '导出侧不做转换：新备份永远 231 项');
+      expect(exported[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion,
+          reason: '新备份自带当前版本章 "2"');
 
       // 换一份本机盘再导入：覆盖域（前缀非保护 + 白名单三槽 + 221）必须回到包内值。
       final mutated = _localFixture()
         ..[0] = 'mutated-0'
         ..[5] = 'mutated-5'
+        ..[operationQueueShowCountsSettingIndex] = '0'
+        ..[operationQueueShowSingleTextSettingIndex] = '0'
+        ..[operationQueueCompletedRetentionSettingIndex] = '2000'
+        ..[operationQueueBottomOffsetSettingIndex] = '0'
         ..[jmDownloadImageEncodingSettingIndex] =
             JmDownloadImageEncoding.legacyJpeg.value
         ..[favoriteQueryDisplayOrderSettingIndex] =
@@ -1104,9 +1174,22 @@ void main() {
       expect(settings[comicSourceSettingsIndex],
           original[comicSourceSettingsIndex],
           reason: '227+"1" 包的 221 原样生效（fromSettings→encode 等价）');
+      // 57 计划 MF-2：231 新包必须让 4 个扩展槽按包值覆盖（正向证据）。
+      expect(settings[operationQueueShowCountsSettingIndex],
+          original[operationQueueShowCountsSettingIndex],
+          reason: '231 新包：计数行显示槽按包值覆盖');
+      expect(settings[operationQueueShowSingleTextSettingIndex],
+          original[operationQueueShowSingleTextSettingIndex],
+          reason: '231 新包：单条文案显示槽按包值覆盖');
+      expect(settings[operationQueueCompletedRetentionSettingIndex],
+          original[operationQueueCompletedRetentionSettingIndex],
+          reason: '231 新包：完成停留时长槽按包值覆盖');
+      expect(settings[operationQueueBottomOffsetSettingIndex],
+          original[operationQueueBottomOffsetSettingIndex],
+          reason: '231 新包：通知位置偏移槽按包值覆盖');
       expect(settings[kSettingsLayoutVersionSlot],
           kCurrentSettingsLayoutVersion,
-          reason: '版本章不随 roundtrip 改变（同为 "1"）');
+          reason: '版本章不随 roundtrip 改变（同为 "2"）');
     });
 
     test('A5③ 227+"1" 包的 226 不进导入 patch：本机 226 保持 "a1"（可观测证明）',
@@ -1117,9 +1200,9 @@ void main() {
         ..[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionIdentity;
       await _writeLocalDisk(local);
 
-      final pkg = _defaults();
+      final pkg = _defaults().take(kSettingsLayoutPreviousSlotCount).toList();
       _fillPackagePrefix(pkg);
-      pkg[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1; // 全 227 项新包
+      pkg[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1; // 全 227 项旧最终包
       pkg[jmDownloadImageEncodingSettingIndex] =
           JmDownloadImageEncoding.losslessPng.value;
       pkg[favoriteQueryDisplayOrderSettingIndex] =
@@ -1127,7 +1210,7 @@ void main() {
       pkg[aiChineseReasoningSettingIndex] = '1';
       pkg[comicSourceSettingsIndex] = _packageComicSourceJson();
       pkg[160] = '1'; // 非白名单高区：包内值不得覆盖
-      expect(pkg, hasLength(kSettingsSlotCount));
+      expect(pkg, hasLength(kSettingsLayoutPreviousSlotCount));
 
       final result = await _importPackage(pkg, name: 'new227-chapter');
       expect(result.ok, isTrue,

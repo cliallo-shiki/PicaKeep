@@ -102,12 +102,25 @@ String sanitizeOperationQueueText(String value) {
 /// 6. [dispose] 取消全部计时器，dispose 后的调用静默返回。
 class OperationQueueController extends ChangeNotifier {
   OperationQueueController({
-    this.successRetention = const Duration(seconds: 2),
+    Duration successRetention = const Duration(seconds: 2),
     this.exitDuration = const Duration(milliseconds: 240),
-  });
+  }) : _successRetention = successRetention;
 
   /// 完成项的停留时长；到点后开始退场。
-  final Duration successRetention;
+  ///
+  /// 57 计划起由宿主按「操作队列通知」设置同步（见 [setSuccessRetention]）；
+  /// 直接读属性得到当前生效值。
+  Duration get successRetention => _successRetention;
+  Duration _successRetention;
+
+  /// 设置完成项停留时长（只影响之后开始的完成计时，不回溯已启动的计时器）。
+  ///
+  /// 不主动 notifyListeners：宿主通常在 build 期同步该值，触发通知会造成构建期
+  /// setState；下一次 build 会读到最新值。
+  void setSuccessRetention(Duration duration) {
+    if (_disposed || duration <= Duration.zero) return;
+    _successRetention = duration;
+  }
 
   /// 退场动画时长；控制器在动画结束后才从模型删除任务。
   final Duration exitDuration;

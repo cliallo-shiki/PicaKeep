@@ -1536,7 +1536,7 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
           body: BatchDownloadOperationQueueBinding(
             session: _batchDownloadSession,
             queue: _operationQueue,
-            child: OperationQueueFeedbackHost(
+            child: OperationQueueFeedbackHostFromApp(
               controller: _operationQueue,
               toastController: _queueToast,
               bottomOffset: 12,

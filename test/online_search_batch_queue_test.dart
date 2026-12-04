@@ -179,6 +179,9 @@ void main() {
     PixivBookmarkStateStore.shared.clear();
     originalSources = List<ComicSource>.of(ComicSource.sources);
     originalSettings = List<String>.of(appdata.settings);
+    // 57 计划：页面测试显式打开计数行 / 单条文案（出厂默认关），保持既有文案断言。
+    appdata.settings[227] = '1';
+    appdata.settings[228] = '1';
     appdata.searchHistory.clear();
     appdata.blockingKeyword.clear();
     appdata.settings[25] = '0'; // 连续模式：普通列表 / 瀑布流走懒加载分支。

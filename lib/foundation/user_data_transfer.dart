@@ -36,9 +36,12 @@
 ///    与原项目 PicaComic 曾是同一份数组，所以数组格式导入只覆盖 `0..94` 的前缀
 ///    外加下表的高号白名单，**保留 PicaKeep 自己新增的那些**。
 ///    包内数组可能是**任意历史布局**（旧长度 ≤186 / `227+'a1'` 过渡盘 /
-///    `227+'1'` 新盘）：取值一律先转成新布局视图再读，**「包内是否真有某一项」
-///    一律用原始包长度 + 索引查表判断**（18 计划 §6.3 步骤 2.4 / 审查 M3；
-///    绝不能用补齐后的视图长度——那会让白名单与短包保护全部失真）。
+///    `227+'1'` 旧最终盘 / `231+'2'` 当前盘）：取值一律先转成新布局视图再读，
+///    **「包内是否真有某一项」一律用原始包长度 + 索引查表判断**（18 计划 §6.3
+///    步骤 2.4 / 审查 M3；绝不能用补齐后的视图长度——那会让白名单与短包保护
+///    全部失真）。57 计划把布局扩到 231 并追加 4 个「操作队列通知」扩展槽
+///    （227..230）：只有 231 新包会覆盖这 4 槽；旧 227 最终包与更旧包都保持
+///    本机值（`settingsPackageCoversNewSlot` 的旧分支对 227..230 返回 false）。
 ///    原项目包里的 `settings` 位于 appdata **对象**内
 ///    （`{settings, firstUse, blockingKeywords, favoriteTags}`）；对象格式的
 ///    设置**不导入**（槽位含义不完全对应），只导入同一对象里的屏蔽词/收藏标签。
@@ -47,7 +50,7 @@
 ///    `kUserDataImportProtectedSettings`；146（Pixiv 专属下载目录，旧 152）在
 ///    前缀之外且不在导入白名单里，结构上不会被写。
 ///    导出侧不做转换：直接把磁盘 `settings` 原样改名打包，因此产物永远是当前
-///    布局的 227 项（含版本章 226）；226 在导入侧永远不写。
+///    布局的 231 项（含版本章 226）；226 在导入侧永远不写。
 ///
 /// 4. **不含下载**
 ///    按需求不打包 `download.db` 与漫画文件。导入时若包里意外带了下载数据，
@@ -90,13 +93,16 @@ import 'package:picakeep/foundation/local_favorite_groups_transfer.dart';
 import 'package:picakeep/foundation/local_library_settings.dart'
     show originalDownloadDirSettingIndex, localComicPathsSettingIndex;
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart'
     show
         kSettingsLayoutPrefixLength,
+        kSettingsLayoutPreviousSlotCount,
         kSettingsLayoutVersionSlot,
         kSettingsLayoutVersionV1,
+        kSettingsLayoutVersionV2,
         kSettingsSlotCount,
         settingsPackageCoversNewSlot;
 import 'package:picakeep/foundation/settings_layout_migration.dart';
@@ -135,6 +141,10 @@ const Map<int, String> kUserDataImportableHighSettings = <int, String>{
   jmDownloadImageEncodingSettingIndex: 'JM 下载图片编码',
   favoriteQueryDisplayOrderSettingIndex: '收藏查询显示字段顺序',
   aiChineseReasoningSettingIndex: '请求中文 AI 思考',
+  operationQueueShowCountsSettingIndex: '操作队列通知-计数行显示',
+  operationQueueShowSingleTextSettingIndex: '操作队列通知-单条文案显示',
+  operationQueueCompletedRetentionSettingIndex: '操作队列通知-完成停留时长',
+  operationQueueBottomOffsetSettingIndex: '操作队列通知-位置偏移',
 };
 
 /// 「本应用下载目录」设置槽（settings[22]）。
@@ -886,22 +896,24 @@ class UserDataTransfer {
   /// "看起来生效、实际不准"的值，产品上决定只提示、不覆盖；同一份 appdata 里的
   /// 屏蔽词 / 收藏标签由 [_importOriginalProjectCollections] 单独导入。
   ///
-  /// ## 布局兼容（18 计划 §6.2 / §6.3 步骤 2.4，审查 M3）
+  /// ## 布局兼容（18 计划 §6.2 / §6.3 步骤 2.4，审查 M3；57 计划扩到 231）
   ///
   /// 包内 `settings` 可能是任意历史布局，取值/判覆盖分两条**互不混用**的轨道：
-  /// * **取值视图 `mapped`**：227 项新布局视图，由
+  /// * **取值视图 `mapped`**：231 项新布局视图，由
   ///   [mapImportedSettingsToCurrentLayout] 统一生成（旧布局/186/`'a1'` 包按
-  ///   90 条真映射搬值；`227+'1'` 包原样）；只能用来**取值/提交**；
+  ///   90 条真映射搬值；`227+'1'` 旧最终包复制 0..225、4 个扩展槽取基座默认；
+  ///   `231+'2'` 包原样）；只能用来**取值/提交**；
   /// * **原始长度 `importedRawLen`**：「包里到底有没有这一项」的唯一依据，全部
   ///   交给 [settingsPackageCoversNewSlot] 查表判断。
   ///
-  /// **绝不能用 `mapped.length` 判覆盖**：映射会把 95/181 等旧包补成 227 项，
+  /// **绝不能用 `mapped.length` 判覆盖**：映射会把 95/181 等旧包补成 231 项，
   /// 用它比长度会恒真——白名单高槽被默认值覆盖本机、短包保护全部失效（M3）。
   /// 重排前这里直接用 `imported.length` 与新索引常量比较，重排后常量已经是
-  /// 新索引（108/137/191/221），必须改为「原始长度 + 索引查表」。
+  /// 新索引（108/137/191/221/227..230），必须改为「原始长度 + 索引查表」。
   ///
-  /// 判读失败（损坏 / `227+''` / 未知章 / 187..226 / 元素非 String）→ **该包
-  /// 设置不导入并告警，保留本机**，不中断其它数据的导入（§6.2 补充规则 ⑤）。
+  /// 判读失败（损坏 / `231+非'2'` / `227+''` / 未知章 / 187..226 / 228..230 /
+  /// 元素非 String）→ **该包设置不导入并告警，保留本机**，不中断其它数据的导入
+  /// （§6.2 补充规则 ⑤）。
   ///
   /// 本文件只表达需要变化的槽位；实际持久化统一交给
   /// [Appdata.settingsCommit] 的共享提交协调器。
@@ -957,17 +969,19 @@ class UserDataTransfer {
     final importedRawLen = values.length;
     final layout = inspectSettingsPackageLayout(values);
     if (layout == null) {
-      final chapter = importedRawLen == kSettingsSlotCount
+      final chapter = importedRawLen == kSettingsSlotCount ||
+              importedRawLen == kSettingsLayoutPreviousSlotCount
           ? '、版本章 "${values[kSettingsLayoutVersionSlot]}"'
           : '';
       warnings.add('跳过 设置（包内 settings 原始长度 $importedRawLen$chapter 不是'
-          '已知布局：既非旧布局（≤186）也非 227 + "$kSettingsLayoutVersionV1"；'
-          '保留本机设置）');
+          '已知布局：既非旧布局（≤186），也非 227 + "$kSettingsLayoutVersionV1"'
+          '（18 计划旧最终）或 $kSettingsSlotCount + "$kSettingsLayoutVersionV2"'
+          '（当前）；保留本机设置）');
       return;
     }
     final isFinalNewLayout = layout == SettingsPackageLayout.finalNewLayout;
 
-    // 取值视图：以当前 227 默认数组为基座，只搬包内真有的旧值；**不含版本章
+    // 取值视图：以当前 231 默认数组为基座，只搬包内真有的旧值；**不含版本章
     // 写入**（226 只有迁移模块能写，导入 patch 结构上也不会包含它）。
     final mapped = mapImportedSettingsToCurrentLayout(
       raw: values,
@@ -1019,6 +1033,30 @@ class UserDataTransfer {
           normalizeAiChineseReasoningEnabled(
               mapped[aiChineseReasoningSettingIndex]);
     }
+    // 57：操作队列通知 4 槽（227..230）。**只有 231 新包**的 covers 为 true；
+    // 旧 227 最终包 / ≤186 / 'a1' 包的 covers 恒 false（旧分支的 227..230 没有
+    // 旧索引来源），因此这 4 槽保持本机值——这是「旧备份不得把新设置冲成默认」
+    // 的关键（57 计划 §9 风险 8）。
+    if (covers(operationQueueShowCountsSettingIndex)) {
+      patch[operationQueueShowCountsSettingIndex] =
+          normalizeOperationQueueShowCounts(
+              mapped[operationQueueShowCountsSettingIndex]);
+    }
+    if (covers(operationQueueShowSingleTextSettingIndex)) {
+      patch[operationQueueShowSingleTextSettingIndex] =
+          normalizeOperationQueueShowSingleText(
+              mapped[operationQueueShowSingleTextSettingIndex]);
+    }
+    if (covers(operationQueueCompletedRetentionSettingIndex)) {
+      patch[operationQueueCompletedRetentionSettingIndex] =
+          normalizeOperationQueueCompletedRetention(
+              mapped[operationQueueCompletedRetentionSettingIndex]);
+    }
+    if (covers(operationQueueBottomOffsetSettingIndex)) {
+      patch[operationQueueBottomOffsetSettingIndex] =
+          normalizeOperationQueueBottomOffset(
+              mapped[operationQueueBottomOffsetSettingIndex]);
+    }
 
     // 180/182/183（旧 132/137/180）与其余高号槽一律不出现于 patch —— 见常量注释。
     for (final index in kUserDataImportProtectedSettings.keys) {
@@ -1051,7 +1089,8 @@ class UserDataTransfer {
     details.add('设置（覆盖前 $coveredPrefix 项与 $coveredHigh 个同版本高号项，'
         '保留本机 $protectedKept 个受保护槽及其余新增项；'
         '下载目录、原应用下载目录、本地漫画路径与强制登录保留本机值；'
-        '包内 settings 原始长度 $importedRawLen，覆盖判据按原始长度 + 索引查表）');
+        '包内 settings 原始长度 $importedRawLen，覆盖判据按原始长度 + 索引查表；'
+        '4 个操作队列通知槽仅在 $kSettingsSlotCount 新包覆盖）');
   }
 
   /// 原项目对象格式 `appdata` 里的屏蔽词与收藏标签并入 `QueryCollections`。
@@ -1229,9 +1268,9 @@ class UserDataTransfer {
   ///
   /// ## 入参区分（18 计划 §6.3 步骤 2.4，M3）
   ///
-  /// * [imported]：包内 settings 的**新布局取值视图**（227 项，只用于取值/重算）；
+  /// * [imported]：包内 settings 的**新布局取值视图**（231 项，只用于取值/重算）；
   /// * [importedRawLen]：包的**原始长度**，是「包内是否真有某项」的唯一判据依据；
-  /// * [isFinalNewLayout]：包是否为 `227+'1'` 最终新布局（`'a1'` 过渡包必须传
+  /// * [isFinalNewLayout]：包是否为 `231+'2'` 当前新布局（`'a1'` 过渡包必须传
   ///   false，否则新布局新增预留槽会被误判成「包内已有」）。
   ///
   /// **两者不得混用**：视图只取值，判覆盖一律用原始长度 + 索引查表。
@@ -1291,7 +1330,7 @@ class UserDataTransfer {
   ///
   /// ## 为什么「包内有没有」必须用**原始包长度**
   ///
-  /// 这里收到的是 `imported` = 新布局取值视图（227 项），它的长度恒为 227。
+  /// 这里收到的是 `imported` = 新布局取值视图（231 项），它的长度恒为 231。
   /// 旧实现直接比 `imported.length <= comicSourceSettingsIndex`（旧常量 171）——
   /// 那在"包内数组"语义下等价于"包内没有派生槽"；重排后常量变成新 221，再比
   /// 视图长度会恒假，短包保护全部失效。因此：
@@ -1388,6 +1427,25 @@ class UserDataTransfer {
     ensureLength(aiChineseReasoningSettingIndex);
     merged[aiChineseReasoningSettingIndex] = normalizeAiChineseReasoningEnabled(
         merged[aiChineseReasoningSettingIndex]);
+    // 57：操作队列通知 4 槽（227..230）做值域归一化。仅当包内真带这 4 项
+    // （231 新包）时 patch 才会写入包值；这里对 merged（最新权威 + 本次 patch）
+    // 再归一化一次，保证任何脏值（手改包 / 旧默认空串）都落回合法档位。
+    ensureLength(operationQueueShowCountsSettingIndex);
+    merged[operationQueueShowCountsSettingIndex] =
+        normalizeOperationQueueShowCounts(
+            merged[operationQueueShowCountsSettingIndex]);
+    ensureLength(operationQueueShowSingleTextSettingIndex);
+    merged[operationQueueShowSingleTextSettingIndex] =
+        normalizeOperationQueueShowSingleText(
+            merged[operationQueueShowSingleTextSettingIndex]);
+    ensureLength(operationQueueCompletedRetentionSettingIndex);
+    merged[operationQueueCompletedRetentionSettingIndex] =
+        normalizeOperationQueueCompletedRetention(
+            merged[operationQueueCompletedRetentionSettingIndex]);
+    ensureLength(operationQueueBottomOffsetSettingIndex);
+    merged[operationQueueBottomOffsetSettingIndex] =
+        normalizeOperationQueueBottomOffset(
+            merged[operationQueueBottomOffsetSettingIndex]);
   }
 
   /// 共用 cookie 库分发到各源独立库。

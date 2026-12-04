@@ -28,6 +28,8 @@ class _CapsuleFixture {
     this.scale = 1,
     this.brightness = Brightness.light,
     this.onTap,
+    this.showCounts = false,
+    this.showSingleText = false,
   });
 
   List<OperationQueueTask> tasks;
@@ -36,6 +38,8 @@ class _CapsuleFixture {
   final double scale;
   final Brightness brightness;
   final ValueChanged<OperationQueueTask>? onTap;
+  final bool showCounts;
+  final bool showSingleText;
   late StateSetter change;
 
   Future<void> pump(WidgetTester tester) async {
@@ -61,6 +65,8 @@ class _CapsuleFixture {
                   tasks: tasks,
                   reducedMotion: reduced,
                   onTapTask: onTap ?? (_) {},
+                  showCounts: showCounts,
+                  showSingleText: showSingleText,
                 ),
               ),
             );
@@ -188,6 +194,7 @@ void main() {
         tasks: [_task(1, text: '正在准备下载')],
         reduced: true,
         onTap: (task) => tapped = task,
+        showSingleText: true,
       );
       await fixture.pump(tester);
       expect(find.byKey(const ValueKey('operation-queue-single-text')),
@@ -220,6 +227,7 @@ void main() {
                     tasks: [_task(1, text: '等待')],
                     reducedMotion: true,
                     onTapTask: (_) {},
+                    showSingleText: true,
                   ),
                 ),
               ),
@@ -241,6 +249,7 @@ void main() {
           _task(2, status: OperationQueueStatus.completed, settledSequence: 1),
         ],
         reduced: true,
+        showCounts: true,
       );
       await fixture.pump(tester);
       expect(find.byKey(const ValueKey('operation-queue-single-text')),
@@ -268,6 +277,7 @@ void main() {
           size: Size(width, width == 812 ? 375 : 720),
           scale: 2,
           reduced: true,
+          showCounts: true,
         );
         await fixture.pump(tester);
         var visible = 0;

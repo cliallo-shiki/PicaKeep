@@ -68,6 +68,9 @@ import 'package:picakeep/foundation/download_export/download_export_preferences.
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
+// 57 计划 D：操作队列通知 4 个扩展槽（227..230）的索引常量与合法值域，
+// 供本库根与 part 子页 `operation_queue_notification_settings_page.dart` 共用。
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
@@ -121,6 +124,8 @@ part 'waterfall_tag_settings.dart';
 part 'cover_motion_settings_page.dart';
 part 'network_settings.dart';
 part 'ai_settings_page.dart';
+// 57 计划 D2：「设置 → 外观 → 操作队列通知」子页。
+part 'operation_queue_notification_settings_page.dart';
 
 void refreshLocalDataCaches() {
   // Managers are reinitialized in place so mounted widgets never observe
@@ -736,6 +741,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 },
               ),
             ),
+          // 57 计划 D1：操作队列通知的 4 个可配置项收进独立子页。它只影响
+          // 悬浮胶囊（53 号）的显示，属于显示类设置，所以入口放在「外观」页
+          // 末尾；不能和深色/高刷新率混在同一组（那两个是整页外观）。
+          SettingsTitle('通知'.tl),
+          NewPageSetting(
+            title: '操作队列通知'.tl,
+            page: const OperationQueueNotificationSettingsPage(),
+          ),
           Padding(
             padding:
                 EdgeInsets.only(bottom: MediaQuery.of(context).padding.bottom),

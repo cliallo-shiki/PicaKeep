@@ -195,6 +195,9 @@ void main() {
 
   setUp(() {
     PixivBookmarkStateStore.shared.clear();
+    // 57 计划：页面测试显式打开计数行 / 单条文案（出厂默认关），保持既有文案断言。
+    appdata.settings[227] = '1';
+    appdata.settings[228] = '1';
     originalSources = List<ComicSource>.of(ComicSource.sources);
     ComicSource.sources
       ..clear()

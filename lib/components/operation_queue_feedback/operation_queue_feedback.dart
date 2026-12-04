@@ -16,6 +16,7 @@ library;
 export 'operation_queue_capsule.dart';
 export 'operation_queue_highlight.dart';
 export 'operation_queue_host.dart';
+export 'operation_queue_host_from_app.dart';
 export 'operation_queue_light_toast.dart';
 export 'operation_queue_model.dart';
 export 'operation_queue_reveal.dart';

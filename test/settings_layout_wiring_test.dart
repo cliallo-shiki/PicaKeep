@@ -43,11 +43,11 @@ import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 阶段二：旧布局 → `'1'` 的备份文件名（计划 §6.8 第 2 行）。
-const String _legacyBackupFileName = 'settings.pre-layout-v1.bak';
+/// 57 计划（231 布局）：旧布局 → 当前布局的备份文件名。
+const String _legacyBackupFileName = 'settings.pre-layout-v2.bak';
 
-/// 阶段二：阶段一过渡盘 `'a1'` → `'1'` 的备份文件名（计划 §6.8 第 3 行）。
-const String _transitionBackupFileName = 'settings.pre-layout-v1.from-a1.bak';
+/// 57 计划：阶段一过渡盘 `'a1'` → 当前布局的备份文件名。
+const String _transitionBackupFileName = 'settings.pre-layout-v2.from-a1.bak';
 
 /// 旧重排区上界（旧索引 95..184；185 及以上不是旧重排区）。
 const int _legacyMappedStart = 95;
@@ -250,9 +250,7 @@ void main() {
     expect(data.settings, hasLength(kSettingsSlotCount));
     expect(data.settings[kSettingsLayoutVersionSlot],
         kCurrentSettingsLayoutVersion,
-        reason: '全新安装必须采纳迁移模块盖章的返回值（计划步骤 1.3 第 4/7 条）');
-    expect(data.settings[kSettingsLayoutVersionSlot], '1',
-        reason: '阶段二起当前章必须是最终章 "1"');
+        reason: '全新安装必须采纳迁移模块盖章的返回值（计划步骤 1.3 第 4/7 条）；57 计划后当前章为 "2"');
     // 全新安装没有源数组，不写备份（计划 §6.8：全新安装不产生备份）。
     expect(File(_backupPath(_legacyBackupFileName)).existsSync(), isFalse,
         reason: '全新安装不得写迁移备份');
@@ -270,7 +268,7 @@ void main() {
       expect(disk, hasLength(kSettingsSlotCount));
       expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion,
           reason: '未采纳返回值时首次写盘会落成 227 + 空章 —— 下次启动即阻断（S6/A2③）');
-      expect(disk[kSettingsLayoutVersionSlot], '1');
+      expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion);
     }
 
     if (_diskExists()) {
@@ -388,8 +386,9 @@ void main() {
     await data.readSettings(prefs);
 
     expect(data.settings, hasLength(kSettingsSlotCount));
-    expect(data.settings[kSettingsLayoutVersionSlot], '1',
-        reason: 'a1 过渡盘必须升级到最终章 "1"，绝不能被当「已是当前布局」跳过');
+    expect(data.settings[kSettingsLayoutVersionSlot],
+        kCurrentSettingsLayoutVersion,
+        reason: 'a1 过渡盘必须升级到当前章 "2"，绝不能被当「已是当前布局」跳过');
     expect(data.settings[kSettingsLayoutVersionSlot],
         isNot(kSettingsLayoutVersionIdentity));
     // 抽验真映射落点。
@@ -403,7 +402,7 @@ void main() {
     expect(data.settings[kSettingsGuideCompletionSlot], 'guide-a1');
     // 磁盘权威同步升级 + from-a1 备份。
     final disk = _readDiskArray();
-    expect(disk[kSettingsLayoutVersionSlot], '1');
+    expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion);
     expect(disk[180], 'transition-132');
     expect(disk[185], 'transition-141');
     expect(disk[kSettingsGuideCompletionSlot], 'guide-a1');

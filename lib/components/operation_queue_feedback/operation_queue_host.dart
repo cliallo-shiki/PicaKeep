@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 
 import 'operation_queue_capsule.dart';
 import 'operation_queue_light_toast.dart';
@@ -29,6 +30,7 @@ class OperationQueueFeedbackHost extends StatefulWidget {
     this.bottomBarHeight = 0,
     this.includeSafeArea = false,
     this.avoidViewInsets = true,
+    this.notificationSettings,
     required this.onTapTask,
   });
 
@@ -54,6 +56,12 @@ class OperationQueueFeedbackHost extends StatefulWidget {
   /// 是否在键盘弹出时继续上移。
   final bool avoidViewInsets;
 
+  /// 「操作队列通知」四项设置（计数行/单条文案/完成停留时长/位置偏移）。
+  ///
+  /// 为空时使用出厂默认（与 [OperationQueueNotificationSettings] 的默认构造一致）；
+  /// 生产入口由 `OperationQueueFeedbackHostFromApp` 从 `appdata.settings` 注入。
+  final OperationQueueNotificationSettings? notificationSettings;
+
   final ValueChanged<OperationQueueTask> onTapTask;
 
   @override
@@ -66,8 +74,13 @@ class _OperationQueueFeedbackHostState
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final notificationSettings = widget.notificationSettings ??
+        const OperationQueueNotificationSettings();
     // 宿主每次 build 都把 reducedMotion 同步进控制器：退场动画立即结束。
     widget.controller.setAnimationsDisabled(media.disableAnimations);
+    // 57 计划 E2：完成停留时长按设置同步（只影响之后开始的完成计时）。
+    widget.controller
+        .setSuccessRetention(notificationSettings.completedRetention);
 
     return Stack(
       fit: StackFit.expand,
@@ -81,7 +94,11 @@ class _OperationQueueFeedbackHostState
               final keyboard =
                   widget.avoidViewInsets ? media.viewInsets.bottom : 0.0;
               final bottom = math.min(
-                safe + widget.bottomBarHeight + keyboard + widget.bottomOffset,
+                safe +
+                    widget.bottomBarHeight +
+                    keyboard +
+                    widget.bottomOffset +
+                    notificationSettings.bottomOffsetExtra,
                 math.max(0.0, constraints.maxHeight - 64),
               );
               return Padding(
@@ -129,6 +146,9 @@ class _OperationQueueFeedbackHostState
                                   tasks: tasks,
                                   reducedMotion: media.disableAnimations,
                                   onTapTask: widget.onTapTask,
+                                  showCounts: notificationSettings.showCounts,
+                                  showSingleText:
+                                      notificationSettings.showSingleText,
                                 ),
                               ),
                           ],

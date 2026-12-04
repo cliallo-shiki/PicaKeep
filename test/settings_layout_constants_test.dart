@@ -38,6 +38,7 @@ import 'package:picakeep/foundation/pixiv_bookmark_feedback_settings.dart';
 import 'package:picakeep/foundation/pixiv_detail_feed_settings.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/foundation/pixiv_library.dart';
+import 'package:picakeep/foundation/operation_queue_notification_settings.dart';
 import 'package:picakeep/foundation/reader_background.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
@@ -739,6 +740,35 @@ void main() {
     ]);
   });
 
+  group('57 计划扩展段四常量（operation_queue_notification_settings.dart）', () {
+    _defineSlotTests(const <_SlotExpectation>[
+      _SlotExpectation(
+        semantic: '操作队列通知-计数行显示',
+        constantName: 'operationQueueShowCountsSettingIndex',
+        actual: operationQueueShowCountsSettingIndex,
+        expected: 227,
+      ),
+      _SlotExpectation(
+        semantic: '操作队列通知-单条文案显示',
+        constantName: 'operationQueueShowSingleTextSettingIndex',
+        actual: operationQueueShowSingleTextSettingIndex,
+        expected: 228,
+      ),
+      _SlotExpectation(
+        semantic: '操作队列通知-完成停留时长',
+        constantName: 'operationQueueCompletedRetentionSettingIndex',
+        actual: operationQueueCompletedRetentionSettingIndex,
+        expected: 229,
+      ),
+      _SlotExpectation(
+        semantic: '操作队列通知-位置偏移',
+        constantName: 'operationQueueBottomOffsetSettingIndex',
+        actual: operationQueueBottomOffsetSettingIndex,
+        expected: 230,
+      ),
+    ]);
+  });
+
   group('导入保护表 / 白名单键集（user_data_transfer.dart）', () {
     test('保护表 = {180,182,183,22,13,90,91}（新布局索引）', () {
       expect(
@@ -748,10 +778,11 @@ void main() {
       );
     });
 
-    test('高号白名单 = {108,137,191}（JM 编码 / 收藏查询顺序 / 中文思考）', () {
+    test('高号白名单 = {108,137,191,227,228,229,230}（JM 编码 / 收藏查询顺序 / '
+        '中文思考 + 操作队列通知四槽）', () {
       expect(
         kUserDataImportableHighSettings.keys.toSet(),
-        <int>{108, 137, 191},
+        <int>{108, 137, 191, 227, 228, 229, 230},
       );
     });
   });

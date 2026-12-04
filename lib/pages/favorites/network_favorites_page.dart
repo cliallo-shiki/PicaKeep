@@ -1342,7 +1342,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
     // 无底栏分支：安全区 + 24dp（53 号计划 §7 A3）。这里没有 ActionBar，
     // includeSafeArea 置 true 由宿主自己吃掉底部 inset，避免胶囊贴到系统导航条。
-    return OperationQueueFeedbackHost(
+    return OperationQueueFeedbackHostFromApp(
       controller: _operationQueue,
       toastController: _queueToast,
       bottomOffset: 24,
@@ -1465,7 +1465,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         if (_multiFolder && folderName != null)
           _FolderHeader(name: folderName, onBack: _backToFolders),
         Expanded(
-          child: OperationQueueFeedbackHost(
+          child: OperationQueueFeedbackHostFromApp(
             controller: _operationQueue,
             toastController: _queueToast,
             // 有 ActionBar 的页面：底栏由 Column 自然扣除，这里只留 12dp
@@ -1625,7 +1625,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         // Pixiv `multiFolder: false`（`built_in/pixiv.dart`），本方法里**无需**
         // `_FolderHeader`；文件夹层只存在于 multiFolder 源（走另一分支）。
         Expanded(
-          child: OperationQueueFeedbackHost(
+          child: OperationQueueFeedbackHostFromApp(
             controller: _operationQueue,
             toastController: _queueToast,
             bottomOffset: 12,

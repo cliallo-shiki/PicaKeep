@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/batch_download_controls.dart';
 import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
@@ -156,6 +157,9 @@ void main() {
   });
 
   setUp(() {
+    // 57 计划：页面测试显式打开计数行 / 单条文案（出厂默认关），保持既有文案断言。
+    appdata.settings[227] = '1';
+    appdata.settings[228] = '1';
     originalSources = List<ComicSource>.of(ComicSource.sources);
     ComicSource.sources
       ..clear()

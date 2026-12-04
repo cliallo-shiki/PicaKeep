@@ -2208,7 +2208,7 @@ class _ComicsPageViewState extends State<ComicsPageView> {
     return BatchDownloadOperationQueueBinding(
       session: _batchDownloadSession,
       queue: _operationQueue,
-      child: OperationQueueFeedbackHost(
+      child: OperationQueueFeedbackHostFromApp(
         controller: _operationQueue,
         toastController: _queueToast,
         bottomOffset: 24,

@@ -194,6 +194,9 @@ void main() {
 
   setUp(() {
     settings = List<String>.of(appdata.settings);
+    // 57 计划：页面测试显式打开计数行 / 单条文案（出厂默认关），保持既有文案断言。
+    appdata.settings[227] = '1';
+    appdata.settings[228] = '1';
     if (appdata.settings.length <= comicTileDisplayConfigSettingIndex) {
       appdata.settings.addAll(List<String>.filled(32, ''));
     }

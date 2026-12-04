@@ -1,19 +1,23 @@
-/// 18 计划阶段二（收尾）：`settings_layout_migration.dart`（判读 / 备份 / 真映射 /
-/// 阻断 / 幂等 / 阶段一过渡盘升级）的单元测试。
+/// 18 计划阶段二（收尾）+ 57 计划（227 → 231）：`settings_layout_migration.dart`
+/// （判读 / 备份 / 真映射 / 阻断 / 幂等 / 阶段一过渡盘升级 / 旧最终盘升级）的
+/// 单元测试。
 ///
-/// ## 覆盖范围（计划 §6.2 判读表全分支 + §6.8 备份契约 + §6.3 步骤 2.6）
+/// ## 覆盖范围（18 计划 §6.2 判读表全分支 + §6.8 备份契约 + 57 计划 §7 B / §8 A2）
 ///
-/// * 表第 1/2 行：全新安装、空盘、镜像为源（旧布局 / `227+'1'` / `227+'a1'`）；
+/// * 表第 1/2 行：全新安装、空盘、镜像为源（旧布局 / `231+'2'` / `227+'1'` /
+///   `227+'a1'`）；
 /// * 表第 3 行：JSON 损坏 / 顶层非 List / 元素非字符串 → 阻断留证、不回退镜像；
 /// * 表第 4/5 行：旧布局 95 / 177 / 179 / 181 / 185 与 186 盘 → **真映射**重排
-///   为 227 + `'1'`；
-/// * 表 `227+'a1'` 行：阶段一恒等过渡盘 → 真映射重排 + `'1'` + from-a1 备份；
-/// * 表 `227+'1'` 行：幂等跳过 / 镜像为源原样写盘；
-/// * 表第 7/8/9 行：空章 / 未知章 / 187..226、>227 → 阻断留证。
+///   为 231 + `'2'`；
+/// * 表 `227+'a1'` 行：阶段一恒等过渡盘 → 真映射重排 + `'2'` + from-a1 备份；
+/// * 表 `227+'1'` 行：18 计划旧最终盘 → 复制 0..225 + 盖 `'2'` + 227..230 默认 +
+///   from-227 备份（57 计划新增）；
+/// * 表 `231+'2'` 行：幂等跳过 / 镜像为源原样写盘；
+/// * 表第 7/8/9 行：空章 / 未知章 / 187..226、228..230、>231 → 阻断留证。
 ///
 /// ## 测试策略：为什么用真实文件
 ///
-/// 迁移要解决的是「磁盘上已有的旧布局数据怎么安全变成 227 项」，风险最高的
+/// 迁移要解决的是「磁盘上已有的旧布局数据怎么安全变成 231 项」，风险最高的
 /// 一层正是真实 IO（rename / flush / 备份读回）。任何内存 fake 都会把这一层
 /// 换成永远成功的实现，等于不测。所以：
 /// * settings、备份文件都放 `Directory.systemTemp` 下的**真实文件**；
@@ -50,11 +54,15 @@ import 'package:picakeep/foundation/settings_layout_map.dart';
 import 'package:picakeep/foundation/settings_layout_migration.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 阶段二：旧布局（≤185 / 186）→ `'1'` 的备份文件名（计划 §6.8 第 2 行）。
-const String _legacyBackupFileName = 'settings.pre-layout-v1.bak';
+/// 57 计划：旧布局（≤185 / 186）→ `'2'` 的备份文件名（18 计划 §6.8 第 2 行）。
+const String _legacyBackupFileName = 'settings.pre-layout-v2.bak';
 
-/// 阶段二：阶段一过渡盘 `227+'a1'` → `'1'` 的备份文件名（计划 §6.8 第 3 行）。
-const String _transitionBackupFileName = 'settings.pre-layout-v1.from-a1.bak';
+/// 57 计划：阶段一过渡盘 `227+'a1'` → `'2'` 的备份文件名。
+const String _transitionBackupFileName = 'settings.pre-layout-v2.from-a1.bak';
+
+/// 57 计划：18 计划旧最终盘 `227+'1'` → `'2'` 的备份文件名。
+const String _previousFinalBackupFileName =
+    'settings.pre-layout-v2.from-227.bak';
 
 /// 迁移前旧重排区上界：旧索引 0..184 都可能出现在历史盘里（95 起才是重排区）。
 const int _legacyMappedStart = 95;
@@ -91,6 +99,8 @@ String _settingsPath(Directory dir) => '${dir.path}/settings';
 String _legacyBackupPath(Directory dir) => '${dir.path}/$_legacyBackupFileName';
 String _transitionBackupPath(Directory dir) =>
     '${dir.path}/$_transitionBackupFileName';
+String _previousFinalBackupPath(Directory dir) =>
+    '${dir.path}/$_previousFinalBackupFileName';
 String _settingsTmpPath(Directory dir) => '${_settingsPath(dir)}.tmp';
 
 List<String> _defaults() => List<String>.of(Appdata.defaultSettingsValues);
@@ -135,17 +145,28 @@ List<String> _guideFixture(String marker) {
 /// （全 `''`）+ 223 的引导标记（若 186 盘迁过）+ 版本章 `'a1'`。
 List<String> _transitionFixture({String guideMarker = ''}) {
   final values = List<String>.of(_legacyDefaults());
+  // 填到版本槽 226（不含）后追加章：185 + 41 + 1 = 227 项。
   values.addAll(List<String>.filled(
     kSettingsLayoutVersionSlot - kSettingsLegacyLayoutLength,
     '',
   ));
   values[kSettingsGuideCompletionSlot] = guideMarker;
   values.add(kSettingsLayoutVersionIdentity);
-  expect(values, hasLength(kSettingsSlotCount));
+  expect(values, hasLength(kSettingsLayoutPreviousSlotCount));
   return values;
 }
 
-/// 227 项当前 / 指定章节数组夹具（默认值 + 指定版本章）。
+/// **18 计划旧最终布局**夹具（227 项 + 226 = `'1'`，值已在新索引位置）。
+///
+/// 57 计划新增：现网用户盘就是这种形状——90 条真映射已落位，只缺 4 个扩展槽
+/// （227..230）。构造方式 = 当前 231 默认数组的前 227 项 + 旧章 `'1'`。
+List<String> _previousFinalFixture() {
+  final values = _defaults().take(kSettingsLayoutPreviousSlotCount).toList();
+  values[kSettingsLayoutVersionSlot] = kSettingsLayoutVersionV1;
+  return values;
+}
+
+/// 231 项当前 / 指定章节数组夹具（默认值 + 指定版本章）。
 List<String> _currentFixture(String version) {
   final values = _defaults();
   values[kSettingsLayoutVersionSlot] = version;
@@ -232,7 +253,7 @@ void _expectSnapshotUnchanged(
 /// * 错误日志含「阻断」（计划 A4：所有阻断分支日志必须留证）；
 /// * `toCommitException` 是永久阻断（retryable=false），供接线方接协调器。
 ///
-/// [expectValidLiveEcho] 为 false 时跳过「settings 是 227 项 live 副本」断言：
+/// [expectValidLiveEcho] 为 false 时跳过「settings 是 231 项 live 副本」断言：
 /// 仅 `invalidLiveSettings` 用例需要（它故意传入非法长度，阻断结果只能原样回显）。
 void _expectBlocked(
   SettingsLayoutPreparation preparation,
@@ -261,14 +282,15 @@ void _expectBlocked(
       reason: '阻断必须留 error 日志（计划 A4）');
 }
 
-/// 真迁移（旧布局 / 186 → `'1'`）完成后，磁盘 / 备份 / prefs 镜像的一致性断言。
+/// 真迁移（旧布局 / 186 → `'2'`）完成后，磁盘 / 备份 / prefs 镜像的一致性断言。
 ///
-/// 逐项覆盖 §6.2 的取值规则：
+/// 逐项覆盖 18 计划 §6.2 的取值规则 + 57 计划扩展槽：
 /// * 前缀 0..94 恒等照抄（规则 ②）；
 /// * 90 条真映射：源里真有的旧槽 → 落到新索引；源里没有的 → 新布局默认值
 ///   （规则 ③，不得用空串 / 补齐推断）；
 /// * 41 个非映射槽保持默认；186 盘另把 `raw[185]` 搬到 223（§6.5）；
-/// * 备份 = 迁移前数组、命名按 §6.8 第 2 行；prefs 镜像重写为迁移后数组。
+/// * 扩展槽 227..230 保持 57 计划默认值（旧布局里不存在这些槽）；
+/// * 备份 = 迁移前数组、命名按 57 计划 B3；prefs 镜像重写为迁移后数组。
 void _expectMigratedDisk({
   required Directory dir,
   required SettingsLayoutPreparation preparation,
@@ -282,14 +304,15 @@ void _expectMigratedDisk({
   expect(preparation.migrated, isTrue);
   expect(preparation.diskWritten, isTrue);
   expect(preparation.sourceRawLength, source.length);
-  expect(preparation.sourceLayoutVersion, isNull, reason: '源长度不是 227，没有版本章');
+  expect(preparation.sourceLayoutVersion, isNull,
+      reason: '源长度 ≤186，没有版本章');
   expect(preparation.backupPath, _legacyBackupPath(dir));
 
   final disk = _readDiskArray(dir);
   expect(disk, hasLength(kSettingsSlotCount));
   expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion);
-  expect(disk[kSettingsLayoutVersionSlot], '1',
-      reason: '阶段二起的终态章只能是 "1"（A2⑤：迁移产物不得停留在 a1）');
+  expect(disk[kSettingsLayoutVersionSlot], '2',
+      reason: '57 计划起的终态章只能是 "2"（A2：迁移产物不得停留在 a1/1）');
   expect(preparation.settings, disk,
       reason: '返回数组必须与磁盘权威一致（A2：磁盘断言不能只看内存）');
 
@@ -325,6 +348,14 @@ void _expectMigratedDisk({
     expect(disk[slot], defaults[slot], reason: '预留槽 $slot 必须保持默认值');
   }
 
+  // 57 计划扩展槽 227..230：旧布局与 186 盘里根本不存在，迁移后取默认值。
+  for (var slot = kSettingsLayoutVersionSlot + 1;
+      slot < kSettingsSlotCount;
+      slot++) {
+    expect(disk[slot], defaults[slot],
+        reason: '扩展槽 $slot 不在旧布局源里，迁移后必须取默认值');
+  }
+
   if (withGuideMarker) {
     // S2：`raw[185]` 的合法性归引导侧，本模块**不校验取值**（`''` 也有效）。
     expect(disk[kSettingsGuideCompletionSlot],
@@ -348,11 +379,13 @@ void _expectMigratedDisk({
         reason: '旧位置 $oldIndex 不得残留抽样标记（应已搬到新 $target）');
   });
 
-  // 备份内容逐项等于迁移前源数组；文件名按 §6.8 第 2 行。
+  // 备份内容逐项等于迁移前源数组；文件名按 57 计划 B3。
   expect(_backupExists(dir, _legacyBackupFileName), isTrue,
       reason: '真迁移必须写备份');
   expect(_readBackupArray(dir, _legacyBackupFileName), source);
   expect(_backupExists(dir, _transitionBackupFileName), isFalse);
+  expect(_backupExists(dir, _previousFinalBackupFileName), isFalse,
+      reason: '旧布局迁移不得写 from-227 备份');
 
   // 迁移成功后 prefs 镜像被重写为迁移后数组（计划 §6.7 第 1 步）。
   expect(preparation.prefsMirrorUpdated, isTrue);
@@ -380,7 +413,7 @@ List<String> _expectedUpgradeFromTransition(List<String> a1) {
   return expected;
 }
 
-/// 阶段一过渡盘升级完成后的统一断言（§6.2 表 `'a1'` 行 / A2④ / §6.8 第 3 行）。
+/// 阶段一过渡盘升级完成后的统一断言（18 计划 §6.2 表 `'a1'` 行 / A2④ / 57 B3）。
 void _expectUpgradedFromTransition({
   required Directory dir,
   required SettingsLayoutPreparation preparation,
@@ -392,7 +425,7 @@ void _expectUpgradedFromTransition({
   expect(preparation.source, expectedSource);
   expect(preparation.migrated, isTrue);
   expect(preparation.diskWritten, isTrue);
-  expect(preparation.sourceRawLength, kSettingsSlotCount);
+  expect(preparation.sourceRawLength, kSettingsLayoutPreviousSlotCount);
   expect(preparation.sourceLayoutVersion, kSettingsLayoutVersionIdentity,
       reason: '源章必须是阶段一过渡章 a1');
   expect(preparation.backupPath, _transitionBackupPath(dir));
@@ -400,7 +433,7 @@ void _expectUpgradedFromTransition({
   final disk = _readDiskArray(dir);
   expect(disk, hasLength(kSettingsSlotCount));
   expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion);
-  expect(disk[kSettingsLayoutVersionSlot], '1');
+  expect(disk[kSettingsLayoutVersionSlot], '2');
   expect(preparation.settings, disk);
 
   // 核心回归（A2④ / M1）：绝不能把 a1 盘当「已是当前布局」原样跳过。
@@ -408,13 +441,68 @@ void _expectUpgradedFromTransition({
       reason: 'a1 过渡盘必须真的重排，不能原样保留（否则 90 个旧值整体错位）');
   // 逐项对照：前缀照抄 + 真映射 + 223 保留 + 盖章。
   expect(disk, _expectedUpgradeFromTransition(sourceA1),
-      reason: 'a1 → 1 必须按 90 条真映射逐项重排');
+      reason: 'a1 → 2 必须按 90 条真映射逐项重排');
+  // 57 计划扩展槽 227..230：a1 盘里没有，升级后取默认值。
+  final defaults = _defaults();
+  for (var slot = kSettingsLayoutVersionSlot + 1;
+      slot < kSettingsSlotCount;
+      slot++) {
+    expect(disk[slot], defaults[slot],
+        reason: '扩展槽 $slot 不在 a1 源里，升级后必须取默认值');
+  }
 
   // 备份内容 = 升级前 a1 数组（含 226='a1'），供人工回滚。
   expect(_backupExists(dir, _transitionBackupFileName), isTrue,
-      reason: 'a1 升级必须写备份（§6.8 第 3 行）');
+      reason: 'a1 升级必须写备份（57 计划 B3）');
   expect(_readBackupArray(dir, _transitionBackupFileName), sourceA1);
   expect(_backupExists(dir, _legacyBackupFileName), isFalse);
+  expect(_backupExists(dir, _previousFinalBackupFileName), isFalse);
+
+  expect(preparation.prefsMirrorUpdated, isTrue);
+  expect(_readMirror(prefs), disk);
+  expect(File(_settingsTmpPath(dir)).existsSync(), isFalse);
+}
+
+/// `227+'1'` 旧最终盘升级的**期望数组**：0..225 原样 + 226='2' + 227..230 默认。
+List<String> _expectedUpgradeFromPreviousFinal(List<String> previousFinal) {
+  final expected = _defaults();
+  for (var i = 0; i < kSettingsLayoutVersionSlot; i++) {
+    expected[i] = previousFinal[i];
+  }
+  expected[kSettingsLayoutVersionSlot] = kCurrentSettingsLayoutVersion;
+  return expected;
+}
+
+/// 18 计划旧最终盘（227+'1'）升级完成后的统一断言（57 计划 §7 B2 / §8 A2）。
+void _expectUpgradedFromPreviousFinal({
+  required Directory dir,
+  required SettingsLayoutPreparation preparation,
+  required List<String> source,
+  required SharedPreferences prefs,
+  required SettingsLayoutSource expectedSource,
+}) {
+  expect(preparation.ok, isTrue);
+  expect(preparation.source, expectedSource);
+  expect(preparation.migrated, isTrue);
+  expect(preparation.diskWritten, isTrue);
+  expect(preparation.sourceRawLength, kSettingsLayoutPreviousSlotCount);
+  expect(preparation.sourceLayoutVersion, kSettingsLayoutVersionV1,
+      reason: '源章必须是 18 计划旧最终章 "1"');
+  expect(preparation.backupPath, _previousFinalBackupPath(dir));
+
+  final disk = _readDiskArray(dir);
+  expect(disk, hasLength(kSettingsSlotCount));
+  expect(disk[kSettingsLayoutVersionSlot], kCurrentSettingsLayoutVersion);
+  expect(disk[kSettingsLayoutVersionSlot], '2');
+  expect(preparation.settings, disk);
+  expect(disk, _expectedUpgradeFromPreviousFinal(source),
+      reason: '0..225 原样复制、226 盖 "2"、227..230 取默认值');
+
+  // 备份内容 = 升级前 227 项数组（含 226='1'），供人工回滚。
+  expect(_backupExists(dir, _previousFinalBackupFileName), isTrue);
+  expect(_readBackupArray(dir, _previousFinalBackupFileName), source);
+  expect(_backupExists(dir, _legacyBackupFileName), isFalse);
+  expect(_backupExists(dir, _transitionBackupFileName), isFalse);
 
   expect(preparation.prefsMirrorUpdated, isTrue);
   expect(_readMirror(prefs), disk);
@@ -515,7 +603,7 @@ void main() {
   // A. 全新安装 / 空盘 / 镜像为源（表第 1、2 行）
   // ══════════════════════════════════════════════════════════════════════
 
-  test('磁盘与镜像都缺失 → 227 项内存数组 + 当前章 "1"，不提前落盘（表第 1 行）',
+  test('磁盘与镜像都缺失 → 231 项内存数组 + 当前章 "2"，不提前落盘（表第 1 行）',
       () async {
     final live = _defaults();
     final prep = await _prepare(dir, prefs, liveSettings: live);
@@ -529,11 +617,11 @@ void main() {
     expect(prep.sourceRawLength, isNull);
     expect(prep.sourceLayoutVersion, isNull);
 
-    // 内存数组 227 项 + 盖章；其余槽等于默认值（全新安装没有源值可搬）。
+    // 内存数组 231 项 + 盖章；其余槽等于默认值（全新安装没有源值可搬）。
     expect(prep.settings, hasLength(kSettingsSlotCount));
     expect(prep.settings[kSettingsLayoutVersionSlot],
         kCurrentSettingsLayoutVersion);
-    expect(prep.settings[kSettingsLayoutVersionSlot], '1');
+    expect(prep.settings[kSettingsLayoutVersionSlot], '2');
     expect(prep.settings.sublist(0, kSettingsLayoutVersionSlot),
         _defaults().sublist(0, kSettingsLayoutVersionSlot));
 
@@ -622,7 +710,7 @@ void main() {
     );
   });
 
-  test('磁盘缺失 + 镜像 227+"1" → 原样写盘恢复磁盘权威，不迁移不备份（表 "1" 行）',
+  test('磁盘缺失 + 镜像 231+"2" → 原样写盘恢复磁盘权威，不迁移不备份（表 "2" 行）',
       () async {
     final mirror = _currentFixture(kCurrentSettingsLayoutVersion)
       ..[100] = 'mirror-marker';
@@ -646,7 +734,7 @@ void main() {
     expect(_readMirror(prefs), mirror);
   });
 
-  test('磁盘缺失 + 镜像 227+"" → 未盖章阻断，不写盘（表第 7 行镜像同判）', () async {
+  test('磁盘缺失 + 镜像 231+"" → 未盖章阻断，不写盘（表第 7 行镜像同判）', () async {
     final mirror = _currentFixture('');
     await _setMirror(prefs, mirror);
 
@@ -659,7 +747,7 @@ void main() {
     expect(_backupExists(dir, _legacyBackupFileName), isFalse);
   });
 
-  test('磁盘缺失 + 镜像 227+"a1" → 真映射升级为 "1" 并写盘恢复权威（表 "a1" 行）',
+  test('磁盘缺失 + 镜像 227+"a1" → 真映射升级为 "2" 并写盘恢复权威（表 "a1" 行）',
       () async {
     final mirror = _transitionFixture(guideMarker: 'guide-mirror');
     mirror[132] = 'mirror-132';
@@ -685,13 +773,13 @@ void main() {
   // ══════════════════════════════════════════════════════════════════════
   // B. 旧布局迁移（表第 4 行：rawLen ≤ 185；历史真实长度 95/177/179/181/185）
   //
-  // 这几种长度都必须走同一条「以 227 默认数组为基座、只搬包内真有的值、按真
-  // 映射落位、盖 "1"」的迁移。177/179/181 是 24/052/056 号计划扩过的真实旧盘
+  // 这几种长度都必须走同一条「以 231 默认数组为基座、只搬包内真有的值、按真
+  // 映射落位、盖 "2"」的迁移。177/179/181 是 24/052/056 号计划扩过的真实旧盘
   // 长度，不是为测试编的：只要有一条长度分支写错，升级用户就会大面积错位。
   // ══════════════════════════════════════════════════════════════════════
 
   for (final length in <int>[95, 177, 179, 181, 185]) {
-    test('旧盘 $length 项 → 磁盘 227 + "1"，值按真映射落位、备份等于迁移前数组',
+    test('旧盘 $length 项 → 磁盘 231 + "2"，值按真映射落位、备份等于迁移前数组',
         () async {
       final source = _legacyFixture(length);
       await _writeDiskArray(dir, source);
@@ -835,14 +923,14 @@ void main() {
   });
 
   // ══════════════════════════════════════════════════════════════════════
-  // D. 阶段一过渡盘升级（表 `227+'a1'` 行 / A2④ / §6.8 第 3 行）
+  // D. 阶段一过渡盘升级（表 `227+'a1'` 行 / A2④ / 57 计划 B3）
   //
   // 这是本版**唯一**的 a1 升级路径：227 项 + 值仍在旧索引 + 章 a1 → 真映射
-  // 重排 + 保留 223 + 盖章 '1' + from-a1 备份。若被当「已是当前布局」跳过，
+  // 重排 + 保留 223 + 盖章 '2' + from-a1 备份。若被当「已是当前布局」跳过，
   // 90 个旧值就会留在旧索引被新常量静默错读（M1）。
   // ══════════════════════════════════════════════════════════════════════
 
-  test('磁盘 227+"a1" 全默认底盘 → 升级后等于当前默认数组 + "1"（未被跳过）',
+  test('磁盘 227+"a1" 全默认底盘 → 升级后等于当前默认数组 + "2"（未被跳过）',
       () async {
     final transition = _transitionFixture();
     await _writeDiskArray(dir, transition);
@@ -908,7 +996,7 @@ void main() {
     expect(disk[94], 'marker-94');
     // 223 的引导标记保留、226 盖 '1'。
     expect(disk[223], 'guide-a1');
-    expect(disk[226], '1');
+    expect(disk[226], '2');
   });
 
   test('磁盘 227+"a1" 的 223 引导标记 → 升级后新 223 保留（不得清空）', () async {
@@ -1014,10 +1102,190 @@ void main() {
   });
 
   // ══════════════════════════════════════════════════════════════════════
-  // E. 幂等（表 `227+'1'` 行）
+  // D2. 18 计划旧最终盘升级（表 `227+'1'` 行 / 57 计划 §7 B2 / §8 A2）
+  //
+  // 现网用户盘 = 227 项 + `'1'`（90 条真映射已落位、只缺 4 个扩展槽）。
+  // 本版必须把它升级为 231 + `'2'`：0..225 原样复制（**不得二次映射**）、
+  // 226 盖当前章、227..230 取默认值、写 from-227 备份；绝不能当未知长度阻断。
   // ══════════════════════════════════════════════════════════════════════
 
-  test('磁盘 227+"1" → 幂等跳过：字节/mtime 不变、无备份、不重写镜像（表 "1" 行）',
+  test('磁盘 227+"1" 全默认底盘 → 升级为 231+"2"，等于当前默认数组（未被跳过）',
+      () async {
+    final previousFinal = _previousFinalFixture();
+    await _writeDiskArray(dir, previousFinal);
+    final before = _snapshot(_settingsPath(dir));
+
+    final prep = await _prepare(dir, prefs);
+
+    _expectUpgradedFromPreviousFinal(
+      dir: dir,
+      preparation: prep,
+      source: previousFinal,
+      prefs: prefs,
+      expectedSource: SettingsLayoutSource.disk,
+    );
+    // 全默认底盘升级后应与当前默认数组逐项相等（0..225 不变 + 章 '2'）。
+    expect(_readDiskArray(dir), _currentFixture(kCurrentSettingsLayoutVersion));
+    expect(_snapshot(_settingsPath(dir)).bytes, isNot(before.bytes),
+        reason: '升级必须真的写盘（字节变化）');
+
+    // 二次启动命中 231+'2'：幂等跳过、不重写、不新增 from-227 备份。
+    final diskAfterFirst = _snapshot(_settingsPath(dir));
+    final backupAfterFirst = _snapshot(_previousFinalBackupPath(dir));
+    final second = await _prepare(dir, prefs);
+    expect(second.ok, isTrue);
+    expect(second.migrated, isFalse);
+    expect(second.diskWritten, isFalse);
+    expect(second.sourceLayoutVersion, kCurrentSettingsLayoutVersion);
+    _expectSnapshotUnchanged(diskAfterFirst, _settingsPath(dir),
+        reason: '升级完成后不得再次写盘');
+    _expectSnapshotUnchanged(backupAfterFirst, _previousFinalBackupPath(dir),
+        reason: '第二次启动不得覆盖 from-227 备份');
+  });
+
+  test('磁盘 227+"1" + 边界标记 → 0..225 逐项原样、不二次映射、227..230 取默认值',
+      () async {
+    final previousFinal = _previousFinalFixture();
+    // 覆盖导入白名单/派生/引导/扩展边界：包括 226 边界前的 225 与 0/13/22/94。
+    const markers = <int, String>{
+      0: 'marker-0',
+      13: 'marker-13',
+      22: 'marker-22',
+      108: 'marker-108',
+      137: 'marker-137',
+      191: 'marker-191',
+      221: 'marker-221',
+      223: 'marker-223',
+      225: 'marker-225',
+    };
+    markers.forEach((slot, marker) {
+      previousFinal[slot] = marker;
+    });
+    // 227..230 在旧最终盘里不存在；这里不放任何标记（源就是 227 项）。
+    await _writeDiskArray(dir, previousFinal);
+
+    final prep = await _prepare(dir, prefs);
+
+    _expectUpgradedFromPreviousFinal(
+      dir: dir,
+      preparation: prep,
+      source: previousFinal,
+      prefs: prefs,
+      expectedSource: SettingsLayoutSource.disk,
+    );
+    final disk = _readDiskArray(dir);
+    // 关键回归：值已在新索引位置，升级**不得**再走一次 90 条真映射（会二次错位）。
+    markers.forEach((slot, marker) {
+      expect(disk[slot], marker, reason: '旧最终盘的 $slot 必须原样保留');
+    });
+    expect(disk[227], '0');
+    expect(disk[228], '0');
+    expect(disk[229], '2000');
+    expect(disk[230], '0');
+    expect(disk[180], _defaults()[180],
+        reason: '新 180 是标签模板槽，旧最终盘里就是默认值（不得被旧 132 覆盖）');
+  });
+
+  test('磁盘 227+"1" + 镜像有旧 185 项 → 磁盘优先，升级后镜像被重写', () async {
+    final previousFinal = _previousFinalFixture();
+    await _writeDiskArray(dir, previousFinal);
+    final staleMirror = _legacyFixture(185);
+    await _setMirror(prefs, staleMirror);
+
+    final prep = await _prepare(dir, prefs);
+
+    _expectUpgradedFromPreviousFinal(
+      dir: dir,
+      preparation: prep,
+      source: previousFinal,
+      prefs: prefs,
+      expectedSource: SettingsLayoutSource.disk,
+    );
+    expect(_readMirror(prefs), _readDiskArray(dir),
+        reason: '磁盘权威升级后镜像必须同步为当前布局');
+  });
+
+  test('磁盘缺失 + 镜像 227+"1" → 以镜像为源升级并写盘恢复权威', () async {
+    final mirror = _previousFinalFixture()..[108] = 'mirror-108';
+    await _setMirror(prefs, mirror);
+    expect(_diskExists(dir), isFalse);
+
+    final prep = await _prepare(dir, prefs);
+
+    _expectUpgradedFromPreviousFinal(
+      dir: dir,
+      preparation: prep,
+      source: mirror,
+      prefs: prefs,
+      expectedSource: SettingsLayoutSource.prefsMirror,
+    );
+    expect(_readDiskArray(dir)[108], 'mirror-108');
+  });
+
+  test('磁盘 227+"1" 升级：同名 from-227 备份内容不一致 → 阻断、不覆盖首次证据',
+      () async {
+    final previousFinal = _previousFinalFixture();
+    await _writeDiskArray(dir, previousFinal);
+    final wrongBackup = List<String>.filled(kSettingsLayoutPreviousSlotCount, 'x');
+    await File(_previousFinalBackupPath(dir))
+        .writeAsString(jsonEncode(wrongBackup), flush: true);
+    final diskBefore = _snapshot(_settingsPath(dir));
+    final backupBefore = _snapshot(_previousFinalBackupPath(dir));
+
+    final prep = await _prepare(dir, prefs);
+
+    _expectBlocked(prep, SettingsLayoutBlockCode.backupConflict);
+    expect(prep.backupPath, _previousFinalBackupPath(dir));
+    expect(prep.sourceLayoutVersion, kSettingsLayoutVersionV1);
+    _expectSnapshotUnchanged(diskBefore, _settingsPath(dir),
+        reason: '备份冲突阻断不得升级写盘');
+    _expectSnapshotUnchanged(backupBefore, _previousFinalBackupPath(dir),
+        reason: '备份冲突不得覆盖已有备份');
+    expect(_readDiskArray(dir)[kSettingsLayoutVersionSlot],
+        kSettingsLayoutVersionV1,
+        reason: '阻断后磁盘章节必须仍是 "1"');
+  });
+
+  test('磁盘 227+"1" 升级：备份写失败 → 阻断，settings 一个字节不写', () async {
+    final previousFinal = _previousFinalFixture();
+    await _writeDiskArray(dir, previousFinal);
+    final diskBefore = _snapshot(_settingsPath(dir));
+    final ops = _InjectedFileOps(failBackupWrite: true);
+
+    final prep = await _prepare(dir, prefs, fileOps: ops);
+
+    _expectBlocked(prep, SettingsLayoutBlockCode.backupWriteFailed);
+    expect(prep.backupPath, _previousFinalBackupPath(dir));
+    _expectSnapshotUnchanged(diskBefore, _settingsPath(dir),
+        reason: '旧最终盘升级备份失败必须阻断在设置写盘之前');
+    expect(_backupExists(dir, _previousFinalBackupFileName), isFalse);
+  });
+
+  test('磁盘 227+"2" / 227+"" → 阻断（长度与章必须成对判读）', () async {
+    // 227 + '2'：旧长度配新章是非法组合（只可能是手工编辑）。
+    await _writeDiskArray(
+      dir,
+      _previousFinalFixture()..[kSettingsLayoutVersionSlot] =
+          kSettingsLayoutVersionV2,
+    );
+    final wrongChapter = await _prepare(dir, prefs);
+    _expectBlocked(wrongChapter, SettingsLayoutBlockCode.diskUnknownLayoutVersion);
+    expect(wrongChapter.sourceLayoutVersion, kSettingsLayoutVersionV2);
+
+    // 227 + ''：未盖章。
+    await _writeDiskArray(
+      dir,
+      _previousFinalFixture()..[kSettingsLayoutVersionSlot] = '',
+    );
+    final unsealed = await _prepare(dir, prefs);
+    _expectBlocked(unsealed, SettingsLayoutBlockCode.diskUnsealedLayout);
+  });
+
+  // ══════════════════════════════════════════════════════════════════════
+  // E. 幂等（表 `231+'2'` 行）
+  // ══════════════════════════════════════════════════════════════════════
+
+  test('磁盘 231+"2" → 幂等跳过：字节/mtime 不变、无备份、不重写镜像（表 "2" 行）',
       () async {
     final current = _currentFixture(kCurrentSettingsLayoutVersion)
       ..[100] = 'current-marker';
@@ -1041,7 +1309,7 @@ void main() {
     expect(_readMirror(prefs), isNull);
   });
 
-  test('磁盘 227+"1" 且镜像有旧 185 项 → 磁盘优先，镜像不读不写（规则 ①）',
+  test('磁盘 231+"2" 且镜像有旧 185 项 → 磁盘优先，镜像不读不写（规则 ①）',
       () async {
     final current = _currentFixture(kCurrentSettingsLayoutVersion);
     await _writeDiskArray(dir, current);
@@ -1081,7 +1349,7 @@ void main() {
         reason: '第二次启动不得覆盖/新建备份');
   });
 
-  test('a1 过渡盘升级后连续执行两次 → 第二次命中 "1" 幂等跳过、不新增备份',
+  test('a1 过渡盘升级后连续执行两次 → 第二次命中 "2" 幂等跳过、不新增备份',
       () async {
     final transition = _transitionFixture();
     await _writeDiskArray(dir, transition);
@@ -1131,7 +1399,7 @@ void main() {
     expect(_backupExists(dir, _legacyBackupFileName), isFalse);
   });
 
-  test('磁盘 227 + 未知章 → 阻断（表第 8 行；阶段二起无「未来章」特例）', () async {
+  test('磁盘 231 + 未知章 → 阻断（表第 8 行；无「未来章」特例）', () async {
     await _writeDiskArray(dir, _currentFixture('zzz-unknown'));
     final before = _snapshot(_settingsPath(dir));
 
@@ -1144,7 +1412,7 @@ void main() {
   });
 
   for (final length in <int>[187, 200, 226, 228, 300]) {
-    test('磁盘原始长度 $length（187..226 或 >227）→ 阻断留证（表第 9 行）', () async {
+    test('磁盘原始长度 $length（187..226 / 228..230 / >231）→ 阻断留证（表第 9 行）', () async {
       // 用合法字符串数组构造非法长度：判读只看「原始长度 + 章」，不解析语义。
       final raw = List<String>.filled(length, 'value');
       await _writeDiskArray(dir, raw);
@@ -1239,7 +1507,7 @@ void main() {
     });
   }
 
-  test('磁盘缺失 + 镜像 227 + 未知章 → 未知章阻断（镜像同判）', () async {
+  test('磁盘缺失 + 镜像 231 + 未知章 → 未知章阻断（镜像同判）', () async {
     final mirror = _currentFixture('zzz-unknown');
     await _setMirror(prefs, mirror);
 
@@ -1354,7 +1622,7 @@ void main() {
   // J. 磁盘优先级与输入契约
   // ══════════════════════════════════════════════════════════════════════
 
-  test('磁盘旧 185 + 镜像 227+"1" → 磁盘合法优先，迁移后镜像被重写', () async {
+  test('磁盘旧 185 + 镜像 231+"2" → 磁盘合法优先，迁移后镜像被重写', () async {
     final source = _legacyFixture(185);
     await _writeDiskArray(dir, source);
     final futureMirror = _currentFixture(kCurrentSettingsLayoutVersion);
@@ -1372,7 +1640,7 @@ void main() {
     expect(_readMirror(prefs), _readDiskArray(dir));
   });
 
-  test('liveSettings 长度不是 227 → 不判读直接阻断（规则 ② 基座契约）', () async {
+  test('liveSettings 长度不是 231 → 不判读直接阻断（规则 ② 基座契约）', () async {
     await _writeDiskArray(dir, _legacyFixture(185));
     final diskBefore = _snapshot(_settingsPath(dir));
 
@@ -1404,15 +1672,15 @@ void main() {
   // K. 关键不变量总检查（防未来改动破坏阶段二终态）
   // ══════════════════════════════════════════════════════════════════════
 
-  test('迁移输出恒为 227 项、226 恒为当前章 "1"（版本槽唯一写入者）', () async {
+  test('迁移输出恒为 231 项、226 恒为当前章 "2"（版本槽唯一写入者）', () async {
     await _writeDiskArray(dir, _legacyFixture(185));
 
     final prep = await _prepare(dir, prefs);
 
     expect(prep.settings, hasLength(kSettingsSlotCount));
-    expect(prep.settings[kSettingsLayoutVersionSlot], '1');
-    expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV1,
-        reason: '阶段二唯一开关：当前章必须等于最终章 "1"');
+    expect(prep.settings[kSettingsLayoutVersionSlot], '2');
+    expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV2,
+        reason: '57 计划唯一开关：当前章必须等于当前章 "2"');
     expect(kSettingsLayoutVersionIdentity, 'a1',
         reason: '过渡章只作为历史章保留给升级识别，不得与当前章同值');
     // 版本槽写入不得影响前缀的规则值。

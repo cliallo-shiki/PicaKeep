@@ -215,6 +215,9 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     settings = List<String>.of(appdata.settings);
+    // 57 计划：页面测试显式打开计数行 / 单条文案（出厂默认关），保持既有文案断言。
+    appdata.settings[227] = '1';
+    appdata.settings[228] = '1';
     // 固定英文，避免标签翻译的额外异步与文本差异。
     appdata.settings[50] = 'en';
     appdata.settings[comicTileDisplayConfigSettingIndex] = '{}';

@@ -32,6 +32,7 @@ import 'foundation/reader_image_quality.dart';
 import 'foundation/history.dart';
 import 'foundation/history_open_mode.dart';
 import 'foundation/local_favorite_group_service.dart';
+import 'foundation/operation_queue_notification_settings.dart';
 import 'foundation/settings_commit_coordinator.dart';
 import 'foundation/settings_layout_map.dart';
 import 'foundation/settings_layout_migration.dart';
@@ -57,10 +58,13 @@ class Appdata {
 
   /// 本地标签点击后填入搜索框的内容：`'zh'` = 中文译文（默认），`'raw'` = 英文原文。
   ///
-  /// **不放进 `settings` 数组**：settings 是版本化布局（`kSettingsSlotCount = 227`），
-  /// 在尾部追加槽位会改变 live 长度、触发 `settings_layout_migration` 的永久阻断
-  /// （`liveSettings.length != kSettingsSlotCount`），并让导出/导入的布局判读失效。
-  /// 这里沿用 [searchHistory] / [favoriteTags] 的「独立 prefs 字段」模式。
+  /// **不放进 `settings` 数组**：settings 是版本化布局（`kSettingsSlotCount = 231`），
+  /// 在尾部随意追加槽位会改变 live 长度、触发 `settings_layout_migration` 的永久
+  /// 阻断（`liveSettings.length != kSettingsSlotCount`），并让导出/导入的布局判读
+  /// 失效。新增正式槽必须走一次布局版本变更（57 计划：227 → 231、版本章 `'2'`、
+  /// 扩展段 227..230 在 `settings_layout_map.dart` 登记），并同批更新本文件默认
+  /// 数组与三处归一化。这里沿用 [searchHistory] / [favoriteTags] 的「独立 prefs
+  /// 字段」模式。
   String localTagClickMode = 'zh';
 
   /// 本地搜索智能匹配（英文别名拆分）：默认关。
@@ -298,7 +302,11 @@ class Appdata {
     '', //223 预留：其他/系统段（18 计划 §6.5 约定为引导完成标记落点，owner=引导实现计划；阶段二预留，owner 见 057 登记表）
     '', //224 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
     '', //225 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
-    '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=最终重排布局
+    '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=旧 227 最终布局（必须升级），'2'=当前 231 布局
+    '0', //227 operationQueueShowCounts 操作队列通知：计数行显示（默认关）
+    '0', //228 operationQueueShowSingleText 操作队列通知：单条文案显示（默认关）
+    '2000', //229 operationQueueCompletedRetentionMs 操作队列通知：完成停留毫秒（默认 2000）
+    '0', //230 operationQueueBottomOffsetDp 操作队列通知：位置额外偏移 dp（默认 0）
   ];
 
   /// 当前设置数组的默认值（长度即“本版本完整数组”的长度）。
@@ -406,16 +414,16 @@ class Appdata {
     // ── 设置布局迁移必须是第一行（18 计划 §6.7 / §6.1 步骤 1.3 第 7 条）────
     //
     // 为什么必须早于下面一切步骤：
-    // * `_ensureCurrentSettingsLength()` 会把短盘补齐到 227 项，补齐后的盘面在
-    //   结构上「看起来就是 227 项」，**原始长度**这个唯一可靠判据被永久掩盖；
+    // * `_ensureCurrentSettingsLength()` 会把短盘补齐到 231 项，补齐后的盘面在
+    //   结构上「看起来就是 231 项」，**原始长度**这个唯一可靠判据被永久掩盖；
     // * `ensureSettingsReady()` 会恢复 pending 并可能写盘；
     // * 下面的读盘 / 归一化 / `updateSettings` 会把归一化结果写回。
     // 判读只允许看磁盘原始文件（依据见 `settings_layout_migration.dart` 顶部），
     // 所以布局准备必须早于读盘、补齐、归一化与任何写回。
     //
-    // 为什么必须采纳返回的 `settings`：返回值是迁移模块给出的 227 项最终数组，
+    // 为什么必须采纳返回的 `settings`：返回值是迁移模块给出的 231 项最终数组，
     // 全新安装时它的 226 已盖当前章。live 若不采纳，首次「缺盘」写盘会退回到
-    // live（226 = `''`）作为权威，落成「227 + 空章」——那正是下次启动会命中的
+    // live（226 = `''`）作为权威，落成「231 + 空章」——那正是下次启动会命中的
     // 阻断态（计划 §6.2 表第 7 行 / S6 / A2③）。这不是可选的优化，是把过渡章
     // 落到用户盘上的唯一路径。
     //
@@ -685,6 +693,20 @@ class Appdata {
     // 只有缺失/空/非法值才落 '2'（跟随深色）。
     settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
         st.elementAtOrNull(readerBackgroundSettingIndex));
+    // 57：操作队列通知 4 槽（227..230，正式扩展槽）。全部走归一化：旧盘
+    // （227 项 18 计划布局）在本迁移后这 4 槽取默认值，脏值/空串同样落默认。
+    settings[operationQueueShowCountsSettingIndex] =
+        normalizeOperationQueueShowCounts(
+            st.elementAtOrNull(operationQueueShowCountsSettingIndex));
+    settings[operationQueueShowSingleTextSettingIndex] =
+        normalizeOperationQueueShowSingleText(
+            st.elementAtOrNull(operationQueueShowSingleTextSettingIndex));
+    settings[operationQueueCompletedRetentionSettingIndex] =
+        normalizeOperationQueueCompletedRetention(
+            st.elementAtOrNull(operationQueueCompletedRetentionSettingIndex));
+    settings[operationQueueBottomOffsetSettingIndex] =
+        normalizeOperationQueueBottomOffset(
+            st.elementAtOrNull(operationQueueBottomOffsetSettingIndex));
     // 冷读：把 settings[75] 应用到 runtime 的受管根指针。
     //
     // 06 §5.4：这一步只允许“幂等初始化”，不能重开在飞上下文。冷读发生在任何
@@ -833,6 +855,20 @@ class Appdata {
     // 059：写回也走同一归一化，短数组补进来的空串不会长期留在盘上。
     settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
         settings[readerBackgroundSettingIndex]);
+    // 57：操作队列通知 4 槽（227..230）写回同样归一化；短盘补进来的空串/脏值
+    // 不会留在盘上（与 readSettings / readDataFromJson 同一组函数）。
+    settings[operationQueueShowCountsSettingIndex] =
+        normalizeOperationQueueShowCounts(
+            settings[operationQueueShowCountsSettingIndex]);
+    settings[operationQueueShowSingleTextSettingIndex] =
+        normalizeOperationQueueShowSingleText(
+            settings[operationQueueShowSingleTextSettingIndex]);
+    settings[operationQueueCompletedRetentionSettingIndex] =
+        normalizeOperationQueueCompletedRetention(
+            settings[operationQueueCompletedRetentionSettingIndex]);
+    settings[operationQueueBottomOffsetSettingIndex] =
+        normalizeOperationQueueBottomOffset(
+            settings[operationQueueBottomOffsetSettingIndex]);
     _syncArchiveRuntimeSettings();
     // 归一化也可能改到某些槽（例如老盘里的空串被补成默认值），这些同样属于
     // 本次改动，必须一并提交；否则盘上会留下“内存已归一化、文件还是脏值”的
@@ -968,11 +1004,11 @@ class Appdata {
   bool readDataFromJson(Map<String, dynamic> json) {
     // ── 布局入口守卫（S6；计划 §6.1 步骤 1.3 第 6 条 / §6.3 步骤 2.4）─────
     //
-    // 为什么只接受「227 项 + 226 == 当前版本章」：
+    // 为什么只接受「231 项 + 226 == 当前版本章」：
     // * 该路径在生产链路没有调用方（机制 §8.8，仅测试保留旧契约），本计划
     //   **不为它接映射**。若放旧长度数组进来，下面的 `_ensureCurrentSettingsLength`
-    //   + 逐项覆盖会把旧 95..184 的值写进 227 数组的旧位置；一旦落盘就是
-    //   「227 + 空章」，下次冷启动直接命中阻断态（计划 §6.2 表第 7 行）。
+    //   + 逐项覆盖会把旧 95..184 的值写进 231 数组的旧位置；一旦落盘就是
+    //   「231 + 空章」，下次冷启动直接命中阻断态（计划 §6.2 表第 7 行）。
     // * 为什么不能在这里自动迁移：合法迁移只允许发生在 `readSettings` 第一行、
     //   对**磁盘原始数组**按「原始长度 + 226 章」判读（依据见
     //   `settings_layout_migration.dart` 顶部）。JSON 恢复路径的入参已经丢失
@@ -990,7 +1026,7 @@ class Appdata {
       return false;
     }
     try {
-      // 守卫已保证是 227 项、全 String、226 为当前章；这里不再做 toString
+      // 守卫已保证是 231 项、全 String、226 为当前章；这里不再做 toString
       // 猜值（与迁移模块的磁盘判读口径一致）。
       final newSettings = List<String>.from(json["settings"] as List);
       final existingReaderPolicy =
@@ -1178,6 +1214,21 @@ class Appdata {
       // 0..94，旧包会覆盖本机档位（既有前缀导入语义，不改白名单）。
       settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
           settings[readerBackgroundSettingIndex]);
+      // 57：操作队列通知 4 槽（227..230）与 readSettings 共用归一化。
+      // 旧 227 包缺这 4 项 → elementAtOrNull 给 null → 落默认值（但正式导入
+      // 路径的 covers 判据会让旧包这 4 槽保本机，见 user_data_transfer.dart）。
+      settings[operationQueueShowCountsSettingIndex] =
+          normalizeOperationQueueShowCounts(
+              newSettings.elementAtOrNull(operationQueueShowCountsSettingIndex));
+      settings[operationQueueShowSingleTextSettingIndex] =
+          normalizeOperationQueueShowSingleText(newSettings
+              .elementAtOrNull(operationQueueShowSingleTextSettingIndex));
+      settings[operationQueueCompletedRetentionSettingIndex] =
+          normalizeOperationQueueCompletedRetention(newSettings
+              .elementAtOrNull(operationQueueCompletedRetentionSettingIndex));
+      settings[operationQueueBottomOffsetSettingIndex] =
+          normalizeOperationQueueBottomOffset(newSettings
+              .elementAtOrNull(operationQueueBottomOffsetSettingIndex));
       // 导入/恢复后，live 已经是“合并结果”的候选基线；先登记再落盘，避免
       // `writeData` 的 delta 把整份数组当成“本次改动”（那会回滚别人成功写的槽）。
       settingsCommit.registerColdReadBaseline(settings);
@@ -1214,7 +1265,7 @@ class Appdata {
 /// `toString()` 猜值）→ 226 是 [kCurrentSettingsLayoutVersion]。
 ///
 /// **为什么不放宽旧长度 / 跨阶段章**：该路径不做映射（生产无调用方），放进来
-/// 就会把旧布局的值按旧位置写进 227 数组并落盘成「227 + 空章」；这正是计划
+/// 就会把旧布局的值按旧位置写进 231 数组并落盘成「231 + 空章」；这正是计划
 /// 要求守住的阻断态。若未来要启用该路径，必须复用迁移模块的同一张映射表与
 /// 同一套判读，不得在这里另写一份（计划 §6.3 步骤 2.4 末段）。
 String? _settingsLayoutInputRejection(Map<String, dynamic> json) {

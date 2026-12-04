@@ -51,11 +51,21 @@ class OperationQueueCapsule extends StatelessWidget {
     required this.tasks,
     required this.reducedMotion,
     required this.onTapTask,
+    this.showCounts = false,
+    this.showSingleText = false,
   });
 
   final List<OperationQueueTask> tasks;
   final bool reducedMotion;
   final ValueChanged<OperationQueueTask> onTapTask;
+
+  /// 多条目时是否显示计数行（「N 项等待 · N 项完成 · N 项失败」）。
+  /// 57 计划起由「操作队列通知 → 显示计数行」设置控制，出厂默认关。
+  final bool showCounts;
+
+  /// 单条目时是否显示任务文案；关掉后单条胶囊只留图标位。
+  /// 57 计划起由「操作队列通知 → 显示单条文案」设置控制，出厂默认关。
+  final bool showSingleText;
 
   @override
   Widget build(BuildContext context) {
@@ -63,6 +73,8 @@ class OperationQueueCapsule extends StatelessWidget {
       tasks: tasks,
       reducedMotion: reducedMotion,
       onTapTask: onTapTask,
+      showCounts: showCounts,
+      showSingleText: showSingleText,
     );
   }
 }
@@ -72,11 +84,15 @@ class _OperationQueueCapsuleSurface extends StatefulWidget {
     required this.tasks,
     required this.reducedMotion,
     required this.onTapTask,
+    required this.showCounts,
+    required this.showSingleText,
   });
 
   final List<OperationQueueTask> tasks;
   final bool reducedMotion;
   final ValueChanged<OperationQueueTask> onTapTask;
+  final bool showCounts;
+  final bool showSingleText;
 
   @override
   State<_OperationQueueCapsuleSurface> createState() =>
@@ -303,7 +319,8 @@ class _OperationQueueCapsuleSurfaceState
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         if (single)
-                          _buildSingle(context, tasks.first, textStyle)
+                          _buildSingle(context, tasks.first, textStyle,
+                              showText: widget.showSingleText)
                         else ...[
                           Row(
                             mainAxisSize: MainAxisSize.min,
@@ -337,16 +354,18 @@ class _OperationQueueCapsuleSurfaceState
                                 ),
                             ],
                           ),
-                          const SizedBox(height: 6),
-                          ExcludeSemantics(
-                            child: Text(
-                              _counts,
-                              key: const ValueKey('operation-queue-counts'),
-                              style: textStyle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                          if (widget.showCounts) ...[
+                            const SizedBox(height: 6),
+                            ExcludeSemantics(
+                              child: Text(
+                                _counts,
+                                key: const ValueKey('operation-queue-counts'),
+                                style: textStyle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
-                          ),
+                          ],
                         ],
                       ],
                     );
@@ -363,8 +382,9 @@ class _OperationQueueCapsuleSurfaceState
   Widget _buildSingle(
     BuildContext context,
     OperationQueueTask task,
-    TextStyle textStyle,
-  ) {
+    TextStyle textStyle, {
+    bool showText = true,
+  }) {
     return Material(
       color: Colors.transparent,
       child: Semantics(
@@ -387,18 +407,20 @@ class _OperationQueueCapsuleSurfaceState
                 reducedMotion: widget.reducedMotion,
                 onTap: task.exiting ? null : () => widget.onTapTask(task),
               ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: ExcludeSemantics(
-                  child: Text(
-                    task.text,
-                    key: const ValueKey('operation-queue-single-text'),
-                    style: textStyle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+              if (showText) ...[
+                const SizedBox(width: 10),
+                Flexible(
+                  child: ExcludeSemantics(
+                    child: Text(
+                      task.text,
+                      key: const ValueKey('operation-queue-single-text'),
+                      style: textStyle,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
