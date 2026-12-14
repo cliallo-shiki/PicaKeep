@@ -1365,7 +1365,8 @@ class _CustomSourceTileState extends State<_CustomSourceTile> {
   /// 1. 不是 JS 源 host（声明式源）→ 协议还没有 `settings`，返回空列表，
   ///    **不画**"没有设置"的假面板（那是把"协议没支持"说成"这个源没有设置"）；
   /// 2. JS 源索引还没装载 → 如实说明"暂不可用"，同样不显示"没有设置"；
-  /// 3. 其余交给 [SourceSettingsList]（`emptyHint` 与漫画源页同一句）。
+  /// 3. 其余交给 [SourceSettingsList]：源没声明设置时**什么都不画**（不传
+  ///    `emptyHint`，与漫画源页同一口径）。
   ///
   /// ⚠️ 性能前提：这里只读内存（`JsSources.index` + 内存数据表），不建引擎。
   /// 账号页一次只建视口附近的几行，成本与漫画源页同量级。
@@ -1388,7 +1389,8 @@ class _CustomSourceTileState extends State<_CustomSourceTile> {
         // 位置复用 State，切换源后会残留上一项的值。
         key: ValueKey<String>('custom-source-settings-${_source.key}'),
         host: host,
-        emptyHint: '该源没有提供可调整的设置',
+        // 不传 emptyHint：见上方 [SourceSettingsList] 与 [ComicSourcesSettings]
+        // 的同一口径——源没声明设置时什么都不画。
         onSaveError: (error) =>
             widget.actions.showMessageForPage('设置保存失败：$error'),
       ),

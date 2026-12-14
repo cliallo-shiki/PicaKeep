@@ -12,11 +12,13 @@
 //
 // 所以现在「登录」直接推到 [LoginPage]：能力解析、表单组合、三种提交路径（账密 /
 // Cookie / 网页）全部收敛在那一个页面里（规则是纯函数 `buildLoginFormPlan`，单测
-// 直接断言）。本文件只剩三件共用的事：
+// 直接断言）。本文件只剩几件共用的事：
 //   1. [sourceAccountLoggedIn]：「这个源现在登没登」的统一判据；
-//   2. [sourceHasLoginEntry]：「该不该给一个登录入口」的统一判据；
+//   2. [sourceHasLoginEntry] / [sourceShowsAccountEntry]：「该不该给一个登录入口」
+//      / 「账号区该不该显示」的统一判据（两页共用，避免一边给入口、一边当它不存在）；
 //   3. [openSourceLoginPage]：统一的跳转 + 收尾（设置页 / 账号页 / 其它入口都调它，
-//      避免三处各写一套导航与登录后同步）。
+//      避免三处各写一套导航与登录后同步）；
+//   4. [logoutSourceAccount]：统一的「退出登录」（两页共用，语义与内置源一致）。
 // [JsSourceLoginPage] 保留为**兼容壳**（旧路由 / 旧测试仍引用它），内部就是
 // [LoginPage]，行为与新的直达路径完全一致。
 
@@ -24,11 +26,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/host/host_cookie.dart';
 import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 
 /// 这个源的账号区是否该按「已登录」显示。
@@ -51,9 +58,124 @@ bool sourceAccountLoggedIn(ComicSource source) {
 
 /// 该不该给这个源一个「登录」入口。
 ///
-/// 判据是 `account == null`：没有账号配置的源点进去什么都没有，给入口只会让用户
-/// 白跑一趟。设置页与账号页都用这一个判据，避免一边给入口、一边当它不存在。
-bool sourceHasLoginEntry(ComicSource source) => source.account != null;
+/// ## 判据为什么不能只看 `source.account != null`
+///
+/// `account == null` 只能拦住内置源 / 声明式源：JS 源的 [AccountConfig] 是
+/// `refreshJsSourceRegistrations` **无条件挂上**的（对每个 JS 源都调
+/// `_jsAccountConfig`），所以它对「源有没有登录能力」零信息量——`happy.js` /
+/// `hcomic.js` / `hitomi.js` 这类**根本没声明 `account` 对象**的源，过去全部显示
+/// 「登录 > 未登录」，用户问「这三个的登录没有吗」就是这么来的。
+///
+/// 真实声明在安装索引（[JsSources.index]）里，有两个字段，**必须一起看**：
+/// 1. `JsSourceRecord.account`：安装期读到的账号能力元信息（新装的源才有）；
+/// 2. `JsSourceRecord.declaredCapabilities`：安装期登记的能力位，源声明了 `account`
+///    对象才含 `'account'`。
+///
+/// 第 2 条正是**老安装**的兜底：能力位与 `account` 元信息是同一次安装、同一段探测
+/// 代码写下的（见 `JsSources.install` 的 `capabilityNames`），所以「能力位里没有
+/// `account`」就是「那次安装时源确实没有 account 对象」的明确证据——不需要再为它
+/// 异步探测一次，老源也不会被误藏。
+///
+/// ## 为什么「未知」一律当作有
+///
+/// 索引还没装载 / 查不到这条记录 / 能力位整个是空数组（异常安装、极老索引）时，
+/// 我们**不知道**源有没有登录能力。此时宁可多给一个点进去有说明的入口，也不能把
+/// 真有登录能力的老源藏掉——后者用户完全没有出路（连登录页都进不去）。
+///
+/// ⚠️ 本函数在**列表 build 路径**上被调用（设置页 / 账号页每个源一行），所以必须
+/// 纯内存：不能在这里调 `runtimeFor` / `accountCapabilityFor`（那会为几十个源批量
+/// 建引擎，见 77 号计划 §10 的懒探测设计）。
+bool sourceHasLoginEntry(ComicSource source) {
+  // 内置源没有 account 配置 = 没有登录；声明式源当前也不支持账号。
+  if (source.account == null) return false;
+  final jsKey = jsKeyOfSourceKey(source.key);
+  // 内置源：account 非 null 就是有登录（Picacg / JM / E-Hentai / …）。
+  if (jsKey == null) return true;
+  final record = JsSources.index[jsKey];
+  if (record == null) return true; // 索引未装载 / 记录缺失：未知，别误藏
+  if (record.account != null) return true; // 安装期登记过账号能力
+  final capabilities = record.declaredCapabilities;
+  if (capabilities.isEmpty) return true; // 连能力位都没登记：未知，别误藏
+  return capabilities.contains('account');
+}
+
+/// 账号区（登录行 / 退出登录行）该不该出现在页面上。
+///
+/// 与 [sourceHasLoginEntry] 的唯一差别：**已经登录的源一定显示**。
+/// 即使索引里已经没有账号能力声明（老索引丢了、源在新版本里删了 `account`），
+/// 用户也必须有一个能退出登录的地方——凭据留在源里、界面却假装没有账号区，
+/// 等于把人锁在外面。
+bool sourceShowsAccountEntry(ComicSource source) =>
+    sourceHasLoginEntry(source) || sourceAccountLoggedIn(source);
+
+/// 退出某个源的登录（漫画源页与账号管理页共用的**唯一**实现）。
+///
+/// ## 语义与账号管理页内置源的「退出登录」保持一致
+///
+/// 1. 先调源自己的清理入口 `source.account.logout`（JS 源那一条会调源的
+///    `account.logout`，并**无论如何**清掉本地镜像的 `token` / `name` / `account`）；
+/// 2. 再清掉宿主代写进该源 CookieJar 的凭据（见下）；
+/// 3. `notifyAvailabilityChanged`：登录态变了，在线列表要重新取；
+/// 4. 清该源的探索快照（身份变了，磁盘上那份属于上一个身份）；
+/// 5. 同步签到状态（签到是按账号身份发起的）。
+///
+/// ## 为什么宿主还要清 CookieJar
+///
+/// 「网页登录」与「粘贴 Cookie」是**宿主**直接往 `cookieJarFor(jsKey)` 里写 Cookie
+/// （见 `login_page.dart` 的 `submitFreeCookieLogin`）。源自己的 `account.logout`
+/// 只认得源侧数据，不知道宿主写过凭据；不清 jar 的话，界面显示「未登录」、站点侧
+/// 却仍带着有效 Cookie——正是「明明退出了却还是登录态」的来源（绅士漫画这类只有
+/// 账密、没有 `logout` 声明的源尤其明显）。
+///
+/// 口径与内置源一致：nhentai / pixiv / jm 的 `logout` 第一件事就是清自己的
+/// CookieJar（见 `comic_source/built_in/*.dart`）。清理失败只记日志，不回滚已经
+/// 完成的退出。
+///
+/// 源侧 logout 抛错时原样抛给调用方：退出失败时用户需要知道登录态**可能还在**，
+/// 静默吞掉会让人以为已经退出了。
+Future<void> logoutSourceAccount(ComicSource source) async {
+  final logout = source.account?.logout;
+  if (logout == null) return;
+  await logout();
+  final jsKey = jsKeyOfSourceKey(source.key);
+  if (jsKey != null) {
+    try {
+      await cookieJarFor(jsKey).deleteAll();
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 退出登录时清空 Cookie 失败：$error');
+    }
+    // ⚠️ 还必须清 **WebView 自己的 cookie**——那是另一套存储。
+    //
+    // 真机实测（2026-12-12）：绅士漫画用「网页登录」登录后退出，再点网页登录，
+    // WebView 里仍是登录态直接进了已登录页面。原因：`cookieJarFor` 是 Dio 侧的
+    // `PersistCookieJar`（存在 `cookies/k_<key>/`），而 WebView 的 cookie 由系统
+    // `CookieManager` 单独维护，**两者完全不共享**。只清 jar 等于「源登出了、
+    // 浏览器还登着」，而下一句「网页登录」恰恰又用那个浏览器。
+    //
+    // 与 `pixiv_login_page.dart` 的 `_clearWebviewSessionCookie` 同一处置：
+    // 整体 `deleteAllCookies()`（登录窗口是专用 WebView，不影响用户其它浏览行为）。
+    // 失败不阻断登出：新登录会覆盖写入新 session。
+    await _clearWebviewCookies();
+  }
+  ComicSource.notifyAvailabilityChanged(source.key);
+  // 快照清理是磁盘卫生：失败没有业务后果（读取侧另有 contextDigest 判废兜底）。
+  unawaited(_clearExploreSnapshots(source.key));
+  await ComicSourceCheckIn.instance.synchronize(sourceKey: source.key);
+}
+
+/// 清空 WebView 的 cookie（与 JS 源的 CookieJar 是两套独立存储，见
+/// [logoutSourceAccount] 的说明）。
+///
+/// 只在移动端执行：桌面端 WebView 走独立窗口，`CookieManager` 的清理路径不同，
+/// 且桌面调试场景下清空副作用更大。
+Future<void> _clearWebviewCookies() async {
+  if (!App.isMobile) return;
+  try {
+    await CookieManager.instance().deleteAllCookies();
+  } catch (error) {
+    Log.warning('JS源', '退出登录时清空 WebView cookie 失败：$error');
+  }
+}
 
 /// 打开某个源的登录页（**直接就是表单页**，没有中间选择页）。
 ///

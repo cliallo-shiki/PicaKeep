@@ -487,11 +487,35 @@ class JsAccountCapability {
   final String? registerWebsite;
 
   /// 是否至少有一种可用的登录方式（账密 / 网页）。
+  ///
+  /// ⚠️ 只覆盖这两种：判断「这个源**能不能登录**」（网络收藏入口的可见性等）
+  /// 请用 [canLoginAnything]，它多算了 Cookie 登录。
   bool get supportsLogin =>
       hasLogin || (webviewUrl != null && webviewUrl!.isNotEmpty);
 
   /// 是否有 cookie 登录声明（`fields` 或 `validate` 任一存在）。
   bool get hasCookies => cookieFields.isNotEmpty || hasCookieValidate;
+
+  /// 是否**至少有一种**可用的登录方式（账密 / 网页 / Cookie）。
+  ///
+  /// ## 为什么 [supportsLogin] 不够
+  ///
+  /// [supportsLogin] 只算账密与网页两种，**漏了 Cookie 登录**
+  /// （`account.loginWithCookies`）。venera 的源 API 允许一个源只声明 Cookie 登录
+  /// （ehentai 的站点凭据就是 `ipb_member_id` / `ipb_pass_hash` 这几个 Cookie），
+  /// 这种源用 [supportsLogin] 会被判成「不能登录」——而它其实能登录，只是方式不同。
+  /// 网络收藏入口的可见性必须用本判据，否则会把这类源的收藏入口误藏。
+  ///
+  /// ## 为什么 `webviewUrl` 要判空串
+  ///
+  /// 声明了 `loginWithWebview` 却没写 `url` 时打不开任何网页，视作不可用（空 URL
+  /// 开网页只会白屏，比不给入口更糟）。[isEmpty] 只判 `webviewUrl == null`：那是
+  /// **持久化口径**（[tryParse] 与安装期读取会先把空串归一成 null），运行期直接
+  /// 构造的实例不一定归一过，这里必须自己挡。
+  ///
+  /// [registerWebsite] 不算登录方式——它只是「去注册」的链接，不是凭据。
+  bool get canLoginAnything =>
+      hasLogin || (webviewUrl != null && webviewUrl!.isNotEmpty) || hasCookies;
 
   bool get isEmpty =>
       !hasLogin && webviewUrl == null && !hasCookies && registerWebsite == null;

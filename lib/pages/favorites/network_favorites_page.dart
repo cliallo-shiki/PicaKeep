@@ -881,10 +881,25 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     });
     final loader = _favoriteData.loadFolders;
     if (loader == null) {
-      // 没有 loadFolders 则直接进漫画列表
+      // 没有 loadFolders 则直接进漫画列表——前提是源有「全部收藏」这一档。
+      //
+      // `allFavoritesId == null` 表示**源没有这一档**（venera 语义：JS 源没有
+      // 静态常量时恒为 null，见 `comic_source/js_source/favorite_data.dart` 的
+      // `jsKnownAllFavoritesFolderIds`）。此时既列不出夹、也进不了列表：不能把
+      // `_currentFolderId` 留在 null——build 会按「夹列表」渲染，而 `_folders`
+      // 永远是 null，表现为**一直转圈**。明确给一条错误，用户至少知道没内容。
+      final allId = _favoriteData.allFavoritesId;
+      if (allId == null) {
+        setState(() {
+          _loadingFolders = false;
+          _foldersError = '该源未提供收藏夹列表';
+          _foldersFailure = null;
+        });
+        return;
+      }
       setState(() {
         _loadingFolders = false;
-        _currentFolderId = _favoriteData.allFavoritesId;
+        _currentFolderId = allId;
       });
       _load(reset: true);
       return;

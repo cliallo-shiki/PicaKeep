@@ -40,12 +40,14 @@ void main() {
   });
 
   group('JsUploaderRow', () {
-    testWidgets('两项都有时同时显示作者与更新时间', (tester) async {
+    testWidgets('上传者 + 更新时间：上传者走 chip，时间走第一行', (tester) async {
+      // 2026-12-12 起 uploader **不再占第一行**（对齐 venera：标题下只放
+      // `subTitle` 作者，uploader 只在信息区 chip）。所以这里断言 chip 存在。
       await tester.pumpWidget(_host(const JsUploaderRow(
         uploader: '某某画师',
         updateTime: '2024-01-02',
       )));
-      expect(find.text('某某画师'), findsOneWidget);
+      expect(find.text('上传者 某某画师'), findsOneWidget, reason: '上传者 chip');
       expect(find.text('2024-01-02'), findsOneWidget);
     });
 
@@ -60,10 +62,14 @@ void main() {
       expect(find.textContaining('暂无'), findsNothing);
     });
 
-    testWidgets('只有作者时只显示作者', (tester) async {
+    testWidgets('只有上传者 → 走 chip，不占第一行', (tester) async {
+      // 对齐 venera：源只给 uploader（wnacg 就是这一态）时，标题下方不显示人名，
+      // 上传者出现在信息区的 chip 里。
       await tester.pumpWidget(_host(const JsUploaderRow(uploader: '画师 A')));
-      expect(find.text('画师 A'), findsOneWidget);
+      expect(find.text('上传者 画师 A'), findsOneWidget);
       expect(find.text('2024-01-02'), findsNothing);
+      expect(find.byIcon(Icons.person_outline), findsNothing,
+          reason: 'uploader 不再顶替第一行，person 图标不该出现');
     });
   });
 
@@ -101,6 +107,39 @@ void main() {
         onTagTap: (_, __) {},
       )));
       expect(find.byType(Wrap), findsNothing);
+    });
+
+    testWidgets('上传者在信息区末行（venera 的 Uploader 位置）', (tester) async {
+      // 2026-12-12 用户定：上传者 chip 属于「信息」区，与页数/分类/标签同块；
+      // 它不该出现在标题下方（那是 `buildInfoDetails` 的位置，只放作者）。
+      await tester.pumpWidget(_host(JsTagsSection(
+        tags: const {
+          '類型': ['短篇'],
+        },
+        onTagTap: null,
+        uploader: '飞鸟',
+      )));
+      expect(find.text('短篇'), findsOneWidget);
+      expect(find.text('上传者 飞鸟'), findsOneWidget);
+      expect(find.byKey(const ValueKey('js-uploader-chip')), findsOneWidget);
+    });
+
+    testWidgets('只有上传者、没有标签时也渲染（不整块吞掉）', (tester) async {
+      await tester.pumpWidget(_host(const JsTagsSection(
+        tags: {},
+        onTagTap: null,
+        uploader: '飞鸟',
+      )));
+      expect(find.text('上传者 飞鸟'), findsOneWidget);
+    });
+
+    testWidgets('上传者为空/空串时不画 chip', (tester) async {
+      await tester.pumpWidget(_host(const JsTagsSection(
+        tags: {},
+        onTagTap: null,
+        uploader: '   ',
+      )));
+      expect(find.byKey(const ValueKey('js-uploader-chip')), findsNothing);
     });
 
     testWidgets('点标签把原文与分类一起回调', (tester) async {

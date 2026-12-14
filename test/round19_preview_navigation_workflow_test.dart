@@ -234,6 +234,9 @@ void main() {
   }
 
   Future<void> targetPixels(WidgetTester tester, String source) async {
+    // 可见判定跟着视口走（用例改成了手机视口），不写死窗口尺寸。
+    final screen = Offset.zero &
+        (tester.view.physicalSize / tester.view.devicePixelRatio);
     var matched = false;
     for (var turn = 0; turn < 140 && !matched; turn++) {
       await _flush(tester);
@@ -248,7 +251,7 @@ void main() {
         }
         final rectangle = MatrixUtils.transformRect(
             box.getTransformTo(null), Offset.zero & box.size);
-        if (!rectangle.overlaps(const Rect.fromLTWH(0, 0, 1200, 900))) continue;
+        if (!rectangle.overlaps(screen)) continue;
         final clone = raw.image!.clone();
         try {
           final bytes = await _drive(
@@ -278,7 +281,10 @@ void main() {
         testWidgets(
             '$source preview page14 enters $mode layout$layout and both returns retain sessions',
             (tester) async {
-          tester.view.physicalSize = const Size(1200, 900);
+          // ⚠️ 视口从 1200×900 桌面窗口改成手机竖屏 390×844：「一页多少个」现在由
+          // 布局决定，手机宽一页 = 3 列 × 3 行 = 9 个，18 条才有 2 页、第 14 格才在
+          // 第 2 页（桌面宽度下一屏能放 30 个，18 条只有 1 页，翻页那一步就没意义）。
+          tester.view.physicalSize = const Size(390, 844);
           tester.view.devicePixelRatio = 1;
           addTearDown(tester.view.reset);
           final id = '65${serial.toString().padLeft(3, '0')}';
@@ -385,11 +391,11 @@ void main() {
 final page14 = _previewTile(14);
           expect(page14, findsOneWidget);
           // ⚠️ 这里不直接 `ensureVisible(page14)`：它会把目标滚到视口**顶部**，
-          // 而详情页内容在 900 高的测试窗口里本来就比一屏长，长滚动之后预览区会
-          // 被顶到屏幕外（实测单元矩形 top=-176，点不到）。
-          // 新形态下预览区是一整屏 `PageView`（标题 + 网格 + 翻页条，高 520），
-          // 所以先把翻页条滚进视口，再把 PageView 竖直居中——此时整页网格都在
-          // 屏幕内，第 14 格的中心一定可点。
+          // 而详情页内容在手机视口里本来就比一屏长，长滚动之后预览区会被顶到
+          // 屏幕外（实测单元矩形 top=-176，点不到）。
+          // 新形态下预览区是一整屏 `PageView`（标题 + 3 行网格 + 翻页条，
+          // 手机宽约 650 高），所以先把翻页条滚进视口，再把 PageView 竖直居中——
+          // 此时整页网格都在屏幕内，第 14 格的中心一定可点。
           await tester.ensureVisible(find.text(BoundedComicPreview.nextPageLabel));
           await tester.pump();
           final pageViewRect = tester.getRect(find.byType(PageView));
@@ -630,6 +636,13 @@ final page14 = _previewTile(14);
   testWidgets(
       'EH disposing actual preview cancels in-flight metadata transport',
       (tester) async {
+    // 预览区现在的高度 = venera ListTile 标题（56dp）+ 3 行网格 + 翻页条，约
+    // 660dp。本用例把区块直接挂在 Scaffold body（不像真实详情页在可滚动的
+    // CustomScrollView 里），默认 800x600 视口会 RenderFlex 溢出；钉成手机竖屏，
+    // 与本文件其它预览用例一致。
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     final wire = _HtmlWire();
     wire.pending = (await tester.runAsync(() async => Completer<void>()))!;
     EhNetwork().dioFactoryOverride = wire.dio;

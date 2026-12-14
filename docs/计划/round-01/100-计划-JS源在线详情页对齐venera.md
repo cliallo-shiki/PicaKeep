@@ -283,3 +283,93 @@ bool get _hasNoPreview => _entries.isEmpty && !_canPrefetch && _error == null;
 - `test/comic_preview_regression_test.dart` 从 3 例扩到 **8 例**（新增 5 例）：空 + 无 next + 无 error → 整块不渲染（标题/PageView 均 findsNothing、渲染盒面积 0）；空 + 无 next 但给了分页回调也不渲染（不发请求）；空 + 有 next → 仍渲染且高度 > 0；有 error → 仍渲染错误与重试且点击可恢复；预取回空且到底 → 变为隐藏。
 - 回归：`comic_preview_test`（18）+ `comic_preview_regression`（8）+ `comic_preview_callsites`（3）+ `comic_preview_sprite`（3）+ `comic_preview_read_route`（1）合计 **33 例全绿**；`round19_preview_navigation_workflow` **17 例全绿**。
 - **真机待验**：声明式源（H-Comic）详情页不再出现预览空白块；JS 源（ehentai.js 这类只实现 `loadThumbnails` 的）预览区仍能正常出现并翻页。
+
+## 10. 一页 = 一屏（3 列 × 3 行）+ 按 venera 源码对齐视觉（2026-12-12）
+
+### 10.1 问题：一页 12 个，但一屏只放得下 4 个
+
+用户真机反馈：预览区手机上只有 **2 列 × 2 行 = 4 个**，下面立刻是翻页条，与「一页 12 个」的设定矛盾。
+
+根因是三个固定值互斥：
+
+| 参数 | 当时值 | 手机上（可用宽约 374dp）的实际效果 |
+|---|---|---|
+| `maxCrossAxisExtent` | 200 | `ceil(374/200)` = **2 列** |
+| `childAspectRatio` | 0.68 | 每格宽 187 → 高 275 |
+| `viewportHeight` | 固定 520 | 只装得下 **2 行** |
+| `pageSize` | 固定 12 | 一页 12 个，但只显示 4 个 |
+
+### 10.2 方案：pageSize 由布局算出
+
+新增纯计算类 `ComicPreviewLayout`，列数用与 `SliverGridDelegateWithMaxCrossAxisExtent`
+**完全相同**的公式：
+
+```
+usable    = max(0, 可用宽 - gridPadding.horizontal)
+columns   = max(1, ceil(usable / 130))
+cellWidth = usable / columns
+cellHeight= cellWidth / 0.68
+pageSize  = columns × pageRows(3)
+gridHeight= cellHeight × 3
+```
+
+- `maxCrossAxisExtent: 200 → 130` → 手机 `ceil(374/130)` = **3 列**，一页 **9 个**
+- 删掉固定 `viewportHeight`，高度按 3 行实际高度自适应 → **一页刚好填满，页内不滚动**（`NeverScrollableScrollPhysics`）
+- `GridView` 高度恰为 3 行，整块高 ≈ 650dp（390 屏）/ ≈603dp（真实详情页可用宽 358）
+- 宽屏自然多列（1200 宽 → 10 列、一页 30 个），不写死列数
+- 0/负/无界宽度退化为空布局（不把 `Inf` 喂给 `ceil`）
+
+**`_page` 夹紧**：旋转/分屏导致列数变化时 `_pageCount` 会变小。当帧把 `_page` 置为
+`pages - 1`（避免翻页条出现「第 7 / 3 页」），`PageController` 不能在布局中改位置 →
+帧后 `jumpToPage(pages - 1)`，否则停在空白页。
+
+**顺带修的真 bug**：预取触发点原来只看「被构建的页 == 最后一页」，而 `PageView`
+在 `itemCount` 1→2 时会顺手构建相邻页 → 实测提前多取一批。现在要求
+`page == _page`（当前页）且为最后一页。
+
+### 10.3 视觉按 venera **源码**对齐
+
+用户发来 venera 截图要求「就像它这样」。**先按截图猜参数是错的**，改为直接读
+`D:\Flutter_Projucts\github\venera\lib\pages\comic_details_page\thumbnails.dart`：
+
+| 项 | venera 源码 | 本仓落地 |
+|---|---|---|
+| 标题 | `ListTile(title: Text("Preview".tl))`（`.tl` 查 `translation.json` → 简体「预览」） | `ListTile(title: Text('预览'))`（左对齐、16dp 行内边距、`bodyLarge`） |
+| 图片填充 | `AnimatedImage(fit: BoxFit.contain)` | **`BoxFit.contain`**（截图看着「满」是因为缩略图本身比例接近格子） |
+| 页码 | `Text((index + 1).toString())`，**无 style** | `Text('${entry.pageNumber}')`，默认 `bodyMedium` |
+| 边框 | `Border.all(color: colorScheme.outline)`，圆角 8 | 同（实色，不是 `outlineVariant`） |
+| 单元内边距 | `context.width < changePoint(600) ? all(4) : all(8)` | 同（本仓复用 `lib/foundation/def.dart` 的 600） |
+| 网格 | `maxCrossAxisExtent: 200` + `childAspectRatio: 0.68` | 比例保持 0.68；`maxCrossAxisExtent` 用 130（用户要 3 列，**有意偏离 venera**） |
+| 翻页条 | venera 无（它连续滚动） | **保留**（用户明确要求左右翻页） |
+
+**教训**：截图上看到的「大号页码」「填满」「淡边框」全是误读——源码里页码无 style、
+图是 contain、边框是实色 `outline`。有源码就只读源码。
+
+**scope 失效提示**（`_notice`）也改用同一个 `ListTile` 标题，避免切换来源/账号时
+区块标题风格与高度跳变。
+
+### 10.4 验收
+
+- `dart analyze lib` → **No issues found!**
+- `comic_preview_test` **22 例** / `comic_preview_regression` **8** / `comic_preview_callsites` **3** / `comic_preview_sprite` **3** / `comic_preview_read_route` **1** / `comic_preview_layout` **4** → 合计 **41 例全绿**
+- `round19_preview_navigation_workflow` **17 例全绿**
+- 新增覆盖：布局算法单测（374→3 列/9 个、600→5/15、1200→10/30、100→1、0/∞/−10 退化）；手机 3 列×3 行=9（按单元 `Semantics` 左上角分组验证）、第 10 格不构建、页内 `maxScrollExtent < 0.5`、`PageView` 高 == 3 行高；320 窄屏不溢出；变宽后 `_page` 自动夹紧；标题 `预览` 且被 `ListTile` 包裹（left=16、`bodyLarge`）；页码 `style == null`；边框 `outline` 实色；手机单元内边距 4dp；contain 像素测试（横图不裁切、上下透明留白、等比不拉伸）。
+- **顺带修复**：`test/comic_preview_layout_test.dart` 里过期的 `maxCrossAxisExtent == 200` 断言（改 130）与文件头「一页 = 一批 12 个单元」描述。
+
+### 10.5 真机待验
+
+1. 3 列约 114dp 格宽下缩略图是否够辨识（用户明确要 3 列，这是最需要肉眼确认的点）
+2. `ListTile` 标题比原实现高 12dp（56 vs 44），预览区整体下移后与 venera 的留白是否一致
+3. `outline` 实色边框在浅色/深色主题下的可见度
+4. 320dp 窄屏 / 1.6× 字号下无溢出
+5. 360dp 级手机上可用宽约 312 → 翻页条会退化为纯文字（`compactPagerWidth = 340` 阈值），确认可接受
+
+## 11. JS 详情从历史重开时的作品标识与诊断（2026-12-13）
+
+- 问题：绅士漫畫错误页的作品字段带有本地 `js:custom_js_wnacg:` 包装。历史重开会把整串交给 `comic.loadInfo`，源用它拼详情路径。旧日志另记一次网络不可达和三次标题选择器未命中，不能据此认定登录失效。
+- 方案：区分持久化 target、站点作品 ID 与下载记录 ID。重开时按来源还原站点 ID，详情入口保护旧数据，保持本地记录不变。复核异常分类及可复制诊断的脱敏。
+- 验收：用 `412639` 复现历史重开并检查传给源的真实参数、同源下载匹配、预览及阅读身份。覆盖普通 ID、带冒号和 URL 的 ID、跨源与异常输入，并执行相关回归及静态检查。真机结果单独记录。
+
+修复前离线复现了包装后的 ID 进入 `comic.loadInfo`；修复后详情、重试与预览只传裸 ID，同源下载按原哈希匹配，旧历史及收藏键不变。解析失败不再提示重新登录，脚本异常进入诊断前先脱敏。相关九组离线回归 336 例通过，未进行站点真机复验。
+
+登录补充：第二次提示的 7 条是当前 WebView 快照里经按名称去重及格式检查后提交的 Cookie 数量，不能认定其中有有效会话。通用网页登录与粘贴入口共用写入函数；旧日志中的「粘贴」并不能区分入口。首页探测不验证账号，提示和日志已按这个边界更正。

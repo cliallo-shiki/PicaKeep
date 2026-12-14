@@ -859,10 +859,59 @@ class ComicSource {
     ];
   }
 
+  /// 某 JS 源**能不能登录**（索引级判据，纯内存，不建引擎）。
+  ///
+  /// 网络收藏入口用它做前置：收藏是账号维度的数据，不能登录的源即便声明了
+  /// `favorites`，挂上 [FavoriteData] 也只会得到一个点进去就报「未登录」的空标签页
+  /// （venera 那边同样不给登录入口的源，也没有网络收藏可看）。
+  ///
+  /// ## 为什么分三态
+  ///
+  /// 索引里「知道多少」决定了能不能下结论（与 `JsSourceRecord.account` 的注释一致）：
+  ///
+  /// 1. `record.account` 是**观测到**的（`observed == true`）→ 用精确声明
+  ///    [JsAccountCapability.canLoginAnything]（账密 / 网页 / Cookie 三者并集）；
+  /// 2. 索引里没有账号元信息（老版本装的源）→ 退回能力位：安装期的 `account` 能力位
+  ///    与账号元信息是**同一次探测**写下的（见 `JsSources.install` 的
+  ///    `capabilityNames`），所以「能力位里有 `account`」是「那次安装时源确实有
+  ///    account 对象」的明确证据，按**乐观**处理（能登录）。误杀一个真能登录的源
+  ///    比多显示一个入口更糟：前者用户连入口都进不去，完全没出路；
+  /// 3. `JsAccountCapability.unknown()`（探测还没跑过 / 彻底失败）→ 它的 `observed`
+  ///    恒为 false，**天然走第 2 条**的能力位兜底，不会被当成「确定不能登录」——
+  ///    区分「不知道」与「明确没有」正是这个判据的要点。
+  ///
+  /// 索引里查不到这条记录时返回 false：本函数只服务「索引里的源」，而
+  /// [jsFavoriteDataFor] 的调用方（[refreshJsSourceRegistrations]）本就按
+  /// `JsSources.index` 遍历，这种输入不会出现；没有源自然也没有网络收藏入口。
+  ///
+  /// ## 与登录入口判据的关系
+  ///
+  /// 账号页 / 漫画源页的 `sourceHasLoginEntry`（`lib/pages/accounts/`）读的是同一份
+  /// 索引证据，唯一分歧在「未知」的默认值：那边一律给入口（怕用户没有出路），这里
+  /// 按能力位判。两处语义要一起看，不要各写第三套判据。
+  ///
+  /// ⚠️ 本函数在**启动路径**（[refreshJsSourceRegistrations]）上被调用，必须纯内存：
+  /// 不能调 [accountCapabilityFor]（那会为几十个源各建一个 JS 引擎，拖垮启动）。
+  static bool jsSourceCanLogin(String jsKey) {
+    final record = JsSources.index[jsKey];
+    if (record == null) return false;
+    final capability = record.account;
+    // `observed == true` 才是「源实际声明过」的结论；`unknown()` / `maybe()`
+    // 都是未观测，交给能力位兜底。
+    if (capability != null && capability.observed) {
+      return capability.canLoginAnything;
+    }
+    return record.declaredCapabilities.contains('account');
+  }
+
   /// 某 JS 源的网络收藏数据；源没有可用的 `favorites` 能力时返回 null。
   ///
-  /// ## 判定顺序（三态，与 `JsSourceRecord.favorites` 的注释一致）
+  /// ## 判定顺序（四步，与 `JsSourceRecord.favorites` 的注释一致）
   ///
+  /// 0. **不能登录**（[jsSourceCanLogin] 为 false）→ 返回 null：收藏是账号维度的
+  ///    数据，没有登录入口的源不该有网络收藏入口。这一步放在最前面，与登录入口
+  ///    判据同源（都读安装索引里的能力位），保证「没有登录入口」与「没有网络收藏
+  ///    入口」不会各说各话；
   /// 1. 索引里**有**结构且 `canList == true` → 直接按它组装（正常路径）；
   /// 2. 索引里**有**结构但 `canList == false` → 明确没有可用收藏方法，返回 null；
   /// 3. 索引里**没有**结构（老版本装的源）→ 按能力位给**乐观声明**：能力位声明了
@@ -877,6 +926,7 @@ class ComicSource {
   /// 为几十个源各建一个 JS 引擎会把启动拖垮。函数本体在第一次打开收藏页时才
   /// 按固定路径现调（见 `js_source/favorite_data.dart` 的 `buildJsFavoriteData`）。
   static FavoriteData? jsFavoriteDataFor(String jsKey, String title) {
+    if (!jsSourceCanLogin(jsKey)) return null;
     final record = JsSources.index[jsKey];
     final declaredCapabilities = record?.declaredCapabilities;
     final declaresFavorites =

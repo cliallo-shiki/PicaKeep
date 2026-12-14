@@ -101,6 +101,12 @@ void main() {
       expect(normalizeCookieHost('not a host'), isNull);
       expect(normalizeCookieHost('..'), isNull);
       expect(normalizeCookieHost('///'), isNull);
+      // 回归：不含点的值不是域名。`select` 设置的 default（`'0'`/`'1'`）就是
+      // 这种形态，曾被当成 host 从而猜出 `https://0/`（真机在绅士漫画上出现过）。
+      expect(normalizeCookieHost('0'), isNull);
+      expect(normalizeCookieHost('1'), isNull);
+      expect(normalizeCookieHost('localhost'), 'localhost',
+          reason: 'localhost 是合法 host，虽然不含点');
     });
   });
 
@@ -113,6 +119,26 @@ void main() {
         'domain0': {'title': 'Custom Domain', 'type': 'input', 'default': 'wnacg.com'},
       });
       expect(guessSourceCookieDomain(_jsKey), 'wnacg.com');
+    });
+
+    test('wnacg 真实形态：select 的 default（"0"）不得被当成域名', () {
+      // 回归：真机上绅士漫画的猜测值是 `https://0/` —— `domainSelection` 是
+      // `type: select`，它的 `default: "0"` 是**选项的 value**（"用第几项域名"），
+      // 不是地址。两条闸共同拦住它：`select` 类型跳过 + host 必须含点。
+      JsSources.index[_jsKey] = _record(declaredSettings: {
+        'domainSelection': {
+          'title': 'Domain Selection',
+          'type': 'select',
+          'default': '0',
+        },
+        'domain0': {
+          'title': 'Custom Domain',
+          'type': 'input',
+          'default': 'wnacg.com',
+        },
+      });
+      expect(guessSourceCookieDomain(_jsKey), 'wnacg.com');
+      expect(guessSourceCookieDomain(_jsKey), isNot('0'));
     });
 
     test('设置里没有域名类默认值 → 空串，绝不拿 url（源更新地址）去猜', () {

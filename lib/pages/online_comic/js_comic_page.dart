@@ -10,20 +10,26 @@ import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/components/bounded_comic_preview.dart';
 import 'package:picakeep/components/grouped_episode_list.dart';
 import 'package:picakeep/components/js_comic_detail_sections.dart';
+import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
+import 'package:picakeep/foundation/js_comic_identity.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/log_query.dart' show AppLogSanitizer;
 import 'package:picakeep/foundation/online_download_manager.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error_hints.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_comic/chapter_download_selection.dart';
 import 'package:picakeep/pages/online_comic/download_feedback.dart';
 import 'package:picakeep/pages/online_comic/local_favorite_actions.dart';
 import 'package:picakeep/pages/online_comic/online_comic_page_components.dart';
 import 'package:picakeep/pages/online_comic/online_comic_page_logic.dart';
+import 'package:picakeep/pages/online_comic/platform_favorite_panel.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
+import 'package:share_plus/share_plus.dart';
 
 import 'base_online_comic_page.dart';
 
@@ -59,19 +65,52 @@ import 'base_online_comic_page.dart';
 ///
 /// 「为空」一律按 `null` 或空串/空集合处理，页面里不出现「未知」「暂无」占位。
 class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
-  const JsComicPage(this.runtime, this.comicId, {super.key});
+  const JsComicPage(this.runtime, this._target, {super.key});
 
   final JsSourceRuntime runtime;
-  final String comicId;
+  final String _target;
 
+  // 旧入口可能直接传历史 target。详情、重试、预览与状态键必须共用站点 ID。
+  String get comicId => JsComicIdentity.comicIdFor(sourceKey, _target) ?? '';
+
+  /// 详情加载：成功直接给数据；失败时把**真实原因**交给统一错误视图。
+  ///
+  /// ## 为什么这里要分类（而不是继续报「详情为空」）
+  ///
+  /// `runtime.detail` 已经把异常如实抛出来了（见 `runtime_ops.dart` 的说明），
+  /// 但 `BaseOnlineComicPage` 的错误视图只认 `Res` 的三个通道
+  /// （errorMessage / errorCode / statusCode）。分类必须在**这一层**做：
+  /// 只有这里既拿得到原始异常，又知道它是 JS 源详情调用。
+  ///
+  /// 分类结果按「首行提示 + 换行 + 原始文本」写进 `errorMessage`：
+  /// 首行让 `foundation/online_source_error` 精确还原分类并挑标题/文案/按钮，
+  /// 其余进诊断详情（用户可复制给开发者）。**不能**只留分类不留原文——
+  /// 原文是判断「源该修哪一行」的唯一依据。
   @override
   Future<Res<JsComicDetail>> loadData() async {
+    if (comicId.isEmpty) {
+      return const Res.error(
+        '作品标识缺失或与当前来源不匹配，请从搜索结果重新打开。',
+        errorCode: ResErrorCode.invalidArgument,
+      );
+    }
     try {
       final detail = await runtime.detail(comicId);
-      if (detail == null) return const Res.error('JS 源详情为空，请检查源配置');
+      if (detail == null) {
+        // 只有「源没有实现 comic.loadInfo」会走到 null：能力缺口，不是网络问题。
+        return Res.error(
+          _jsDetailCapabilityMissing.resMessage,
+          errorCode: ResErrorCode.unsupported,
+        );
+      }
       return Res(detail);
-    } catch (_) {
-      return const Res.error('JS 源详情加载失败，请检查源配置或启用状态');
+    } catch (error) {
+      final failure = jsDetailFailureFromError(error);
+      return Res.error(
+        failure.resMessage,
+        errorCode: failure.errorCode,
+        statusCode: failure.statusCode,
+      );
     }
   }
 
@@ -99,6 +138,16 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   @override
   String? extractCover(JsComicDetail data) => data.cover;
 
+  /// 副标题 / 作者名（venera `ComicDetails.subtitle`）。
+  ///
+  /// ⚠️ **这个 override 目前没有渲染效果**：基类
+  /// `BaseOnlineComicPage._buildInfoSection` 从不调用 `extractSubTitle`（全库
+  /// 零调用点，只有 9 个 override）。作者实际是通过 [buildInfoDetails] 里的
+  /// `JsUploaderRow(author:)` 画在「标题正下方第 1 行」的——那是基类给
+  /// `buildInfoDetails` 的唯一落点，位置与 venera 的 `✍ 作者` 一致。
+  ///
+  /// 保留它是因为它是基类契约的一部分（将来基类接线时会直接生效），
+  /// **不要**据此认为「作者已经显示了」而删掉 [buildInfoDetails] 里的 author。
   @override
   String? extractSubTitle(JsComicDetail data) => data.subTitle;
 
@@ -131,6 +180,12 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   /// `chapters.keys.elementAt(ep - 1)`。任何「按分组重排」的做法都会让本列表与
   /// `chapters` 的顺序错位，从而打开错的章节。分组只改**展示**，见
   /// [buildEpisodesSectionOverride]。
+  ///
+  /// **无章节（单本漫画）返回 `null`**：基类只在
+  /// `episodes != null && episodes.isNotEmpty` 时渲染章节区
+  /// （`base_online_comic_page.dart`），返回 `null` 让整块**不出现**——
+  /// 而不是显示一块空列表或「未命名章节」。单本的「阅读 / 下载」按钮照常可用，
+  /// 语义是「整本」。
   @override
   List<String>? extractEpisodes(JsComicDetail data) {
     if (data.chapters.isEmpty) return null;
@@ -199,27 +254,50 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   // 区块插槽
   // ==========================================================
 
-  /// 信息区的补充行：作者 / 上传时间 / 更新时间。
+  /// 信息区的补充行：作者 / 上传者 / 上传时间 / 更新时间。
   ///
-  /// 放在标题正下方（信息区内部），而不是标签区：这两项是「这作品是谁的、
-  /// 什么时候更新」这类与标题同级的识别信息，用户扫一眼标题就应该看到。
-  /// 点赞/评论/页数走统计行（[buildInfoStats]），带图标排在一行里，视觉上更轻。
+  /// ## 落点与 venera 的对应关系（用户按截图逐项核对过）
   ///
-  /// 上传时间做成第三行（`JsUploaderRow.uploadTime`）而不是一个统计项：统计行
-  /// 是「数字 + 图标」的口径（`OnlineComicStat` 的 `value` 是可搜索的原文值），
-  /// 时间串塞进去会让「12 页 / 3.4k / uploadTime」这种混排出现，也会和基类在
-  /// 同一行放两个时间串的宽度打架。与更新时间同处「元信息行」语义最贴近 venera
+  /// 基类 `_buildInfoSection` 的渲染顺序是：
+  /// `标题 → buildInfoDetails → 🌐 来源行 → 页数 → 统计行`。
+  /// 所以本插槽天然落在**标题正下方第 1 行**，正好承载 venera 的 `✍ 作者`；
+  /// 来源行（🌐 源名）紧随其后，再往下才是上传者 chip 与两个时间。
+  ///
+  /// ```
+  /// [だいおん] 天羽真白はニセモノ天使…   ← 标题
+  /// ✍ 飞鸟                            ← 本插槽：作者（author）
+  /// 🌐 绅士漫畫                        ← 基类：来源
+  /// [上传者 飞鸟]                       ← 本插槽末行：上传者 chip
+  /// ```
+  ///
+  /// ## 作者**只能**在这里画
+  ///
+  /// `extractSubTitle` 目前是**死代码**（基类从没调用它，见该 override 的注释），
+  /// 所以 `subTitle` 不在这里画就哪都不显示。反过来，**不要**在别处再画一遍
+  /// `subTitle`——那才会变成用户看到的「同一个名字出现两次」。
+  /// 上传者（[JsUploaderRow.uploader]）与作者同名时照样画：venera 就是两处都显示。
+  ///
+  /// ## 为什么上传时间单独一行
+  ///
+  /// 统计行是「数字 + 图标」的口径（`OnlineComicStat` 的 `value` 是可搜索的原文
+  /// 值），时间串塞进去会让「12 页 / 3.4k / uploadTime」这种混排出现，也会和基类
+  /// 在同一行放两个时间串的宽度打架。与更新时间同处「元信息行」语义最贴近 venera
   /// 信息区的排法（Upload Time / Update Time 各一行）。
   @override
   Widget? buildInfoDetails(BuildContext context, JsComicDetail data) {
+    // ⚠️ 这里**只放作者**（`subTitle`）。上传者**不在这里**——本插槽的落点是
+    // 「标题正下方」，上传者放这儿会变成「标题 → 上传者 → 源名」（2026-12-12
+    // 真机就是这样，用户要求「应该在信息区」）。上传者由 `JsTagsSection`
+    // 渲染在「信息」区最后一行（见 `buildTagsSectionOverride`）。
     final row = JsUploaderRow(
-      uploader: data.uploader,
+      // 作者：`subTitle` 是**唯一**的数据源（模型里没有 author 字段）。
+      author: data.subTitle,
       updateTime: data.updateTime,
       uploadTime: data.uploadTime,
     );
-    // 三项都为空时组件自己也不画，但返回 null 能让基类连 SizedBox 都不占，
+    // 各项都为空时组件自己也不画，但返回 null 能让基类连 SizedBox 都不占，
     // 避免标题下多出一段空白间距。
-    final hasAny = (data.uploader?.trim().isNotEmpty ?? false) ||
+    final hasAny = data.subTitle.trim().isNotEmpty ||
         (data.updateTime?.trim().isNotEmpty ?? false) ||
         (data.uploadTime?.trim().isNotEmpty ?? false);
     return hasAny ? row : null;
@@ -393,6 +471,10 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
       onTagTap: _canSearch() ? (tag, category) => onTagTap(context, tag, category) : null,
       enableTranslation: ComicSource.jsTagsTranslateEnabledFor(sourceKey),
       stars: data.stars,
+      // 上传者：信息区最后一行（venera 的 `buildTag(text: 'Uploader')` 位置）。
+      // ⚠️ 不能挪回 `buildInfoDetails`——那是「标题正下方」，2026-12-12 真机
+      // 验证过会渲染成「标题 → 上传者 → 源名」，用户明确要求放信息区。
+      uploader: data.uploader,
     );
   }
 
@@ -542,6 +624,25 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
 
   @override
   void onRead(BuildContext context, JsComicDetail data, {int ep = 1}) async {
+    // 入口能力判定留在这一处（详见 [jsCanEnterReader]）：当前恒为可进 ——
+    // 「没有章节」不再代表不可读，它是单本漫画的合法形态。
+    //
+    // ## 单本漫画（无章节）怎么读
+    //
+    // `ep` 对单本没有意义（只有「整本」），但阅读器要求 `order >= 1`，所以照常
+    // 传 1；真正决定打开哪一本的是 `_chapterIdAt` —— 空章节时它返回空串，
+    // `comic.loadEp(comicId, '')` 由源退化成整本（wnacg 的 `epId || comicId`）。
+    // 内置 EH / NH / Pixiv 等无章节源走的也是这条「hasEp=false + 整本」路径。
+    if (!jsCanEnterReader(data)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该作品暂不支持在线阅读')),
+      );
+      return;
+    }
+    // 章节数可能因源刷新而变少（`ep` 来自历史或详情页旧快照），越界时回到第 1 话
+    // 而不是把越界值传给阅读器。单本（空章节）时任何 `ep` 都归一到 1，
+    // 与「整本只有一份内容」一致。
+    final targetEp = ep < 1 || ep > data.chapters.length ? 1 : ep;
     final readingData = JsReadingData(runtime, data);
     await History.ensureForLocalRead(
       target: readingData.id,
@@ -549,11 +650,11 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
       title: data.title,
       subtitle: data.subTitle,
       cover: data.cover,
-      ep: ep,
+      ep: targetEp,
     );
     if (!context.mounted) return;
     Navigator.of(context).push(AppPageRoute(
-      builder: (_) => ComicReadingPage(readingData, 1, ep),
+      builder: (_) => ComicReadingPage(readingData, 1, targetEp),
     ));
   }
 
@@ -569,6 +670,15 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   Future<void> readPreviewPage(
       BuildContext context, JsComicDetail data, int pageNumber) async {
     if (pageNumber < 1) return;
+    // 与 [onRead] 同一条前提：入口判定（当前恒可进）。单本漫画的「首页章节」
+    // 就是整本，预览点页同样按「第 1 章第 N 页」打开 —— 章节 id 为空串，
+    // 由源把它解释成整本。
+    if (!jsCanEnterReader(data)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该作品暂不支持在线阅读')),
+      );
+      return;
+    }
     final pages = data.maxPage;
     if (pages != null && pageNumber > pages) return;
     final readingData = JsReadingData(runtime, data);
@@ -600,14 +710,14 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   ///   里的章节名就是这里传下去的名字。
   /// - **只有一章时不弹选择面板**，直接下载该章并给入队回执：与 jm / Komiic 的
   ///   既有交互一致；给单章作品弹一个只有一个选项的面板是多余的一步。
+  ///
+  /// **单本漫画（无章节）同样可下载**：下载队列以「章」为组织单位，单本按
+  /// **1 章**入队（第 0 号），章节 id 用空串交给源退化成整本 —— 与阅读侧
+  /// [jsChapterIdAt] 同一语义。落库时这一「章」的名字是 `全部`（见
+  /// `OnlineDownloadManager` 的 `_chapterNames`），磁盘形态与 1 章作品完全一致
+  /// （`<作品目录>/1/<页>.jpg` + `cover.jpg`），回读走的是既有已下载链路。
   @override
   void onDownload(BuildContext context, JsComicDetail data) async {
-    if (data.chapters.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该作品没有可下载的章节')),
-      );
-      return;
-    }
     if (supportsChapterDownloads(data)) {
       await showOnlineChapterDownloadSelection(
         context,
@@ -620,6 +730,7 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
       );
       return;
     }
+    // 单章作品与单本漫画都走这里：只入队第 0 号（唯一那一章）。
     final result = await OnlineDownloadManager.instance
         .enqueueJsSource(runtime, data, chapterIndexes: [0]);
     if (!context.mounted) return;
@@ -630,6 +741,10 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   ///
   /// 支持后基类在「已下载」状态下仍允许点下载（补充缺的章节），并显示删除下载
   /// 入口 —— 这与 jm / 声明式源的既有交互一致。
+  ///
+  /// 单本漫画（0 章）与单章作品走「直接下载唯一那一章」的分支：给只有一个选项
+  /// 的面板是多余的一步。注意**不要**用 `chapters.isEmpty` 当「不可下载」的判据
+  /// —— 单本正是空章节。
   @override
   bool supportsChapterDownloads(JsComicDetail data) => data.chapters.length > 1;
 
@@ -652,7 +767,7 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   static FavoriteItem _favoriteItem(
       JsSourceRuntime runtime, JsComicDetail data) {
     return FavoriteItem(
-      target: 'js:${runtime.prefixedSourceKey}:${data.id}',
+      target: JsComicIdentity(runtime.prefixedSourceKey, data.id).target,
       name: data.title,
       coverPath: data.cover,
       author: data.uploader ?? data.subTitle,
@@ -673,18 +788,236 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   Future<bool> loadFavoriteState(JsComicDetail data) async =>
       isLocallyFavorited(_favoriteItem(runtime, data));
 
-  /// 收藏按钮：JS 源没有统一的平台收藏能力，所以只做**本地收藏**。
+  // ==========================================================
+  // 分享
+  // ==========================================================
+
+  /// 分享入口（基类「分享」图标按钮的数据源）。
   ///
-  /// 本地收藏是真实可用的（写 SQLite、与收藏页互通），而平台收藏需要源自己暴露
-  /// `favorites.*` 且各源语义不一，盲做会给出「提示收藏成功但服务器没变」的假交互。
-  /// 因此这里直接打开本地收藏夹面板，不弹「本地 / 平台」二选一——
-  /// 只有一个选项的选择框是纯负担。
+  /// ## 分享什么
+  ///
+  /// `JsComicDetail` **没有作品页 URL 字段**（venera 的 `ComicDetails` 同样没有），
+  /// 所以只能分享「标题 + 来源名」文本。
+  ///
+  /// 为什么**不**拿 `runtime.record.url` 凑一个 URL：那是**源主页**（站点首页），
+  /// 不是这本作品。分享出去对方打开的是站点首页、还得自己再搜一遍——看起来像
+  /// 分享成功，实则毫无意义，比只给标题更糟。
+  ///
+  /// ## 为什么用 `Share.share` 而不是自己写平台通道
+  ///
+  /// 项目已依赖 `share_plus`（内置源 `jm_comic_page_v2.dart` 的 `onShare` 就是
+  /// 这么用的），复用同一入口可保证三端（Android / Windows / Linux）行为与
+  /// 内置源一致，也不新增依赖。
+  @override
+  void Function(BuildContext context, JsComicDetail data)? get onShare =>
+      (context, data) {
+        final title = data.title.trim();
+        final sourceName = runtime.record.name;
+        // 标题为空时只分享来源名：拼一个「\n来源：X」会得到一条以空行开头的
+        // 分享文本，在部分目标应用里显示成空白首行。
+        final text =
+            title.isEmpty ? sourceName : '$title\n来源：$sourceName';
+        Share.share(text);
+      };
+
+  // ==========================================================
+  // 收藏（本地 + 平台）
+  // ==========================================================
+
+  /// 读源的 `favorites` 能力声明；**不建引擎**。
+  ///
+  /// ## 为什么要这么绕：索引 → 运行期补探 → 保守回退
+  ///
+  /// 1. **索引**：安装期会把 `favorites` 的静态结构（有哪些方法 + `multiFolder`）
+  ///    写进 `JsSourceRecord.favorites`，正常路径同步可读；
+  /// 2. **运行期补探**：`favorites` 是后加的索引字段，老用户 `installations.json`
+  ///    里没有它。此时若 `declaredCapabilities` 明确写着 `favorites`，就现探一次
+  ///    （一次 `typeof` 求值，毫秒级）——不探的话老用户会永远看不到平台收藏页签；
+  /// 3. **保守回退**：探测抛错（引擎已释放等）时按「**能**调 addOrDelFavorite」
+  ///    处理。让面板给出源侧的可读错误，好过让按钮看起来像「这个源不支持网络
+  ///    收藏」——后者对老源是不可恢复的观感。
+  ///
+  /// 源完全没声明 `favorites` 时返回 null：面板只显示本地收藏，
+  /// **不画一个点了就报「该源未实现」的平台页签**。
+  Future<JsFavoritesDeclaration?> _favoritesDeclaration() async {
+    final record = JsSources.index[runtime.jsKey];
+    if (record == null) return null;
+    final known = record.favorites;
+    if (known != null) return known;
+    if (!record.declaredCapabilities.contains('favorites')) return null;
+    try {
+      final probed = await runtime.probeFavoritesDeclaration();
+      if (probed != null) return probed;
+    } catch (_) {
+      // 引擎不可用：按乐观假定继续，见方法注释第 3 条。
+    }
+    return const JsFavoritesDeclaration(hasAddOrDelFavorite: true);
+  }
+
+  /// 收藏按钮：**本地 + 平台**两页签，与内置源同一套面板。
+  ///
+  /// ## 与内置源的形态对齐
+  ///
+  /// 用 [showPlatformFavoritePanel] 而不是 `showLocalFavoriteFoldersWithFeedback`：
+  /// 后者只有本地收藏（此前的实现），而 JS 源里有 18 个声明了 `favorites`
+  /// （见 `comic_source/js_source/favorite_data.dart` 与源文件），它们的平台收藏
+  /// 读写通道（`JsFavoriteData` / `JsFavoritesRuntime`）早已存在，只是详情页没接。
+  /// 面板形态、本地侧语义、提交顺序（网络先写、本地后写）全部由面板组件保证，
+  /// 这里只负责把源侧能力翻译成面板参数（翻译逻辑见 [jsFavoritePanelPlan]，
+  /// 纯函数、可单测）。
+  ///
+  /// ## 能力降级（三种都要优雅）
+  ///
+  /// | 情形 | 处理 |
+  /// |---|---|
+  /// | 源没声明 `favorites` | `canFavorite: false` → 面板只显示本地，平台页签给明确原因 |
+  /// | 源有声明但没登录/列夹失败 | `canFavorite: true` + 预取失败 → 用 `foldersLoader` 让面板自己重试，并把源侧原因放进 `foldersErrorText`（**不能**给空表：空表会显示「暂无平台收藏夹」，把「没登录」误解成「真没夹」） |
+  /// | `multiFolder: false` | 只给一个「默认收藏夹」（空 id），与内置 jm 同口径 |
+  ///
+  /// ## 本地收藏不能退化
+  ///
+  /// 面板的「本地」页签就是原先 `showLocalFavoriteFoldersWithFeedback` 用的同一套
+  /// 逻辑（同一 `LocalFavoritesManager`、同一提交语义），所有情形下都在。
   @override
   void onFavorite(BuildContext context, JsComicDetail data) async {
     final item = _favoriteItem(runtime, data);
-    await showLocalFavoriteFoldersWithFeedback(context, item);
+    final wasFavorite = currentFavorite;
+
+    final declaration = await _favoritesDeclaration();
+    final plan = jsFavoritePanelPlan(declaration: declaration);
+    final canPlatform = plan.canFavorite;
+
+    // 预取一次 `loadFolders(comicId)`：它同时给「夹表」与「这本已在哪些夹」。
+    //
+    // 为什么必须预取：`isFavorite` 是面板的**同步**入参（打开时就要决定底部按钮是
+    // 「收藏」还是「取消收藏」，也参与 `_platformTarget` 推导），拿不到就只能是
+    // 「未收藏」，用户已收藏的作品会显示成可收藏。
+    JsFavoriteFolderSnapshot? snapshot;
+    String? snapshotError;
+    if (canPlatform) {
+      final res = await runtime.loadFavoriteFolderSnapshot(comicId: data.id);
+      if (res.error) {
+        snapshotError = res.errorMessageWithoutNull;
+      } else {
+        snapshot = res.dataOrNull;
+      }
+    }
     if (!context.mounted) return;
-    refreshFavorite(isLocallyFavorited(item));
+
+    final planWithData =
+        jsFavoritePanelPlan(declaration: declaration, snapshot: snapshot);
+
+    final result = await showPlatformFavoritePanel(
+      context,
+      sourceTitle: runtime.record.name,
+      localItem: item,
+      // 平台页签的「已收藏」只认平台状态：混入本地状态会让按钮显示成「取消收藏」
+      // 却去打平台的取消接口（本来就没收藏），语义错位。
+      isFavorite: planWithData.isFavorite,
+      // ⚠️ 已知降级：预取失败（未登录 / 网络错）时 `isFavorite` 只能是 false，
+      // 用户若**已经在平台收藏**了这本，面板会显示「收藏」而不是「取消收藏」。
+      // 此时点「收藏」会走源侧 add 接口，多数源是幂等的（重复加收藏不报错），
+      // 但不保证。
+      //
+      // 为什么接受这个降级而不是猜「已收藏」：预取失败时本来就读不到真实状态，
+      // 猜「已收藏」会让按钮变成「取消收藏」——用户点下去是**删掉**自己本来
+      // 存在（也可能不存在）的收藏，破坏性远大于「点了没变化」。宁可显示成
+      // 「未收藏」，让用户自己看到源侧返回的结果。
+      canFavorite: canPlatform,
+      folders: planWithData.folders,
+      // 预取失败时才把加载交给面板（面板会转圈 → 失败显示 `foldersErrorText`）。
+      foldersLoader: (canPlatform && planWithData.folders == null)
+          ? () async {
+              final res =
+                  await runtime.loadFavoriteFolderSnapshot(comicId: data.id);
+              if (res.error) {
+                // 抛给面板：它会转成 `_foldersError`，不会把异常冒到 UI 外。
+                throw StateError(res.errorMessageWithoutNull);
+              }
+              return jsFavoritePanelFolders(
+                declaration: declaration,
+                snapshot: res.dataOrNull,
+              )!;
+            }
+          : null,
+      foldersErrorText: snapshotError == null
+          ? null
+          : '无法读取平台收藏夹，请确认已登录 ${runtime.record.name}：'
+              '$snapshotError',
+      onSubmitPlatform: ({String? folderId, required bool favorite}) =>
+          _submitPlatformFavorite(
+        data,
+        multiFolder: plan.multiFolder,
+        folderId: folderId,
+        favorite: favorite,
+      ),
+    );
+
+    if (!context.mounted || result == null) return;
+
+    // 面板可能只落了本地侧（用户没动平台页签）→ 平台状态按打开时的值。
+    final platformNow = result.platformSubmitted
+        ? (result.platformTarget ?? !wasFavorite)
+        : wasFavorite;
+    if (result.platformSubmitted) {
+      showOperationFeedback(
+        context,
+        result.message ?? (platformNow ? '已加入网络收藏' : '已取消网络收藏'),
+        status: result.partial
+            ? OperationFeedbackStatus.partial
+            : OperationFeedbackStatus.success,
+        favoriteTarget: platformNow,
+      );
+    }
+    final localResult = result.localResult;
+    if (localResult != null) {
+      showLocalFavoriteResultFeedback(context, localResult);
+    }
+    // 图标语义是「平台 OR 本地」：两侧都落定后按真实状态重算一次。
+    refreshFavorite(platformNow || isLocallyFavorited(item));
+  }
+
+  /// 提交一次平台收藏变更。
+  ///
+  /// [multiFolder] 为 false 时 `folderId` 恒传 null：venera 契约里「单夹源没有
+  /// 夹这个概念」，真实单夹源的 `addOrDelFavorite` 也只读 `comicId`。
+  ///
+  /// ## 已知局限：`favoriteId` 只能传 null
+  ///
+  /// venera 的 `addOrDelFavorite(comicId, folderId, isAdding, favoriteId)` 第四个
+  /// 参数藏在源的 `Comic` 对象里（`comic.favoriteId`），而 `JsComicDetail`
+  /// **不携带它**。多数源只把它当形参、从不使用；但 **wnacg 取消收藏时只用它**
+  /// （`/users-fav_del-id-${favoriteId}.html`），该源本次取消失败并显示源侧错误。
+  /// 要支持它得让 `comic.loadInfo` 把它带进模型——属模型扩展，不在本轮范围。
+  Future<PlatformFavoriteSubmitResult> _submitPlatformFavorite(
+    JsComicDetail data, {
+    required bool multiFolder,
+    String? folderId,
+    required bool favorite,
+  }) async {
+    try {
+      final res = await runtime.addOrDelFavorite(
+        comicId: data.id,
+        folderId: multiFolder ? folderId : null,
+        isAdding: favorite,
+        favoriteId: null,
+      );
+      if (res.error) {
+        if (res.errorCode == ResErrorCode.loginRequired) {
+          return PlatformFavoriteSubmitResult.failed(
+              res.errorMessageWithoutNull.trim().isEmpty
+                  ? '未登录或登录已过期，请先登录 ${runtime.record.name}'
+                  : '未登录或登录已过期：${res.errorMessageWithoutNull}');
+        }
+        final message = res.errorMessageWithoutNull.trim();
+        return PlatformFavoriteSubmitResult.failed(
+            message.isEmpty ? '操作失败，请稍后重试' : message);
+      }
+      return const PlatformFavoriteSubmitResult.ok();
+    } catch (error) {
+      // 运行时被释放 / 源不可用：给可读原因，不让异常冒到面板外。
+      return PlatformFavoriteSubmitResult.failed('提交失败：$error');
+    }
   }
 }
 
@@ -752,6 +1085,145 @@ class _ContinueReadingBarState extends State<_ContinueReadingBar> {
   }
 }
 
+/// JS 源详情页「收藏面板参数」的翻译结果（纯数据，可单测）。
+///
+/// 抽出来的理由：面板参数有四种错误组合（`canFavorite: true` 却给了空夹表、
+/// 单夹源却给了多夹表、预取失败却给 `folders` 而不是 loader…），这些组合一旦
+/// 散落在 `onFavorite` 的分支里，只能靠人肉读代码保证正确。写成纯函数后
+/// 每种能力组合都能直接断言，页面只负责取数据 + 调面板。
+class JsFavoritePanelPlan {
+  const JsFavoritePanelPlan({
+    required this.canFavorite,
+    required this.multiFolder,
+    required this.folders,
+    required this.isFavorite,
+  });
+
+  /// 是否有平台收藏能力（源声明了 `favorites.addOrDelFavorite`）。
+  final bool canFavorite;
+
+  /// 是否多收藏夹源（决定提交时传不传 `folderId`）。
+  final bool multiFolder;
+
+  /// 预置给面板的夹表；null = 让面板用 `foldersLoader` 自己加载。
+  final List<FavoriteFolderOption>? folders;
+
+  /// 平台侧「这本已收藏」的同步状态。
+  final bool isFavorite;
+}
+
+/// 把源声明 + 预取快照翻译成 [PlatformFavoritePanel] 的参数。
+///
+/// 规则（与 `onFavorite` 的降级表一一对应）：
+/// - 没能力 → `canFavorite: false`、`folders: null`、`isFavorite: false`；
+/// - 有能力但**预取失败**（`snapshot == null`）→ `canFavorite: true` 且
+///   `folders: null`（交给面板的 loader 重试并显示 `foldersErrorText`）；
+/// - 有能力且预取成功 → 给夹表，`multiFolder` 原样透传。
+JsFavoritePanelPlan jsFavoritePanelPlan({
+  required JsFavoritesDeclaration? declaration,
+  JsFavoriteFolderSnapshot? snapshot,
+}) {
+  final canFavorite = declaration?.hasAddOrDelFavorite == true;
+  if (!canFavorite) {
+    // 没有平台能力时**不预置夹表**：预置一张空表会让面板显示「暂无平台收藏夹」，
+    // 而真相是「这个源没有平台收藏」。两者用户动作完全不同。
+    return const JsFavoritePanelPlan(
+      canFavorite: false,
+      multiFolder: false,
+      folders: null,
+      isFavorite: false,
+    );
+  }
+  final multiFolder = declaration?.multiFolder == true;
+  return JsFavoritePanelPlan(
+    canFavorite: true,
+    multiFolder: multiFolder,
+    folders: jsFavoritePanelFolders(
+      declaration: declaration,
+      snapshot: snapshot,
+    ),
+    isFavorite: snapshot?.isFavorite ?? false,
+  );
+}
+
+/// 把收藏夹快照转成面板认识的 [FavoriteFolderOption] 列表。
+///
+/// - `snapshot == null`（预取失败）→ null，调用方改用 loader 重试；
+/// - **多夹源** → 源给的夹表（保持源序；「全部」这类伪夹也一并展示，
+///   收藏到「全部」在多数源上等价于默认夹）；
+/// - **单夹源** → 唯一一个「默认收藏夹」（空 id）。单夹源的
+///   `addOrDelFavorite` 根本不读 `folderId`，画多个夹是凭空发明的选项。
+List<FavoriteFolderOption>? jsFavoritePanelFolders({
+  required JsFavoritesDeclaration? declaration,
+  JsFavoriteFolderSnapshot? snapshot,
+}) {
+  if (snapshot == null) return null;
+  if (declaration?.multiFolder != true) {
+    return const [FavoriteFolderOption(id: '', name: '默认收藏夹')];
+  }
+  return [
+    for (final entry in snapshot.folders.entries)
+      FavoriteFolderOption(id: entry.key, name: entry.value),
+  ];
+}
+
+/// 章节序号（1-based）→ 章节 id。
+///
+/// - **无章节（单本漫画）→ 返回空串 `''`**，这是「整本」的合法入参，不是错误；
+/// - **有章节但 `ep` 越界 → 返回 `null`**（真越界，由调用方降级成空图列表）；
+/// - 其余情况返回 `chapters` 里第 `ep - 1` 个 key（真实章节 id）。
+///
+/// ## 「没有章节」为什么是合法形态
+///
+/// venera 的 `ComicDetails.chapters` 是 **nullable**，「无章节」是一等概念：
+/// 画集 / 同人志 / 单行本本来就没有「第 N 话」。`wnacg.js` 只在连载目录
+/// （`#sr_pub`）存在时才建 `chapters`，单本走到 `else { document.dispose() }`
+/// —— `chapters` 保持 `undefined`，经 `jsDetailFromMap` 解析成空 Map。
+/// 它的 `comic.loadEp` 早就给单本留了退路：
+///
+/// ```js
+/// loadEp: async (comicId, epId) =>
+///   Network.get(`${this.baseUrl}/photos-gallery-aid-${epId || comicId}.html`)
+/// //                                            epId 为空 → 用 comicId —— 整本
+/// ```
+///
+/// 所以空 chapterId 是**单本的正确入参**：阅读与下载都照常调
+/// `chapterImages(comicId, '')`，由源自己退化成整本。把它当成「不可读」会把
+/// 合法作品挡在门外（用户看到「该作品没有可阅读的章节」）。
+///
+/// ## 为什么是顶层纯函数
+///
+/// 它是 `RangeError (index): Index out of range: no indices are valid: 0` 这条
+/// 崩溃的唯一根因所在（`chapters.keys.elementAt(ep - 1)`），必须能被单测直接
+/// 覆盖。而 `JsReadingData` 的实例依赖真实 `JsSourceRuntime`（测试里起不了
+/// JS 引擎），把取法抽成不碰运行时的纯函数才能测。
+String? jsChapterIdAt(Map<String, String> chapters, int ep) {
+  // 单本漫画：任何 ep（含阅读器归一化前的 0）都映射到「整本」。
+  if (chapters.isEmpty) return '';
+  final index = ep - 1;
+  if (index < 0 || index >= chapters.length) return null;
+  return chapters.keys.elementAt(index);
+}
+
+/// 详情页的阅读入口是否可用（纯函数，可单测）。
+///
+/// ## 路线：恒为 `true`（不预判源能力）
+///
+/// 判据的语义从「**有没有章节**」改成「**这份详情能不能进阅读器**」：无章节
+/// 是单本漫画的合法形态（见 [jsChapterIdAt]），有章节则按章读，两种都该放行。
+///
+/// 为什么不在这里挡「源没实现 `comic.loadEp`」：那需要 runtime 能力探测，会把
+/// 纯函数变成依赖引擎的判定（测试再也没法覆盖），而且与 venera 不一致 ——
+/// venera 的阅读入口也不预判 `loadEp`，取不到图时在阅读器里给提示。真正失败时
+/// 阅读器已有可读文案（`comic_reading_page.dart` 的
+/// 「未找到可读取的图片；在线页面可能已下架或不可用」+ 重试），比在详情页凭空
+/// 拒绝更接近用户能理解的事实。
+///
+/// 参数刻意保留：入口判定仍然是对「这份详情数据」的判定，将来若要按数据收紧
+/// （例如确实需要按源能力拦截），只改这里，两个调用点（[JsComicPage.onRead] /
+/// [JsComicPage.readPreviewPage]）无需变动。
+bool jsCanEnterReader(JsComicDetail data) => true;
+
 /// 只为了让 `onTagTap` 里的搜索页构造保持单行：`OnlineSearchResultPage` 的
 /// 构造参数较多（还带 `@visibleForTesting` 注入点），内联会把方法体撑得难读。
 ///
@@ -768,10 +1240,16 @@ abstract final class OnlineSearchResultPageBuilder {
 
 /// JS 源的阅读数据：把 [JsComicDetail] 的章节与图片交给阅读器。
 ///
-/// 章节以 `comic.chapters` 的顺序为准；阅读器传入的 `ep` 是 1-based（1..N），
-/// 所以取第 `ep - 1` 个 key（真实 chapterId，如 `9832`）。图片必须走
-/// `runtime.loadImageBytes`：防盗链站点需要源 `comic.onImageLoad` 给的
-/// headers（通常是 Referer），裸 URL 会 403。
+/// ## 两种作品形态
+///
+/// - **有章节**：`chapters` 的顺序就是阅读顺序，阅读器传入的 `ep` 是 1-based
+///   （1..N），取第 `ep - 1` 个 key（真实 chapterId，如 `9832`）；
+/// - **无章节（单本漫画）**：章节 id 用**空串**，`comic.loadEp(comicId, '')`
+///   由源退化成整本（venera 的 `chapters` 本就是 nullable，见 [jsChapterIdAt]）。
+///   此时 `hasEp == false`，阅读器不显示章节入口、`ep` 被归一成 1 且不参与取图。
+///
+/// 图片必须走 `runtime.loadImageBytes`：防盗链站点需要源 `comic.onImageLoad`
+/// 给的 headers（通常是 Referer），裸 URL 会 403。
 ///
 /// ⚠️ 章节的**顺序**必须与 `comic.chapters` 完全一致，**不要**为了展示分组而
 /// 调整它：`loadEpNetwork(ep)` 用 `keys.elementAt(ep - 1)` 定位章节，顺序变了
@@ -787,7 +1265,7 @@ class JsReadingData extends ReadingData {
   String get title => comic.title;
 
   @override
-  String get id => 'js:${runtime.prefixedSourceKey}:${comic.id}';
+  String get id => JsComicIdentity(sourceKey, comic.id).target;
 
   @override
   String get sourceKey => runtime.prefixedSourceKey;
@@ -809,8 +1287,38 @@ class JsReadingData extends ReadingData {
   @override
   FavoriteType get favoriteType => FavoriteType(sourceKey.hashCode);
 
+  /// 是否有「章」的概念：**由 `chapters` 是否为空决定**，单本漫画为 `false`。
+  ///
+  /// ## `false` 只表示「没有章节」，不表示「不可读」
+  ///
+  /// 阅读器把 `hasEp` 用在三件事上，恰好都是单本想要的行为：
+  /// 1. 不出现章节切换入口（没有第 2 章可切）；
+  /// 2. `ep` 不参与取图：`order` 在 `<= 0` 时归一成 1（`ComicReadingPageLogic`
+  ///    构造器），而 [_chapterIdAt] 对单本恒返回空串（0 与 1 都落到整本）；
+  /// 3. 阅读进度按页码而不是章号记录（`comic_reading_page.dart` 的
+  ///    `_updateHistory` 在 `hasEp == false` 时只写 `ep = 0/1`，内置 EH 同款）。
+  ///
+  /// 内置 EH / NH / Pixiv 这些无章节源的阅读数据同样是 `hasEp = false`，
+  /// 单本 JS 源与它们完全同构。**不要**因为「阅读入口不再拦空章节」就把这里
+  /// 改成 `true`：那会让阅读器去 `eps` 里找第 `ep - 1` 章，反而把单本读坏。
+  ///
+  /// ⚠️ 也不能硬编码 `true`（声明式源就是稳定的多章形态才那样写）：源可能返回
+  /// 空章节表（未登录、解析失败、作品被下架），此时真实形态就是「整本」。
   @override
-  bool get hasEp => true;
+  bool get hasEp => comic.chapters.isNotEmpty;
+
+  /// 章节序号（1-based）→ 章节 id；**单本返回空串**，真越界返回 null。
+  ///
+  /// ## 为什么要有这个安全取法
+  ///
+  /// 详情页入口已不再按空章节拦截（单本合法），但**历史记录 / 下载列表 / 深链**
+  /// 仍可能用旧数据打开一个章节数已经变了的作品（源更新、作品被删章）。多章源
+  /// 此时 `elementAt` 会抛 `RangeError`，整个阅读页变成错误页；返回 null 让调用方
+  /// 降级成「空图列表」——阅读器会显示「未找到可读取的图片；在线页面可能已下架
+  /// 或不可用」，那是一条用户能看懂、也能据此行动的提示。
+  ///
+  /// 单本（空章节）返回 `''` 而不是 null：那是「整本」的合法章节 id。
+  String? _chapterIdAt(int ep) => jsChapterIdAt(comic.chapters, ep);
 
   /// 章节映射：**key 仍是源给的章节 id，value 换成展示名**。
   ///
@@ -821,6 +1329,10 @@ class JsReadingData extends ReadingData {
   ///
   /// 与详情页章节格子、下载落库共用 [jsChapterDisplayName]，三处名字一致。
   /// 顺序仍由 `comic.chapters` 的插入顺序保证（下载序号/`loadEpNetwork` 都按它）。
+  ///
+  /// 单本（空章节）时返回空 Map：`hasEp == false`，阅读器不会读 `eps`
+  /// （章节切换、章节标题都按 `hasEp` 关闭），保持空 Map 比伪造一个
+  /// 「EP 1」更如实 —— 后者会让「有 1 章」与「整本」在 UI 上分不开。
   @override
   Map<String, String> get eps => _displayChapters;
 
@@ -841,14 +1353,29 @@ class JsReadingData extends ReadingData {
   @override
   Future<List<String>> loadEpNetwork(int ep) {
     ComicSource.requireOnline(sourceKey);
-    // ep 是 1-based（阅读器传 1..N），chapters 是有序 Map，取第 ep-1 个的 key。
-    final chapterId = comic.chapters.keys.elementAt(ep - 1);
+    final chapterId = _chapterIdAt(ep);
+    if (chapterId == null) {
+      // 越界不是「源坏了」，是本地快照比源旧：给出可读日志 + 空列表，
+      // 让阅读器走它的「未找到可读取的图片」提示，而不是抛 RangeError。
+      return Future.value(const <String>[]);
+    }
+    // 单本漫画的 `chapterId` 是空串：`comic.loadEp(comicId, '')` 由源自己
+    // 退化成整本（见 [jsChapterIdAt]）。源根本没实现 `loadEp` 时这里拿到的也是
+    // 空列表，阅读器显示「未找到可读取的图片」—— 与内置无章节源同一口径。
     return runtime.chapterImages(comic.id, chapterId);
   }
 
   @override
   Stream<List<int>> loadImageNetwork(int ep, int page, String url) async* {
-    final chapterId = comic.chapters.keys.elementAt(ep - 1);
+    final chapterId = _chapterIdAt(ep);
+    if (chapterId == null) {
+      // 走到这里说明阅读器拿到了越界的 ep 却仍在请求图片（正常链路不会：
+      // urls 为空时它不请求）。抛可读错误让图片格显示失败占位，不让 RangeError
+      // 冒成整页异常。
+      throw StateError('章节不存在：第 $ep 章');
+    }
+    // 单本（空串）也照常传：源的 `comic.onImageLoad(url, comicId, chapterId)`
+    // 拿到空章节 id 与「阅读页取图」时的入参完全一致，不需要另开分支。
     yield await runtime.loadImageBytes(url,
         comicId: comic.id, chapterId: chapterId);
   }
@@ -860,7 +1387,10 @@ class JsReadingData extends ReadingData {
     String url, {
     StreamImageAbortSignal? abortSignal,
   }) async {
-    final chapterId = comic.chapters.keys.elementAt(ep - 1);
+    final chapterId = _chapterIdAt(ep);
+    if (chapterId == null) {
+      throw StateError('章节不存在：第 $ep 章');
+    }
     final bytes = await runtime.loadImageBytes(url,
         comicId: comic.id, chapterId: chapterId);
     return StreamImageLoadResult(
@@ -868,4 +1398,192 @@ class JsReadingData extends ReadingData {
       expectedTotalBytes: bytes.length,
     );
   }
+}
+
+// ============================================================================
+// JS 源详情失败的分类
+// ============================================================================
+
+/// 源文件没有实现 `comic.loadInfo` 时的分类（能力缺口，不是执行失败）。
+///
+/// 与 `JsDetailFailure` 的其它形态分开：这里没有异常，也没有 HTTP 状态，
+/// 给用户的出路是「检查源是否有更新 / 重新安装源」，不是重试网络。
+const JsDetailFailure _jsDetailCapabilityMissing = JsDetailFailure(
+  hint: OnlineSourceErrorHints.jsDetailCapabilityMissing,
+  rawText: '源文件没有实现 comic.loadInfo（详情）能力',
+);
+
+/// 一次 JS 源详情加载失败的可展示翻译（纯数据，可单测）。
+///
+/// 字段与 `Res.error` 的三个通道一一对应，另外多带一个 [hint]：
+///
+/// - [hint] 是 `OnlineSourceErrorHints` 里的**首行提示**，映射层
+///   （`foundation/online_source_error.dart`）按首行精确匹配它，从而把
+///   「源执行失败 / 被站点拒绝 / 未实现详情」与「网络错误 / HTTP 错误」分开；
+/// - [rawText] 是原始异常文本（截断），**只**进诊断详情与日志；
+/// - [statusCode] 能提取就提取（源侧 `Invalid Status Code 403`），交给映射层
+///   的既有 HTTP 分类，避免两套文案打架。
+///
+/// 为什么不复用 `ResErrorCode` 表达「源执行失败」：那是冻结的公共契约，只有
+/// 6 个网络层语义。把源脚本错误塞进 `parse` 会被映射成「页面结构无法识别」并
+/// 建议「更新应用」，对「该重新登录哪个源」毫无帮助——那正是本次要修的病。
+class JsDetailFailure {
+  const JsDetailFailure({
+    this.hint,
+    required this.rawText,
+    this.statusCode,
+    this.errorCode,
+  });
+
+  /// 分类提示（`OnlineSourceErrorHints` 中 JS 源那几行）；null 表示交给映射层
+  /// 按 HTTP 状态码 / 兜底规则分类（404 / 429 / 400 / 5xx 走这条）。
+  final String? hint;
+
+  /// 原始异常文本（已截断，见 [jsDetailFailureFromError]）。
+  ///
+  /// ⚠️ 必须保留：它是判断「源该修哪一行」的唯一依据（真机那次是
+  /// `wnacg.js:640` 的 `querySelector(...).text`）。主文案不许出现它，
+  /// 但诊断详情必须能复制到它。
+  final String rawText;
+
+  /// 从异常文本里提取到的 HTTP 状态码；提取不到为 null。
+  final int? statusCode;
+
+  /// 结构化错误类型（只用于日志与通用分类，不参与首行提示的分流）。
+  final ResErrorCode? errorCode;
+
+  /// 写进 `Res.errorMessage` 的文本：首行分类提示 + 换行 + 原始文本。
+  ///
+  /// 两行格式由 `OnlineSourceErrorHints` 的「多行约定」定义：首行给映射层分类，
+  /// 其余原样进诊断详情。没有 [hint] 时只放原始文本（由状态码分类）。
+  String get resMessage => hint == null ? rawText : '$hint\n$rawText';
+}
+
+/// 诊断详情里保留的原始异常文本上限。
+///
+/// 太短会把 JS 栈截得看不出是源文件哪一行；太长会让诊断块出现整屏无意义的
+/// 宿主栈（qjs 的异常带 5~8 帧）。1000 字节约等于一屏诊断文本。
+const int _jsDetailRawLimit = 1000;
+
+/// 把 `comic.loadInfo` 抛出的异常翻译成「首行分类提示 + 原始文本 + 状态码」。
+///
+/// 判定顺序（先认确定性最高的）：
+/// 1. **HTTP 状态码**：源自己请求页面被拒时抛的 `Invalid Status Code 401/403/…`。
+///    401/403 单独给「被站点拒绝（可能需要登录）」并带「去登录」——这是用户
+///    唯一能自助的出路；其它状态码交给映射层既有分类（404 作品不存在、429 限流、
+///    400 参数、5xx 网络/服务端），不在这里另写一套文案。
+/// 2. **网络**：`SocketException` / `DioException` / `Network is unreachable` 等
+///    传输层签名（宿主网络层把它们包成 `StateError('网络请求失败：…')`）。
+/// 3. **源解析失败**：`TypeError: cannot read property … of null` 这类——
+///    页面结构变了，或未登录拿到的是风控/登录页。
+/// 4. **源其它脚本异常**：剩下的一律「源执行失败」并附原始错误摘要。
+JsDetailFailure jsDetailFailureFromError(Object error) {
+  final original = error.toString();
+  // 先分类，再对可展示的副本脱敏、截断，避免丢掉分类所需的信息。
+  final raw = _truncateJsDetailRaw(AppLogSanitizer.sanitize(
+    original,
+    prefixReplacements: const {},
+  ));
+  final status = _jsDetailHttpStatus(original);
+  if (status != null) {
+    if (status == 401 || status == 403) {
+      return JsDetailFailure(
+        hint: OnlineSourceErrorHints.jsDetailAccessRejected,
+        rawText: raw,
+        statusCode: status,
+        errorCode: status == 401
+            ? ResErrorCode.loginRequired
+            : ResErrorCode.accessDenied,
+      );
+    }
+    return JsDetailFailure(rawText: raw, statusCode: status);
+  }
+  if (_jsDetailLooksNetwork(original)) {
+    return JsDetailFailure(
+      hint: OnlineSourceErrorHints.jsDetailNetworkUnreachable,
+      rawText: raw,
+      errorCode: ResErrorCode.network,
+    );
+  }
+  if (_jsDetailLooksParseFailure(original)) {
+    return JsDetailFailure(
+      hint: OnlineSourceErrorHints.jsDetailScriptParseFailed,
+      rawText: raw,
+    );
+  }
+  return JsDetailFailure(
+    hint: OnlineSourceErrorHints.jsDetailScriptFailed,
+    rawText: raw,
+  );
+}
+
+/// 原始异常文本截断到 [_jsDetailRawLimit] 并标注已截断（不静默丢内容）。
+String _truncateJsDetailRaw(String raw) {
+  final text = raw.trim();
+  if (text.length <= _jsDetailRawLimit) return text;
+  return '${text.substring(0, _jsDetailRawLimit)}…（已截断，共 ${text.length} 字符）';
+}
+
+/// 从异常文本里提取 HTTP 状态码。
+///
+/// 只认 `Invalid Status Code <nnn>` 这一种写法（venera 风格不带冒号，内置源的
+/// dio 包装带冒号 `Invalid Status Code: 401.`，两种都覆盖）。**不**扫裸数字：
+/// 栈里的行号/坐标（如 `:640:34`）会被误判成状态码。
+final RegExp _jsDetailStatusPattern = RegExp(
+  r'Invalid Status Code[:\s]*(\d{3})\b',
+  // 源自己写 throw 时大小写不统一（`Invalid Status Code 403` /
+  // `invalid status code: 403` 都见过），不敏感匹配。
+  caseSensitive: false,
+);
+
+int? _jsDetailHttpStatus(String raw) {
+  final value = int.tryParse(
+    _jsDetailStatusPattern.firstMatch(raw)?.group(1) ?? '',
+  );
+  if (value == null || value < 100 || value >= 600) return null;
+  return value;
+}
+
+/// 传输层失败的签名（小写比对）。
+///
+/// 只收「一眼能认出是传输层」的词：把源脚本错误误判成网络，会把用户推去查
+/// 网络/VPN，而这正是本次要修的误导；反过来漏判只是少一条「网络不可达」文案，
+/// 仍会落在「源执行失败 + 原始错误摘要」上，不会说谎。
+const List<String> _jsDetailNetworkSignatures = <String>[
+  'socketexception',
+  'dioexception',
+  'network is unreachable',
+  'network unreachable',
+  'connection failed',
+  'connection refused',
+  'connection reset',
+  'connection closed',
+  'failed host lookup',
+  'timed out',
+  'timeout',
+  'handshake',
+  '网络请求失败',
+  '连接超时',
+];
+
+bool _jsDetailLooksNetwork(String raw) {
+  final lower = raw.toLowerCase();
+  return _jsDetailNetworkSignatures.any(lower.contains);
+}
+
+/// 「源解析页面失败」的签名（小写比对）。
+///
+/// 覆盖两个常见 JS 引擎的措辞：
+/// - QuickJS（本项目 flutter_qjs）：`cannot read property 'text' of null`；
+/// - V8 风格：`Cannot read properties of null (reading 'text')`。
+const List<String> _jsDetailParseSignatures = <String>[
+  'typeerror',
+  'cannot read propert',
+  'is not a function',
+  'is not an object',
+];
+
+bool _jsDetailLooksParseFailure(String raw) {
+  final lower = raw.toLowerCase();
+  return _jsDetailParseSignatures.any(lower.contains);
 }

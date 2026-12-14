@@ -53,16 +53,45 @@ enum OnlineSourceErrorKind {
   /// 探索续页句柄过期（列表页应「从头刷新」，不是结构错误）。
   continuationExpired,
 
+  /// **源自己执行失败**（JS 自定源的 `comic.loadInfo` 抛错、返回值不合契约）。
+  ///
+  /// 与 [network] / [accessDenied] 的区别是「错在哪一层」：这里请求可能已经
+  /// 成功、甚至在浏览器里站点完全正常，是**源脚本**没能把页面解析成详情
+  /// （页面改版、未登录拿到风控页、源没做空值检查）。给用户的出路是
+  /// 「重新登录该源 / 检查源更新」，而不是「检查网络」。
+  sourceExecution,
+
+  /// **站点明确拒绝了源的请求**（源侧 HTTP 401/403）。
+  ///
+  /// 与 [accessDenied] 的差别只在「谁被判了 403」：内置源的 403 由请求层把关，
+  /// 走 [accessDenied]；JS 源是自己请求页面，被拒时最可操作的出路是重新登录
+  /// 该源，所以单独成一类并带「去登录」行动。
+  sourceRejected,
+
   /// 无法归类的兜底。
   unknown,
 }
 
-/// `pageMismatch` 的细分。状态码相同（通常是 200），只有网络层的 hint 能区分。
+/// 分类内部的细分。状态码相同、文案与出路不同的情况靠它区分。
+///
+/// 目前用于两组：
+/// - [OnlineSourceErrorKind.pageMismatch]：200 页面到底是年龄门 / 挑战页 / 改版；
+/// - [OnlineSourceErrorKind.sourceExecution]（JS 自定源）：解析失败 / 能力缺失；
+/// - [OnlineSourceErrorKind.network]：只有「网络不可达」这一种需要改写文案。
 enum OnlineSourceErrorVariant {
   none,
   ageGate,
   challenge,
   structureChanged,
+
+  /// 源请求页面时网络不可达（DNS / 连接失败 / 超时）。
+  unreachable,
+
+  /// 源解析页面时抛错：页面结构变了，或需要重新登录该源。
+  scriptParse,
+
+  /// 源文件没有实现该能力（不是执行失败）。
+  capabilityMissing,
 }
 
 /// 用户可执行的下一步。
@@ -157,6 +186,10 @@ OnlineSourceError describeOnlineSourceError({
 }) {
   final raw = rawMessage.trim();
   final hint = _hintOf(raw);
+  // 提示与原始异常文本可以写在同一个 message 的两行里（见
+  // [OnlineSourceErrorHints] 的多行约定）：首行只用来分类，诊断详情只展示
+  // 除首行以外的原始文本，避免把分类提示当成「原始错误」重复一遍。
+  final original = hint == null ? raw : _textAfterFirstLine(raw);
   late final OnlineSourceErrorKind kind;
   late final OnlineSourceErrorVariant variant;
   if (hint != null) {
@@ -207,9 +240,10 @@ OnlineSourceError describeOnlineSourceError({
     kind: kind,
     variant: variant,
     rawMessage: raw,
+    originalText: original,
+    hinted: hint != null,
     statusCode: statusCode,
     itemId: itemId,
-    errorCode: errorCode,
   );
 }
 
@@ -226,6 +260,7 @@ OnlineSourceError onlineSourceErrorFromExplore({
 }) {
   final raw = error.message.trim();
   final hint = _hintOf(raw);
+  final original = hint == null ? raw : _textAfterFirstLine(raw);
   late final OnlineSourceErrorKind kind;
   late final OnlineSourceErrorVariant variant;
   if (hint != null) {
@@ -274,6 +309,8 @@ OnlineSourceError onlineSourceErrorFromExplore({
     kind: kind,
     variant: variant,
     rawMessage: raw,
+    originalText: original,
+    hinted: hint != null,
     statusCode: error.statusCode,
     itemId: itemId,
   );
@@ -408,7 +445,10 @@ bool hasOnlineSourceDiagnostics(String sourceKey) =>
 ({OnlineSourceErrorKind kind, OnlineSourceErrorVariant variant})? _hintOf(
   String raw,
 ) {
-  switch (raw) {
+  // 提示只认**首行**：写提示的一层可以把原始异常文本跟在第二行起（见
+  // [OnlineSourceErrorHints] 的多行约定）。单行 message 仍然整体参与匹配，
+  // 因此既有 nhentai 提示的行为不变。
+  switch (_firstLine(raw)) {
     case OnlineSourceErrorHints.nhentaiAgeGate:
       return (
         kind: OnlineSourceErrorKind.pageMismatch,
@@ -429,8 +469,48 @@ bool hasOnlineSourceDiagnostics(String sourceKey) =>
         kind: OnlineSourceErrorKind.endpointUpgraded,
         variant: OnlineSourceErrorVariant.none,
       );
+    // JS 自定源详情失败的四类真实原因（见 hints 文件里的真机事故说明）。
+    case OnlineSourceErrorHints.jsDetailNetworkUnreachable:
+      return (
+        kind: OnlineSourceErrorKind.network,
+        variant: OnlineSourceErrorVariant.unreachable,
+      );
+    case OnlineSourceErrorHints.jsDetailAccessRejected:
+      return (
+        kind: OnlineSourceErrorKind.sourceRejected,
+        variant: OnlineSourceErrorVariant.none,
+      );
+    case OnlineSourceErrorHints.jsDetailScriptParseFailed:
+      return (
+        kind: OnlineSourceErrorKind.sourceExecution,
+        variant: OnlineSourceErrorVariant.scriptParse,
+      );
+    case OnlineSourceErrorHints.jsDetailScriptFailed:
+      return (
+        kind: OnlineSourceErrorKind.sourceExecution,
+        variant: OnlineSourceErrorVariant.none,
+      );
+    case OnlineSourceErrorHints.jsDetailCapabilityMissing:
+      return (
+        kind: OnlineSourceErrorKind.sourceExecution,
+        variant: OnlineSourceErrorVariant.capabilityMissing,
+      );
   }
   return null;
+}
+
+/// 首行（提示行）。没有换行时就是整个文本。
+String _firstLine(String raw) {
+  final index = raw.indexOf('\n');
+  return (index < 0 ? raw : raw.substring(0, index)).trim();
+}
+
+/// 提示行之后的内容；没有内容时退回整个文本（宁可重复一遍提示，也不丢原始错误）。
+String _textAfterFirstLine(String raw) {
+  final index = raw.indexOf('\n');
+  if (index < 0) return raw;
+  final rest = raw.substring(index + 1).trim();
+  return rest.isEmpty ? raw : rest;
 }
 
 OnlineSourceError _assemble({
@@ -439,9 +519,10 @@ OnlineSourceError _assemble({
   required OnlineSourceErrorKind kind,
   required OnlineSourceErrorVariant variant,
   required String rawMessage,
+  required String originalText,
+  required bool hinted,
   int? statusCode,
   String? itemId,
-  ResErrorCode? errorCode,
 }) {
   final copy = _copyFor(kind, variant);
   final diagnosticUrl = onlineSourceDiagnosticUrl(
@@ -456,19 +537,27 @@ OnlineSourceError _assemble({
   if (diagnosticUrl == null) {
     actions.remove(OnlineSourceErrorAction.openWebDiagnostics);
   }
-  final message = _mainMessage(kind, rawMessage, copy.message);
+  final message = _mainMessage(
+    kind: kind,
+    variant: variant,
+    rawMessage: rawMessage,
+    originalText: originalText,
+    fallback: copy.message,
+    // 命中提示 = 已经知道确切原因：文案表说了算，原始英文/异常栈不许透到主文案。
+    hinted: hinted,
+  );
   return OnlineSourceError(
     kind: kind,
     variant: variant,
     title: copy.title,
     message: message,
     detail: _buildDetail(
-      rawMessage: rawMessage,
+      originalText: originalText,
       sourceKey: sourceKey,
       statusCode: statusCode,
       itemId: itemId,
       diagnosticUrl: diagnosticUrl,
-      errorCode: errorCode,
+      kind: kind,
     ),
     actions: actions,
     diagnosticUrl: diagnosticUrl,
@@ -478,20 +567,57 @@ OnlineSourceError _assemble({
   );
 }
 
-/// `network`/`unknown` 的正文：原始文案本身足够中文时直接复用（NH/Komiic 已中文化），
-/// 否则统一用通用中文句，原始值只进诊断详情，避免英文栈裸奔到主文案。
-String _mainMessage(
-  OnlineSourceErrorKind kind,
-  String rawMessage,
-  String fallback,
-) {
-  final raw = rawMessage.trim();
+/// 主文案正文。三类来源优先用文案表，其余按需复用原始文案：
+/// - `network`/`unknown` 的原始文案本身是中文时直接复用（NH/Komiic 已中文化）；
+/// - 明确分类（命中提示）的一律用文案表，原始英文/异常栈只进诊断详情；
+/// - **源执行失败且无更细分类**时，把原始错误摘要拼进正文：只说「源执行失败，
+///   请重试」等于什么都没说，用户既不知道该重新登录还是等源更新，开发者拿不到
+///   任何线索。摘要只取第一行并截断，完整文本仍在诊断详情里。
+String _mainMessage({
+  required OnlineSourceErrorKind kind,
+  required OnlineSourceErrorVariant variant,
+  required String rawMessage,
+  required String originalText,
+  required String fallback,
+  required bool hinted,
+}) {
+  if (kind == OnlineSourceErrorKind.sourceExecution &&
+      variant == OnlineSourceErrorVariant.none) {
+    final summary = _singleLineSummary(originalText);
+    if (summary.isNotEmpty) return '源执行失败：$summary';
+    return fallback;
+  }
+  if (hinted) return fallback;
   if (kind != OnlineSourceErrorKind.network &&
       kind != OnlineSourceErrorKind.unknown) {
     return fallback;
   }
+  final raw = rawMessage.trim();
   if (raw.isNotEmpty && _looksChinese(raw)) return raw;
   return fallback;
+}
+
+/// 单行摘要：原始异常的第一行 + 截断。
+///
+/// 为什么只取第一行：JS 异常第二行起是 `at loadInfo (<wnacg>:640:34)` 这类栈，
+/// 放进主文案就变成英文栈裸奔；而第一行（如
+/// `TypeError: cannot read property 'text' of null`）本身就是最有信息量的部分。
+///
+/// Dart 侧的 `Bad state: ` / `Exception: ` 前缀对用户没有意义（它只是 Dart 的
+/// 异常类型名），去掉后「源执行失败：源返回的详情不是对象…」才是可读的句子；
+/// JS 侧前缀（`TypeError:` / `ReferenceError:`）要保留——那是判断病因的关键。
+String _singleLineSummary(String text) {
+  var firstLine = text.trim().split('\n').first.trim();
+  for (final prefix in const ['Bad state: ', 'Exception: ']) {
+    if (firstLine.startsWith(prefix)) {
+      firstLine = firstLine.substring(prefix.length).trim();
+      break;
+    }
+  }
+  if (firstLine.isEmpty) return '';
+  const limit = 160;
+  if (firstLine.length <= limit) return firstLine;
+  return '${firstLine.substring(0, limit)}…';
 }
 
 bool _looksChinese(String text) {
@@ -519,22 +645,73 @@ bool _looksChinese(String text) {
 }
 
 String _buildDetail({
-  required String rawMessage,
+  required String originalText,
   required String sourceKey,
   required int? statusCode,
   required String? itemId,
   required String? diagnosticUrl,
-  ResErrorCode? errorCode,
+  required OnlineSourceErrorKind kind,
 }) {
   final id = itemId?.trim() ?? '';
   return [
-    '原始错误：${rawMessage.isEmpty ? '（无）' : rawMessage}',
-    '错误类型：${errorCode?.name ?? '未提供'}',
-    'HTTP 状态：${statusCode?.toString() ?? '未知'}',
+    '原始错误：${originalText.isEmpty ? '（无）' : originalText}',
+    '错误类型：${_errorTypeLabel(kind, statusCode)}',
+    'HTTP 状态：${_httpStatusText(kind, statusCode)}',
     '来源：$sourceKey',
     if (id.isNotEmpty) '作品：$id',
-    '诊断地址：${diagnosticUrl ?? '无'}',
+    '诊断地址：${_diagnosticUrlText(diagnosticUrl)}',
   ].join('\n');
+}
+
+/// 诊断详情里的「错误类型」：中文分类，**不**写 enum 名或「未提供」。
+///
+/// 为什么先看状态码：状态码是站点/接口真实返回过的事实，比上层猜的分类更可
+/// 核对（例：5xx 在界面上归到「网络」，但诊断里必须说清这是 HTTP 错误，否则
+/// 复制给开发者的信息会把人往「断网」方向带）。
+String _errorTypeLabel(OnlineSourceErrorKind kind, int? statusCode) {
+  if (statusCode != null) return 'HTTP 错误';
+  return switch (kind) {
+    OnlineSourceErrorKind.network => '网络错误',
+    OnlineSourceErrorKind.sourceExecution => '源执行异常',
+    OnlineSourceErrorKind.pageMismatch => '页面结构异常',
+    OnlineSourceErrorKind.continuationExpired => '续页过期',
+    OnlineSourceErrorKind.sourceRejected ||
+    OnlineSourceErrorKind.loginRequired ||
+    OnlineSourceErrorKind.accessDenied ||
+    OnlineSourceErrorKind.notFound ||
+    OnlineSourceErrorKind.endpointInvalid ||
+    OnlineSourceErrorKind.endpointUpgraded ||
+    OnlineSourceErrorKind.rateLimited ||
+    OnlineSourceErrorKind.badRequest =>
+      'HTTP 错误',
+    OnlineSourceErrorKind.unknown => '未能归类',
+  };
+}
+
+/// 诊断详情里的「HTTP 状态」：有状态码就写数字，没有就写**为什么没有**。
+///
+/// 老实现写「未知」，在源执行失败（请求甚至没发出去 / 页面解析途中抛错）时是
+/// 假信息：它不是"不知道"，而是"这一步根本不该有 HTTP 状态"。写清不适用原因，
+/// 用户才知道该往哪个方向排查。
+String _httpStatusText(OnlineSourceErrorKind kind, int? statusCode) {
+  if (statusCode != null) return '$statusCode';
+  return switch (kind) {
+    OnlineSourceErrorKind.sourceExecution => '不适用（源执行阶段失败）',
+    OnlineSourceErrorKind.network => '不适用（未收到 HTTP 响应）',
+    OnlineSourceErrorKind.continuationExpired => '不适用（续页句柄过期）',
+    _ => '不适用',
+  };
+}
+
+/// 诊断详情里的「诊断地址」。
+///
+/// 有登记过网页能力表（nhentai / pixiv / ehentai）时给可打开的网页；否则写清
+/// 「该源未提供作品地址」——不写「无」：那看起来像把已有信息丢弃了，而 JS 自定源
+/// 的详情模型本来就没有作品页 URL 字段（venera `ComicDetails` 同样没有）。
+String _diagnosticUrlText(String? diagnosticUrl) {
+  final url = diagnosticUrl?.trim() ?? '';
+  if (url.isNotEmpty) return url;
+  return '该源未提供作品地址';
 }
 
 /// 中文文案表（计划 64 §4.1）。措辞可微调，但语义与行动不得缩水。
@@ -566,7 +743,12 @@ String _buildDetail({
               '可打开网页确认，或复制诊断信息反馈。',
           actions: const {retry, web, copy},
         ),
-      OnlineSourceErrorVariant.none => (
+      OnlineSourceErrorVariant.none ||
+      // 新增的几个 variant 只服务其它 kind；pageMismatch 下不该出现，
+      // 按「结构无法识别」兜底，避免 switch 不穷尽。
+      OnlineSourceErrorVariant.unreachable ||
+      OnlineSourceErrorVariant.scriptParse ||
+      OnlineSourceErrorVariant.capabilityMissing => (
           title: '页面结构无法识别',
           message: '站点返回的内容无法解析（可能已改版）。请更新应用或稍后重试；'
               '可复制诊断信息反馈。',
@@ -616,11 +798,48 @@ String _buildDetail({
             '请重新进入作品页，若持续出现请复制诊断信息反馈。',
         actions: const {retry, copy},
       ),
-    OnlineSourceErrorKind.network => (
-        title: '网络连接失败',
-        message: '无法访问站点（连接失败/超时/DNS/服务端 5xx）。'
-            '请检查网络或代理后重试。',
-        actions: const {retry, copy},
+    OnlineSourceErrorKind.network => switch (variant) {
+      // 「网络不可达」是用户能直接对上的事实（DNS/连接失败/超时），比笼统的
+      // 「网络连接失败」更能指导行动：换网络、开/关 VPN。
+      OnlineSourceErrorVariant.unreachable => (
+          title: '网络不可达',
+          message: '网络不可达，请检查网络或 VPN 后重试。',
+          actions: const {retry, copy},
+        ),
+      _ => (
+          title: '网络连接失败',
+          message: '无法访问站点（连接失败/超时/DNS/服务端 5xx）。'
+              '请检查网络或代理后重试。',
+          actions: const {retry, copy},
+        ),
+    },
+    // 解析异常不能证明登录失效：错误的作品路径和页面改版也可能让源找不到元素。
+    OnlineSourceErrorKind.sourceExecution => switch (variant) {
+      OnlineSourceErrorVariant.scriptParse => (
+          title: '源加载失败',
+          message: '源解析页面失败：没有找到详情所需的内容。'
+              '请从搜索结果重新打开；若仍失败，请检查源更新或复制诊断信息。',
+          actions: const {retry, copy},
+        ),
+      OnlineSourceErrorVariant.capabilityMissing => (
+          title: '源不支持详情',
+          message: '该源没有实现详情接口（comic.loadInfo）。'
+              '请检查源是否有更新，或重新安装该源。',
+          actions: const {retry, copy},
+        ),
+      // 其它脚本异常：正文由 `_mainMessage` 拼上原始错误摘要（见那里的说明）。
+      _ => (
+          title: '源加载失败',
+          message: '源执行失败。请重试；若持续出现请复制诊断信息反馈。',
+          actions: const {retry, copy},
+        ),
+    },
+    // 站点明确拒绝了源的请求（401/403）：最可操作的出路是重新登录该源。
+    OnlineSourceErrorKind.sourceRejected => (
+        title: '被站点拒绝',
+        message: '站点拒绝了该源的请求（可能需要登录）。请先重新登录该源；'
+            '若登录后仍被拒绝，可能是站点风控、地区限制或代理节点问题。',
+        actions: const {login, retry, copy},
       ),
     OnlineSourceErrorKind.continuationExpired => (
         title: '续页已过期',

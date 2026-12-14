@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 import 'cover_owner_bindings.dart';
 import 'declarative_identity.dart';
+import 'js_comic_identity.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:picakeep/foundation/local_data_source.dart';
@@ -64,6 +65,11 @@ List<String> _buildHistoryDownloadIdCandidates(String target, int type) {
   if (declared != null) {
     candidates
         .add(declarativeLocalId(declared.installationId, declared.comicId));
+  }
+  // 只补同源下载记录的精确键。候选也用于历史删除，不能把裸数字当跨源别名。
+  final js = JsComicIdentity.parseTarget(target.trim());
+  if (js != null && js.sourceKey.hashCode == type) {
+    candidates.add(js.downloadId);
   }
   _addCandidate(candidates, target);
 

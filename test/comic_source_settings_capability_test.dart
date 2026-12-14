@@ -420,7 +420,7 @@ void main() {
       final source = addCustomSource('自定-能力测试源');
       await pumpLoginPage(tester, source);
 
-      expect(find.text(kNoPasswordLoginNotice), findsOneWidget);
+      expect(find.text(kNoLoginMethodNotice), findsOneWidget);
       expect(find.byType(TextField), findsNothing);
       expect(find.text('继续'), findsNothing);
       expect(find.text('通过网页登录'), findsNothing);

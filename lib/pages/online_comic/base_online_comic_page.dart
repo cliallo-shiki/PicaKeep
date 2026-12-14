@@ -686,6 +686,21 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     }
   }
 
+  /// 详情页标题栏。
+  ///
+  /// ## 为什么这里**没有**右上角「⋯」菜单
+  ///
+  /// venera 的详情页标题栏有「⋯」菜单（复制链接 / 在浏览器打开等），本仓的
+  /// 内置源与 JS 源都**没有**（用户按 venera 截图对比提出过）。
+  ///
+  /// 刻意不做的原因：
+  /// 1. **会破坏「与内置源对齐」**：8 个继承页全部共用本方法，加 actions 就是
+  ///    给全部详情页一并加，而不是只补 JS 源；
+  /// 2. **本仓没有等价能力**：菜单项要靠「作品页 URL」，而 `JsComicDetail` 与
+  ///    内置源的详情模型都不带这个字段（venera 的 `ComicDetails` 也不带）；
+  ///    能拿到的只有源主页 URL（`record.url`），打开的是站点首页而不是这本作品；
+  /// 3. 要加就得给基类开一个 `buildAppBarActions` 钩子，属公共契约变更，
+  ///    应由独立任务统一设计，不夹在某一次「详情页字段对齐」里顺手做。
   Widget _buildAppBar(BuildContext context, OnlineComicPageLogic<T> logic) {
     final data = logic.data;
     final title = data == null ? null : extractTitle(data as T);

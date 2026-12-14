@@ -262,10 +262,15 @@ void main() {
   });
 
   group('账号页：JS 源的登录态判据', () {
-    // venera 把账号区按「有没有登着」分成两组 ListTile：未登录只有一行 Log in，
-    // 已登录是资料 + 重新登录 + 退出登录。本仓账号页的结构已经是这样，差别只在
-    // **判据**：只看 `data['token']` 会让「源自己登着、镜像没写」的 JS 源显示成
-    // 「登录 + 退出登录」并存。这里锁住修正后的口径。
+    // venera 把账号区按「有没有登着」分成两类 ListTile。本仓账号页的自定源块
+    // 复用漫画源页那套「入口行 + 退出登录行」（`SourceActions.loginTile`）。
+    // 判据是 `sourceAccountLoggedIn`：只看 `data['token']` 会让「源自己登着、
+    // 镜像没写」的 JS 源显示成「未登录」，这里锁住修正后的口径。
+    //
+    // ⚠️ 2026-12-12 用户追加要求（原话「绅士登录后没有退出登录功能吗」）：
+    // 已登录的自定源**必须**给「退出登录」。所以「登录入口行」与「退出登录行」
+    // 现在**同时存在**（前者是"再登一次/换号"的入口，后者才是解绑凭据的动作），
+    // 与本组旧断言（当时还没有退出登录功能）相反。
     Future<void> pumpAccountsPage(WidgetTester tester) async {
       tester.view.physicalSize = const Size(500, 1600);
       tester.view.devicePixelRatio = 1;
@@ -289,29 +294,30 @@ void main() {
           ),
         ));
 
-    /// 该源分组内部的文字（避免抓到其它源的「登录」行）。
     /// 该源**自定源整块**内部的所有文字（避免抓到其它源的同名行）。
     ///
     /// ⚠️ 2026-12-10 起账号页里的自定源按用户要求**完整套用漫画源页样式**：标题行 +
-    /// 「登录 >」一行 + 源自己声明的设置项。也就是说「登录」在两处都有意义：
-    /// - 自定源块里的「登录 >」是**源入口**，无论登录态如何都画（点进去才选方式）；
-    /// - 账号**动作**里的「登录」只在未登录时出现，已登录时换成资料 + 退出登录。
-    ///
-    /// 本组验的是后者（`_accountLoggedIn` 的显示口径），所以定位要跳过源入口那一行，
-    /// 只看动作区——否则"已登录"时也能命中入口里的「登录」，断言就没有意义了。
+    /// 「登录 >」一行 + 源自己声明的设置项。本次又补了「退出登录」行（用户要求：
+    /// 登录后必须能退出）。
     Finder ofSource(String text) => find.descendant(
           of: find.ancestor(
               of: find.text('设置面板测试源'), matching: find.byType(Column)).first,
           matching: find.text(text),
         );
 
-    /// 该源自定源块里的「登录 >」入口行（源入口，不是账号动作）。
+    /// 该源自定源块里的「登录 >」入口行。
     Finder entryOfSource() => find.descendant(
           of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
           matching: find.widgetWithText(ListTile, '登录'),
         );
 
-    testWidgets('源侧有 account 数据即算已登录：不同时出现"登录"与"退出登录"',
+    /// 该源自定源块里的「退出登录」行。
+    Finder logoutOfSource() => find.descendant(
+          of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
+          matching: find.widgetWithText(ListTile, '退出登录'),
+        );
+
+    testWidgets('源侧有 account 数据即算已登录：入口行显示已登录，并给出「退出登录」',
         (tester) async {
       JsSources.installStoreForTesting(JsSourceStore(root));
       addJsSource();
@@ -321,16 +327,10 @@ void main() {
       expect(find.text('设置面板测试源'), findsOneWidget);
       // 源入口那一行仍在（那是"点进去登录"的入口，与登录态无关）。
       expect(entryOfSource(), findsOneWidget);
-      // 但**动作区**里不该同时出现「登录」与「退出登录」：已登录时只给退出。
-      expect(
-        find.descendant(
-          of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
-          matching: find.widgetWithText(ListTile, '退出登录'),
-        ),
-        findsNothing,
-        reason: '自定源块的账号动作不在这里（自定源只有「登录 >」入口）',
-      );
-      expect(find.widgetWithText(ListTile, '退出登录'), findsNothing);
+      // 判据包含源侧数据：只看本地 token 时这里会显示「未登录」。
+      expect(ofSource('已登录'), findsOneWidget);
+      // 已登录 → 必须有退出登录入口，否则用户没有任何办法解绑凭据。
+      expect(logoutOfSource(), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
@@ -346,7 +346,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.widgetWithText(ListTile, '退出登录'), findsNothing);
+      expect(logoutOfSource(), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

@@ -88,8 +88,8 @@ void main() {
       ..clear()
       ..addAll(ComicSource.builtIn);
     for (var i = 1; i <= customCount; i++) {
-      // 只有第 1 个源带一个可渲染的设置项：断言"内容真的画出来了"，
-      // 其余源走"该源没有提供可调整的设置"的空提示（也是真实形态之一）。
+      // 只有第 1 个源带一个可渲染的设置项：断言"内容真的画出来了"；
+      // 其余源没有任何设置（真实形态之一），2026-12-12 起**什么都不画**。
       _installFakeJsSource(
         i,
         declaredSettings: i == 1
@@ -142,10 +142,10 @@ void main() {
     // 内容确实展开了（不是"什么都没画"的假通过）：
     // - 每个自定源都有「登录」一行；
     // - 第 1 个源声明的设置项被渲染；
-    // - 没声明设置项的源自带空提示。
+    // - 没声明设置项的源**不再出现任何空提示**（2026-12-12 用户要求去掉那句灰字）。
     expect(find.text('登录'), findsNWidgets(customCount));
     expect(find.text('画质偏好'), findsOneWidget);
-    expect(find.text('该源没有提供可调整的设置'), findsNWidgets(customCount - 1));
+    expect(find.text('该源没有提供可调整的设置'), findsNothing);
 
     // ⚠️ 性能不变量：全展开不能让进页时批量建 JS 引擎。
     expect(JsSources.runtimes, isEmpty,

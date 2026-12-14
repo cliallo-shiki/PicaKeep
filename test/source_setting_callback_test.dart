@@ -365,8 +365,8 @@ void main() {
       await pump(tester, host);
       expect(find.text('Refresh Domain List'), findsNothing);
       expect(find.text('Refresh'), findsNothing);
-      // 全部项都被跳过时给一句说明，而不是一片空白。
-      expect(find.text('该源没有提供可调整的设置'), findsOneWidget);
+      // 全部项都被跳过时**什么都不画**（2026-12-12 用户要求去掉空提示灰字）。
+      expect(find.text('该源没有提供可调整的设置'), findsNothing);
     });
 
     testWidgets('执行中显示进度并禁用按钮，完成后恢复', (tester) async {

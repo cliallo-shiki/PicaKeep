@@ -354,24 +354,31 @@ class SourceActions {
   /// 自己的 SnackBar 上；走同一个入口，两页的提示文案与展示方式就不会分叉。
   void showMessageForPage(String message) => _message(message);
 
-  /// 自定源的「登录 >」一行（venera 的形态，见 `pages/accounts/js_source_login_page.dart`）。
+  /// 自定源的账号区：登录行 +（已登录时的）退出登录行。
   ///
-  /// ## 为什么这一行要放在动作层
+  /// ## 为什么这一块要放在动作层
   ///
   /// 用户 2026-12-10 明确要求账号页的自定源"直接换为 设置-漫画源 页的全部样式"，
   /// 「登录 >」正是那一块里的一行。两页各写一遍必然在副标题文案 / 已登录判据上
   /// 分叉（"已登录：xxx" vs "已登录"这种差异最难发现）。所以只有一份。
   ///
-  /// ## 三个判据
+  /// ## 三条判据（全部来自 `js_source_login_page.dart` 的共用函数）
   ///
-  /// 1. 已登录 = [sourceAccountLoggedIn]（本地 `token` **或** 源侧 `.data['account']`）；
-  ///    只看 `token` 会把"源自己登着"的源显示成未登录。
-  /// 2. 副标题：已登录时给账号名（没有名字就只说「已登录」——Cookie 登录不写假名）；
-  ///    未登录时说「未登录」；源没有声明 `account` 时如实说「该源没有账号入口」。
-  /// 3. 没有账号配置的源**不给入口**（`onTap: null`）：一个点进去什么都没有的入口
-  ///    比没有入口更糟，用户会白跑一趟。
+  /// 1. **该不该给登录入口**看 [sourceHasLoginEntry]，**不是** `source.account`：
+  ///    JS 源的 [AccountConfig] 是无条件挂上的，拿它判断等于「每个 JS 源都有登录
+  ///    能力」——`happy.js` / `hcomic.js` / `hitomi.js` 这类根本没声明 `account`
+  ///    的源，过去就是因此冒出「登录 > 未登录」。没有能力的源**连这一行都不画**
+  ///    （不是画一行禁用的：用户会以为"只是暂时点不了"）。
+  /// 2. **已登录一定显示**（[sourceShowsAccountEntry]）：哪怕索引里已经没有该源的
+  ///    账号能力声明（老索引、或源在新版本里删了 `account`），也必须留一个能退出
+  ///    登录的地方——凭据还在、界面却假装没有账号区，等于把人锁在外面。
+  /// 3. **退出登录与内置源同语义**（[logoutSourceAccount]）：调源自己的 logout、
+  ///    清宿主代写的 Cookie、清探索快照、重新同步签到。失败时如实说「退出失败」，
+  ///    不吞掉——否则用户会以为已经退出了。
   ///
-  /// [onChanged] 在登录页返回后调用（登录态可能变了），由调用方据此重画。
+  /// [onChanged] 在登录页返回 / 退出登录完成后调用（登录态可能变了），由调用方据此
+  /// 重画。两行都没有时返回空 `Column`（高度 0），调用方也可以先用
+  /// [sourceShowsAccountEntry] 跳过整块。
   Widget loginTile(
     BuildContext context,
     ComicSource source, {
@@ -379,32 +386,51 @@ class SourceActions {
   }) {
     final loggedIn = sourceAccountLoggedIn(source);
     final name = source.data['name']?.toString() ?? '';
-    final account = source.account;
-    return ListTile(
-      leading:
-          Icon(loggedIn ? Icons.account_circle_outlined : Icons.login_outlined),
-      title: const Text('登录'),
-      subtitle: Text(loggedIn
-          ? (name.isEmpty ? '已登录' : '已登录：$name')
-          : (account == null ? '该源没有账号入口' : '未登录')),
-      trailing: const Icon(Icons.chevron_right),
-      enabled: account != null,
-      onTap: account == null
-          ? null
-          : () async {
-              await Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => JsSourceLoginPage(
-                    source: source,
-                    onChanged: onChanged,
-                  ),
-                ),
-              );
-              await ComicSourceCheckIn.instance
-                  .synchronize(sourceKey: source.key);
-              onChanged?.call();
+    final hasEntry = sourceHasLoginEntry(source);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (hasEntry)
+          ListTile(
+            leading: Icon(loggedIn
+                ? Icons.account_circle_outlined
+                : Icons.login_outlined),
+            title: const Text('登录'),
+            subtitle: Text(loggedIn
+                ? (name.isEmpty ? '已登录' : '已登录：$name')
+                : '未登录'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () async {
+              await openSourceLoginPage(context, source, onChanged: onChanged);
             },
+          )
+        else if (loggedIn)
+          // 索引里已没有登录能力声明，但人确实登着：只说明状态，不给一个点进去
+          // 只会说「该源没有提供登录方式」的入口。
+          ListTile(
+            leading: const Icon(Icons.account_circle_outlined),
+            title: Text(name.isEmpty ? '已登录' : '已登录：$name'),
+          ),
+        if (loggedIn)
+          ListTile(
+            leading: const Icon(Icons.logout),
+            title: const Text('退出登录'),
+            onTap: () async {
+              if (isBusy?.call() ?? false) return;
+              onBusyChanged?.call(true);
+              try {
+                await logoutSourceAccount(source);
+              } catch (error) {
+                // 与账号管理页内置源的退出失败提示同一句：退出失败时用户需要
+                // 知道登录态可能还在，静默吞掉会让人以为已经退出了。
+                _message('退出失败：$error');
+              } finally {
+                onBusyChanged?.call(false);
+                onChanged?.call();
+              }
+            },
+          ),
+      ],
     );
   }
 

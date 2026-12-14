@@ -17,13 +17,26 @@
 //
 // | 源声明 | 页面内容 |
 // |---|---|
-// | 只有 `account.login`（jm.js / picacg.js 等） | 账密框 + 「继续」 |
-// | 只有 `loginWithCookies`（Cookie 字段非空） | Cookie 框 + 「继续」 |
+// | 只有 `account.login`（jm.js / picacg.js 等） | 账密框 + 「继续」+ **「网页登录」** |
+// | 只有 `loginWithCookies`（Cookie 字段非空） | Cookie 框 + 「继续」+ **「网页登录」** |
 // | 只有 `loginWithWebview`（nhentai.js） | 「通过网页登录」一行，没有表单 |
 // | `login` + `webview`（ccc.js） | 账密框 + 「继续」+「通过网页登录」 |
 // | `webview` + `loginWithCookies`（ehentai.js） | **只有 Cookie 框** +「继续」+「通过网页登录」 |
-// | 什么都没声明 | 一句说明（绝不画表单） |
+// | 什么都没声明 | 一句「该源没有提供登录方式」+「返回」（绝不画表单，也不给「粘贴 Cookie」，见 [LoginFormPlan.noLoginMethod]） |
 // | 探测失败（`observed == false`） | **具体病因** + 可执行按钮（重试 / 重新安装此源）+「账号管理」入口（不按猜测画表单） |
+//
+// ## 「网页登录」是宿主侧兜底，不是源声明（2026-12-12）
+//
+// 用户要求：**所有没配置网页登录的源**都要能用「网页登录」——用 WebView 打开站点、
+// 用户自己手动登录（含滑动验证码），宿主抓 Cookie 写进该源的 CookieJar。
+// 判据的核心因此是「源没有声明 `loginWithWebview`」，**不看**它有没有
+// `account.login`（见 [LoginFormPlan.showGenericWebviewLogin]）：
+// - 只有账密的源（wnacg）站点带验证码，源的 `login` 永远失败；
+// - 只有 `loginWithCookies` 的源本来要用户去浏览器抠 Cookie，网页登录能自动抓。
+// 已有 `loginWithWebview` 的源（ehentai / nhentai / ccc）不显示：它们源码里有站点
+// 专属的登录页 URL 与 `checkStatus` 判定，再给一个通用入口会让用户面对两个网页入口。
+// 另有两道前提：探测必须成功（`observed == true`，否则连「有没有配置网页登录」都
+// 不知道），源必须真的声明了登录能力（`account = null` 的源不写假登录态）。
 //
 // ## 探测失败时显示什么（2026-12-11 第二轮）
 //
@@ -71,19 +84,25 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart';
 import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
+import 'package:picakeep/pages/online_comic/generic_webview_login_page.dart';
 import 'package:picakeep/pages/settings/source_cookie_login_dialog.dart';
 import 'package:picakeep/pages/settings/source_repository_page.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_operation_scope.dart';
 
-/// 「永远不画任何表单」时的提示文案：该源确实没有任何密码类登录方式。
+/// 「源确实没有任何登录方式」时的提示：这个源没有登录概念，不需要登录。
 ///
-/// 抽成常量是为了让测试按同一个字符串断言，也便于将来统一改文案。
-const String kNoPasswordLoginNotice = '该源不支持账号密码登录，也没有声明 Cookie 字段';
+/// 比旧文案「不支持账号密码登录，也没有声明 Cookie 字段」更贴近事实：能力为空意味着
+/// 源既没有 `account.login`、也没有网页登录 / Cookie 字段，用户在这一页做任何事都
+/// 不会产生登录态。与 [kUnknownLoginCapabilityNotice] 区分：那是「读不到」，这是
+/// 「明确没有」。
+const String kNoLoginMethodNotice = '该源没有提供登录方式，不需要登录';
 
 /// 探测失败（`observed == false`）时的**兜底**提示。
 ///
@@ -201,6 +220,50 @@ class LoginFormPlan {
   /// 这一页是不是还有任何可操作的入口（表单 / 网页登录 / 注册 / 降级）。
   bool get hasAnyAction =>
       hasForm || webviewUrl != null || registerWebsite != null || legacyAccounts;
+
+  /// 是否给「网页登录」入口（WebView 打开站点、用户手动登录、宿主抓 Cookie）。
+  ///
+  /// ## 判据（2026-12-12 用户修正）
+  ///
+  /// **源没有声明 `loginWithWebview.url`，且源确实声明了至少一种登录能力。**
+  /// 不看它有没有 `account.login`：只有账密的源（wnacg / jm 等）站点可能带滑动
+  /// 验证码，账密接口永远过不去；只有 `loginWithCookies` 的源也应当能自动抓
+  /// Cookie，而不是让用户从浏览器手动拷贝。
+  ///
+  /// ## 必须排除的两种情况
+  ///
+  /// 1. **已有 `loginWithWebview`**（ehentai / nhentai / ccc）：源自己写了登录页
+  ///    URL 与 `checkStatus` 判定，页面上已有「通过网页登录」，再给一个通用入口
+  ///    等于让用户面对两个网页入口，而且通用入口没有源的 `onLoginSuccess` 收尾；
+  /// 2. **源没有任何登录声明**（`account = null` / 空对象，如 `manga_dex.js`）：
+  ///    通用入口技术上点得通（它不依赖源的声明），但给一个没有登录概念的源写
+  ///    Cookie + 标 `token`，只会让账号页多出一个假的「已登录」状态。⚠️ 不能用
+  ///    `source.account != null` 判断：JS 源的 [AccountConfig] 是**无条件挂上**的
+  ///    （`refreshJsSourceRegistrations` 对每个 JS 源都调 `_jsAccountConfig`），
+  ///    所以只能看解析出的能力是否为空（[AccountLoginCapability.isEmpty]）。
+  ///
+  /// 探测失败（`observed == false`）时也不给：那时连「有没有声明网页登录」都不
+  /// 知道，页面上已经有「重试 / 重新安装此源」两个确定性动作，再给一个依赖未知
+  /// 前提的入口只会互相矛盾。
+  bool get showGenericWebviewLogin =>
+      capability != null &&
+      capability!.observed &&
+      webviewUrl == null &&
+      !capability!.isEmpty;
+
+  /// 源**明确没有任何登录方式**（探测成功、能力为空）。
+  ///
+  /// ## 这一页该怎么处理它
+  ///
+  /// 什么都不给：没有表单、没有网页登录、也没有「粘贴 Cookie」兜底（后者是宿主
+  /// 代写凭据，给一个没有登录概念的源写 Cookie + 标 `token` 只会造出假登录态，
+  /// 与 [showGenericWebviewLogin] 排除第 2 条同一个理由）。页面只留一句
+  /// [kNoLoginMethodNotice] + 「返回」按钮。
+  ///
+  /// ⚠️ **不自动 pop**：用户可能只是点错了入口，页面自己弹回去比停在说明上更
+  /// 莫名其妙——他会以为"点了一下什么都没发生"。
+  bool get noLoginMethod =>
+      capability != null && capability!.observed && capability!.isEmpty;
 }
 
 /// 把「本次解析出的能力」换算成这一页要画的内容。
@@ -250,6 +313,16 @@ LoginFormPlan buildLoginFormPlan(AccountLoginCapability? capability) {
     capabilityFailure: unavailableReason != null,
   );
 }
+
+/// 这一页要不要画「网页登录」按钮。
+///
+/// [LoginFormPlan.showGenericWebviewLogin] 只看源的声明；这里再补一个**宿主侧**
+/// 前提：必须是 JS 源。抓到的 Cookie 要写进按 sourceKey 隔离的
+/// `cookieJarFor(jsKey)`（`js_source/host/host_cookie.dart`），内置源（原生
+/// Picacg / JM）没有这套 jar，也没有源引擎会去消费它——给它们画按钮只会把凭据
+/// 写进一个没人读的地方，还标上「已登录」。内置源自己的账密表单本来就是可用的。
+bool shouldShowGenericWebviewLogin(LoginFormPlan plan, String sourceKey) =>
+    plan.showGenericWebviewLogin && jsKeyOfSourceKey(sourceKey) != null;
 
 /// 登录页。
 ///
@@ -304,6 +377,15 @@ class _LoginPageState extends State<LoginPage> {
   /// 通用粘贴是否正在提交（只禁用这一块，不阻塞上方表单）。
   bool _freeCookieBusy = false;
 
+  /// 通用粘贴的域名默认值来自四级推断的哪一级（决定要不要异步再补一次）。
+  CookieDomainSource _freeCookieDomainSource = CookieDomainSource.none;
+
+  /// 上一次由推断结果**自动填入**的域名文本。
+  ///
+  /// 用来区分「用户没动过、可以替换」与「用户已经改过、不要覆盖」：默认值填进去
+  /// 之后输入框就非空了，只看 `isEmpty` 不够。
+  String _freeCookieAutoDomain = '';
+
   /// 通用粘贴的就地错误（与主表单的 [_error] 分开：两套表单互不影响）。
   String? _freeCookieError;
 
@@ -348,6 +430,14 @@ class _LoginPageState extends State<LoginPage> {
     final capability = await account.resolveLoginCapability();
     if (!mounted || !identical(widget.source, probedSource)) return;
     setState(() => _capability = capability);
+    // 能力解析完成后，「粘贴 Cookie」的默认域名可能还空着（首帧时 registerWebsite
+    // 与运行时都拿不到）：用网页登录那条更强的推断再补一次，避免用户看到一个空
+    // 域名输入框（与「包子漫画的没有网址」同一类问题）。
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    if (jsKey != null &&
+        _freeCookieDomainSource == CookieDomainSource.none) {
+      unawaited(_fillFreeCookieDomain(jsKey, allowEngineBuild: true));
+    }
   }
 
   /// 换源时必须重算：Flutter 会复用同类型 State（本页在测试与真实路由里都可能被
@@ -384,29 +474,66 @@ class _LoginPageState extends State<LoginPage> {
 
   /// 重置「粘贴 Cookie」的两个输入与状态（初始化 / 换源时调用）。
   ///
-  /// 域名默认值分两步：先同步从源声明的设置默认值里猜（见
-  /// [guessSourceCookieDomain]）；猜不到再异步读源文件静态扫描
-  /// （[guessSourceCookieDomainAsync]）。两步的结果都只是**提示值**，用户可改——
-  /// 源没有声明域名，宿主不能替用户决定把凭据写到哪个域。
-  /// **不**覆盖用户已经输入的内容：本方法只在 init / 换源时跑。
+  /// 域名默认值走四级推断（`js_source/cookie_domain_inference.dart`，与「网页登录」
+  /// 的地址确认框同一份实现）：
+  /// - 同步部分给 ①注册页 / ②已建好的运行时里的 baseUrl / ③设置默认值，首帧就有值；
+  /// - ② 若因引擎没建好而跳过、④ 静态扫源文件要读盘，都交给
+  ///   [_fillFreeCookieDomain] 异步补，**只在更可信时**替换。
+  ///
+  /// 结果只是**提示值**，用户可改——源没有声明域名，宿主不能替用户决定把凭据写到
+  /// 哪个域。**不**覆盖用户已经输入的内容：本方法只在 init / 换源时跑。
   void _resetFreeCookieFields() {
     final jsKey = jsKeyOfSourceKey(widget.source.key);
-    final guess = jsKey == null ? '' : guessSourceCookieDomain(jsKey);
-    _freeCookieDomainController.text = guess;
+    final guess = jsKey == null
+        ? CookieDomainGuess.none
+        : guessCookieDomainSync(jsKey,
+            registerWebsite: _capability?.registerWebsite);
+    _freeCookieDomainController.text = guess.host;
+    _freeCookieAutoDomain = guess.host;
+    _freeCookieDomainSource = guess.source;
     _freeCookieController.clear();
     _freeCookieError = null;
     _freeCookieBusy = false;
-    // 设置默认值猜不到时再读一次源文件静态扫描（baseUrl / url 字面量）。异步补，
-    // 不阻塞首帧；用户已经手动输入就不覆盖。
-    if (jsKey != null && guess.isEmpty) unawaited(_fillFreeCookieDomain(jsKey));
+    // ①注册页已经是最可信的一级，没有更可信的级别可以再来覆盖它；其余情况异步
+    // 再试 ②/④，异步补，不阻塞首帧。
+    if (jsKey != null &&
+        guess.source != CookieDomainSource.registerWebsite) {
+      unawaited(_fillFreeCookieDomain(jsKey));
+    }
   }
 
-  /// 异步补「粘贴 Cookie」的默认域名（见 [guessSourceCookieDomainAsync]）。
-  Future<void> _fillFreeCookieDomain(String jsKey) async {
-    final host = await guessSourceCookieDomainAsync(jsKey);
-    if (!mounted || host.isEmpty) return;
-    if (_freeCookieDomainController.text.trim().isNotEmpty) return;
-    setState(() => _freeCookieDomainController.text = host);
+  /// 异步补「粘贴 Cookie」的默认域名（四级推断的第 ②/④ 级）。
+  ///
+  /// 只在结果**更可信**时替换：同步已经拿到的注册页 / 设置默认值不能被更差的静态
+  /// 扫描冲掉；用户已经改过的内容同样不覆盖。
+  ///
+  /// [allowEngineBuild] 只在**能力解析完成之后**传 true（见 [_resolveCapability]）：
+  /// 那时该源的引擎可能已经因为老源能力探测建好了，② baseUrl 能直接读；仍为空时
+  /// 才会现建一次（与网页登录地址确认框同一条判据——用户已经打开这个源的登录页，
+  /// 引擎早晚要建，见 `cookie_domain_inference.dart`）。
+  Future<void> _fillFreeCookieDomain(String jsKey,
+      {bool allowEngineBuild = false}) async {
+    try {
+      final guess = allowEngineBuild
+          ? await resolveCookieDomainForWebviewLogin(jsKey,
+              registerWebsite: _capability?.registerWebsite)
+          : await resolveCookieDomain(
+              jsKey,
+              registerWebsite: _capability?.registerWebsite,
+            );
+      if (!mounted || guess.isEmpty) return;
+      if (!guess.source.isMoreReliableThan(_freeCookieDomainSource)) return;
+      final current = _freeCookieDomainController.text.trim();
+      if (current.isNotEmpty && current != _freeCookieAutoDomain) return;
+      setState(() {
+        _freeCookieDomainController.text = guess.host;
+        _freeCookieAutoDomain = guess.host;
+        _freeCookieDomainSource = guess.source;
+      });
+    } catch (error) {
+      // 补不上默认值不影响用户手填，也不该把登录页打断。
+      Log.warning('JS源', '$jsKey 异步补默认域名失败：$error');
+    }
   }
 
   void _disposeCookieControllers() {
@@ -527,7 +654,8 @@ class _LoginPageState extends State<LoginPage> {
   /// 那条协议是给**声明了 `loginWithCookies`** 的源用的：宿主把值交给源的
   /// `validate`，由源决定怎么写、怎么校验。这里恰恰是**源什么都没声明**的情形
   /// （`wnacg` 的登录有滑动验证码，源的 `login` 永远失败），只能由宿主直接写 jar。
-  /// 域名由用户确认（默认值从源设置默认值里猜，见 [guessSourceCookieDomain]）。
+  /// 域名由用户确认（默认值走四级推断，见 [guessCookieDomainSync] /
+  /// [resolveCookieDomain]；域名字段本身只是提示值）。
   ///
   /// ## 成功后的动作
   ///
@@ -560,7 +688,7 @@ class _LoginPageState extends State<LoginPage> {
       final skippedNote =
           result.skipped > 0 ? '，跳过 ${result.skipped} 条格式不合法的条目' : '';
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-        content: Text('已写入 ${result.count} 条 Cookie 并通过站点验证$skippedNote'),
+        content: Text('已保存 ${result.count} 条 Cookie；账号登录状态尚未验证$skippedNote'),
         duration: const Duration(seconds: 3),
       ));
       if (route?.isCurrent == true) {
@@ -602,6 +730,108 @@ class _LoginPageState extends State<LoginPage> {
   Future<void> _openAccountsPage() async {
     await Navigator.push(context,
         MaterialPageRoute(builder: (_) => const AccountsPage()));
+  }
+
+  /// 「返回」：这一页对当前源没有可做的事时给用户的唯一动作。
+  ///
+  /// 用 `maybePop` 而不是 `pop`：本页也可能是导航栈底（测试夹具 / 将来的嵌入式
+  /// 宿主），此时 `pop` 会抛。`maybePop` 在无处可退时什么都不做，比崩溃好。
+  Widget _buildBackButton() => OutlinedButton.icon(
+        onPressed: () => Navigator.of(context).maybePop(),
+        icon: const Icon(Icons.arrow_back, size: 18),
+        label: Text('返回'.tl),
+      );
+
+  /// 「网页登录」：源没有声明 `loginWithWebview` 时，宿主用 WebView 打开站点，
+  /// 让用户手动完成登录（含滑动验证码这类宿主编排不了的步骤），再抓 Cookie 写进
+  /// 该源的 CookieJar。
+  ///
+  /// ## 为什么地址要用户确认
+  ///
+  /// 源没声明登录页 URL，宿主只能推断。推断按可靠性降序四级（见
+  /// `js_source/cookie_domain_inference.dart`）：①源声明的注册页（最准）→ ②执行源的
+  /// baseUrl → ③源声明的设置默认值 → ④静态扫源文件。同步先给前三里能同步拿到的，
+  /// 避免输入框先空一帧；④要读盘，异步补且只在更可信时替换。
+  ///
+  /// ## 四级全空时才允许**为这一次操作现建引擎**（2026-12-12）
+  ///
+  /// `baozi.js` 的 `registerWebsite` 是 getter（`${this.baseUrl}/user/signup`）：
+  /// 安装期若 `baseUrl` 依赖的设置还没就绪，索引里就没有注册页；而登录页首次打开
+  /// 时该源的运行时也还没建，② 又被跳过——四级全空，地址框空白。用户反馈的
+  /// 「包子漫画的没有网址」就是这一格。点「网页登录」本来就是**要在这个源上打开
+  /// 站点登录**，这个源的引擎早晚要建（登录后的搜索 / 详情 / 阅读都要用），所以
+  /// 此处允许 `resolveCookieDomainForWebviewLogin` 现建一次再读 baseUrl：
+  /// 对话框已经开着、有「正在从源声明推断默认地址…」的转圈，用户看得见，也随时
+  /// 可以手填地址（建引擎失败就退回手填，不阻断）。
+  ///
+  /// 猜错会打开 404 页面、用户会以为功能坏了，所以推断值只做输入框**默认值**，
+  /// 是否打开由用户确认（[GenericWebviewLoginUrlDialog]），输入框下方会说明这个
+  /// 默认值来自哪一级。
+  ///
+  /// ## Cookie 的验证与落盘
+  ///
+  /// 抓取与确认在 [GenericWebviewLoginPage] 里；拿到 Cookie 串后走
+  /// [submitFreeCookieLogin]——与「粘贴 Cookie 登录」同一套「先带 Cookie 请求站点
+  /// 根验证 → 通过才写 jar → 读回确认 → 镜像 token」逻辑（失败不落盘）。
+  Future<void> _openGenericWebviewLogin() async {
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    if (jsKey == null) return;
+    final route = ModalRoute.of(context);
+    // 注册页地址来自能力探测那次解析：登录页已经拿到 capability，不必为此再建引擎。
+    final registerWebsite = _capability?.registerWebsite;
+    final initial =
+        guessCookieDomainSync(jsKey, registerWebsite: registerWebsite);
+    final url = await showDialog<String>(
+      context: context,
+      builder: (_) => GenericWebviewLoginUrlDialog(
+        sourceName: widget.source.name,
+        initialGuess: initial,
+        // ①（注册页）已经最准，没有再异步补的必要；其余情况可能被 ②baseUrl /
+        // ④静态扫描改善（② 在四级全空时会现建一次引擎，见方法文档）。
+        resolveDefault: initial.source == CookieDomainSource.registerWebsite
+            ? null
+            : () => resolveCookieDomainForWebviewLogin(jsKey,
+                registerWebsite: registerWebsite),
+      ),
+    );
+    if (!mounted || url == null) return;
+    final uri = normalizeGenericWebviewLoginUrl(url);
+    if (uri == null) return;
+    final result = await Navigator.of(context).push<FreeCookieLoginResult>(
+      MaterialPageRoute(
+        builder: (_) => GenericWebviewLoginPage(
+          url: uri,
+          sourceName: widget.source.name,
+          // 源声明了 `loginWithCookies.fields` 时用它精确判「抓到的 Cookie 算不算
+          // 登录态」（如 ehentai 的 ipb_member_id / ipb_pass_hash）；没声明则退回
+          // 会话类 Cookie 名的启发式。见 `hasLikelySessionCookie`。
+          //
+          // ⚠️ 为什么必须给判据：`getCookies` 拿的是该域**全部** Cookie，登出后的
+          // 站点仍留着 Cloudflare 的 cf_clearance 之类；只看「非空」会把「其实
+          // 没登录」误判成登录成功（2026-12-12 真机）。
+          requiredCookieNames: _capability?.cookieFields ?? const <String>[],
+          // Cookie 写到**用户确认的那个 host** 下：源自己的请求打哪个域名，用户
+          // 就该填哪个域名（对话框的说明里也写了这一点）。
+          onConfirm: (cookieText) => submitFreeCookieLogin(
+            widget.source,
+            jsKey,
+            host: uri.host,
+            cookieText: cookieText,
+          ),
+        ),
+      ),
+    );
+    if (!mounted || result == null || !result.ok) return;
+    // 与「粘贴 Cookie」同一套收尾：说明写了多少条，再关登录页让账号页刷新。
+    final skippedNote =
+        result.skipped > 0 ? '，跳过 ${result.skipped} 条格式不合法的条目' : '';
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+      content: Text('已保存 ${result.count} 条 Cookie；账号登录状态尚未验证$skippedNote'),
+      duration: const Duration(seconds: 3),
+    ));
+    if (route?.isCurrent == true) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   /// 「重试」：把能力探测重新跑一遍（暂态失败时这就够了）。
@@ -734,6 +964,17 @@ class _LoginPageState extends State<LoginPage> {
         Center(child: CircularProgressIndicator()),
       ];
     }
+    // 源**明确没有登录方式**：这一页没有任何可填 / 可做的事，只说明 + 返回。
+    // 注册页仍然保留（如果源声明了）——那是它唯一还能给出的一条出路。
+    if (plan.noLoginMethod && plan.registerWebsite == null) {
+      return [
+        const _LoginTitle(),
+        const SizedBox(height: 32),
+        const _LoginNotice(message: kNoLoginMethodNotice),
+        const SizedBox(height: 24),
+        Center(child: _buildBackButton()),
+      ];
+    }
     return [
       const _LoginTitle(),
       const SizedBox(height: 32),
@@ -788,24 +1029,49 @@ class _LoginPageState extends State<LoginPage> {
           Text(_error!, style: TextStyle(color: colorScheme.error)),
           const SizedBox(height: 12),
         ],
+        // 「继续」提交表单；右侧「网页登录」是宿主兜底入口（见
+        // [LoginFormPlan.showGenericWebviewLogin]）。用 [Wrap] 而不是 Row：320dp +
+        // 2 倍字号时两个按钮在窄屏上放不下一行，Wrap 会换行而不是溢出报错条纹；
+        // 放得下时第二个按钮仍然就在「继续」右边。
         Center(
-          child: FilledButton(
-            onPressed: busy ? null : () => _submit(plan),
-            child: busy
-                ? const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Text('继续'.tl),
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              FilledButton(
+                onPressed: busy ? null : () => _submit(plan),
+                child: busy
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Text('继续'.tl),
+              ),
+              if (shouldShowGenericWebviewLogin(plan, widget.source.key))
+                OutlinedButton(
+                  onPressed: busy ? null : _openGenericWebviewLogin,
+                  child: Text(kGenericWebviewLoginLabel.tl),
+                ),
+            ],
           ),
         ),
       ] else if (plan.notice != null) ...[
         _LoginNotice(
           message: plan.notice == LoginFormNotice.noneDeclared
-              ? kNoPasswordLoginNotice.tl
+              ? kNoLoginMethodNotice.tl
               // 具体病因优先（来自归因层），为空时才是那句兜底的「暂时读不到」。
               : (plan.noticeMessage ?? kUnknownLoginCapabilityNotice).tl,
         ),
+        // 没有任何可做的事（没有表单、没有网页登录、也没有注册入口）时，给一条
+        // 「返回」：不是所有入口都从账号页点进来，用户可能误触到这里。
+        // ⚠️ 不自动 pop——直接弹回去会让人以为"点了没反应"。
+        if (plan.notice == LoginFormNotice.noneDeclared &&
+            plan.registerWebsite == null) ...[
+          const SizedBox(height: 24),
+          Center(child: _buildBackButton()),
+        ],
       ],
       // 探测失败并已归因：给一个**立刻能做**的动作，而不是让用户自己猜"重试还是重装"。
       //
@@ -883,9 +1149,12 @@ class _LoginPageState extends State<LoginPage> {
   /// - 只有 JS 源有「宿主代写 CookieJar」这条通道（内置源走自己的登录页）；
   /// - 源声明了 Cookie 字段时**不给**：那时用源的正确字段表单，自由粘贴会让用户
   ///   把格式不对的 Cookie 写进去，而源自己的 `validate` 又没机会纠错；
+  /// - **源明确没有登录方式**时不给（[LoginFormPlan.noLoginMethod]）：给一个没有
+  ///   登录概念的源写 Cookie + 标 `token`，只会凭空造出一个假的「已登录」状态；
   /// - 能力还没解析出来时不给（页面本来就是加载态）。
   bool _shouldShowFreeCookieSection(LoginFormPlan plan) {
     if (plan.capability == null) return false;
+    if (plan.noLoginMethod) return false;
     if (plan.cookieFields.isNotEmpty) return false;
     return jsKeyOfSourceKey(widget.source.key) != null;
   }

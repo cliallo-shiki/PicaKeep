@@ -102,7 +102,10 @@ void main() {
 
   testWidgets('EH 调用点：box 插槽里构建预览区不抛 RenderSliver 断言',
       (tester) async {
-    tester.view.physicalSize = const Size(1200, 900);
+    // 手机竖屏宽度（详情页左右各 16 padding 后可用 358）：一页 = 3 列 × 3 行 = 9 个，
+    // 18 条 = 2 页。用手机宽度而不是 1200 宽桌面窗口，是因为「一页多少个」现在由
+    // 布局决定，桌面宽度下一屏能放 30 个，18 条只剩 1 页、翻页形态就测不到了。
+    tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     const link = 'https://e-hentai.org/g/424242/neutral/';
@@ -126,14 +129,15 @@ void main() {
     expect(find.byType(BoundedComicPreview), findsOneWidget);
     expect(find.byType(PageView), findsOneWidget);
     expect(find.byType(SliverToBoxAdapter), findsNothing);
-    expect(find.text('Preview'), findsOneWidget);
+    expect(find.text('预览'), findsOneWidget);
     expect(find.text('第 1 / 2 页'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('JS 调用点：box 插槽里构建预览区不抛 RenderSliver 断言',
       (tester) async {
-    tester.view.physicalSize = const Size(1200, 900);
+    // 同上：手机宽度下一页 9 个，18 条 = 2 页。
+    tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     // 故意不 init 引擎：模拟「页面构建时引擎未就绪 / 已释放」。分页能力探测
@@ -171,7 +175,7 @@ void main() {
     expect(find.byType(BoundedComicPreview), findsOneWidget);
     expect(find.byType(PageView), findsOneWidget);
     expect(find.byType(SliverToBoxAdapter), findsNothing);
-    expect(find.text('Preview'), findsOneWidget);
+    expect(find.text('预览'), findsOneWidget);
     // 首批 18 条 = 2 页。
     expect(find.text('第 1 / 2 页'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -201,7 +205,7 @@ void main() {
     // `thumbnails == null` 且分页能力探测失败 → 不画空标题，也不抛异常。
     expect(tester.takeException(), isNull);
     expect(find.byType(BoundedComicPreview), findsNothing);
-    expect(find.text('Preview'), findsNothing);
+    expect(find.text('预览'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

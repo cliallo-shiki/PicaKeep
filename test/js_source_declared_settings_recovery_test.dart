@@ -35,6 +35,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:picakeep/comic_source/js_source/engine.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/comic_source/js_source/storage_handlers.dart';
 import 'package:picakeep/comic_source/js_source/store.dart';
@@ -416,4 +417,102 @@ class Broken extends ComicSource {
       expect(parsed.every((d) => d.type.isNotEmpty), isTrue);
     });
   });
+
+  // ───────────────────────────────────────────────────────────────────
+  // 回归：「源本来就没有 settings」不得被当成「读坏了」
+  //
+  // ## 真机事故（2026-12-12，两轮）
+  //
+  // 用户从源仓库逐个安装，`CCC追漫台` / `H-Comic` / `hitomi.la` 等 9 个源全部失败，
+  // 日志只有一句「设置声明读到 0 项 → 中止安装」。而它们**根本没有写 `settings`**
+  // （`ccc.js` 31KB 里一处 settings 都没有），空表本来就是它们的正确记录。
+  //
+  // **第一版修法失败**：当时用 `"settings" in instance` 判断「源有没有这个属性」，
+  // 但 `assets/js_source/init.js:701` 的 `ComicSource` **基类**有占位
+  // `settings = null` —— 于是对该实例 `in` 永远成立，判据被基类占位骗过去，
+  // 仍走「有声明但读不出来 → 中止」。重装日志里连新加的 info 都没出现。
+  //
+  // **正确判据是值**：占位是 `null`，子类没覆盖就一直 `null`。
+  // 所以探测返回三态 `absent` / `present` / `broken`（见 `_settingsDeclarationState`）。
+  // ───────────────────────────────────────────────────────────────────
+  group('安装期：源本来就没有 settings / settings 声明为空', () {
+    test('源没有设置项（基类 settings = null）→ 按空表安装，不中止', () async {
+      final host = _SettingsFakeHost(
+        settingsState: 'absent',
+        settingsValue: null,
+      );
+      final result = await JsSources.collectDeclaredSettings(host);
+      expect(result, isNotNull, reason: '不能因为「源没有设置项」就中止安装');
+      expect(result, isEmpty);
+    });
+
+    test('源声明了 settings 但读到空对象 → 重读后仍空则接受为空表', () async {
+      final host = _SettingsFakeHost(
+        settingsState: 'present',
+        settingsValue: <Object?, Object?>{}, // 稳定读到空对象
+      );
+      final result = await JsSources.collectDeclaredSettings(host);
+      expect(result, isNotNull, reason: '声明了但里面没有项，是合法状态');
+      expect(result, isEmpty);
+    });
+
+    test('源声明了 settings 但读值抛错（读到 null）→ 重试后仍失败则中止', () async {
+      final host = _SettingsFakeHost(
+        settingsState: 'broken',
+        settingsValue: null, // 读不出来
+      );
+      final result = await JsSources.collectDeclaredSettings(host);
+      expect(result, isNull,
+          reason: '真的读不出来必须中止，否则写出只能用一半的索引');
+    });
+
+    test('源有 settings 且完整 → 原样返回，条数正确', () async {
+      final host = _SettingsFakeHost(
+        settingsState: 'present',
+        settingsValue: <Object?, Object?>{
+          'refreshDomainsOnStart': _onStart(),
+        },
+      );
+      final result = await JsSources.collectDeclaredSettings(host);
+      expect(result, isNotNull);
+      expect(result!.length, 1);
+      expect(result.containsKey('refreshDomainsOnStart'), isTrue);
+    });
+  });
+}
+
+/// 只实现 `eval` 的假引擎：按 eval 的 name 分派「探测 settings 状态」与「读 settings」。
+///
+/// ## 为什么用三态 `settingsState` 而不是布尔
+///
+/// `assets/js_source/init.js:701` 的 `ComicSource` **基类**有占位 `settings = null`，
+/// 所以「属性存在」对每个源都成立——判据必须看**值**。这里直接模拟宿主真正发的那条
+/// JS 探测脚本的返回值：`absent` / `present` / `broken`。
+///
+/// 为什么不用真引擎：`flutter_qjs` 的原生库在测试环境不可用（缺 DLL），
+/// 而这里要验证的**完全是宿主侧的判断分支**，与 JS 执行无关。
+class _SettingsFakeHost extends JsEngineHost {
+  _SettingsFakeHost({
+    required this.settingsState,
+    required this.settingsValue,
+  }) : super(sourceKey: _jsKey);
+
+  /// 模拟探测脚本的返回值：`absent`（值 null）/ `present` / `broken`（抛错）。
+  final String settingsState;
+
+  /// `present` 时读到的值。
+  final Object? settingsValue;
+
+  @override
+  Object? eval(String code, {String name = '<eval>'}) {
+    switch (name) {
+      case '<probe settings>':
+        return settingsState;
+      case '<read settings>':
+        return settingsValue;
+      default:
+        // `probeSettingCallback` 等其它探测：当作没有，不影响本组断言。
+        return null;
+    }
+  }
 }

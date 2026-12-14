@@ -1,10 +1,9 @@
-状态: 部分完成
+状态: 已完成（组件在 `lib/components/circular_iot_toggle.dart` 并接入漫画源页；组件 20 条 + 接入 10 条 + venera 21 条全绿；独立审查三轮通过；画布已在设计工作台 390×844 打开并可交互，进程运行中）
 创建时间: 2026-12-09 17:50
-最后修改时间: 2026-12-09 19:45
-来源/作者: 主代理 lead（统筹与计划）；执行者 component-dev；独立审查 review-switch
+最后修改时间: 2026-12-13 17:40
+来源/作者: 主代理 lead（统筹与计划）；执行者 component-dev / impl-ios-switch-integrate；独立审查 review-switch
 关联计划: 无（落点与预览方式依据本轮只读调研结论）
-涵盖: 新增 iOS 视觉圆形开关组件 `CircularIotToggle`、dart_live 可交互预览入口、widget 测试；落点 `test/ui_preview/ios_switch/`。2026-12-09 19:30 追加：组件搬进 `lib/components/circular_iot_toggle.dart`，并接入漫画源页标题行开关。
-状态: 已完成（组件已搬进 `lib/components/circular_iot_toggle.dart` 并接入漫画源页；组件 20 条 + 接入 10 条用例全绿；仅剩「以后想微调视觉再说」）
+涵盖: 新增 iOS 视觉圆形开关组件 `CircularIotToggle`、dart_live 可交互预览入口、widget 测试；落点 `test/ui_preview/ios_switch/`。2026-12-09 19:30 追加：组件搬进 `lib/components/circular_iot_toggle.dart`，并接入漫画源页标题行开关。2026-12-13 追加：画布投放（375×667）与 nuget.exe 环境修复。
 
 # 93 · iOS 圆形开关组件与交互预览
 
@@ -271,5 +270,43 @@
 - **踩坑（新）**：`export` 不重导出 `main`，所以 `flutter test test/ui_preview/ios_switch/ios_switch_test.dart`（旧路径）现在会报 `Missing definition of main method`。旧路径的测试必须改成 `flutter test test/circular_iot_toggle_test.dart`；该文件里已写明。
 - **踩坑（新）**：组件里自定义的 `size` 字段与 `CustomPaint` 自带的 `size` 同名，读画笔的 `visualSize` 才能拿到视觉尺寸；量 `CustomPaint` 矩形会量到热区（48），量 `SizedBox` 会量到外层盒子（也是 48）。新用例因此用 `dynamic` 读画笔的 `visualSize`。
 - 残余风险/未验证假设：没有跑 `dart_live` 看真实渲染（用户能接受此形态即可；如需看，`target` 仍是 `test/ui_preview/ios_switch/preview.dart`）；真机上的触觉反馈与拖拽手感未验证。
+
+### 执行者：component-dev · 时间：2026-12-13 13:40–17:05（画布投放 + 环境修复）
+
+**问题**：需要在设计工作台打开可交互画布做最终视觉确认；此前多次投放失败或比例不对。
+
+**方案与结论**：
+
+- **比例错误根因（实测，已被 17:38 的复测修正，见下节）**：① 同时传 `size: 390x844` 与 `viewport: 390x673` 冲突，窗口按 673 但画布按 844 渲染，内容纵向拉伸 1.25 倍；② 当时判断「本机 150% 缩放装不下 390×844」——**该判断是错的**，真实原因是执行者曾手动调用 `SetWindowPos` 改窗口尺寸、把窗口弄坏，导致后续 viewport 设置失效。
+- **当时视口**：先落到 iPhone SE **375×667**（客户区物理 375×668、dpi 144/dpr 1.5、宽高比 0.5614 vs 0.5622）。这只是**当时的临时结果**，不是本机限制。
+- **可交互证据**：`dart_inspect` 点 (187,150) 命中 `CustomPaint`，源码反查到**已搬迁的正式路径** `lib/components/circular_iot_toggle.dart:448:28`，矩形 `134,72 108×108`（96 档位 + 脉冲余量），父链含 `AnimatedBuilder:435 ← Opacity:433 ← SizedBox:430 ← Listener:424 ← Focus:421 ← MouseRegion:419`；252 个控件全部带源码位置。
+- **dart_live 关键字段**：桌面应用首帧 **38.54 秒**（VM 37.77 秒）；「右侧设计工作台已接收交互预览，画布页面和选择桥可访问（提交及校验 101 毫秒）」。
+- **顺带修好的环境问题**：项目根 `nuget.exe` 是 **0 字节坏文件**（WinGet 装坏，6 月 4 日），导致 `flutter_inappwebview_windows` 的 PreBuildEvent 每次失败（MSB3075）；已从 nuget.org 下载有效 8.7MB 版本替换，原坏文件备份为 `nuget.exe.bak0byte`。该文件**未被 git 跟踪**（`git ls-files` 不匹配），不影响版本库；若要还原，把 `.bak0byte` 改回原名即可。
+- 未改任何代码文件；组件仍在 `lib/components/circular_iot_toggle.dart`，`test/ui_preview/ios_switch/*.dart` 保持 re-export。
+
+**经验层（触发即必填，未触发标"本轮无"）**
+
+- 踩坑与"不要再走的路"：❌ `dart_live` 桌面 runner 同时传 `size` 与 `viewport` 会冲突，出现「窗口是 A、画布按 B 渲染」的纵向拉伸；正确做法是**只传 `viewport`**（或让 `size` 与 `viewport` 完全一致）。❌ 不要手动 `SetWindowPos` 改 Flutter 窗口尺寸——会把窗口状态弄坏，之后 viewport 参数全部失效，只能 `dart_stop` 全新启动才能恢复。❌ 每次改 `viewport` 都必须重启 runner（热重载不改窗口视口），但不要因此反复 stop/start 且不告知用户。❌ 改窗口尺寸后画面要等 `dart_inspect` 或一次交互触发重绘才同步到画布，不要以为没生效。
+- 技术约束/铁律：本机 **390×844（iPhone 14/15 标准比例）可用**，前提是 `dart_stop` 全新启动且不手动改窗口；「150% 缩放装不下 390×844」的判断已被推翻。【来源：实测复测】
+- 残余风险/未验证假设：真机（Android/iOS）上的触觉反馈与拖拽手感未验证；375×667 之外的比例（如 390×844 真机）未在本机画布复现。
+
+### 画布最终确认（2026-12-13 17:38，修正上一节结论）
+
+**结论：390×844 正常可用，上一节「本机装不下 390×844 / 只能用 375×667」的结论是错的，已作废。**
+
+- `dart_live` 返回：`已提交画框 390×844；Flutter 实测视口 390×844（逻辑像素）`；`dart_inspect` 逻辑视口 390×844；客户区物理 390×844；宽高比 0.4621 与 iPhone 390:844 **偏差 0**。
+- 252 个控件全部带源码位置，选择桥正常（`提交及校验 95 毫秒`），`dart_inspect` 可反查 `preview.dart` 具体行；进程 PID=988 运行中。
+- **失败根因更正**：此前百分比错误/窗口失效是执行者曾手动调用 `SetWindowPos` 改过 Flutter 窗口，把窗口状态弄坏；`dart_stop` 全新启动后 390×844 参数直接生效。与系统 150% 缩放无关。
+- 运行状态：**投完保持运行，不再 stop**。
+
+### 计划收口（2026-12-13 17:38）
+
+- 组件已完成并从预览目录搬进 lib、接入漫画源页（`lib/components/source_entry.dart`、`lib/pages/settings/comic_sources_settings.dart` 标题行开关），旧路径保留 re-export。
+- 测试：组件 20 条 + 接入 10 条 + `comic_source_settings_venera_test.dart` 21 条全绿；6 文件合并跑 `+81 ~1`（1 条 skip 为既有 Android 平台分支限制）。
+- 独立审查三轮均通过（最后一轮「通过，可交付」）。
+- 画布已在设计工作台打开，**390×844（iPhone 14/15 标准比例，偏差 0）**、可交互、`dart_inspect` 可反查正式源码路径；进程保持运行。
+- 遗留：视觉微调（柔光外扩 / 关闭态灰深浅 / 键盘聚焦视觉）由用户以后按需提；`dart_reload` 在桌面 runner 上不可用（插件登记类型不匹配），改代码后需 `dart_stop` → `dart_live` 全量重投。
+- **状态：已完成**。
+
 
 

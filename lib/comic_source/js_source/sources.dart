@@ -847,8 +847,11 @@ class JsSources {
       //
       // 能力位没声明 `favorites` → 写一个空的声明（`canList == false`），语义是
       // 「明确没有网络收藏」，注册层据此不挂 `FavoriteData`。
-      // 能力位声明了但探不到结构（eval 抛错）→ 也写空声明，让注册层按能力位给
-      // 乐观声明（见 `JsSourceRecord.favorites` 的三态说明）。
+      // 声明了但探不到结构（eval 抛错）→ `_readFavoritesDeclaration` 返回
+      // **null**（未知），注册层据此按能力位给乐观声明。⚠️ 这里**不能**退回空声明：
+      // 空声明非 null，`jsFavoriteDataFor` 的 `record?.favorites ?? 乐观` 就走不到
+      // 乐观分支，会被当成「明确没有」而不给入口——真机上出现过「源声明了 favorites、
+      // 网页也有收藏，App 里却没有网络收藏入口」。
       final favorites = declaredCapabilities.contains('favorites')
           ? _readFavoritesDeclaration(host)
           : const JsFavoritesDeclaration();
@@ -1049,11 +1052,76 @@ class JsSources {
   ///
   /// 返回索引形态 `{键: {title, type, ...}}`；`null` 表示「这次读到的设置声明
   /// 结构不可用」。调用方（[install]）必须把它当失败处理。
+  /// 源声明的 `settings` 处于什么状态。
+  ///
+  /// ## 为什么不能只看「属性存不存在」
+  ///
+  /// `assets/js_source/init.js:701` 里 `ComicSource` **基类**有占位：
+  /// ```js
+  /// settings = null;
+  /// ```
+  /// 于是 `"settings" in instance` 对**每一个**源都成立——用它判断「源有没有声明
+  /// 设置项」会被基类占位骗过去：`ccc.js` 这种压根不写 `settings` 的源仍判成
+  /// 「有声明但读不出来」，继续中止安装。真机实测就是这样：改完 `in` 判据重装，
+  /// 日志里连新加的「源没有声明 settings」都没出现，仍是老的三次重读后中止。
+  ///
+  /// 所以判据必须是**值**：基类占位是 `null`，子类没覆盖就一直是 `null`。
+  ///
+  /// ## 三种状态
+  ///
+  /// * `absent`：值是 `null` / `undefined` —— 源没有设置项（基类占位未被覆盖）。
+  ///   **必须正常安装**，空表就是正确记录。
+  /// * `present`：有实际值 —— 去读它（可能是 getter，`wnacg.js` 即如此）。
+  /// * `broken`：读值时抛错 —— 声明坏了，走重试；仍失败则中止安装。
+  static String _settingsDeclarationState(JsEngineHost host) {
+    try {
+      final result = host.eval(
+        '(() => {'
+        ' const s = globalThis.__jsSource;'
+        ' if (!s) return "absent";'
+        ' try {'
+        '   const v = s.settings;'
+        // 基类占位 `settings = null`：子类没覆盖 = 源没有设置项。
+        '   if (v === null || v === undefined) return "absent";'
+        '   return "present";'
+        ' } catch (e) { return "broken"; }'
+        ' })()',
+        name: '<probe settings>',
+      );
+      return result is String ? result : 'broken';
+    } catch (error) {
+      Log.warning('JS源', '探测源 settings 状态失败（按坏处理）：$error');
+      return 'broken';
+    }
+  }
+
   static Future<Map<String, Map<String, dynamic>>?> collectDeclaredSettings(
     JsEngineHost host,
   ) async {
-    var snapshot = normalizeDeclaredSettings(
-        _readSettingsValue(host), host: host);
+    // ① 源没有设置项（基类 `settings = null` 占位，子类没覆盖）→ 空表是
+    // **正确记录**，直接返回，不进重试。
+    //
+    // 真机实测：`CCC追漫台` / `H-Comic` / `hitomi.la` 等 9 个源本来就不写 `settings`，
+    // 旧代码把「读到 0 项」一律当成「读坏了」→ 冻结重读 3 次 → 中止安装，
+    // 用户看到的是「这部分源全部安装失败」。这是把「没有」误判成「读不到」。
+    if (_settingsDeclarationState(host) == 'absent') {
+      Log.info('JS源', '源没有设置项（基类 settings 为 null）—— 按空声明安装');
+      return const <String, Map<String, dynamic>>{};
+    }
+
+    // ② 源声明了 `settings`（`present`）或读值时抛错（`broken`），两种都要读值。
+    // 它可能是普通对象，也可能是 getter（`wnacg.js`），
+    // 而 getter 可能首帧返回空对象、等内部 `loadSetting` / 异步加载完成后才有项。
+    // 所以「读到空对象」不能立刻采信，必须走完冻结重读；但**重读后仍是空对象**
+    // 就该按合法空表接受——那是「声明了但里面没有项」，不是读失败。
+    //
+    // 与之相对，「读到 null / 非 Map」（getter 抛错、值还没就绪）才是真读失败，
+    // 走完重试仍失败就该中止，避免写出只能用一半的索引。
+    var sawEmptyObject = false;
+
+    Object? raw = _readSettingsValue(host);
+    if (raw is Map && raw.isEmpty) sawEmptyObject = true;
+    var snapshot = normalizeDeclaredSettings(raw, host: host);
     if (snapshot != null && _isTrustworthyDeclaredSettings(snapshot)) {
       return snapshot;
     }
@@ -1066,8 +1134,11 @@ class JsSources {
     // 「界面提示重装、重装后照样坏」的成因之一——安装窗口从来没给这些回调机会。
     await Future<void>.delayed(const Duration(milliseconds: 1));
     for (var attempt = 0; attempt < _settingsRecoveryRounds; attempt++) {
-      final next = normalizeDeclaredSettings(
-          _readSettingsValue(host), host: host);
+      final nextRaw = _readSettingsValue(host);
+      // 每一轮都可能从「空对象」变成「有项」，所以标志必须**逐轮重算**，
+      // 不能用 OR 累积：首帧空、第二轮就有项的源不该被当成空声明。
+      sawEmptyObject = nextRaw is Map && nextRaw.isEmpty;
+      final next = normalizeDeclaredSettings(nextRaw, host: host);
       if (next != null && _isTrustworthyDeclaredSettings(next)) {
         if (attempt > 0) {
           Log.info('JS源', '第 ${attempt + 1} 次读取拿到了完整设置声明：'
@@ -1081,6 +1152,12 @@ class JsSources {
         await Future<void>.delayed(
             Duration(milliseconds: 1 + attempt * 3));
       }
+    }
+    // ③ 重试到底仍然「稳定地读到空对象」→ 源确实声明了 settings 但里面没有项，
+    // 按合法空表安装（不是读失败）。
+    if (sawEmptyObject) {
+      Log.info('JS源', '源声明了 settings 但里面没有设置项 —— 按空声明安装');
+      return const <String, Map<String, dynamic>>{};
     }
     Log.error('JS源',
         '设置声明在 $_settingsRecoveryRounds 次尝试后仍不可用'
@@ -1172,9 +1249,9 @@ class JsSources {
     JsEngineHost? host,
   }) {
     if (raw is! Map) return null;
-    // 空对象必须判为不可用：`{}` 与「源没有设置项」在索引里不可区分，写成空表
-    // 就等于告诉运行期「这个源一个设置都没有」——源 `init()` 里一旦 loadSetting
-    // 就抛 `Setting not found`，而界面只会提示重装。宁可让安装失败并给原因。
+    // 空对象在这里仍返回 null：本函数是**底层归一化**，它不知道调用方是安装期
+    // 还是运行期恢复。空表在这里意味着「什么都没有」，交给调用方判断那是
+    // 「源没有设置项」（安装期由 [_settingsDeclarationState] 分流）还是「读坏了」。
     if (raw.isEmpty) return null;
     final out = <String, Map<String, dynamic>>{};
     for (final entry in raw.entries) {
@@ -1331,18 +1408,29 @@ class JsSources {
   /// 与探索页 / 分类目录的探针同因：`load` / `loadNext` / `addOrDelFavorite` 都是
   /// JS 函数，只能读「有没有」，不能整包读回来。
   ///
-  /// 返回**空声明**（`canList == false`）表示探不到：调用方结合能力位决定要不要
-  /// 按「乐观声明」处理。注意不能返回 null —— `JsSourceRecord.favorites == null`
-  /// 的语义是「老索引里的未知」，与「刚装好、明确探过」必须区分开。
-  static JsFavoritesDeclaration _readFavoritesDeclaration(JsEngineHost host) {
+  /// ## 返回值三态（必须区分，否则会误杀有收藏的源）
+  ///
+  /// * **有值且 `canList == true`** —— 源确实能列收藏，正常挂入口；
+  /// * **空声明**（`canList == false`）—— 探测脚本**正常返回**了「源没有 `favorites`
+  ///   对象」，这是**明确没有**；
+  /// * **`null`** —— 探测本身**抛错**（引擎上下文异常等），是**未知**。
+  ///
+  /// ⚠️ 为什么「探测抛错」不能退回空声明：`jsFavoriteDataFor` 里
+  /// `record?.favorites ?? (能力位声明 ? 乐观 : 空)` —— 只要 `favorites` 非 null
+  /// 就走不到乐观分支，空声明会被当成「明确没有」直接**不给网络收藏入口**。
+  /// 真机上就出现过「源明明声明了 favorites、网页也有收藏，App 里却没有入口」。
+  /// 返回 null 才能让能力位兜住：挂上入口，用户点进去若源真没实现，会看到明确
+  /// 原因，而不是连入口都找不到（后者对用户是不可恢复的）。
+  static JsFavoritesDeclaration? _readFavoritesDeclaration(JsEngineHost host) {
     try {
       final raw = host.eval(buildJsFavoritesProbeScript(),
           name: jsFavoritesProbeEvalName);
+      // 脚本正常返回 null = 源没有 `favorites` 对象 → 明确没有（空声明）。
       return jsFavoritesDeclarationFromProbe(raw) ??
           const JsFavoritesDeclaration();
     } catch (error) {
-      Log.warning('JS源', '读取 favorites 声明失败（交给能力位按乐观处理）：$error');
-      return const JsFavoritesDeclaration();
+      Log.warning('JS源', '读取 favorites 声明失败（按未知交给能力位处理）：$error');
+      return null;
     }
   }
 

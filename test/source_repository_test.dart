@@ -474,11 +474,15 @@ void main() {
   });
 
   group('仓库地址落盘（settings 槽位）', () {
-    test('槽位登记：231 = kSettingsSlotCount - 1，且当前布局是 232 / "3"', () {
+    test('槽位登记：231 是源仓库槽，且不再等于 kSettingsSlotCount - 1', () {
+      // ⚠️ 本槽**不是最后一个槽**：108 计划把自定源排序放在 232 槽、布局随之
+      // 从 232 扩到 233（版本章 '3' → '4'）。所以这里**不能**再断言
+      // 「231 == kSettingsSlotCount - 1」——那条断言在布局扩容后必然失效。
+      // 现在锁的是「槽位号稳定」+「索引在范围内」+「默认值仍是空串」。
       expect(kSourceRepositoryUrlSettingIndex, 231);
-      expect(kSourceRepositoryUrlSettingIndex, kSettingsSlotCount - 1);
-      expect(kSettingsSlotCount, 232);
-      expect(kCurrentSettingsLayoutVersion, '3');
+      expect(kSourceRepositoryUrlSettingIndex, lessThan(kSettingsSlotCount));
+      expect(kSettingsSlotCount, 233);
+      expect(kCurrentSettingsLayoutVersion, '4');
       expect(Appdata.defaultSettingsValues, hasLength(kSettingsSlotCount));
       expect(Appdata.defaultSettingsValues[kSourceRepositoryUrlSettingIndex], '',
           reason: '默认空串 = 用 venera 官方仓库');

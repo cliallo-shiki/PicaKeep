@@ -3,7 +3,12 @@
 // JS 自定义源的「网络收藏」适配层：把源里的 `favorites` 能力对象包装成
 // [FavoriteData]，于是网络收藏页（`pages/favorites/network_favorites_page.dart`）
 // 的通用筛选 `ComicSource.sources.where((s) => s.favoriteData != null && s.isListed)`
-// 会自动把这个源列出来，**页面一行都不用改**。
+// 会自动把这个源列出来，**主路径一行都不用改**。
+//
+// 「没有『全部收藏』档的源（komiic / wnacg 这类只能从站点读真实夹 id 的）首屏
+// 停在收藏夹列表」也走页面的既有分支（`allFavoritesId == null`），同样不需要
+// 改页面；页面只有「多夹源既没有夹列表、也没有『全部』」这一退化形态补了一个
+// 防转圈的防御分支（见页面 `_loadFolders` 里 `loader == null` 的注释）。
 //
 // ## 为什么网络收藏页不需要改
 //
@@ -288,27 +293,9 @@ int _matchingBrace(String text, int open) {
 // 参数 / 返回值编解码（纯函数，测试直接断言）
 // ---------------------------------------------------------------------------
 
-/// 「全部收藏」的**兜底** folder id（空串）。
-///
-/// 大多数多文件夹源把「全部」写死在源里（见 [jsKnownAllFavoritesFolderIds]），
-/// 那类源不该走这里。空串只留给两种情况：
-///
-/// 1. 源的 folder 表是**运行期从站点读来的**，源文本里没有任何「全部」常量
-///    ——komiic（`loadFolders` 只返回 GraphQL `folders` 里的真实收藏夹）与
-///    wnacg（从收藏页 HTML 的 `<option>` 取值，且源码显式 `if (value === "")
-///    return` 跳过空 value 的那一项）；
-/// 2. 表里还没收录这个源（源作者新增/改名），由 [jsInitialAllFavoritesFolderId]
-///    回落到这里，等 `loadFolders()` 读到真实表后再纠正。
-///
-/// 为什么兜底值是空串而不是 `null`：多文件夹源在「读到真实 id 之前」也必须给
-/// 一个字符串，否则 `folder === '-1'`、`c-${folder}` 这类源侧判断会走成
-/// `c-null`。空串在源侧至少是「一个值」，多数源会把它当非法 id 并明确报错，
-/// 而不是静默取到别的收藏夹的内容。
-const String jsAllFavoritesFolderId = '';
-
 /// 各源「全部收藏」那一档的 folder id——**只放能从源文本里确定的常量**。
 ///
-/// ## 核实依据（`build/venera_pack_probe/comic_source/`，只读核对，2026-12-11）
+/// ## 核实依据（`build/venera_pack_probe/comic_source/`，只读核对，2026-12-12）
 ///
 /// | 源 | 声明 | 「全部」id | 出处 |
 /// |---|---|---|---|
@@ -318,6 +305,28 @@ const String jsAllFavoritesFolderId = '';
 /// | `wnacg.js` | `multiFolder: true` + `loadComics` | **无静态常量** | `loadFolders` L546-549 从 HTML `option` 取值并 `if (option.attributes["value"] === "") return`；`loadComics` L589 `c-${folder}` |
 /// | `picacg.js` / `nhentai.js` / `copy_manga.js` | `multiFolder: false` | 不适用 | 三者的 `loadComics(page, folder)` 完全不读 `folder`（本站 `allFavoritesId` 恒为 null，整条多夹路径不进） |
 ///
+/// ## 表里没有的源 = **没有**「全部收藏」这一档，不造一个假的
+///
+/// `FavoriteData.allFavoritesId` 的语义与 venera 原版一致：**null 表示这个源没有
+/// 「全部收藏」**。venera 的 `_loadFavoriteData()` 从不给 JS 源设置 allFavoritesId
+/// （恒为 null），网络收藏页据此跳过「All」这一档
+/// （venera `network_favorites_page.dart:296/305` 都是 `if (allFavoritesId != null)`
+/// 才加长度 / 才渲染 All 项），用户打开就直接看到收藏夹列表、点进某个夹才加载内容。
+///
+/// 本项目此前对表里没有的源兜底空串 `''`，这制造了两层错误：
+/// 1. 网络收藏页把空串当成一个真实的「全部」档，在夹列表最前面插一条假条目
+///    （`network_favorites_page.dart` 的 `_loadFolders` 会按 `allFavoritesId`
+///    补一条「全部」）；
+/// 2. 用户点它 → `loadComic(page, '')` → 源侧拼出必然 404 的地址：wnacg 是
+///    `...-c-.html.html`（`loadComics` 直接模板拼接），komiic 则把空串塞进
+///    GraphQL `folderId: ID!`。用户看到的是「Invalid Status Code 404」这类源侧
+///    报错——这正是「网络收藏，绅士的没能加载出收藏」的来源。
+///
+/// 所以空串兜底**已删除**：表里没有的源返回 null，网络收藏页走「先显示收藏夹
+/// 列表」的既有分支（`multiFolder && loadFolders != null` 时它本来就这么走），
+/// 不需要页面改动。若源的 `loadFolders()` 真返回了名为「全部 / All」的夹，
+/// 运行期认出来的 id 仍会覆盖静态表（见 [_resolvedAllFolderIds]）。
+///
 /// ## 为什么仍然要「表 + 运行期覆盖」两层
 ///
 /// 硬编码只在**首屏**用得上（`FavoriteData.allFavoritesId` 是 final，组装发生在
@@ -326,17 +335,22 @@ const String jsAllFavoritesFolderId = '';
 /// [_rememberAllFolderId]）——表是初值，不是权威。
 ///
 /// 两个「无静态常量」的源**故意不进表**：猜一个数字会让用户在「全部」里看到
-/// 某个真实收藏夹的内容（静默的错误答案，比一次明确的报错糟得多），所以在
-/// 注释里记明原因、运行时保留空串兜底。它们的 `loadFolders` 本来就会返回真实
-/// 收藏夹列表，用户点具体夹即可。
+/// 某个真实收藏夹的内容（静默的错误答案，比一次明确的报错糟得多）。它们的
+/// `loadFolders` 本来就会返回真实收藏夹列表，用户点具体夹即可。
 const Map<String, String> jsKnownAllFavoritesFolderIds = <String, String>{
   'ehentai': '-1',
   'jm': '0',
 };
 
-/// 首屏该用的「全部收藏」folder id：静态表命中则用它，否则空串兜底。
-String jsInitialAllFavoritesFolderId(String jsKey) =>
-    jsKnownAllFavoritesFolderIds[jsKey] ?? jsAllFavoritesFolderId;
+/// 首屏该用的「全部收藏」folder id：静态表命中则用它，否则 **null**
+/// （= 该源没有「全部」这一档，见 [jsKnownAllFavoritesFolderIds] 的说明）。
+///
+/// 返回 null 而不是空串是这条链的核心：`FavoriteData.allFavoritesId` 的可空语义
+/// 就是为「没有全部档」准备的（venera 的 JS 源恒为 null），网络收藏页据此不插
+/// 假条目、首屏停在收藏夹列表；`loadComic` 在「全部」这一级也会明确报错而不是
+/// 拿空串去请求。
+String? jsInitialAllFavoritesFolderId(String jsKey) =>
+    jsKnownAllFavoritesFolderIds[jsKey];
 
 /// 把 `Favorites.loadFolders()` 的返回值解析成「id → 名称」的有序表。
 ///
@@ -358,6 +372,80 @@ Map<String, String> jsFavoriteFoldersFromRaw(Object? raw) {
     out[id] = name.isEmpty ? id : name;
   }
   return out;
+}
+
+/// 详情页收藏面板要的完整快照：**夹表 + 本作品已收藏在哪些夹**。
+///
+/// ## 为什么单独立一个类型，而不扩展 [jsFavoriteFoldersFromRaw] 的返回值
+///
+/// 两个消费方要的东西不同：
+/// - 网络收藏页只关心 `folders`（夹表），「当前这本在不在夹里」由它自己的条目
+///   列表表达；
+/// - 详情页收藏面板必须**同步**知道 `isFavorite` —— 它决定底部按钮是「收藏」
+///   还是「取消收藏」，也决定 `PlatformFavoritePanel._platformTarget` 的推导。
+///
+/// 硬把 `favorited` 塞进网络收藏页那条链路，会让它白读一个永远不用的字段；
+/// 而改它的返回类型要同步改页面与一批测试。所以新增一个类型、新增一条读取入口，
+/// 老入口与老类型保持原样。
+class JsFavoriteFolderSnapshot {
+  const JsFavoriteFolderSnapshot({
+    required this.folders,
+    required this.favoritedIds,
+  });
+
+  /// 夹 id → 显示名（保持源返回里的顺序）。
+  final Map<String, String> folders;
+
+  /// 本作品已收藏的夹 id；空列表 = 未收藏。
+  final List<String> favoritedIds;
+
+  /// 平台侧是否已收藏这本。**多夹源上只要在任一夹里就算已收藏**。
+  bool get isFavorite => favoritedIds.isNotEmpty;
+
+  @override
+  String toString() => 'JsFavoriteFolderSnapshot(folders: ${folders.length}, '
+      'favorited: $favoritedIds)';
+}
+
+/// 解析 `favorites.loadFolders(comicId)` 的**完整**返回。
+///
+/// ## `favorited` 的三种真实形态
+///
+/// venera 文档写的是「该漫画已收藏的收藏夹 id 数组」，实测源也都返回数组
+/// （ehentai / jm / komiic / wnacg 的 `loadFolders` 注释一致）。但历史上也见过
+/// 两种变体，为一个字段的整体形状差异就让详情页收集藏面板整块失效不值当：
+/// - `List` → 每项 `'$item'`（数组形态，正常路径）；
+/// - `Map` → 取 keys（个别源把「已收藏的夹」表达成 `{夹id: 名称}`）；
+/// - 单个标量 → 单元素列表（单夹源的常见写法：`favorited: comic.folderId`）。
+///
+/// 认不出（null / 空串 / 其它类型）一律当「未收藏」，绝不猜一个夹 id ——
+/// 猜错会让面板预选一个源根本没收藏的夹，用户点「取消收藏」反而失败。
+JsFavoriteFolderSnapshot jsFavoriteFolderSnapshotFromRaw(Object? raw) {
+  final folders = jsFavoriteFoldersFromRaw(raw);
+  final favorited = <String>[];
+  if (raw is Map) {
+    final rawFavorited = raw['favorited'];
+    if (rawFavorited is List) {
+      for (final item in rawFavorited) {
+        final id = item == null ? '' : '$item'.trim();
+        if (id.isNotEmpty) favorited.add(id);
+      }
+    } else if (rawFavorited is Map) {
+      for (final key in rawFavorited.keys) {
+        final id = '$key'.trim();
+        if (id.isNotEmpty) favorited.add(id);
+      }
+    } else if (rawFavorited is String) {
+      final id = rawFavorited.trim();
+      if (id.isNotEmpty) favorited.add(id);
+    } else if (rawFavorited is num || rawFavorited is bool) {
+      favorited.add('$rawFavorited');
+    }
+  }
+  return JsFavoriteFolderSnapshot(
+    folders: folders,
+    favoritedIds: favorited,
+  );
 }
 
 /// 单页加载结果（`{comics, maxPage?}` / `{comics, next?}` 的解析）。
@@ -596,6 +684,35 @@ extension JsFavoritesRuntime on JsSourceRuntime {
     return Res<Map<String, String>>(jsFavoriteFoldersFromRaw(res.dataOrNull));
   }
 
+  /// `favorites.loadFolders(comicId)` 的**详情页形态**：同时拿夹表与「已收藏在哪些夹」。
+  ///
+  /// ## 为什么和 [loadFavoriteFolders] 并存而不是改它
+  ///
+  /// 后者被网络收藏页按 `Res<Map<String, String>>` 消费（页面只要夹表），改返回
+  /// 类型要同步改页面、假引擎测试与全部断言。而详情页收藏面板需要的是完整快照
+  /// （见 [JsFavoriteFolderSnapshot]），两者消费口径不同，各自一个入口最省事。
+  ///
+  /// ## 传 `comicId` 的意义
+  ///
+  /// `loadFolders` 的入参是**可选**的：不传时源返回夹表；传了作品 id 时才额外
+  /// 返回 `favorited`（这本在哪些夹）。详情页收藏面板要判断「是否已收藏」，
+  /// 所以必须传 [comicId]；不传的调用方拿到的 `favoritedIds` 恒为空，
+  /// 表现为「未收藏」——这正是它们该有的语义。
+  Future<Res<JsFavoriteFolderSnapshot>> loadFavoriteFolderSnapshot({
+    String? comicId,
+  }) async {
+    final res = await _callFavorites('loadFolders', <Object?>[comicId]);
+    if (res.error) {
+      return Res<JsFavoriteFolderSnapshot>.error(
+        res.errorMessageWithoutNull,
+        errorCode: res.errorCode,
+        statusCode: res.statusCode,
+      );
+    }
+    return Res<JsFavoriteFolderSnapshot>(
+        jsFavoriteFolderSnapshotFromRaw(res.dataOrNull));
+  }
+
   /// `favorites.addFolder(name)` / `favorites.deleteFolder(folderId)`。
   Future<Res<bool>> changeFavoriteFolder({
     required bool isAdding,
@@ -683,7 +800,16 @@ class JsFavoriteCursorQueue {
   /// 等用户真去翻下一页时才把原因报出来。
   final Map<String, String> _problems = <String, String>{};
 
-  static String _keyOf(String? folder) => folder ?? jsAllFavoritesFolderId;
+  /// 队列里「未指定 folder」这一级的内部键。
+  ///
+  /// 只是 Dart Map 的键，**永远不会发给源**：源侧的 folder 参数由调用方决定
+  /// （页面从「全部」进列表时传 null，从具体夹进时传真实夹 id）。null 与空串
+  /// 归一成同一把钥匙，保证同一个「全部」列表的翻页游标不会在两种写法下各存
+  /// 一份、互相串台。
+  static const String _noFolderKey = '\u0000<no-folder>';
+
+  static String _keyOf(String? folder) =>
+      (folder == null || folder.isEmpty) ? _noFolderKey : folder;
 
   /// 该 folder 已知「翻不动」的原因；null 表示没有。
   String? problemOf(String? folder) => _problems[_keyOf(folder)];
@@ -892,21 +1018,23 @@ FavoriteData? buildJsFavoriteData(JsFavoriteDataSpec spec) {
     );
   }
 
-  /// 首屏的「全部收藏」folder id（静态表里的初值）。
+  /// 首屏的「全部收藏」folder id（静态表里的初值）；**null = 该源没有这一档**。
   ///
   /// 这里**只是初值**：`loadFolders()` 成功后 [_resolvedAllFolderIds] 里的真实
-  /// id 会覆盖它（见 [allFolderId]）。表不命中时是空串，见
-  /// [jsKnownAllFavoritesFolderIds] 的说明。
-  final initialAllId = jsInitialAllFavoritesFolderId(spec.jsKey);
+  /// id 会覆盖它（见 [allFolderId]）。表里查不到时是 null，见
+  /// [jsKnownAllFavoritesFolderIds] 的说明——不再拿空串冒充。
+  final String? initialAllId = jsInitialAllFavoritesFolderId(spec.jsKey);
 
-  /// 当前「全部收藏」的 folder id：运行期读到的真实值 → 静态表初值 → 空串。
+  /// 当前「全部收藏」的 folder id：运行期读到的真实值 → 静态表初值 → null。
   ///
-  /// 为什么要三层而不是直接读静态表：源作者可能改掉 id（ehentai 的 `-1` 是站点
-  /// 约定、jm 的 `0` 是伪夹，都可能变），`loadFolders()` 返回的表才是权威。
-  /// 静态表只负责「首屏那一次请求别用空串」——那一次等不到 `loadFolders()`。
+  /// 为什么需要运行期这一层：源作者可能改掉 id（ehentai 的 `-1` 是站点约定、
+  /// jm 的 `0` 是伪夹，都可能变），`loadFolders()` 返回的表才是权威。静态表只
+  /// 负责「首屏那一次请求别用错值」——那一次等不到 `loadFolders()`。
+  /// 两层都没有时返回 null：**没有就是没有**，不拿空串冒充。
   String? allFolderId() {
     final resolved = _resolvedAllFolderIds[spec.jsKey] ?? folders?.allFolderId;
-    return (resolved == null || resolved.isEmpty) ? initialAllId : resolved;
+    if (resolved != null && resolved.isNotEmpty) return resolved;
+    return initialAllId;
   }
 
   return FavoriteData(
@@ -916,20 +1044,32 @@ FavoriteData? buildJsFavoriteData(JsFavoriteDataSpec spec) {
     // 多文件夹 + 没声明 loadFolders：**不给** loadFolders。网络收藏页在没有它时
     // 会直接把 `allFavoritesId` 当唯一文件夹进列表（见 `_loadFolders` 的 loader
     // == null 分支），比给一个「永远空表」的加载器强——空表会让用户看到
-    // 「暂无收藏夹」而以为源里真没收藏。
+    // 「暂无收藏夹」而以为源里真没收藏。若连 `allFavoritesId` 也没有（源既列不出
+    // 夹、也没有「全部」档），页面会明确显示「该源未提供收藏夹列表」而不是空转。
     loadFolders: folders?.load,
     addFolder: folders?.add,
     deleteFolder: folders?.delete,
-    // 「全部」这一级：静态表里查得到就用它（ehentai `-1` / jm `0`），查不到才用
-    // 空串兜底。`loadComic` 在真正发请求前还会再换成运行期读到的真实 id。
-    allFavoritesId:
-        declaration.multiFolder ? initialAllId : null,
+    // 「全部」这一级：静态表里查得到就用它（ehentai `-1` / jm `0`），查不到给
+    // **null**（= 源没有这一档，见 [jsKnownAllFavoritesFolderIds]）。
+    // `loadComic` 在真正发请求前还会再换成运行期读到的真实 id。
+    allFavoritesId: declaration.multiFolder ? initialAllId : null,
     loadComic: (page, [folder]) async {
-      // 页码式源：单文件夹源的 folder 恒为 null；多文件夹 + loadComics（komiic /
-      // wnacg）用当前文件夹 id，「全部」那一级走 [allFolderId]（静态表初值或
-      // 运行期读到的真实值）。
+      // 多文件夹源的 folder 语义：null / 空串 = 「全部收藏」这一级（页面从夹
+      // 列表点「全部」进入时传的就是它）。单文件夹源的 folder 恒为 null，源侧
+      // 根本不读，直接透传。
       if (declaration.multiFolder && (folder == null || folder.isEmpty)) {
-        folder = allFolderId();
+        final allId = allFolderId();
+        if (allId == null) {
+          // 这个源没有「全部」这一档（komiic / wnacg 只能从站点读真实夹 id）：
+          // **不再**用空串去请求——那会拼出必然 404 的地址（见
+          // [jsKnownAllFavoritesFolderIds] 的说明）。如实告诉调用方先去选夹，
+          // 而且这一步在 `runtime()` 之前，不会建引擎、不会发网络。
+          return Res<List<BaseComic>>.error(
+            '${spec.title} 没有「全部收藏」，请先选择收藏夹',
+            errorCode: ResErrorCode.unsupported,
+          );
+        }
+        folder = allId;
       }
       final rt = await runtime();
       if (rt == null) return _sourceUnavailable<List<BaseComic>>(reason: unavailableReason);
@@ -1034,22 +1174,25 @@ FavoriteData? buildJsFavoriteData(JsFavoriteDataSpec spec) {
 ///
 /// 1. **静态表**（[jsKnownAllFavoritesFolderIds]）：ehentai `-1`、jm `0` 这类写死
 ///    在源里的常量，首屏就能用上；
-/// 2. **运行期**（这里）：`loadFolders()` 返回的真实表。它才是权威——源作者改 id、
-///    或者源根本没有「全部」这一档（komiic / wnacg），都只能靠它。
+/// 2. **运行期**（这里）：`loadFolders()` 返回的真实表。它才是权威——源作者可能
+///    改 id，只有它能纠正。
 ///
 /// 静态表覆盖不了「源更新后 id 变了」，所以 `loadFolders()` 成功后一律用它纠正，
 /// 同一次会话里「从某个收藏夹返回全部」以及第 2 页起的翻页请求都用纠正后的值。
+/// 若源根本没有「全部」这一档（komiic / wnacg），认不出来时这里保持 null，
+/// 上层据此明确报错而不是拿空串去请求。
 class _JsFavoriteFolderState {
   _JsFavoriteFolderState({this.loadFolders, this.folderChanger});
 
   /// 真正调源 `favorites.loadFolders` 的加载器；null = 源没声明该方法
-  /// （此时收藏页会退化到「只有一个『全部』」的列表）。
+  /// （此时收藏页会退化到「只有一个『全部』」的列表；连「全部」也没有时页面会
+  /// 显示「该源未提供收藏夹列表」）。
   final Future<Res<Map<String, String>>> Function()? loadFolders;
 
   /// `add` = true 是新建、false 是删除；源两个都没实现时为空（不给入口）。
   final Future<Res<bool>> Function(bool isAdding, String value)? folderChanger;
 
-  /// 源自己声明的「全部收藏」folder id；null 表示还没读到或源没标出来。
+  /// 源自己声明的「全部收藏」folder id；null = 还没读到，或源没有这一档。
   String? allFolderId;
 
   /// 收藏页要的加载器；源没声明时返回 null（**不给**一个永远空表的假加载器）。
@@ -1138,7 +1281,8 @@ void resetJsFavoriteCursors([String? jsKey]) {
 /// - 静态表 = 首屏初值（`FavoriteData.allFavoritesId` 是 final，组装发生在启动
 ///   路径上、拿不到引擎，只能先用写死的常量）；
 /// - 本表 = `loadFolders()` 返回的真实表里认出来的 id，**优先级高于静态表**。
-///   源作者改了 id（或者源本来就没有「全部」这一档）时，只有这里能纠正。
+///   源作者改了 id 时只有这里能纠正；源本来就没有「全部」这一档（komiic /
+///   wnacg）时这里始终为空，`allFolderId()` 保持 null（**不拿空串冒充**）。
 ///
 /// 记在源级别而不是 `FavoriteData` 里：`FavoriteData.allFavoritesId` 是 final，
 /// 读到真实值时它早已交给收藏页了；记在这里后，同一次会话里第二次打开该源的

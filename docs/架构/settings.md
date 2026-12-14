@@ -115,6 +115,8 @@
 | 分流判据 | 只有 key 以 **完整** `custom_js_` 开头才走 JS host；声明式 `custom_<key>` 没有面板 | `comic_sources_settings.dart` 的 `nonBuiltInSettingsHostFor` |
 | 内置源面板 | **零变化**：`_preferences()` 的定制项与内置源 `ExpansionTile` 均未改 | 同上 |
 | `callback` 类型设置项 | **可执行**（77 §12，2026-12-09）：安装期只记 `hasCallback` 布尔，点击时按 `settings.<key>.callback` 运行期现取现调，超时 30s | `js_source/settings_bridge.dart` 的 `invokeSettingCallback` |
+| 源没有设置项时 | **什么都不画**（2026-12-12 用户要求去掉「该源没有提供可调整的设置」那句灰字）：`emptyHint` 默认 `null` → `SizedBox.shrink()`，两页都不传；显式传 `emptyHint` 的调用方仍会看到说明（参数能力保留） | `SourceSettingsList.emptyHint` |
+| ⚠️ 两种「空」不能合并 | **确实没有设置** → 不画；**安装信息还没装载完 / 查不到该源** → 调用方在构造面板**之前**单独渲染「设置项暂不可用 / 请重新安装」分支（`JsSourceSettingsHost.isAvailable == false`），与本组件的空态无关 | `comic_sources_settings.dart` `_nonBuiltInSettings`、`accounts_page.dart` `_settings` |
 
 ⚠️ 改这里时不要碰 `settings` 槽位表，也不要让面板写 `ComicSource.data` —— 源自己读不到那份。
 
@@ -137,18 +139,27 @@
 
 | 约束 | 实现 |
 |---|---|
-| 读不到完整声明 → **中止安装**，绝不写空表 | `sources.dart` 的 `collectDeclaredSettings`，失败抛 `JsSourceError` |
+| **源没有设置项 → 按空表正常安装**（不要中止） | `sources.dart` 的 `_settingsDeclarationState`：**看值不看属性**——`init.js` 基类有占位 `settings = null`，所以属性对每个源都存在；值是 `null` 即「源没有设置项」 |
+| 源**声明了** `settings` 但读不出来 → **中止安装**，绝不写空表 | `collectDeclaredSettings` 返回 null → 抛 `JsSourceError` |
+| 声明了 `settings` 但里面没有项（稳定读到 `{}`）→ 按空表安装 | 冻结重读后仍为空对象才接受；首帧空、次帧有项的 getter 不会被误判 |
 | 「完整」判据与 `loadSetting` 同口径 | `normalizeDeclaredSettings` + 同一个 `parseSourceSettings` |
 | 老坏索引 **自愈**，不逼用户重装 | `load_setting` 自愈接缝 `recoverDeclaredSettings`（先问活引擎，再静态解析源文本） |
 | `Setting not found` 必须能分辨三种真相 | 消息带括号诊断：无任何声明 / 有其它声明但缺这一项 / 声明算不出值 |
 | 净化哨兵不能用 `static const Object()` | const 规范化会让源里任何 `Object()` 与它 `identical` 而被整项误删；改 `static final` |
+
+⚠️ **为什么「没有 settings」不能当「读坏了」**（2026-12-12 真机事故）：`CCC追漫台` /
+`H-Comic` / `hitomi.la` 等 **9 个源**本来就不写 `settings`，空表是它们的正确记录。
+旧逻辑把「读到 0 项」一律当读失败 → 冻结重读 3 次 → 中止安装，用户看到「源全部装不上」。
+两者的正确处置完全相反：**没有** = 正常安装；**有但读不出** = 中止（否则 `init()` 里
+`loadSetting` 会永久抛 `Setting not found`）。
 
 **自愈的静态解析器**：`parseDeclaredSettingsFromSource` 认 `settings = {...}` 类字段与
 `get settings() { ... return {...} }` getter 两种形态，跳过 `String.raw\`...\`` 标签模板、
 箭头函数、`function` 字面量，并登记 getter 体的字面量局部变量（`domainOptions`）。真机
 `wnacg.js` / `jm.js` 实测分别解析出 4 项 / 7 项，与源声明逐项一致。
 
-**验证**：`test/js_source_declared_settings_recovery_test.dart`（18 例）。
+**验证**：`test/js_source_declared_settings_recovery_test.dart`（22 例，含 4 例
+「没有 settings / 空 settings / 读不出 settings」的分支回归）。
 
 ## 漫画源页的分区与自定源登录入口（77 §14，2026-12-09）
 
@@ -160,9 +171,12 @@
 | 分区标题形态 | `SettingsGroupHeader`（`settings_common_widgets.dart`）：浅色小字 + 上 20dp 留白，**不是** `ListTile`、不配主分割线 | 同左 |
 | 标题条件渲染 | 「内置源」只在有可见内置源时画；「自定源（N）」整块（含标题）在无自定源时不画，只留一句「还没有自定源」 | `comic_sources_settings.dart` |
 | 内置源面板 | **仍零变化**：`for (builtIn…) ExpansionTile(...)` 循环体逐字未改，diff 只在循环前插入一行标题 | 同左 |
-| 自定源账号区 | `JsAccountLoginSection`（`pages/settings/source_account_login_section.dart`）——**2026-12-11 起只是一行「登录 ›」**，点进去直接是登录表单页（见下方「登录页一页化」）。原「展开区里按能力逐项渲染三种入口」的形态已删除 | 同左 |
+| 自定源账号区 | `SourceActions.loginTile`（`components/source_actions.dart`，**漫画源页与账号页共用同一份**）：未登录且源有登录能力 → 一行「登录 ›」；已登录 → 状态行 + 「退出登录」行。**没有登录能力且未登录的源整块不画**（2026-12-12，见 77 §21；旧的 `JsAccountLoginSection` 薄壳已无引用，只剩历史文件） | 同左 |
 | 登录页（唯一） | `pages/accounts/login_page.dart`；组合规则是纯函数 `buildLoginFormPlan(capability)`（77 §15） | 同左 |
 | 能力获取时机 | 进登录页时解析**这一个**源：新装源纯内存读索引、老源建一次引擎现探并缓存。设置页 / 账号页的 `build` 不做批量探测 | `LoginPage._resolveCapability` |
+| 「有没有登录入口」判据 | `sourceHasLoginEntry`（`js_source_login_page.dart`）：**不是** `source.account != null`（JS 源的 `AccountConfig` 无条件挂上）。JS 源看安装索引：`record.account != null` 或 `record.declaredCapabilities.contains('account')`；索引缺失 / 能力位为空（未知）一律**乐观给入口**，绝不误藏老源 | 同左；证据 `test/js_source_login_entry_test.dart` |
+| 账号区是否显示 | `sourceShowsAccountEntry` = `sourceHasLoginEntry` **或** `sourceAccountLoggedIn`：已登录一定显示，否则用户没有地方退出 | 同左 |
+| 退出登录 | `logoutSourceAccount`：调源 `account.logout` → 清宿主代写进 `cookieJarFor(jsKey)` 的 Cookie → `notifyAvailabilityChanged` → 清探索快照 → 重同步签到。与内置源口径一致（nhentai / pixiv / jm 的 logout 也是先清凭据） | `js_source_login_page.dart` |
 | 降级 | 能力读不到（`observed == false`）→ 一句「暂时读不到该源的登录方式」+「前往账号管理」；**一条表单都不画**（不按保守的 `hasLogin` 猜账密表单） | `LoginFormPlan.legacyAccounts` |
 | `loginWithCookies` 提交 | 宿主**不写 Cookie**：按 `fields` 顺序整理 `values` 交给源的 `validate`（域名由源自己指定、自己跨域复制） | `pages/settings/source_cookie_login_dialog.dart` 的 `submitCookieLogin` |
 | 登录成功镜像 | `data['token'] = 'logged_in'`，**不写假账号名** | `submitCookieLogin` |
@@ -186,9 +200,10 @@
 | 紧凑尺寸 | 三按钮 **40×40**（`tapTargetSize: shrinkWrap` + `padding: zero` + `constraints(min 40)` + 图标 20 + `visualDensity: standard`）；版本徽章字号 **11**（下限）、内边距 6/1、圆角 6；开关视觉 **36**（`compactSmall`）而热区仍 48 | `SourceEntryActionButton`、`SourceHeaderLayoutMixin`、`CircularIotToggleSize.compactSmall` |
 | ~~窄屏（< 420dp）固定阈值~~ | **已废弃**（2026-12-09）：原「开关与三按钮从 trailing 降到 subtitle、徽章换第二行」的固定阈值判据被按源实测取代 | — |
 | 内置源版本徽章 | 内置源没有"源版本"，显示**应用自身版本**（`package_info_plus`，读不到时留空，绝不写 `0.0.0`） | `packageVersion` / `primePackageVersion` |
-| 登录入口 | 自定源展开区里**只有一行「登录 ›」**；点它**直接**进登录表单页 `pages/accounts/login_page.dart`（**没有**中间那层「登录方式选择页」，见下方「登录页一页化」） | `_loginTile` → `openSourceLoginPage` |
+| 登录入口 | 自定源展开区的账号区 = `SourceActions.loginTile`（两页共用）：有登录能力 → 一行「登录 ›」直接进登录页；已登录 → 状态行 + 「退出登录」；**没有登录能力且未登录 → 整块不画**（2026-12-12 用户要求，见 77 §21） | `sourceHasLoginEntry` / `sourceShowsAccountEntry` → `openSourceLoginPage` |
 | 能力探测时机 | 进登录页时解析**这一个**源（新装源纯内存、老源建一次引擎并缓存）；设置页 build 不探测 | `LoginPage._resolveCapability` |
 | 登录态判据 | `sourceAccountLoggedIn`：本地 `token` **或** 源侧 `.data['account']` | `js_source_login_page.dart` |
+| 退出登录 | 调源 `logout` + 清 `cookieJarFor(jsKey)` 的宿主写入 Cookie + 清探索快照 + 重同步签到；失败提示「退出失败：…」（不假装已退出） | `logoutSourceAccount` |
 | 停用确认 | 标题行开关关掉时弹「停用『X』？」+ **不再提示**勾选；正文即原先页顶常驻的那段说明（常驻说明已删除） | `_confirmOnce` / `disableSourceConfirmMessage` |
 | 删除 | 二次确认（**同样有"不再提示"**），文案写明「下载的漫画、收藏、历史与设置全部保留」；实际只调 `JsSources.remove`（删 `.js`/`.data`/cookie 目录 + 索引）再 `refreshJsSourceRegistrations` | `_removeSource` / `removeSourceConfirmMessage` |
 | 「编辑」 | JS 源：只读展示源文件路径 + 前 40 行 + 「用重新安装的方式改」的说明，**不提供原地写回**（写回不会更新安装索引里的版本 / 能力声明）。内置源：弹框说明它没有源文件 | `_showSourceCode` / `_editSource` |
@@ -233,7 +248,7 @@
 |---|---|---|
 | 分组 | 分段控件 → 「内置源」组（账号块）→ 「自定源（N）」组（完整源块）。分组标题是 `SourceSectionHeader`（**不是** `SettingsGroupHeader`，后者已不存在） | `accounts_page.dart` `_buildRows` |
 | 内置 / 自定判据 | **以 `custom_js_` 前缀为准**：非 JS 源一律按内置源（账号块）处理。原因是测试与宿主会塞匿名源（`ComicSource.named`），它们不在 `ComicSource.builtIn` 白名单里也不是 JS 源 | `accounts_page.dart` `_isBuiltInSource` |
-| 自定源呈现 | 标题行（`SourceEntryCompactHeaderRow`，开关经 `switchBuilder` 由账号页提供）+ 「登录 >」（`SourceActions.loginTile`）+ `SourceSettingsList` + 尾分隔线；与漫画源页唯一差别是开关的持有者 | 同左 `_CustomSourceTile` |
+| 自定源呈现 | 标题行（`SourceEntryCompactHeaderRow`，开关经 `switchBuilder` 由账号页提供）+ 账号区（`SourceActions.loginTile`：登录 › / 已登录 + 退出登录）+ `SourceSettingsList` + 尾分隔线；与漫画源页唯一差别是开关的持有者 | 同左 `_CustomSourceTile` |
 | 三按钮归属 | 编辑 / 更新 / 删除 / 启用 全部走 `SourceActions`（与漫画源页同一份），确认文案、「不再提示」、更新前 key 校验都不可能有第二套 | `components/source_actions.dart` |
 | 滚动弹回 | **不再靠固定行高**：列表不传 `itemExtentBuilder`，改为 `ScrollMetricsNotification` 上按"当前视口第一行 + 行内偏移"重新定位。内置源行仍定高（40+72+1） | `accounts_page.dart` `didChangeScrollMetrics` |
 | ⚠️ 监听位置 | `NotificationListener<ScrollMetricsNotification>` 必须包在 `Scaffold` **外面**；直接顶着 `ListView` 会让列表「向下滑能滚、向上滑无响应」 | 同左 `build` |
@@ -276,6 +291,7 @@
 | 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
 | 漫画源分区与能力入口 | `test/js_source_login_form_plan_test.dart`（`buildLoginFormPlan` 的组合规则：三种能力的任意组合 / `observed == false` 不画表单 / Cookie 非空不画账密框）、`test/comic_source_settings_capability_test.dart`（分区标题 / 登录页一步直达 / 各组合的界面结果 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
 | 账号页复用源入口（2026-12-10，99 号） | `test/accounts_page_source_groups_test.dart`（分组顺序 / 自定源元素齐全 / 三按钮真可用 / 两页几何一致 / 内置源零变化 / 混合列表上滑 / 登录态翻转不移动位置）、`test/accounts_page_scroll_stability_test.dart`（防弹回） |
+| 登录入口判据 / 退出登录（2026-12-12，77 §21） | `test/js_source_login_entry_test.dart`（判据六形态 / 已登录必显示 / 退出登录调 logout + 清 jar / 漫画源页界面 / 登录页空能力说明 + 返回）、`test/js_webview_login_domain_acquire_test.dart`（网页登录地址四级全空时现建引擎读 baseUrl） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
 | 源仓库与检查更新（2026-12-11，101 号） | `test/source_repository_test.dart`（协议解析 / 拼接边界 / 版本比较 / 检查更新三态 / 条目状态 / 231 槽落盘） |
 | 标题行紧凑化（2026-12-09） | `test/comic_source_settings_header_compact_test.dart`（内置源无三按钮 / 三按钮 40dp / 徽章字号 11 / 开关视觉 36 热区 48 / 无「已启用」文字但 Semantics+Tooltip 仍在 / 单行双行按源名实测分流 / 降级形态徽章与三按钮同行 / 320dp×2× 不溢出） |
@@ -286,6 +302,12 @@
 - 操作队列通知四槽的**下拉 UI 交互**（完成停留时长/位置偏移）只有控件存在断言，值写入由组件/常量测试覆盖；
 - 旧 227 盘真机冷启动升级、设置页改值后真机即时生效、debug/profile 构建冒烟、深色/320dp/2× 字号表现均未验（记在 `交接待办.md`）。
 - 非内置源设置面板：`callback` 类型已可执行（77 §12），但**同步死循环型 callback 拦不住**——JS 跑在 UI isolate，`Future.timeout` 只放弃等待、无法中断；源自己 `UI.showMessage` 与面板提示会连弹两条。声明式源暂无设置协议；JS 源经引擎 `saveData()` 写回的分支依赖真实引擎，测试环境只覆盖宿主直写（77 §11.7）。
-- 自定源按能力给入口（77 §14）：**真机未验**。ehentai 的 Cookie 登录需真机点一次（`validate` 会发 `forums.e-hentai.org` 请求，测试环境无法覆盖）；`loginWithCookies` 的域名由源自己决定，宿主代码里没有「猜域名」的分支——将来若要支持「宿主写 Cookie」，必须先让源声明域，否则别加。
+- 自定源按能力给入口（77 §14 / §21）：**真机未验**。判据看安装索引的
+  `declaredCapabilities`（老索引为空数组时按「未知 → 乐观给入口」）；退出登录会清
+  `cookieJarFor(jsKey)` 里宿主写入的 Cookie——这两条都只有真机才能确认真实盘形态与
+  站点侧登录态是否真的解除。ehentai 的 Cookie 登录需真机点一次（`validate` 会发
+  `forums.e-hentai.org` 请求，测试环境无法覆盖）；`loginWithCookies` 的域名由源自己
+  决定，宿主代码里没有「猜域名」的分支——将来若要支持「宿主写 Cookie」，必须先让源
+  声明域，否则别加。
 - 漫画源页对齐 venera 后：**真机未验**（窄屏只到测试环境的 360dp × 2× 字号无溢出断言）；「不再提示」占用 224 槽使
   `test/settings_layout_map_test.dart` 的预留槽默认值断言变红，需把 224 从"必须为空"里排除——**该测试由设置槽位模块维护，本任务未改它**。

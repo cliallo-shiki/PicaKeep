@@ -50,12 +50,22 @@ import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart';
 import 'package:picakeep/comic_source/js_source/engine.dart';
 import 'package:picakeep/comic_source/js_source/host/host_cookie.dart';
 import 'package:picakeep/comic_source/js_source/load_outcome.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/log.dart';
+
+// 域名规范化与「默认站点」推断的实现已下沉到
+// `js_source/cookie_domain_inference.dart`：网页登录与粘贴 Cookie 两条入口要用
+// 同一套四级推断（注册页 → baseUrl → 设置默认值 → 静态扫描），只该有一份实现。
+// 这里只重新导出 `normalizeCookieHost`——粘贴 Cookie 的提交路径与本文件的既有测试
+// 需要它；推断结果类型（CookieDomainGuess / CookieDomainSource）由调用方直接从
+// 新文件 import，不从本文件绕一层。
+export 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart'
+    show normalizeCookieHost;
 
 /// 一次 Cookie 登录提交的结果。用类而不是 `bool`：失败原因要原样带回界面。
 class CookieLoginResult {
@@ -224,12 +234,17 @@ Future<CookieLoginResult> submitCookieLogin(
 // ## 域名：为什么必须让用户确认
 //
 // CookieJar 按 host 归档（见 `host_cookie.dart`），没有域名就无处可写。源声明的
-// 账号能力里**没有**域名字段，静态扫描源文件也不可靠：`url = "..."` 是**源更新
-// 地址**（wnacg 指向 jsdelivr CDN），`baseUrl` 多数是 getter 动态拼接。所以：
+// 账号能力里以前没有可读的域名字段，静态扫描源文件也不可靠：`url = "..."` 是
+// **源更新地址**（wnacg 指向 jsdelivr CDN），`baseUrl` 多数是 getter 动态拼接。
+// 现在默认值的推断集中在 `js_source/cookie_domain_inference.dart`，按可靠性降序：
 //
-// 1. 默认值只从「源声明的设置项默认值」里猜（wnacg 的 `domain0: 'wnacg.com'`
-//    正好命中）——这是源作者自己写下的站点域名，比任何启发式都可信；
-// 2. 猜不到就留空，由用户填写；提交时校验合法性。
+// 1. 源声明的注册页（`account.registerWebsite`）：源作者写给用户点开的站点地址；
+// 2. 执行源的 `baseUrl`：源自己算出来的站点根（只读已建好的运行时，不新建引擎）；
+// 3. 源声明的设置默认值（wnacg 的 `domain0: 'wnacg.com'` 正好命中）；
+// 4. 静态扫源文件里的字面量（最后兜底，过了噪声过滤，宁可空也不给错地址）。
+//
+// 无论哪一级给出值，它都**只是默认值**：是否打开 / 写成哪个 host 由用户在界面上
+// 确认，提交时再校验一次合法性。
 //
 // 不做「写到一个通配域」：`cookie_jar` 按 host / domain 匹配，通配域不存在，
 // 写进去等于没写，还会让用户以为登录成功了。
@@ -318,105 +333,23 @@ List<String> _splitCookieSegments(String text) {
   return out;
 }
 
-/// 把用户输入的域名 / 站点地址规范成 CookieJar 需要的 host；非法返回 null。
+/// 从源声明的设置默认值里猜站点域名（**仅作输入框默认值**，用户可改）。
 ///
-/// 接受 `wnacg.com`、`.wnacg.com`、`https://wnacg.com/albums.html`、
-/// `wnacg.com:443` 这几种写法，统一成小写裸 host。Cookie 只按 host 归档，路径与
-/// 端口不参与匹配（`cookie_jar` 的 host 键就是 `uri.host`）。
-String? normalizeCookieHost(String raw) {
-  var text = raw.trim();
-  if (text.isEmpty) return null;
-  text = text.replaceFirst(RegExp(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://'), '');
-  final cut = text.indexOf(RegExp(r'[/?#]'));
-  if (cut >= 0) text = text.substring(0, cut);
-  text = text.replaceFirst(RegExp(r':\d+$'), '');
-  while (text.startsWith('.')) {
-    text = text.substring(1);
-  }
-  text = text.toLowerCase();
-  if (text.isEmpty || text.contains(RegExp(r'\s'))) return null;
-  // 只允许 host 合法字符；拒绝 `..` 与首尾横线这类明显错误的写法。
-  if (!RegExp(r'^[a-z0-9._\-]+$').hasMatch(text)) return null;
-  if (text.contains('..') || text.startsWith('-') || text.endsWith('-')) {
-    return null;
-  }
-  return text;
-}
+/// 这是四级推断里的第 ③ 级。完整推断（注册页 → baseUrl → 设置默认值 → 静态扫描）
+/// 见 `js_source/cookie_domain_inference.dart` 的 `resolveCookieDomain`：表单里两个
+/// 入口（「网页登录」的地址确认框、「粘贴 Cookie」的站点域名）都走那一份，本函数
+/// 只是它第 ③ 级的同步薄包装。
+///
+/// 保留同步入口的原因：粘贴 Cookie 的输入框在首帧就要有默认值，不能等异步磁盘扫描。
+String guessSourceCookieDomain(String jsKey) =>
+    guessCookieDomainFromSettings(jsKey).host;
 
-/// 从源声明的设置默认值里猜站点域名（仅作输入框默认值，用户可改）。
+/// 异步版默认域名：完整四级推断后取 host；四级都没结论时返回空串。
 ///
-/// 只认「键名像域名 / 地址」且默认值是裸域名或 URL 的设置项：
-/// - `wnacg.js`：`domain0` 默认 `wnacg.com`；
-/// - komga / kavita：`baseUrl` 默认 `http://localhost:25600`（host 会取
-///   `localhost`，作为默认值仍比空着好，用户可改成真实地址）。
-///
-/// 猜不到返回空串。**不**拿索引里的 `url`（那是源更新地址，指向 jsdelivr 之类的
-/// CDN，写进去只会把登录 Cookie 发错地方）。
-String guessSourceCookieDomain(String jsKey) {
-  final record = JsSources.index[jsKey];
-  if (record == null) return '';
-  final preferred = <String>[];
-  final others = <String>[];
-  for (final entry in record.declaredSettings.entries) {
-    final defaultValue = entry.value['default'];
-    if (defaultValue is! String) continue;
-    final host = normalizeCookieHost(defaultValue);
-    if (host == null || host.isEmpty) continue;
-    final looksLikeAddress =
-        RegExp(r'domain|host|site|server|url|base', caseSensitive: false)
-            .hasMatch(entry.key);
-    (looksLikeAddress ? preferred : others).add(host);
-  }
-  if (preferred.isNotEmpty) return preferred.first;
-  return others.isEmpty ? '' : others.first;
-}
-
-/// 异步版默认域名：设置默认值猜不到时，再读一次源文件做**静态扫描**。
-///
-/// 只作为输入框的提示值（用户可改），因此允许失败与猜测；绝不把扫描结果直接当成
-/// 写入目标。扫描优先级：
-/// 1. `baseUrl` / `serverUrl` / `siteUrl` 的字面量赋值（源里真正的站点根）；
-/// 2. `url` 字段，但**排除**常见代码托管 / CDN 域名——venera 源的 `url` 是
-///    **源更新地址**（wnacg 指向 `cdn.jsdelivr.net`），拿它当站点域名会把登录
-///    Cookie 发到 CDN。
-Future<String> guessSourceCookieDomainAsync(String jsKey) async {
-  final fromSettings = guessSourceCookieDomain(jsKey);
-  if (fromSettings.isNotEmpty) return fromSettings;
-  final store = JsSources.store;
-  if (store == null) return '';
-  try {
-    final text = await store.readSource(jsKey);
-    if (text == null) return '';
-    return _scanDomainFromSourceText(text);
-  } catch (error) {
-    Log.warning('JS源', '$jsKey 读取源文件猜默认域名失败：$error');
-    return '';
-  }
-}
-
-/// 从源文本里扫「像站点根地址」的字面量（见 [guessSourceCookieDomainAsync]）。
-String _scanDomainFromSourceText(String text) {
-  const sitePatterns = <String>[
-    r'''(?:baseUrl|base_url|serverUrl|server_url|siteUrl|site_url)\s*[:=]\s*["'`](https?://[^"'`\s]+)''',
-    r'''\burl\s*[:=]\s*["'`](https?://[^"'`\s]+)''',
-  ];
-  const codeHosting = <String>{
-    'cdn.jsdelivr.net',
-    'raw.githubusercontent.com',
-    'github.com',
-    'gitee.com',
-    'storage.googleapis.com',
-  };
-  for (final pattern in sitePatterns) {
-    for (final match in RegExp(pattern).allMatches(text)) {
-      final host = normalizeCookieHost(match.group(1)!);
-      if (host == null || host.isEmpty) continue;
-      if (codeHosting.contains(host)) continue;
-      return host;
-    }
-  }
-  return '';
-}
+/// 与 [guessSourceCookieDomain] 的差别只有「多试了 ①注册页 / ②baseUrl / ④扫源文件」。
+/// 返回值只是提示值，绝不直接当成 Cookie 的写入目标。
+Future<String> guessSourceCookieDomainAsync(String jsKey) async =>
+    (await resolveCookieDomain(jsKey)).host;
 
 /// 「自由粘贴 Cookie」一次提交的结果。
 class FreeCookieLoginResult {
@@ -466,7 +399,7 @@ typedef FreeCookieProbe = Future<String?> Function(
 /// （读本地 account 数据），源自己的业务请求才带登录态语义。所以这里做的是
 /// **HTTP 层**验证：带 Cookie 请求站点根路径，2xx/3xx 视为通过；401/403 说明
 /// 域名或 Cookie 有问题；网络异常说明域名/网络有问题。真正的登录态由源下一次
-/// 业务请求体现——提示文案因此只说「已写入并通过站点验证」，不承诺「登录成功」。
+/// 业务请求体现——提示只报告已保存的数量，不承诺「登录成功」。
 Future<String?> _defaultFreeCookieProbe(Uri uri, List<Cookie> cookies) async {
   final probeJar = CookieJar();
   await probeJar.saveFromResponse(uri, cookies);
@@ -585,8 +518,8 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
         count: cookies.length, skipped: rejected.length);
   }
   Log.info('JS源',
-      '$jsKey 通过粘贴 Cookie 登录：域名 $normalizedHost，写入 ${cookies.length} 条'
-      '（跳过 ${rejected.length} 条非法项）');
+      '$jsKey 已保存 Cookie：域名 $normalizedHost，写入 ${cookies.length} 条'
+      '（跳过 ${rejected.length} 条非法项；未验证账号登录状态）');
   return FreeCookieLoginResult.success(
       count: cookies.length, skipped: rejected.length);
 }

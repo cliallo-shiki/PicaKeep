@@ -353,16 +353,17 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
 
   /// 非内置源的设置区：venera 风格的朴素 ListTile 列表。
   ///
-  /// 分两种情形，都是**如实说明**而不是统一显示"没有设置"：
+  /// 分两种情形，都是**如实说明**而不是统一显示一段"没有设置"：
   /// - JS 源：交给 [SourceSettingsList] 渲染源声明的 select / switch / input；
+  ///   源没声明任何设置时**什么都不画**（2026-12-12 用户要求去掉那句灰字）；
   /// - 声明式源：`definition.dart` 的字段白名单里**没有** `settings`，协议层面
-  ///   还不存在声明式设置。若也套面板，会显示"该源没有提供可调整的设置"——
-  ///   那是把"协议还没支持"说成"这个源没有设置"，误导用户。
+  ///   还不存在声明式设置，返回空列表——不伪造一个"这个源没有设置"的面板。
   List<Widget> _nonBuiltInSettings(ComicSource source) {
     final host = nonBuiltInSettingsHostFor(source);
     if (host is JsSourceSettingsHost) {
-      // JS 源列表尚未装载时索引是空的，`declaredSettings` 自然为空。这时渲染
-      // 面板会显示"没有设置"，同样是误导——把"到底为什么没有"单独说清楚。
+      // JS 源列表尚未装载时索引是空的，`declaredSettings` 自然为空。这里必须
+      // 与「源确实没有设置」分开：前者是「暂时读不到」，要说明原因；后者什么都
+      // 不画（见下方不传 `emptyHint`）。
       // ⚠️ 文案不能写死「请重启应用」：索引跑完了但查不到这个源时，重启无用，
       // 出路是重新安装（判断集中在 `JsSourceSettingsHost.unavailableDescription`）。
       if (!host.isAvailable) {
@@ -378,7 +379,9 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
         SourceSettingsList(
           host: host,
           busy: _busy,
-          emptyHint: '该源没有提供可调整的设置',
+          // 不传 emptyHint：源没声明设置时**什么都不画**（2026-12-12 用户要求
+          // 去掉「该源没有提供可调整的设置」那句灰字）。「安装信息未就绪」是上面
+          // `!host.isAvailable` 那条独立分支，与本组件无关。
           onSaveError: (error) => _message('设置保存失败：$error'),
         ),
       ];
@@ -798,15 +801,16 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
     ];
   }
 
-  /// 展开后的内容。内置源走 `_preferences()`，自定源走登录一行 + 声明式设置。
+  /// 展开后的内容。内置源走 `_preferences()`，自定源走账号区 + 声明式设置。
   ///
   /// ## 为什么「31 个自定源全展开」不会建 31 个 JS 引擎
   ///
   /// 展开区里的每一块都只读**内存**，一条路上都没有 `JsSources.runtimeFor`：
   ///
-  /// 1. `_loginTile` → `sourceAccountLoggedIn`：读 `ComicSource.isLoggedIn`
-  ///    （`data['token']`）与 `JsSources.dataOf(jsKey)['account']`——后者是
-  ///    `_dataCache` 里的内存表，`putIfAbsent` 式懒创建，不碰磁盘也不建引擎。
+  /// 1. 账号区（`SourceActions.loginTile`）→ `sourceAccountLoggedIn` /
+  ///    `sourceHasLoginEntry`：读 `ComicSource.isLoggedIn`（`data['token']`）、
+  ///    `JsSources.dataOf(jsKey)['account']`（`_dataCache` 里的内存表）与
+  ///    `JsSources.index[jsKey]` 的安装期声明——全部同步、不碰磁盘也不建引擎。
   ///    **账号能力探测**（`ComicSource.accountCapabilityFor`，老源才会建引擎）只在
   ///    点进登录页（`LoginPage`）时对**那一个**源调用，不在本页展开区里。
   /// 2. `_nonBuiltInSettings` → `JsSourceSettingsHost.declarations`：读
@@ -833,10 +837,22 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
         ))
         ..addAll(_preferences(source));
     } else {
-      // 自定源：登录收敛成一行，点进去**直接**是登录表单页（`LoginPage`）。
-      children
-        ..add(_loginTile(source))
-        ..addAll(_nonBuiltInSettings(source));
+      // 自定源：账号区（登录 / 退出登录）+ 源自己声明的设置项。
+      //
+      // 账号区与账号管理页是**同一份实现**（`SourceActions.loginTile`）：判据、
+      // 副标题、退出登录的语义只有一处，两页不会分叉。**没有登录能力且未登录的
+      // 源整块不出现**——`happy` / `hcomic` / `hitomi` 这类根本没声明 `account`
+      // 的源不再冒出「登录 > 未登录 / 该源没有账号入口」。
+      if (sourceShowsAccountEntry(source)) {
+        children.add(_actions.loginTile(
+          context,
+          source,
+          onChanged: () {
+            if (mounted) setState(() {});
+          },
+        ));
+      }
+      children.addAll(_nonBuiltInSettings(source));
     }
     return children;
   }
@@ -850,36 +866,15 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
 
   /// 自定源的「登录 >」一行（venera 的形态）。
   ///
-  /// 改动前三行（网页 / Cookie / 账密）直接平铺在展开区里，每行两行副标题；现在
-  /// 收成一行，副标题只说明当前状态。**点进去直接是登录表单页**（`LoginPage`），
-  /// 与 venera `comic_source_page` 的 `Log in` 一行、以及内置源点「登录」的路径
-  /// 完全一致——不再是中间那层「登录方式选择页」（见 `js_source_login_page.dart`
-  /// 文件头）。
+  /// ## 2026-12-12：这一行搬去了共用动作层（`SourceActions.loginTile`）
+  ///
+  /// 原因：账号管理页的自定源也要有**一模一样**的账号区（用户追加要求「绅士登录后
+  /// 没有退出登录功能吗」——两页都是自定源的入口，各写一份必然漂移）。现在判据
+  /// （`sourceHasLoginEntry` / `sourceShowsAccountEntry`）、副标题、退出登录的
+  /// 语义都只有一份实现，住在 `js_source_login_page.dart` + `components/source_actions.dart`。
   ///
   /// 已登录判据包含**源侧** `account` 数据（`sourceAccountLoggedIn`），只看本地
   /// `token` 会把「源自己登着」的源显示成未登录。
-  Widget _loginTile(ComicSource source) {
-    final loggedIn = sourceAccountLoggedIn(source);
-    final name = source.data['name']?.toString() ?? '';
-    return ListTile(
-      leading: Icon(loggedIn
-          ? Icons.account_circle_outlined
-          : Icons.login_outlined),
-      title: const Text('登录'),
-      subtitle: Text(loggedIn
-          ? (name.isEmpty ? '已登录' : '已登录：$name')
-          : (sourceHasLoginEntry(source) ? '未登录' : '该源没有账号入口')),
-      trailing: const Icon(Icons.chevron_right),
-      // 没有账号配置的源（源没有声明 `account`）不该给一个点进去也什么都没有的
-      // 入口——如实说明，而不是让用户白跑一趟。
-      onTap: sourceHasLoginEntry(source)
-          ? () async {
-              await openSourceLoginPage(context, source);
-              if (mounted) setState(() {});
-            }
-          : null,
-    );
-  }
 
   Future<void> _openPage(Widget page) async {
     await Navigator.push(context, MaterialPageRoute(builder: (_) => page));

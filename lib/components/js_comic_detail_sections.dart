@@ -86,7 +86,7 @@ class JsInfoStat {
 // 作者 / 更新时间行
 // ============================================================
 
-/// 「作者」「上传时间」「更新于」这行元信息。
+/// 「作者」「上传者」「上传时间」「更新于」这几行元信息。
 ///
 /// 布局决策（为什么这样排）：
 /// - **一行两个 `Flexible`**，而不是 `Row` 里塞定宽：作者名可能很长（日文原名 +
@@ -95,17 +95,49 @@ class JsInfoStat {
 ///   字号跟统计行走同一档，避免页面上出现四五种字号；
 /// - **上传时间独占第二行**：它与更新时间在语义上是一对（venera 信息区就是
 ///   上下一行展示的），挤进同一个 Row 会让两个时间都短到只剩省略号；只有
-///   上传时间、没有更新时间时也照样占那一行。
-/// - 三项都为 null/空串时整块不渲染（返回 `SizedBox.shrink()`），调用方不必判断。
+///   上传时间、没有更新时间时也照样占那一行；
+/// - **上传者做成末行的底色 chip**（venera 信息区末行同款）：上传者是「谁把这本
+///   传上来的」，与作者/时间同属元信息但语义不同（作者是作品归属，上传者是站点
+///   行为），用底色把它和上面几行分开，扫读时不会串行。
+///
+/// ## [author] 与 [uploader] 的关系（与 venera 逐项对齐）
+///
+/// venera 的详情页把「作者」与「上传者」当两个**独立**字段、各占一处：
+/// - 作者（`ComicDetails.subtitle`，`✍` 图标）在**标题正下方第 1 行**；
+/// - 上传者（`ComicDetails.uploader`）在信息区**末行**，做成带底色的 chip。
+///
+/// 排列规则（三种真实源数据都要正确）：
+/// - **作者 + 上传者**：作者占第一行、上传者进末行 chip。两者同名时**两处都
+///   显示**（venera 就是如此，用户给的截图里 `✍ 飞鸟` 与 `上传者 飞鸟` 并存）；
+/// - **只有上传者**（源没给 `subtitle`）：上传者占第一行，**不画 chip** ——
+///   否则同一个值会在同一个区块里出现两次，那才是真正的重复渲染；
+/// - **只有作者**：不画上传者行。
+///
+/// 三项都为 null/空串时整块不渲染（返回 `SizedBox.shrink()`），调用方不必判断。
 class JsUploaderRow extends StatelessWidget {
   const JsUploaderRow({
     super.key,
+    this.author,
     this.uploader,
     this.updateTime,
     this.uploadTime,
   });
 
-  /// 作者 / 上传者。空串与 null 都视为「没有」。
+  /// 作者（`JsComicDetail.subTitle`：venera 的 `ComicDetails.subtitle`，
+  /// 各 JS 源普遍用它装作者名，与内置源 `extractSubTitle` 同一口径）。
+  ///
+  /// ## 为什么它是**唯一**的作者渲染入口
+  ///
+  /// 基类 `BaseOnlineComicPage.extractSubTitle` 目前**没有任何调用点**（它只有
+  /// 定义与本页的 override，`_buildInfoSection` 里从不读它），所以 `subTitle`
+  /// 想显示出来只能走 `buildInfoDetails` 这个插槽。本插槽的落点正好是
+  /// 「标题 → extraDetails → 来源行」，即**标题正下方第 1 行**，与 venera 的
+  /// `✍ 作者` 位置一致。删掉这里的 author 不会「换个地方显示」，而是作者彻底消失。
+  final String? author;
+
+  /// 上传者（venera `ComicDetails.uploader`），在信息区**末行**做成底色 chip。
+  ///
+  /// 空串与 null 都视为「没有」。与 [author] 同名时**照样显示**（见类注释）。
   final String? uploader;
 
   /// 更新时间。源里的原文（可能是 `2024-01-02` 也可能是 `3 天前`），
@@ -122,10 +154,42 @@ class JsUploaderRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final colorScheme = Theme.of(context).colorScheme;
-    final author = uploader?.trim() ?? '';
+    final authorName = author?.trim() ?? '';
+    final uploaderName = uploader?.trim() ?? '';
     final update = updateTime?.trim() ?? '';
     final upload = uploadTime?.trim() ?? '';
-    if (author.isEmpty && update.isEmpty && upload.isEmpty) {
+
+    // 第一行的「人」：**只放作者**（`JsComicDetail.subTitle`）。
+    //
+    // ## 为什么不让 uploader 顶替（2026-12-12 用户定，对齐 venera）
+    //
+    // 旧实现是「作者为空时用 uploader 顶替第一行」，理由是「真实 JS 源里有相当
+    // 一部分只给 uploader、不给 subtitle，第一行留空信息量低」。但真机实测（绅士
+    // 漫畫 `wnacg`，它只填 `uploader` 不填 `subtitle`）暴露了两个问题：
+    //
+    // 1. **位置错了**：`buildInfoDetails` 是「标题正下方」的插槽，uploader 顶到
+    //    这里就成了「标题下的作者名」。而 venera 的标题区只渲染
+    //    `ComicDetails.subtitle`（`comic_page.dart:340`），uploader **不在标题下**；
+    // 2. **信息区反而没有上传者**：下面的 chip 条件依赖「有作者」，author 为空时
+    //    整块 chip 被跳过，导致「上传者」这个 venera 明确有的信息彻底消失。
+    //
+    // 用户原话：「但它应该是显示在信息区才对」。所以现在：
+    // - 第一行：**只有** author（源没给就不画这一行）；
+    // - 末行 chip：**只要有 uploader 就画**，与 author 是否存在无关。
+    final personOnFirstRow = authorName;
+    // 末行上传者 chip：**只要有上传者就画**，不再依赖「作者已占第一行」。
+    //
+    // 有 author + 有 uploader → 第一行作者 + 末行 chip（venera 同款，同名也画）；
+    // 只有 uploader → 第一行不画 + 末行 chip 画（wnacg 就是这一态）。
+    //
+    // 同名是否重复？不重复：两处语义不同（作者 vs 上传者），venera 在同名时
+    // 也是两处都显示。
+    final uploaderChipText = uploaderName;
+
+    if (personOnFirstRow.isEmpty &&
+        update.isEmpty &&
+        upload.isEmpty &&
+        uploaderChipText.isEmpty) {
       return const SizedBox.shrink();
     }
     final style =
@@ -148,7 +212,7 @@ class JsUploaderRow extends StatelessWidget {
 
     final firstRow = Row(
       children: [
-        if (author.isNotEmpty)
+        if (personOnFirstRow.isNotEmpty)
           Expanded(
             flex: 3,
             child: Row(
@@ -158,7 +222,7 @@ class JsUploaderRow extends StatelessWidget {
                 const SizedBox(width: 4),
                 Expanded(
                   child: Text(
-                    author,
+                    personOnFirstRow,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: style,
@@ -167,21 +231,59 @@ class JsUploaderRow extends StatelessWidget {
               ],
             ),
           ),
-        if (author.isNotEmpty && update.isNotEmpty) const SizedBox(width: 12),
+        if (personOnFirstRow.isNotEmpty && update.isNotEmpty)
+          const SizedBox(width: 12),
         if (update.isNotEmpty)
           Expanded(flex: 2, child: timeLine(Icons.update, update, flex: 2)),
       ],
     );
 
-    final hasFirstRow = author.isNotEmpty || update.isNotEmpty;
-    if (upload.isEmpty) return firstRow;
+    final hasFirstRow = personOnFirstRow.isNotEmpty || update.isNotEmpty;
+    final children = <Widget>[
+      if (hasFirstRow) firstRow,
+      if (hasFirstRow && upload.isNotEmpty) const SizedBox(height: 4),
+      if (upload.isNotEmpty) timeLine(Icons.schedule, upload, flex: 1),
+      if (uploaderChipText.isNotEmpty) ...[
+        if (hasFirstRow || upload.isNotEmpty) const SizedBox(height: 6),
+        // 上传者：带底色的紧凑 chip。用 `tertiaryContainer`（项目里「上传者」这类
+        // 站点元信息与星级同用 tertiary 档），比正文多一层底色即可，
+        // 不做成按钮——上传者名不可点，画成可点却无反应比不可点更糟。
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Container(
+            key: const ValueKey('js-uploader-chip'),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: colorScheme.tertiaryContainer,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.cloud_upload_outlined,
+                    size: 13, color: colorScheme.onTertiaryContainer),
+                const SizedBox(width: 4),
+                ConstrainedBox(
+                  // 上传者名可能很长：给一个上限让它在窄屏也换行而不是溢出。
+                  constraints: const BoxConstraints(maxWidth: 240),
+                  child: Text(
+                    '上传者 $uploaderChipText',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.labelSmall
+                        ?.copyWith(color: colorScheme.onTertiaryContainer),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ];
+    if (children.length == 1) return children.single;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (hasFirstRow) firstRow,
-        if (hasFirstRow) const SizedBox(height: 4),
-        timeLine(Icons.schedule, upload, flex: 1),
-      ],
+      children: children,
     );
   }
 }
@@ -282,14 +384,25 @@ class JsTagsSection extends StatelessWidget {
     this.categoryIsTag = false,
     this.enableTranslation = false,
     this.stars,
+    this.uploader,
   });
 
-  /// 数据回填后，标签区标题下方再画一行星级（可选）。
-  ///
-  /// 挂点见 `js_comic_page.dart` 的 `buildTagsSectionOverride`：基类在「信息」
-  /// 标题与标签区之间没有插槽，而星级属于整部作品的评分、需要在标签之前，所以
-  /// 由标签区自己带一行。
+  /// 星级（可选）。挂点见 `buildTagsSectionOverride`。
   final double? stars;
+
+  /// 上传者（`JsComicDetail.uploader`）。为空/空串时不画。
+  ///
+  /// ## 为什么挂在这里（2026-12-12 用户定）
+  ///
+  /// 一开始它挂在 `buildInfoDetails` 上，但那个插槽的实际落点是**标题正下方**
+  /// （基类 `_buildInfoSection` 里紧跟 `SelectableText(title)` 之后），渲染出来
+  /// 是「标题 → 👤 上传者 飞鸟 → 源名」，用户当场指出「它应该显示在信息区才对」。
+  ///
+  /// 而 venera 的形态是：标题下只有 `subtitle`（作者），**上传者在信息区、与
+  /// 页数/分类/标签同属一块**（`comic_page.dart:663` 的 `buildTag(text: 'Uploader')`）。
+  /// 本仓「信息」区的唯一插槽就是 [JsTagsSection]（由 `buildTagsSectionOverride`
+  /// 整体替换基类的标签区），所以上传者 chip 必须画在这里。
+  final String? uploader;
 
   /// 是否把标签/分类名换成中文译名。只在源声明 `comic.enableTagsTranslate`
   /// 时为 true（见 `ComicSource.jsTagsTranslateEnabledFor`）。
@@ -324,9 +437,22 @@ class JsTagsSection extends StatelessWidget {
         if (entry.value.isNotEmpty) entry,
     ];
     final rating = JsRatingRow(stars: stars);
+    final uploaderName = uploader?.trim() ?? '';
+    if (entries.isEmpty && stars == null && uploaderName.isEmpty) {
+      return const SizedBox.shrink();
+    }
     if (entries.isEmpty) {
-      // 没有标签但有评分：别把评星一起吞掉（评分不依赖标签）。
-      return stars == null ? const SizedBox.shrink() : rating;
+      // 没有标签但有评分/上传者：别把它们一起吞掉（都不依赖标签）。
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (stars != null) ...[
+            rating,
+            if (uploaderName.isNotEmpty) const SizedBox(height: 8),
+          ],
+          if (uploaderName.isNotEmpty) _uploaderChip(context, uploaderName),
+        ],
+      );
     }
 
     // 分类标题的轮换配色：与通用标签区同一套色板，颜色只用来「区分分组」，
@@ -385,6 +511,7 @@ class JsTagsSection extends StatelessWidget {
       );
     }
 
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -428,7 +555,51 @@ class JsTagsSection extends StatelessWidget {
               ],
             ),
           ),
+        // 上传者：信息区最后一行（venera 的 `buildTag(text: 'Uploader')` 位置）。
+        if (uploaderName.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          _uploaderChip(context, uploaderName),
+        ],
       ],
+    );
+  }
+
+  /// 上传者 chip：`☁ 上传者 X`，tertiaryContainer 底色。
+  ///
+  /// 与分类 chip 同一套调色板档位（`tertiaryContainer` 是「站点元信息」那档），
+  /// 不画成按钮——上传者名不可点，画成可点却无反应比不可点更糟。
+  Widget _uploaderChip(BuildContext context, String name) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Container(
+        key: const ValueKey('js-uploader-chip'),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: colorScheme.tertiaryContainer,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.cloud_upload_outlined,
+                size: 13, color: colorScheme.onTertiaryContainer),
+            const SizedBox(width: 4),
+            ConstrainedBox(
+              // 上传者名可能很长：给一个上限让它在窄屏也换行而不是溢出。
+              constraints: const BoxConstraints(maxWidth: 240),
+              child: Text(
+                '上传者 $name',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelSmall
+                    ?.copyWith(color: colorScheme.onTertiaryContainer),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

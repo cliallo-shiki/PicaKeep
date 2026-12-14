@@ -198,7 +198,7 @@ void main() {
       expect(find.text('密码'), findsOneWidget);
       expect(find.text('继续'), findsOneWidget);
       expect(find.text(kUnknownLoginCapabilityNotice), findsNothing);
-      expect(find.text(kNoPasswordLoginNotice), findsNothing);
+      expect(find.text(kNoLoginMethodNotice), findsNothing);
       expect(find.text(kRetryLoginCapabilityLabel), findsNothing);
       expect(find.text(kReinstallSourceLabel), findsNothing);
       expect(tester.takeException(), isNull);

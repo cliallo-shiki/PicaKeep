@@ -73,21 +73,19 @@ extension JsSourceRuntimeOps on JsSourceRuntime {
     }
   }
 
-  /// 详情。返回 null 表示该源没有 comic.loadInfo 或调用失败。
+  /// 只有源没有实现 `comic.loadInfo` 时返回 null。网络和脚本异常交给
+  /// 详情页分类、脱敏并记录，避免原始请求信息直接进入内存日志。
   Future<JsComicDetail?> detail(String comicId) async {
     beginOperation();
     if (!host.hasPath('__jsSource', 'comic.loadInfo')) return null;
-    try {
-      final raw = await _call(
-        () => host.callPath('__jsSource', 'comic.loadInfo', [comicId]),
-      );
-      final map = _asMap(raw);
-      if (map == null) return null;
-      return jsDetailFromMap(map, fallbackId: comicId);
-    } catch (error, stack) {
-      Log.error('JS源', '$jsKey 详情失败：$error\n$stack');
-      return null;
+    final raw = await _call(
+      () => host.callPath('__jsSource', 'comic.loadInfo', [comicId]),
+    );
+    final map = _asMap(raw);
+    if (map == null) {
+      throw StateError('源返回的详情不是对象（comic.loadInfo 返回 ${raw.runtimeType}）');
     }
+    return jsDetailFromMap(map, fallbackId: comicId);
   }
 
   /// 章节图片 URL 列表。返回空列表表示失败或没有 comic.loadEp。

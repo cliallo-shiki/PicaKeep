@@ -131,7 +131,7 @@ void main() {
 
   void expectHidden(WidgetTester tester) {
     // 整块零尺寸：标题、PageView、翻页条、旧「暂无」文案全部不在。
-    expect(find.text('Preview'), findsNothing);
+    expect(find.text('预览'), findsNothing);
     expect(find.byType(PageView), findsNothing);
     expect(find.byType(GridView), findsNothing);
     expect(find.text('暂无逐页预览'), findsNothing);
@@ -176,7 +176,7 @@ void main() {
     await tester.pump();
 
     // 首批还没回来：已经渲染，标题 + PageView + 页码指示都在（不闪、不隐藏）。
-    expect(find.text('Preview'), findsOneWidget);
+    expect(find.text('预览'), findsOneWidget);
     expect(find.byType(PageView), findsOneWidget);
     expect(find.text(BoundedComicPreview.nextPageLabel), findsOneWidget);
     final box =
@@ -188,7 +188,7 @@ void main() {
     for (var i = 0; i < 4 && find.text('1').evaluate().isEmpty; i++) {
       await tester.pump(const Duration(milliseconds: 16));
     }
-    expect(find.text('Preview'), findsOneWidget);
+    expect(find.text('预览'), findsOneWidget);
     expect(find.text('1'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -205,7 +205,7 @@ void main() {
     await tester.pump();
 
     expect(find.byType(BoundedComicPreview), findsOneWidget);
-    expect(find.text('Preview'), findsOneWidget);
+    expect(find.text('预览'), findsOneWidget);
     expect(find.text('预览加载失败，请重试'), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);
     expect(calls, 0, reason: '错误态下不自动重发，等用户点重试');
@@ -233,8 +233,8 @@ void main() {
       return const ComicPreviewDocument([], next: null);
     }));
     // 预取在途：仍然渲染。
-    expect(find.text('Preview'), findsOneWidget);
-    for (var i = 0; i < 10 && find.text('Preview').evaluate().isNotEmpty; i++) {
+    expect(find.text('预览'), findsOneWidget);
+    for (var i = 0; i < 10 && find.text('预览').evaluate().isNotEmpty; i++) {
       await tester.pump(const Duration(milliseconds: 16));
     }
 

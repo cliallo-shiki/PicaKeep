@@ -152,6 +152,44 @@ void main() {
     appdata = savedAppdata;
   });
 
+  group('JS 在线详情从历史重开', () {
+    test('绅士漫画的本地历史标识只用于查进度，交给详情构造器的是 aid', () {
+      configure();
+      ComicSource.sources.add(_fakeJsSource('wnacg'));
+      const target = 'js:custom_js_wnacg:412639';
+      final item = _history(HistoryType('custom_js_wnacg'.hashCode), target);
+      final online = decideHistoryOpenTarget(item) as HistoryOpenOnline;
+      expect(online.sourceKey, 'custom_js_wnacg');
+      expect((online.page as _StubPage).comicId, '412639');
+      expect(item.target, target);
+    });
+
+    test('同站点切到内置源时先去包装，再走内置源的 ID 校验', () {
+      configure();
+      ComicSource.sources.add(_fakeJsSource('jm'));
+      final item = _history(HistoryType('custom_js_jm'.hashCode),
+          'js:custom_js_jm:jm1472970');
+      final online = decideHistoryOpenTarget(item) as HistoryOpenOnline;
+      expect(online.sourceKey, 'jm');
+      expect((online.page as JmComicPageV2).comicId, '1472970');
+      expect(normalizeHistoryOnlineId('jm', 'js:custom_js_jm:bad'), isNull);
+    });
+
+    test('保留站点 ID 内的冒号、URL、前导零和普通 js: 开头的标识', () {
+      for (final id in ['00123', 'series:b:3', 'https://example.org:443/a:b', 'js:a:b']) {
+        expect(normalizeHistoryOnlineId('custom_js_Test', id), id);
+        expect(normalizeHistoryOnlineId('custom_js_Test', 'js:custom_js_Test:$id'), id);
+      }
+    });
+
+    test('来源不一致、空 ID、残缺的本地包装均不能发送到站点', () {
+      for (final target in ['js:custom_js_other:123', 'js:custom_js_wnacg:',
+        'js:custom_js_wnacg', 'js:custom_js_:123']) {
+        expect(normalizeHistoryOnlineId('custom_js_wnacg', target), isNull);
+      }
+    });
+  });
+
   group('候选链：按历史域解释 type', () {
     test('历史 type=8 解释成 pixiv（**不是**收藏域的 komiic）', () {
       configure();

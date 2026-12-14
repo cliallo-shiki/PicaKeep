@@ -35,6 +35,7 @@ import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/favorite_source_id.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/history_open_mode.dart';
+import 'package:picakeep/foundation/js_comic_identity.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
@@ -407,8 +408,9 @@ HistoryLocalReadHint _localReadHint(DownloadedItem item) {
 /// `HistoryType('jm'.hashCode)` 这类 hash-type 行，它们由 `comicSourceForHistory`
 /// 的 hash 反查命中同一个源；按 type 写死规则会把它们误判为"作品标识不可用"。
 String? normalizeHistoryOnlineId(String sourceKey, String rawTarget) {
-  final raw = rawTarget.trim();
-  if (raw.isEmpty) return null;
+  // 历史 target 带本地命名空间，源脚本和内置源都只接收站点作品 ID。
+  final raw = JsComicIdentity.comicIdFor(sourceKey, rawTarget);
+  if (raw == null) return null;
   switch (sourceKey) {
     case 'ehentai':
       // 只接受 e-hentai/exhentai 域名下形如 /g/<gid>/<token> 的完整画廊链接；

@@ -7,7 +7,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 
-import 'package:crypto/crypto.dart';
+import 'package:picakeep/foundation/js_comic_identity.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -682,6 +682,73 @@ const int _jmMaximumConcurrentDownloadPages = 7;
 /// 源的 `comic.onImageLoad`，并把整张图字节一次性读进内存；把上限压到 3 是
 /// 「UI 不卡」与「宿主网络吞吐」之间的折中。内置源没有这个约束，不要照抄到别处。
 const int _jsMaximumConcurrentDownloadPages = 3;
+
+// ==========================================================
+// JS 源单本漫画（无章节）的下载口径
+// ==========================================================
+//
+// venera 的 `ComicDetails.chapters` 是 **nullable**，「没有章节」是一等概念：
+// 画集 / 同人志 / 单行本本来就没有「第 N 话」。`wnacg.js` 只在连载目录
+// （`#sr_pub`）存在时才建 `chapters`，单本走到 `else { document.dispose() }`，
+// `chapters` 保持 `undefined` → 解析成空 Map。它的 `comic.loadEp` 早就为单本
+// 留了退路：
+//
+// ```js
+// loadEp: async (comicId, epId) =>
+//   Network.get(`${this.baseUrl}/photos-gallery-aid-${epId || comicId}.html`)
+// //                                            epId 为空 → 用 comicId —— 整本
+// ```
+//
+// 所以下载侧要做的不是「拒绝空章节」，而是**把单本当成只有一章的作品**：空
+// chapterId 交给源退化成整本，其余（队列、章节状态、落库、断点续传、已下载回读）
+// 全部复用既有的「章」链路。阅读侧同一语义见
+// `pages/online_comic/js_comic_page.dart` 的 `jsChapterIdAt`。
+
+/// JS 源单本漫画在下载队列 / 落库记录里合成的**唯一一章**的名字。
+///
+/// 为什么必须有一个名字：队列以「章」为组织单位（`totalEps` /
+/// `chapterIndexes` / 落库的 `chapters` 映射都按 0-based 章号），单本要复用整条
+/// 链路就得凑出恰好 1 章。取「全部」与本地库对单章产物的既有口径一致
+/// （`local_library_static.dart` 的 `_buildLocalEpisodeNames(1)` 返回 `['全部']`），
+/// 用户看到的是「全部」而不是一个编造的「第 1 话」。
+const String _jsSingleVolumeChapterName = '全部';
+
+/// JS 源作品的**有效章节数**：单本漫画（无章节）按 1 章计。
+///
+/// `totalEps <= 0` 会被 `normalizeChapterIndexes` 直接判成非法
+/// （「没有可下载章节」），单本并不是不可下载，而是**只有一章**。
+int _jsEffectiveChapterCount(JsComicDetail detail) =>
+    detail.chapters.isEmpty ? 1 : detail.chapters.length;
+
+/// JS 源第 [index]（0-based）章的章节 id；**单本漫画返回空串**。
+///
+/// 空串是「整本」的合法入参，不是错误值：`comic.loadEp(comicId, '')` 由源自己
+/// 退化成整本。这条规则与阅读侧的 `jsChapterIdAt` 必须**同语义** —— 两处都按
+/// `chapters.keys.elementAt(index)` 取 id，若一处把空章节当整本、另一处抛
+/// RangeError，用户就会遇到「下载能下、点进去读不了」这种前后不一致。
+///
+/// 越界（`index` 超出 `chapters` 范围）同样返回空串：多章源的越界由调用方在
+/// 取图前拦下并报「章节序号超出范围」（`_loadJsChapter`），这里只负责取 id，
+/// 不再自己抛。
+String _jsChapterIdAt(JsComicDetail detail, int index) {
+  if (detail.chapters.isEmpty) return '';
+  if (index < 0 || index >= detail.chapters.length) return '';
+  return detail.chapters.keys.elementAt(index);
+}
+
+/// JS 源每一章的落库/展示名，长度恒为 [_jsEffectiveChapterCount]。
+///
+/// 单本返回 `['全部']`（唯一那一章）；多章与详情页章节格子、阅读器章节标题
+/// 同一口径（`jsChapterDisplayName`：剥隐藏链接、空标题退序号）。
+List<String> _jsChapterNames(JsComicDetail detail) {
+  if (detail.chapters.isEmpty) {
+    return const <String>[_jsSingleVolumeChapterName];
+  }
+  return [
+    for (var index = 0; index < detail.chapters.length; index++)
+      jsChapterDisplayName(detail.chapters.values.elementAt(index), index + 1),
+  ];
+}
 
 /// `downloadType==3` 任务缺少 `torrentInfoHash` / `magnetUri` 时的统一文案。
 ///
@@ -1907,7 +1974,7 @@ class OnlineDownloadManager {
   ///   固定 64 位十六进制最稳。与 `declarativeDownloadId` 是同一套做法。
   /// - **三处必须同形**：本函数、队列落库 id（`taskId`）、`JsReadingData.downloadId`。
   static String jsDownloadId(String prefixedSourceKey, String comicId) =>
-      'js_${sha256.convert(utf8.encode('$prefixedSourceKey:$comicId'))}';
+      JsComicIdentity(prefixedSourceKey, comicId).downloadId;
 
   /// 入队一个 JS 源作品（**有章节**，形态与声明式源一致）。
   ///
@@ -1985,15 +2052,15 @@ class OnlineDownloadManager {
     Map<String, String> coverHeaders = const <String, String>{},
     List<int>? chapterIndexes,
   }) {
-    // 无章节的作品没有可下载内容。`_enqueueChapters` 对空选择会返回
-    // 「已存在」回执，那对用户是错误暗示（其实什么都没做），故提前拒绝。
-    if (detail.chapters.isEmpty) {
-      return Future.value(const Res.error('该作品没有可下载的章节'));
-    }
+    // 单本漫画（`chapters` 为空）**不是**「没有可下载内容」，而是只有一章：
+    // `totalEps` 按 1 计、那一章的 chapterId 是空串（见 `_jsChapterIdAt`）。
+    // 旧的「空章节直接拒绝」判据会把合法作品挡在门外（用户看到「该作品没有
+    // 可下载的章节」），现已移除；真正的失败（源没实现 `comic.loadEp` /
+    // 源返回空页列表）在 `enqueueJsSource` 与 `_runChapterTask` 里各自报错。
     return _enqueueChapters(
         OnlineDownloadTask.jsSource(
             detail: detail, sourceKey: sourceKey, sourceName: sourceName)
-          ..totalEps = detail.chapters.length
+          ..totalEps = _jsEffectiveChapterCount(detail)
           .._jsCoverHeaders = coverHeaders,
         chapterIndexes,
         [jsDownloadId(sourceKey, detail.id)]);
@@ -2125,10 +2192,9 @@ class OnlineDownloadManager {
                 : task.comic.id;
     final chapterId = task.isJsSource
         // JS 源的章节 id 是源给的任意字符串（如 `9832`），**不是**序号：
-        // 必须按入队快照的章节顺序取 key，与阅读器 `loadEpNetwork` 同一基准。
-        ? (index >= 0 && index < task.jsDetail.chapters.length
-            ? task.jsDetail.chapters.keys.elementAt(index)
-            : '')
+        // 必须按入队快照的章节顺序取 key，与阅读器 `loadEpNetwork` 同一基准
+        // （单本漫画取到空串 = 整本，见 `_jsChapterIdAt`）。
+        ? _jsChapterIdAt(task.jsDetail, index)
         : task.sourceKey == 'jm'
             ? (task._jmInfo!.chapterIds.isEmpty
                 ? task._jmInfo!.id
@@ -2153,6 +2219,11 @@ class OnlineDownloadManager {
   /// 空列表在 [_runChapterTask] 里会被判成「第 N 章没有图片」；这里不把
   /// `chapterImages` 的空返回当错误再包一层，避免把「源没返回图片」和
   /// 「运行时不可用」混成同一条文案。
+  ///
+  /// **单本漫画（无章节）走这里时 `index` 恒为 0、chapterId 为空串**：
+  /// `comic.loadEp(comicId, '')` 由源退化成整本（见 `_jsChapterIdAt`）。
+  /// 这正是旧代码的缺陷点 —— 旧的 `index >= chapters.length` 判据把单本的
+  /// 第 0 章判成「超出范围」，下载永远失败。
   Future<Res<List<String>>> _loadJsChapter(
       OnlineDownloadTask task, int index) async {
     final outcome = await _jsRuntimeFor(task);
@@ -2164,12 +2235,15 @@ class OnlineDownloadManager {
           '${jsRuntimeFailureMessage(outcome)}（无法下载该章节）');
     }
     final detail = task.jsDetail;
-    if (index < 0 || index >= detail.chapters.length) {
+    // 章节序号必须是 [0, 有效章节数) 之间：单本的有效章节数是 1（第 0 章 = 整本），
+    // 多章仍是 1..N。真越界（旧快照/脏队列）照旧报错，不放行到源。
+    final chapterCount = _jsEffectiveChapterCount(detail);
+    if (index < 0 || index >= chapterCount) {
       return const Res<List<String>>.error('JS 源章节序号超出范围');
     }
     try {
-      return Res(
-          await runtime.chapterImages(detail.id, detail.chapters.keys.elementAt(index)));
+      return Res(await runtime.chapterImages(
+          detail.id, _jsChapterIdAt(detail, index)));
     } catch (_) {
       return const Res<List<String>>.error('JS 源章节图片解析失败');
     }
@@ -2201,15 +2275,10 @@ class OnlineDownloadManager {
   List<String> _chapterNames(OnlineDownloadTask task) => task.isDeclarative
       ? task._declarativeDetail!.chapters.values.toList()
       : task.isJsSource
-          // 落库/阅读器用的章节名走共享的 `jsChapterDisplayName`（剥隐藏链接 +
-          // 空标题退序号），与详情页的章节格子同一口径。
-          ? [
-              for (var index = 0;
-                  index < task.jsDetail.chapters.length;
-                  index++)
-                jsChapterDisplayName(
-                    task.jsDetail.chapters.values.elementAt(index), index + 1)
-            ]
+          // 长度必须等于有效章节数（单本 = 1）：`_runChapterTask` 用
+          // `_chapterNames(task)[index]` 取当前章节名，空列表会让单本在第 0 章
+          // 直接抛 RangeError（旧的第二个崩溃点）。
+          ? _jsChapterNames(task.jsDetail)
           : List.generate(
               task.totalEps,
               (index) => task.sourceKey == 'jm'
@@ -2334,12 +2403,9 @@ class OnlineDownloadManager {
     if (runtime == null) throw StateError(jsRuntimeFailureMessage(outcome));
     final detail = task.jsDetail;
     // 封面的 `onImageLoad` 也吃 chapterId：取第一话作为上下文（多数源只用它拼
-    // Referer，不会因为不是内页就拒绝）。
-    final chapterId = cover
-        ? (detail.chapters.isEmpty ? '' : detail.chapters.keys.first)
-        : (index >= 0 && index < detail.chapters.length
-            ? detail.chapters.keys.elementAt(index)
-            : '');
+    // Referer，不会因为不是内页就拒绝）。单本没有章节 → 空串（整本上下文）。
+    // 内页按 0-based 章号取 id；单本同样落到空串（见 `_jsChapterIdAt`）。
+    final chapterId = _jsChapterIdAt(detail, cover ? 0 : index);
     _throwIfCancelled(task);
     // 取消/暂停不能中断宿主请求本身（JS 侧接口没有 CancelToken），但可以立即
     // 停止等待：completer 由 `OnlineDownloadTask._interruptJsLoads` 触发。
@@ -4838,7 +4904,10 @@ class OnlineDownloadManager {
                 detail: detail,
                 sourceKey: sourceKey,
                 sourceName: item['sourceName']?.toString() ?? '')
-              ..totalEps = detail.chapters.length
+              // 必须按「有效章节数」恢复：单本漫画（空章节）在队列里是 1 章。
+              // 若照抄 `chapters.length`（0），重启后任务会被
+              // `normalizeChapterIndexes`/进度计算判成非法，永远跑不起来。
+              ..totalEps = _jsEffectiveChapterCount(detail)
               ..currentEp = (item['currentEp'] as int?) ?? 0
               ..paused = true;
             final coverHeaders = item['coverHeaders'];

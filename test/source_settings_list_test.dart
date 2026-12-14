@@ -286,13 +286,32 @@ void main() {
       await pump(tester, host);
       expect(find.text('Refresh Domain List'), findsNothing);
       expect(find.text('Refresh'), findsNothing);
-      // 全部项都被跳过时给一句说明，而不是一片空白。
-      expect(find.text('该源没有提供可调整的设置'), findsOneWidget);
+      // 全部项都被跳过时**什么都不画**（2026-12-12 用户要求去掉那句
+      // 「该源没有提供可调整的设置」灰字：源本来就没有设置，这句话是噪音）。
+      expect(find.text('该源没有提供可调整的设置'), findsNothing);
     });
 
-    testWidgets('没有任何设置项时显示空提示', (tester) async {
+    testWidgets('没有任何设置项时默认什么都不画（不留空提示）', (tester) async {
       await pump(tester, _MemoryHost(const {}));
-      expect(find.text('该源没有提供可调整的设置'), findsOneWidget);
+      expect(find.text('该源没有提供可调整的设置'), findsNothing);
+      // 也不该留下占位的说明块（旧的 24dp 上下内边距 + 灰字）。
+      expect(find.textContaining('设置'), findsNothing);
+    });
+
+    testWidgets('调用方显式传 emptyHint 时仍然显示（参数能力保留）', (tester) async {
+      // 组件层只是把「默认」改成不画；需要一句说明的调用方仍然可以要。
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: SourceSettingsList(
+              host: _MemoryHost(const {}),
+              emptyHint: '这个源现在没有可调整的设置项',
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('这个源现在没有可调整的设置项'), findsOneWidget);
     });
 
     testWidgets('写入失败：回调收到错误，输入框显示回滚到旧值', (tester) async {

@@ -45,7 +45,7 @@ class SourceSettingsList extends StatefulWidget {
     super.key,
     required this.host,
     this.busy = false,
-    this.emptyHint = '该源没有提供可调整的设置',
+    this.emptyHint,
     this.onSaveError,
     this.onEditInput,
   });
@@ -56,8 +56,19 @@ class SourceSettingsList extends StatefulWidget {
   /// 外部忙碌态（如页面正在初始化）：为 true 时所有控件禁用。
   final bool busy;
 
-  /// 源没有任何设置项时显示的说明。
-  final String emptyHint;
+  /// 源没有任何可渲染的设置项时要不要说明；null（默认）= 什么都不画。
+  ///
+  /// ## 为什么默认改成「不画」（2026-12-12 用户要求）
+  ///
+  /// 用户原话：「我们这里不是还有一行字吗，这个可以去除掉」——指的就是
+  /// 「该源没有提供可调整的设置」这句灰字。它对用户没有信息量：源本来就没声明设置，
+  /// 多一行灰字只是噪音，还会让展开区看着比别的源"多一块"。
+  ///
+  /// 参数能力**保留**（别的调用方/将来可能需要一句说明时才传），两个页面都不传。
+  /// ⚠️ 注意与「装信息还没装载完成」区分：那是调用方在构造本组件**之前**渲染的
+  /// 「设置项暂不可用 / 请重新安装」分支（`host.isAvailable == false`），走不到这里
+  /// ——「确实没有设置」与「暂时读不到」永远不能合并成同一种空态。
+  final String? emptyHint;
 
   /// 保存失败后的统一处理；为 null 时只记日志。
   final void Function(Object error)? onSaveError;
@@ -204,12 +215,19 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
     }
     if (children.isEmpty) {
       // 源没有声明任何设置，或声明的全部项都不支持（如只有一个安装期已确认
-      // 没有函数的 callback）：给一句说明，而不是让源的展开区下面空着。空白
-      // 看起来像加载失败。
+      // 没有函数的 callback）：
+      // - 默认**什么都不画**（[emptyHint] 为 null）：用户明确要求去掉那句灰字，
+      //   源本来就没有设置，说一句「没有设置」只是噪音；
+      // - 传了 [emptyHint] 的调用方仍然得到那句说明（保留参数能力）。
+      //
+      // ⚠️ 「安装信息还没装载完成」不是这种情况：那是调用方在构造本组件之前就
+      // 分流掉的另一条分支（`host.isAvailable == false`）。
+      final hint = widget.emptyHint;
+      if (hint == null) return const SizedBox.shrink();
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
         child: Text(
-          widget.emptyHint,
+          hint,
           textAlign: TextAlign.center,
           style: TextStyle(color: Theme.of(context).colorScheme.outline),
         ),

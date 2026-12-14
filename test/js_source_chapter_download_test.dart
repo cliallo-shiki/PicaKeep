@@ -5,6 +5,10 @@
 // 也不是声明式源（没有 installationId/revision），一旦任何一段的「作品标识」
 // 形态不一致，症状都是**静默**的：详情页一直显示未下载、已下载列表点进去读不到。
 //
+// 另外覆盖**单本漫画（无章节）**：`chapters` 为空按「整本只有一章」处理
+// （`totalEps = 1`、chapterId 为空串交给源退化）。它是真机反馈
+// 「绅士的阅读和下载都不行」的那个形态，不能当「没有可下载的章节」拒绝。
+//
 // 全程离线：`OnlineDownloadManager.forTesting` 注入章节图片列表与文件写入器，
 // 不建 JS 引擎（`flutter_qjs` 的原生库在测试环境不可用，也不需要 —— 引擎能力
 // 已由 JS 源自己的测试覆盖）。
@@ -308,7 +312,7 @@ void main() {
     expect(utf8.decode(bytes), contains('offline.invalid'));
   });
 
-  test('入队前校验：源未安装 / 引擎不可用 / 空章节都明确报错且不落队列', () async {
+  test('入队前校验：源未安装 / 引擎不可用都明确报错且不落队列', () async {
     manager.pauseAll();
     final detail = _book();
     final runtimeRecord = JsSourceRecord(
@@ -334,15 +338,111 @@ void main() {
     final noEngine = await manager.enqueueJsSource(runtime, detail);
     expect(noEngine.errorMessage ?? '', contains('引擎'));
     expect(manager.tasks, isEmpty);
-
-    final emptyChapters = await manager.enqueueJsSourceForTesting(
-        const JsComicDetail(id: 'no-chapters', title: '空作品'),
-        sourceKey: _sourceKey,
-        sourceName: _sourceName);
-    expect(emptyChapters.errorMessage ?? '', contains('没有可下载的章节'));
-    expect(manager.tasks, isEmpty);
     expect(File(p.join(root.path, 'download_queue.json')).existsSync(), isFalse,
         reason: '被拒绝的入队不应写队列文件');
+  });
+
+  test('单本漫画（无章节）：按 1 章入队、空 chapterId 取图、落库与回读闭环',
+      () async {
+    // 用户真机反馈「绅士的阅读和下载都不行」的那类作品：wnacg 单本不建
+    // chapter 表（`chapters` 为 undefined），解析成空 Map。空章节**不是**不可
+    // 下载，而是「整本只有一章」：chapterId 用空串交给源退化成整本
+    // （wnacg `loadEp`：`epId || comicId`）。
+    manager.pauseAll();
+    // 带上封面：顺带覆盖「单本的封面 onImageLoad 也吃空 chapterId」这条路径。
+    const detail = JsComicDetail(
+      id: 'single-27',
+      title: 'JS 单本',
+      cover: 'https://offline.invalid/cover.jpg',
+    );
+    final recordId = OnlineDownloadManager.jsDownloadId(_sourceKey, detail.id);
+    final result = await manager.enqueueJsSourceForTesting(
+      detail,
+      sourceKey: _sourceKey,
+      sourceName: _sourceName,
+      chapterIndexes: [0],
+    );
+    expect(result.errorMessage, isNull, reason: '单本必须能入队');
+    final task = manager.tasks.single;
+    expect(task.totalEps, 1, reason: '单本按 1 章入队（0 章会让入队被判非法）');
+    expect(task.requestedChapters, [0]);
+    expect(task.isJsSource, isTrue);
+
+    await manager.persistQueue();
+    final queue = jsonDecode(await File(p.join(root.path, 'download_queue.json'))
+        .readAsString()) as List;
+    expect(queue.single['chapterIndexes'], [0]);
+    expect((queue.single['detail'] as Map)['chapters'], isEmpty);
+
+    // 重启恢复：totalEps 必须仍是 1（旧实现按 chapters.length=0 恢复会让任务
+    // 永远跑不起来 —— `normalizeChapterIndexes` 直接判「没有可下载章节」）。
+    final restored = makeManager();
+    await restored.loadQueue(strict: true);
+    final restoredTask = restored.tasks.single;
+    expect(restoredTask.totalEps, 1);
+    expect(restoredTask.requestedChapters, [0]);
+
+    reads.clear();
+    restored.retry(restoredTask.id);
+    await waitTask(restoredTask);
+    expect(restoredTask.error, isNull, reason: '单本下载不得报错');
+    expect(restoredTask.completed, isTrue);
+    expect(restoredTask.completedChapters, {0});
+    // 关键断言：单本取图用的是**空 chapterId**（整本），且只调一次。
+    expect(reads, [(_sourceKey, 0, '')]);
+    for (final relative in ['cover.jpg', '1/1.jpg', '1/2.jpg']) {
+      expect(File(p.join(root.path, 'JS 单本', relative)).existsSync(), isTrue,
+          reason: '缺少文件 $relative');
+    }
+
+    // 落库：唯一那一章的名字是「全部」（与本地库单章产物口径一致）。
+    final saved = await record(recordId);
+    expect(saved['chapters'], {'1': '全部'});
+    expect(saved['downloadedEps'], [0]);
+    expect(saved['comicId'], 'single-27');
+
+    // 章节状态反查：单本的第 0 章必须识别为已下载（否则详情页会重复入队）。
+    final statuses = await restored.chapterStatuses(
+        sourceKey: _sourceKey, candidateIds: [recordId], chapterCount: 1);
+    expect(statuses[0], ChapterDownloadStatus.downloaded);
+
+    // 已下载回读：ep=0（「整本」）与 ep=1 都必须能列出同一批页。
+    final items = await restored.loadCompletedDownloads();
+    final custom =
+        items.whereType<OnlineDownloadedCustom>().singleWhere((i) => i.id == recordId);
+    expect(custom.eps, ['全部']);
+    final page = custom.createReadingPage(ep: 0, page: 1) as ComicReadingPage;
+    final urls = await page.readingData.loadEp(0);
+    expect(urls, hasLength(2));
+    for (final url in urls) {
+      expect(File(url).existsSync(), isTrue);
+    }
+    expect(await page.readingData.loadEp(1), hasLength(2),
+        reason: 'ep=1 也走「唯一子目录」的回退，能列出同一批页');
+  });
+
+  test('真越界仍被拦住：单本只能选第 0 章、多章选超范围章报错且不落队列',
+      () async {
+    manager.pauseAll();
+    // 单本：只有 0 号章，选 1 号必须被拒（不能悄悄下成别的）。
+    final single = await manager.enqueueJsSourceForTesting(
+      const JsComicDetail(id: 'single-x', title: 'JS 单本 X'),
+      sourceKey: _sourceKey,
+      sourceName: _sourceName,
+      chapterIndexes: [1],
+    );
+    expect(single.errorMessage ?? '', contains('超出范围'));
+    expect(manager.tasks, isEmpty);
+
+    // 多章：越界同样被拒（回归保护：越界判定没有被「单本放行」带松）。
+    final multi = await manager.enqueueJsSourceForTesting(
+      _book(),
+      sourceKey: _sourceKey,
+      sourceName: _sourceName,
+      chapterIndexes: [5],
+    );
+    expect(multi.errorMessage ?? '', contains('超出范围'));
+    expect(manager.tasks, isEmpty);
   });
 
   test('失败章节重试只补缺失页，已完成章节与已落盘页都不重下', () async {
