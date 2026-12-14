@@ -7,27 +7,34 @@
 /// 2. 反向表 [kNewToOldSettingsSlot]：与正向表**严格互逆**（每个正向 pair
 ///    在反向表可逆，键集 = 值集），前缀 / 预留 / 226 不出现；
 /// 3. 前缀 0..94 冻结：映射表不含 <95 的值，前缀不经过映射表（不参与重排）；
-/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 **94**、预留合计 **37**、
-///    94 + 37 = 131；每段活槽区 = 收到的映射落点数 + 该段**按实际占用转正**
+/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 **95**、预留合计 **36**、
+///    95 + 36 = 131；每段活槽区 = 收到的映射落点数 + 该段**按实际占用转正**
 ///    的槽数（转正槽没有旧索引来源，见 [_promotedActiveSlots]）；
-/// 5. 37 个预留槽登记：14 段各一条预留登记（零预留段用空区间）、无重叠、贴段尾、
+/// 5. 36 个预留槽登记：14 段各一条预留登记（零预留段用空区间）、无重叠、贴段尾、
 ///    与段表算术一致，且只有原 177 空占位的落点（新 109）仍在预留区；预留槽
 ///    默认值一律为空哨兵；222（旧 167 落点）等已转正的槽单独断言；
 /// 6. 语义抽查（不靠数字直觉）：标签族 / 漫画源派生槽 / 阅读器图像组 / 封面
 ///    动效组 / 95、96 原位 / 167、177 转预留，逐项按语义名断言；
-/// 7. `base.dart` 默认数组：231 项、226 为 `''`、37 个预留位为 `''`、
-///    扩展槽 227..230 取默认值，并按映射
+/// 7. `base.dart` 默认数组：233 项、226 为 `''`、36 个预留位为 `''`、
+///    扩展槽 227..232 取默认值，并按映射
 ///    抽样验证「值随语义搬到新位置、旧位置不再保留旧值」；57 计划把布局从 227
-///    扩到 231（版本章 `'2'`，扩展段 227..230）：90 条映射与 14 段覆盖不变，
-///    只追加扩展段与升章；`'a1'`/`'1'` 仅作为历史章保留（供迁移模块识别升级）。
+///    扩到 231（版本章 `'2'`）、101 计划扩到 232（`'3'`）、108 计划扩到 233
+///    （`'4'`，扩展段 227..232）：90 条映射与 14 段覆盖不变，只追加扩展槽与升章；
+///    `'a1'`/`'1'`/`'2'`/`'3'` 仅作为历史章保留（供迁移模块识别升级）。
 ///
 /// ## 2026-12-09：按实际占用转正（132 / 133 / 222 / 223 / 224 / 225）
 ///
 /// 这些槽早就在被业务读写（132 JM 重组调度策略、133 阅读器图像管线策略新档、
 /// 222 更新下载渠道、223 引导完成标记、224 漫画源「不再提示」、225 系统兜底），
 /// 登记表却仍把它们算作「预留」。本次按**实际占用**更新段表：转正后 14 段内是
-/// 94 活 + 37 预留，**合计仍是 131**，覆盖区间没变，所以不需要在 226 之后追加
+/// 95 活 + 36 预留，**合计仍是 131**，覆盖区间没变，所以不需要在 226 之后追加
 /// 补偿槽。
+///
+/// ## 2026-12-11：138 按实际占用转正
+///
+/// 138 承载本地收藏「源打开优先度」（`sourceOpenPrioritySettingIndex`，
+/// 默认 `'0'` = 内置源优先），是「收藏与查询」段从低索引起的第一个预留槽。
+/// 占用后该段变成 135..138 在用 + 139 预留，尾部预留仍连续；14 段合计不变。
 ///
 /// 由此带来两条断言口径变化，都在下面写清了理由：
 /// * ④ 的「在用槽区收到的映射落点数 = 活槽数」→ 改为「落点数 + 无落点的转正槽数
@@ -46,9 +53,14 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
 import 'package:picakeep/foundation/jm_recombine_schedule.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
+import 'package:picakeep/foundation/custom_source_order.dart'
+    show kCustomSourceOrderSettingIndex;
+import 'package:picakeep/foundation/source_repository.dart'
+    show kSourceRepositoryUrlSettingIndex;
 
 /// 旧索引升序记录每项「旧索引 → 新索引」的期望值（仅用于可读性断言）。
 ///
@@ -69,17 +81,19 @@ Set<int> _allReservedSlots() {
   return slots;
 }
 
-/// 按**实际占用**从预留区转正、但没有旧索引来源的槽（2026-12-09）。
+/// 按**实际占用**从预留区转正、但没有旧索引来源的槽。
 ///
-/// 为什么必须显式列出：90 条真映射是「旧布局 → 新布局」的产物，而这四个槽
+/// 为什么必须显式列出：90 条真映射是「旧布局 → 新布局」的产物，而这些槽
 /// 本来就没有旧布局对应物（132 是 18 计划新增的阅读器段预留首格；222 是旧 167
-/// 空占位；223 是 18 计划 §6.5 指定的引导标记落点；224 是其他/系统段兜底位）。
-/// 它们被业务代码读写之后仍留在预留表里，[kSettingsLayoutSegments] 的
-/// `activeSlots` 就会少于「在用槽区实际容纳的槽」，④ 的落点断言也会对不上。
+/// 空占位；223 是 18 计划 §6.5 指定的引导标记落点；224 是其他/系统段兜底位；
+/// 138 是 2026-12-11 启用的本地收藏「源打开优先度」）。它们被业务代码读写之后
+/// 仍留在预留表里，[kSettingsLayoutSegments] 的 `activeSlots` 就会少于「在用槽区
+/// 实际容纳的槽」，④ 的落点断言也会对不上。
 ///
 /// 维护：转正新槽时，这里 +1，`activeSlots` +1，`reservedSlots` -1，合计 131 不变。
 const Map<String, Set<int>> _promotedActiveSlots = <String, Set<int>>{
   '阅读器与图像': {132, 133}, // JM 图片重组调度策略 JSON / 阅读器图像管线策略新档
+  '收藏与查询': {138}, // 本地收藏「源打开优先度」（sourceOpenPrioritySettingIndex）
   '其他/系统': {222, 223, 224, 225}, // 更新下载渠道 / 引导完成标记 / 漫画源「不再提示」/ 系统兜底
 };
 
@@ -165,7 +179,7 @@ void main() {
   });
 
   group('14 段区划表（设计稿 §2）', () {
-    test('④ 首尾相接覆盖 95..225；活 94 + 预留 37 = 131', () {
+    test('④ 首尾相接覆盖 95..225；活 95 + 预留 36 = 131', () {
       expect(kSettingsLayoutSegments, hasLength(14));
 
       var activeTotal = 0;
@@ -265,14 +279,15 @@ void main() {
 
       expect(nextStart, kSettingsLayoutVersionSlot,
           reason: '14 段必须正好覆盖 95..225，版本槽 226 不属于任何段');
-      expect(activeTotal, 94,
-          reason: '活槽合计 94 = 90 旧槽 - 167/177 两个空占位 + 132/133/222/223/'
-              '224/225 六个按实际占用转正的槽（其中 133/225 原本就在预留区前一位，'
+      expect(activeTotal, 95,
+          reason: '活槽合计 95 = 90 旧槽 - 167/177 两个空占位 + 132/133/222/223/'
+              '224/225 六个按实际占用转正的槽 + 138（本地收藏源打开优先度，'
+              '2026-12-11 转正；其中 133/225 原本就在预留区前一位，'
               '转正是段内连续重排的结果）；95/96 索引未变，仍计入第 1 段在用槽');
-      expect(reservedTotal, 37,
-          reason: '预留合计 37 = 原有 43 - 2026-12-09 转正的 6 个'
-              '（132/133/222/223/224/225；其他/系统段转正后零预留，'
-              '那条预留登记是空区间）');
+      expect(reservedTotal, 36,
+          reason: '预留合计 36 = 原有 43 - 2026-12-09 转正的 6 个'
+              '（132/133/222/223/224/225）- 2026-12-11 转正的 138'
+              '（其他/系统段转正后零预留，那条预留登记是空区间）');
       expect(activeTotal + reservedTotal, 131,
           reason: '131 = 95..225 的槽数（226 - 95）；转正只改活/预留比例，'
               '不改变覆盖区间，因此不需要在 226 之后追加补偿槽');
@@ -288,8 +303,8 @@ void main() {
     });
   });
 
-  group('37 个预留槽登记（设计稿 §5）', () {
-    test('⑤ 14 段各一条预留登记：贴段尾、无重叠、合计 37、默认全是空哨兵', () {
+  group('36 个预留槽登记（设计稿 §5）', () {
+    test('⑤ 14 段各一条预留登记：贴段尾、无重叠、合计 36、默认全是空哨兵', () {
       expect(kSettingsLayoutReservedRanges, hasLength(14));
       expect(
         kSettingsLayoutReservedRanges.map((range) => range.segmentName).toSet(),
@@ -298,9 +313,10 @@ void main() {
       );
 
       final slots = _allReservedSlots();
-      expect(slots, hasLength(37),
-          reason: '预留区不得重叠，合计必须 37 槽'
-              '（原有 43 - 2026-12-09 转正的 132/133/222/223/224/225）');
+      expect(slots, hasLength(36),
+          reason: '预留区不得重叠，合计必须 36 槽'
+              '（原有 43 - 2026-12-09 转正的 132/133/222/223/224/225'
+              ' - 2026-12-11 转正的 138）');
       expect(slots.contains(kSettingsLayoutVersionSlot), isFalse,
           reason: '版本槽 226 不属于任何模块预留');
 
@@ -372,7 +388,7 @@ void main() {
         }
         slotCount += range.slotCount;
       }
-      expect(slotCount, 37);
+      expect(slotCount, 36);
       expect(slots.intersection(activeSlotSet), isEmpty,
           reason: '同一槽不得既在用又预留');
 
@@ -511,11 +527,22 @@ void main() {
       expect(jmRecombineScheduleSettingIndex, 132,
           reason: '132 已转正给 JM 重组调度策略，段表须把它算作在用槽');
       expect(Appdata.defaultSettingsValues[132], '{}');
+      // 138 = 本地收藏「源打开优先度」（2026-12-11 转正）；默认 `'0'` = 内置优先。
+      expect(sourceOpenPrioritySettingIndex, 138,
+          reason: '138 已转正给本地收藏「源打开优先度」，段表须把它算作在用槽');
+      expect(Appdata.defaultSettingsValues[138], '0',
+          reason: '源打开优先度默认内置源优先（0 = builtInFirst）');
+      expect(isSettingsLayoutReservedSlot(138), isFalse,
+          reason: '138 已按实际占用转正，不再是预留位');
+      expect(
+          sourceOpenPriorityFromSettings(Appdata.defaultSettingsValues),
+          SourceOpenPriority.builtInFirst,
+          reason: '默认数组必须解析为「内置源优先」');
     });
   });
 
   group('默认数组按映射搬值（base.dart）', () {
-    test('⑦ 231 项、版本槽为空、预留位为空、扩展槽取默认值、值随语义搬到新索引', () {
+    test('⑦ 233 项、版本槽为空、预留位为空、扩展槽取默认值、值随语义搬到新索引', () {
       final defaults = Appdata.defaultSettingsValues;
       expect(defaults, hasLength(kSettingsSlotCount));
       expect(defaults[kSettingsLayoutVersionSlot], '',
@@ -527,6 +554,10 @@ void main() {
       expect(defaults[228], '0', reason: '228 单条文案显示默认关');
       expect(defaults[229], '2000', reason: '229 完成停留默认 2000ms');
       expect(defaults[230], '0', reason: '230 位置偏移默认 0dp');
+      // 101 / 108 计划扩展槽：源仓库地址默认空串（= 官方仓库）、自定源顺序
+      // 默认 `'[]'`（= 安装顺序）。
+      expect(defaults[231], '', reason: '231 源仓库地址默认空串（回落官方仓库）');
+      expect(defaults[232], '[]', reason: '232 自定源显示顺序默认空数组（安装顺序）');
       expect(defaults[209], '', reason: '209 仍是外观与卡片段预留，不得被占用');
 
       // 抽样 14 项：新索引的默认值必须等于旧布局下对应旧索引的默认值。
@@ -588,66 +619,113 @@ void main() {
     });
   });
 
-  group('扩展段（57 计划：226 版本槽之后的 227..230）', () {
-    test('⑨ 恰好 1 段：操作队列通知 227..230，4 活 + 0 预留', () {
+  group('扩展段（57 计划 227..230 + 101 计划 231 + 108 计划 232）', () {
+    test('⑨ 恰好 1 段：操作队列通知、源仓库与自定源排序 227..232，6 活 + 0 预留', () {
       expect(kSettingsLayoutExtensionSegments, hasLength(1));
       final segment = kSettingsLayoutExtensionSegments.single;
-      expect(segment.name, '操作队列通知');
+      // 段名随最新占用方更新（57「操作队列通知」→ 101「与源仓库」→ 108
+      // 「、源仓库与自定源排序」）：段尾每追加一个槽就改一次，否则登记表名不副实。
+      expect(segment.name, '操作队列通知、源仓库与自定源排序');
       expect(segment.startSlot, 227);
-      expect(segment.endSlot, 230);
-      expect(segment.activeSlots, 4);
+      expect(segment.endSlot, 232);
+      expect(segment.activeSlots, 6);
       expect(segment.reservedSlots, 0);
-      expect(segment.length, 4);
-      expect(segment.activeEndSlot, 230,
-          reason: '4 个扩展槽全部在用，活槽区结束于 230');
-      expect(segment.reservedStartSlot, 231,
+      expect(segment.length, 6);
+      expect(segment.activeEndSlot, 232,
+          reason: '6 个扩展槽全部在用，活槽区结束于 232（自定源显示顺序槽）');
+      expect(segment.reservedStartSlot, 233,
           reason: '无预留段：reservedStartSlot = endSlot + 1，仅用于算术');
       // 扩展段必须紧随版本槽、且不得与 14 段重叠。
       expect(segment.startSlot, kSettingsLayoutVersionSlot + 1,
           reason: '扩展段从版本槽 226 的下一位 227 开始');
       expect(segment.endSlot, kSettingsSlotCount - 1,
-          reason: '扩展段结尾 = 总长 231 - 1');
+          reason: '扩展段结尾 = 总长 233 - 1');
       for (final core in kSettingsLayoutSegments) {
         expect(segment.startSlot > core.endSlot, isTrue,
             reason: '扩展段不得与 14 段 ${core.name} 重叠');
       }
       // 扩展槽没有旧值来源，也不能被当成预留区。
-      for (var slot = 227; slot <= 230; slot++) {
+      for (var slot = 227; slot <= 232; slot++) {
         expect(oldIndexOfNewSettingSlot(slot), isNull,
-            reason: '扩展槽 $slot 是 57 计划新增，没有旧索引来源');
+            reason: '扩展槽 $slot 是 57 / 101 / 108 计划新增，没有旧索引来源');
         expect(isSettingsLayoutReservedSlot(slot), isFalse,
             reason: '扩展槽 $slot 是正式在用槽，不属于任何预留区');
+      }
+      // 101 计划：231 必须是源仓库地址槽（登记表与实现同一常量）。
+      expect(kSourceRepositoryUrlSettingIndex, 231,
+          reason: '231 = 源仓库地址槽（foundation/source_repository.dart）');
+      // 108 计划：232 必须是自定源显示顺序槽（登记表与实现同一常量）。
+      expect(kCustomSourceOrderSettingIndex, 232,
+          reason: '232 = 自定源显示顺序槽（foundation/custom_source_order.dart）');
+      for (final slot in <int>[
+        kSourceRepositoryUrlSettingIndex,
+        kCustomSourceOrderSettingIndex,
+      ]) {
+        expect(segment.startSlot <= slot && slot <= segment.endSlot, isTrue,
+            reason: '扩展槽 $slot 必须落在扩展段内');
       }
     });
   });
 
-  group('覆盖判据（旧 227 包 vs 新 231 包）', () {
-    test('⑩ 旧 227 包对扩展槽 false；231 新包对扩展槽 true；226/209 恒 false',
+  group('覆盖判据（旧 227 包 vs 新 233 包）', () {
+    test('⑩ 旧 227 包对扩展槽 false；233 新包对扩展槽 true；226/209 恒 false',
         () {
       // 旧最终包（227+'1'）：covers 只认 ≤186 与 227 两个旧长度；扩展槽没有旧
       // 索引来源 → false（导入时保本机）。
-      for (var slot = 227; slot <= 230; slot++) {
+      for (var slot = 227; slot <= 232; slot++) {
         expect(
           settingsPackageCoversNewSlot(slot, 227, isFinalNewLayout: false),
           isFalse,
           reason: '旧 227 最终包不得覆盖扩展槽 $slot',
         );
       }
-      // 当前新包（231+'2'）：rawLen 231 > 槽索引 → true。
-      for (var slot = 227; slot <= 230; slot++) {
+      // 当前新包（233+'4'）：rawLen 233 > 槽索引 → true。
+      for (var slot = 227; slot <= 232; slot++) {
         expect(
           settingsPackageCoversNewSlot(slot, kSettingsSlotCount,
               isFinalNewLayout: true),
           isTrue,
-          reason: '231 新包可以覆盖扩展槽 $slot',
+          reason: '233 新包可以覆盖扩展槽 $slot',
         );
       }
+      // 上一轮当前布局包（232+'3' / 231+'2'）：值已在新索引位置，按长度判覆盖。
+      // 232 项包覆盖 0..231（含源仓库地址槽），但不含 108 新追加的 232。
+      for (var slot = 227; slot <= 231; slot++) {
+        expect(
+          settingsPackageCoversNewSlot(slot, kSettingsLayoutV3SlotCount,
+              isFinalNewLayout: false),
+          isTrue,
+          reason: '232 旧当前包覆盖扩展槽 $slot',
+        );
+      }
+      expect(
+        settingsPackageCoversNewSlot(kCustomSourceOrderSettingIndex,
+            kSettingsLayoutV3SlotCount,
+            isFinalNewLayout: false),
+        isFalse,
+        reason: '232 旧当前包里没有 108 新追加的 232 槽',
+      );
+      for (var slot = 227; slot <= 230; slot++) {
+        expect(
+          settingsPackageCoversNewSlot(slot, kSettingsLayoutV2SlotCount,
+              isFinalNewLayout: false),
+          isTrue,
+          reason: '231 旧当前包覆盖扩展槽 $slot',
+        );
+      }
+      expect(
+        settingsPackageCoversNewSlot(kSourceRepositoryUrlSettingIndex,
+            kSettingsLayoutV2SlotCount,
+            isFinalNewLayout: false),
+        isFalse,
+        reason: '231 旧当前包里没有 101 新追加的 231 槽',
+      );
       // 版本槽 226 与 209 预留恒 false（任何包都不覆盖）。
       expect(
           settingsPackageCoversNewSlot(
               kSettingsLayoutVersionSlot, kSettingsSlotCount),
           isFalse);
-      expect(settingsPackageCoversNewSlot(209, 231), isFalse);
+      expect(settingsPackageCoversNewSlot(209, kSettingsSlotCount), isFalse);
       expect(settingsPackageCoversNewSlot(227, 186, isFinalNewLayout: false),
           isFalse,
           reason: '旧布局包（≤186）不得覆盖扩展槽');
@@ -659,7 +737,7 @@ void main() {
       expect(
           settingsPackageCoversNewSlot(95, 227, isFinalNewLayout: false), isTrue,
           reason: '前缀 0..94 任何旧包都恒等覆盖');
-      // 228..230 不是已知布局长度，防御性 false。
+      // 228..230 等不是已知布局长度，防御性 false。
       for (final badLen in <int>[187, 226, 228, 229, 230]) {
         expect(settingsPackageCoversNewSlot(108, badLen), isFalse,
             reason: '未知长度 $badLen 不得判为覆盖');
@@ -667,27 +745,43 @@ void main() {
     });
   });
 
-  group('布局常量（57 计划：231 / 226 / "2"）', () {
-    test('⑧ 231 槽 / 版本槽固定 226 / 当前章 "2" / 历史章 "1" 与 "a1"', () {
-      expect(kSettingsSlotCount, 231);
+  group('布局常量（18 计划 227 / 57 计划 231 / 101 计划 232 / 108 计划 233）', () {
+    test('⑧ 233 槽 / 版本槽固定 226 / 当前章 "4" / 历史章 "3"、"2"、"1" 与 "a1"', () {
+      expect(kSettingsSlotCount, 233);
       expect(kSettingsLayoutVersionSlot, 226);
-      // 57 计划：当前章 = '2'；'1' 是 18 计划旧最终章（必须升级）；'a1' 是
-      // 阶段一历史过渡章。
-      expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV2);
-      expect(kCurrentSettingsLayoutVersion, '2');
+      // 108 计划：当前章 = '4'；'3' 是 101 计划的 232 布局、'2' 是 57 计划的
+      // 231 布局（都必须升级）；'1' 是 18 计划旧最终章；'a1' 是阶段一历史过渡章。
+      expect(kCurrentSettingsLayoutVersion, kSettingsLayoutVersionV4);
+      expect(kCurrentSettingsLayoutVersion, '4');
       expect(kSettingsLayoutVersionV1, '1');
       expect(kSettingsLayoutVersionV2, '2');
+      expect(kSettingsLayoutVersionV3, '3');
+      expect(kSettingsLayoutVersionV4, '4');
       expect(kSettingsLayoutPreviousSlotCount, 227);
+      expect(kSettingsLayoutV2SlotCount, 231,
+          reason: "231 = 57 计划的上一轮当前布局长度（章 '2'）");
+      expect(kSettingsLayoutV3SlotCount, 232,
+          reason: "232 = 101 计划的上一轮当前布局长度（章 '3'）");
       expect(kSettingsLayoutVersionIdentity, 'a1');
       expect(kCurrentSettingsLayoutVersion,
           isNot(kSettingsLayoutVersionIdentity),
           reason: '当前章与过渡章必须可区分：同值会让阶段二误把 a1 盘当最终布局跳过');
       expect(kCurrentSettingsLayoutVersion, isNot(kSettingsLayoutVersionV1),
           reason: '当前章必须与旧最终章可区分，否则 227 旧盘会被当当前布局跳过');
-      // 槽位结构：前缀 95 + 重排区 131 + 版本槽 1 + 扩展段 4 = 231。
+      expect(kCurrentSettingsLayoutVersion, isNot(kSettingsLayoutVersionV2),
+          reason: '当前章必须与 57 计划章可区分，否则 231 旧盘会被当当前布局跳过');
+      expect(kCurrentSettingsLayoutVersion, isNot(kSettingsLayoutVersionV3),
+          reason: '当前章必须与 101 计划章可区分，否则 232 旧盘会被当当前布局跳过');
+      // 槽位结构：前缀 95 + 重排区 131 + 版本槽 1 + 扩展段 6 = 233。
       expect(kSettingsLayoutPrefixLength, 95);
       expect(kSettingsLayoutVersionSlot - kSettingsLayoutPrefixLength, 131);
-      expect(kSettingsSlotCount - kSettingsLayoutVersionSlot - 1, 4);
+      expect(kSettingsSlotCount - kSettingsLayoutVersionSlot - 1, 6);
+      // 四个历史长度必须互不相同，否则「长度 + 章」判读会撞车。
+      expect(
+        {kSettingsLayoutPreviousSlotCount, kSettingsLayoutV2SlotCount,
+            kSettingsLayoutV3SlotCount, kSettingsSlotCount}.length,
+        4,
+      );
     });
   });
 }

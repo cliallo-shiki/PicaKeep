@@ -112,4 +112,16 @@ Explore Overview 与列表下拉刷新、支持“从头刷新”的瀑布流入
 
 **已知边界**：结果页选项条是单值契约，多组 `optionList` 只有第一组可切（其余组用源默认值，多选组不暴露选项条）；`ehentai` 只有 ranking 没有 parts，所以只有「榜单」页签。真机未验。
 
+## 12. 源 key 大小写不敏感（2026-12-11）
+
+> 核实日期：2026-12-11。范围：`ExploreRegistry` 的 `_providers` 索引与公开查询、`sourceEnabled` 回调、续页令牌、`ExploreBindings.syncJsSources` / `refreshContext`。自动化已过，真机未验（并入 `交接待办.md` 第 126 项）。
+
+**为什么需要**：`ComicSource` 的 key 由源作者决定，真实源里有 `Komiic` / `ManHuaGui`（注册后 `custom_js_Komiic` / `custom_js_ManHuaGui`）。曾因「`register` 存原始 key、`providerOf` 查归一化小写」导致 `providerOf` 恒 `null`，`explore_page.dart` 的 `registry.providerOf(key)!` 抛空 → release 包整页灰屏。现固定为**内部归一化、对外原始**：
+
+- **内部**：唯一入口 `ExploreRegistry._normalizeKey`（`trim().toLowerCase()`）只用于 `_providers` 索引键与续页令牌比较；`providerOf` / `describe` / `hasSource` / `unregister` / `validate` / `listSourceStates` 对任意大小写都命中同一 Provider。`providerKeys` 返回归一化索引键，`syncJsSources` 的 `desired` 与它同口径（`JsExploreProvider.sourceKey` 字段仍原始）。
+- **对外一律原始 key**：描述符 `sourceKey`、`sourceEnabled` 回调（内部 `ComicSource.find` 精确匹配）、`contextFingerprints`（比对结果经 `refreshContext()` 返回给结果页与 `widget.sourceKey` 比较）、快照 ID / 安装索引。
+- **页面层**继续传 `descriptor.sourceKey`，不得自行 `toLowerCase()`；也不要给续页令牌/快照补大小写转换 —— 注册表已做大小写不敏感比较。
+- **防回归**：`test/explore/core/explore_registry_test.dart` 的「key 大小写归一化（探索页灰屏回归）」组逐行复现了页面身份循环；`test/js_explore_provider_test.dart` 覆盖 `Komiic` 的注册/增量同步幂等与 `refreshContext` 原始 key。
+
+
 

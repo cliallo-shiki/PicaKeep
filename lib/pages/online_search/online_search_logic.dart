@@ -8,7 +8,7 @@ import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 
-/// 「搜索源」在 `ComicSourceSettings.pageOrder` 里的分区名。
+/// 「搜索源」在 `ComicSourceSettings.pageOrder` / `pageVisibility` 里的分区名。
 ///
 /// 另外三个分区（`explore` / `category` / `favorites`）由
 /// `ComicSourcesSettings` 的 `_section` 字面量使用；搜索源此前没有分区，
@@ -16,73 +16,47 @@ import 'package:picakeep/network/res.dart';
 /// `ComicSourceSettings.resolveDefaultSearchSource` 的用词一致，避免造新词。
 const String comicSourceSearchSection = 'search';
 
-/// 从配置里解析出「当前实际选中的搜索源 key 集合」。
-///
-/// ## 为什么需要这个函数而不是直接用 `pageOrder[section]`
-///
-/// `pageOrder` 只记**用户显式配置过**的源，而「配置」与「选中」不是一回事。
-/// 三种情况必须分开处理：
-///
-/// 1. **配置为空**（从未配置过 / 点了「全部显示」）→ 全部可用源都算选中。
-///    这是「空 = 全部显示」的既有语义，另三个分区也是这样。
-/// 2. **配置里有已卸载/改名的 key** → 忽略它，不能让它占位。
-/// 3. **新装的源不在配置里** → **不算选中**。用户既然显式配过白名单，
-///    就不该被新装的源偷偷改变可见性；他可以在「搜索源管理」页手动勾上。
-///    （这一点与「空配置 = 全部」不同：有没有过配置，语义不同。）
-///
-/// 所以「选中集合」= 配置里仍然可用的 key；**只有**在配置里一个可用源都没有
-/// （含从未配置、以及配置全指向已卸载源）时才回落成全部可用 key——
-/// 否则搜索页会空着，用户彻底没法搜索。
-Set<String> resolveSelectedSearchSourceKeys({
-  required Iterable<String> configured,
-  required Iterable<String> available,
-}) {
-  final availableSet = available.toSet();
-  final configuredUsable = configured.where(availableSet.contains).toSet();
-  if (configuredUsable.isEmpty) return availableSet;
-  return configuredUsable;
-}
-
 class OnlineSearchLogic {
   OnlineSearchLogic();
   static ValueNotifier<int> get historyChanges =>
       QueryCollections.historyChanges;
-  /// 可搜索的源：只包含已启用、当前应显示（isListed）**且用户在「搜索源管理」
-  /// 里勾选过**的源，顺序按用户排定的先后。
+
+  /// 可搜索的源：声明了搜索能力、当前应显示（isListed）、**且用户勾选了
+  /// 「显示在搜索目标里」**的源，顺序按用户排定的先后。
   ///
   /// R18 内置源开关关闭时，四个内置 R18 源不会出现在在线搜索的源选择里。
   ///
-  /// ## 为什么不用 `orderPages`
+  /// ## 顺序与勾选是两件事，分开存
   ///
-  /// `orderPages` 的语义是「**全部保留**，只按配置排序」（多出来的页面排在末尾），
-  /// 它服务的是 explore / category / favorites 那三个「页面列表」分区——那里
-  /// 每个源都有页面，看不到的是另一套 `pageVisibility` 开关。
+  /// - **顺序** → `pageOrder['search']`（全部候选源的先后，与勾不勾选无关）
+  /// - **勾选** → `pageVisibility['search/<key>']`（缺省 true，即默认全部显示）
   ///
-  /// 搜索源的语义不同：`pageOrder['search']` 就是**白名单**，没进列表的源不该
-  /// 出现在目标里。用 `orderPages` 会把用户取消勾选的源又排到末尾加回来。
+  /// 为什么不能像早期那样把 `pageOrder['search']` 当白名单：那样「取消勾选」只能
+  /// 靠「把 key 从列表里删掉」表达，用户取消一次就**丢了它在列表里的位置**——
+  /// 而用户的心智是「只是不显示，位置还在那儿」（重新勾上应当回到原位）。
+  /// 现在取消勾选只翻一个 bool，顺序原样保留。
+  ///
+  /// 这也是「关联页面管理」三个分区一直在用的结构（同一个 `pageOrder` +
+  /// `isPageVisible`），搜索分区此前偏离了它。
   List<ComicSource> get searchableSources {
     final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final order = config.pageOrder[comicSourceSearchSection] ?? const [];
     final candidates = ComicSource.listedSources
         .where((source) => source.searchPageData != null)
+        .where((source) =>
+            config.isPageVisible(comicSourceSearchSection, source.key))
         .toList(growable: false);
-    final selected = resolveSelectedSearchSourceKeys(
-      configured: config.pageOrder[comicSourceSearchSection] ?? const [],
-      available: candidates.map((source) => source.key),
-    );
-    final order = config.pageOrder[comicSourceSearchSection] ?? const [];
-    final filtered = candidates
-        .where((source) => selected.contains(source.key))
-        .toList();
-    // 已配置的按配置顺序；没在配置里的（新装源 / 未配置过）保持注册顺序排在后面。
-    filtered.sort((a, b) {
-      final ia = order.indexOf(a.key);
-      final ib = order.indexOf(b.key);
-      if (ia >= 0 && ib >= 0) return ia.compareTo(ib);
-      if (ia >= 0) return -1;
-      if (ib >= 0) return 1;
-      return 0;
+    // 排过序的按 `pageOrder`；没排过的（新装源 / 从未拖过）保持注册顺序排后面。
+    final positions = {for (var i = 0; i < order.length; i++) order[i]: i};
+    final registered = {
+      for (var i = 0; i < candidates.length; i++) candidates[i].key: i,
+    };
+    candidates.sort((a, b) {
+      final pa = positions[a.key] ?? (order.length + registered[a.key]!);
+      final pb = positions[b.key] ?? (order.length + registered[b.key]!);
+      return pa.compareTo(pb);
     });
-    return filtered;
+    return candidates;
   }
   List<ComicSource> get loggedInSearchableSources =>
       searchableSources.where((s) => !s.requiresLogin || s.isLoggedIn).toList();

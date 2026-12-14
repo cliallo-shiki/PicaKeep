@@ -264,9 +264,21 @@ class ReaderFailureAttemptDiagnostics {
     final reason = reasonHint?.name ?? _reason(error);
     final safeStage = _token(stage) ?? 'unknown';
     final details = <String, Object?>{...snapshot};
-    if (error is DioException && error.response?.statusCode != null) {
-      details['httpStatusClass'] =
-          readerHttpStatusClass(error.response!.statusCode).name;
+    if (error is DioException) {
+      details.addAll({
+        'dioType': error.type.name,
+        // Answers what a `DioExceptionType.unknown` terminal actually wraps.
+        // Only the type name and one derived boolean enter the log: no raw
+        // object, message or stack is copied, so a single event stays bounded.
+        'innerType': error.error?.runtimeType.toString(),
+        'innerIsNetwork': error.error is SocketException ||
+            error.error is HttpException ||
+            error.error is TimeoutException,
+      });
+      if (error.response?.statusCode != null) {
+        details['httpStatusClass'] =
+            readerHttpStatusClass(error.response!.statusCode).name;
+      }
     }
     final factSignature = _safeSnapshot({
       'httpStatusClass': details['httpStatusClass'] ?? 'unknown',
@@ -496,6 +508,9 @@ Map<String, Object?> _safeSnapshot(Map<String, Object?> input) {
     'replayed',
     'httpStatusClass',
     'encodingContract',
+    'dioType',
+    'innerType',
+    'innerIsNetwork',
     'rawCacheHit',
     'onlineCacheHit',
     'processedCacheHit',

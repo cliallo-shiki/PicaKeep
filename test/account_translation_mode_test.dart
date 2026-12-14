@@ -121,7 +121,7 @@ void main() {
       logout: 'Log Out',
       username: 'Username',
       password: 'Password',
-      loginTitle: 'Log in to Alpha',
+      loginTitle: 'Log In',
       continueLabel: 'Continue',
       register: 'Register',
       validation: 'Enter your username and password',
@@ -139,7 +139,7 @@ void main() {
       logout: '退出登入',
       username: '使用者名稱',
       password: '密碼',
-      loginTitle: '登入 Alpha',
+      loginTitle: '登入',
       continueLabel: '繼續',
       register: '註冊',
       validation: '請輸入使用者名稱和密碼',
@@ -181,6 +181,8 @@ void main() {
           (tester) async {
         await pumpPage(tester, LoginPage(source: source(key: 'alpha')));
 
+        // 登录页对齐 venera 后，标题栏不写字（`AppBar(title: Text(''))`），正文里
+        // 那行 24 号的「登录」才是标题——所以这里按正文标题断言。
         expect(find.text(labels.loginTitle), findsOneWidget);
         expect(find.text(labels.username), findsOneWidget);
         expect(find.text(labels.password), findsOneWidget);

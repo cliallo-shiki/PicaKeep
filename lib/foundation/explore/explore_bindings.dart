@@ -230,8 +230,18 @@ class ExploreBindings {
       // 两个能力都没有的源不必进探索页（与内置源「没有入口不出现」一致）。
       if (!hasExplore && !hasCategory) continue;
       final prefixedKey = jsSourceKeyOf(jsKey);
-      desired[prefixedKey] = JsExploreProvider(
+      // `desired` 的**索引键**必须与 `ExploreRegistry.providerKeys` 同口径
+      // （归一化、大小写不敏感）。真实源里 `komiic.js` / `manhuagui.js` 的 key
+      // 是 `Komiic` / `ManHuaGui`（venera 原样保留），`jsSourceKeyOf` 会拼出
+      // `custom_js_Komiic`；而注册表内部按小写索引。若这里仍用原始大小写，
+      // 下面「摘掉不再需要的」与「补上缺的」两轮都会对不上，每次同步都会把
+      // JS Provider 摘掉再注册 —— 进行中的请求会被 `_loadForContext` 的
+      // `identical` 判成「账号或站点已变化」。
+      final desiredKey = prefixedKey.trim().toLowerCase();
+      desired[desiredKey] = JsExploreProvider(
         jsKey: jsKey,
+        // ⚠️ `sourceKey` 保留**原始大小写**：页面展示、`ComicSource.find`
+        // （精确匹配）、快照 ID 与安装索引都按原始 key 走，不能一起归一化。
         sourceKey: prefixedKey,
         // 展示名与来源列表**同源**：JS 源与内置源撞名时来源列表会加 `(JS)`
         // 后缀（`resolveCustomSourceDisplayName`），探索页签沿用同一个名字，
@@ -247,6 +257,7 @@ class ExploreBindings {
       );
     }
     // 先摘掉已经不该出现的（源被卸载 / 探明没有 explore 页）。
+    // `providerKeys` 返回的也是归一化索引键，与 `desired` 同一口径。
     for (final key in registry.providerKeys) {
       if (!key.startsWith(jsSourceKeyPrefix)) continue;
       if (!desired.containsKey(key)) registry.unregister(key);
@@ -279,8 +290,14 @@ class ExploreBindings {
 
   /// 重新核对上下文：身份/站点变化时使对应源的会话失效。
   ///
-  /// 返回发生变化的源 key 列表（空表示没变化）。**只有**身份或站点变化才失效
-  /// 数据会话；卡片、屏蔽、翻译显示策略的变化由页面重算现有条目，不影响会话。
+  /// 返回发生变化的源 key 列表（空表示没变化），key 是**原始 sourceKey**
+  /// （`registry.contextFingerprints()` 的口径）。调用方（结果页）会拿它和
+  /// `widget.sourceKey` 比较，必须是原始大小写 —— 若这里是归一化小写，
+  /// 含大写字母的 JS 源（`custom_js_Komiic`）在账号/站点变化后永远不会被
+  /// 判成"变了"，结果页就不会重载。
+  ///
+  /// **只有**身份或站点变化才失效数据会话；卡片、屏蔽、翻译显示策略的变化由
+  /// 页面重算现有条目，不影响会话。
   ///
   /// 入口处先做一次 JS 源增量同步（见 [syncJsSources]）：App 运行期间导入/卸载
   /// JS 源不会重跑 `install()`，这里是唯一能跟着索引更新的时机。

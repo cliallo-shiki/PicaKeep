@@ -66,11 +66,47 @@ class ExploreRegistry {
         _codec = codec ?? const _Base64ContinuationCodec();
 
   bool Function(String key)? sourceEnabled;
+
+  /// 描述符投影钩子（排序/可见性等 UI 口径）。
+  ///
+  /// ⚠️ 契约：返回的描述符**必须保留原有 `sourceKey`**。注册表用
+  /// `_normalizeKey(descriptor.sourceKey)` 找回 Provider 并决定登录态展示，
+  /// 改了 key 会让页面拿到一个「注册表里查不到」的描述符。
   ExploreSourceDescriptor Function(ExploreSourceDescriptor descriptor)?
       transformDescriptor;
   List<ExploreSourceDescriptor> Function(List<ExploreSourceDescriptor>)?
       orderSources;
+
+  /// 源是否启用/可见。
+  ///
+  /// ⚠️ [key] 必须是**原始 sourceKey**（`provider.descriptor.sourceKey`），不能传
+  /// [_normalizeKey] 之后的小写：绑定层的 `sourceEnabled` 回调内部走
+  /// `ComicSource.find`，那是**精确匹配**。传小写会让含大写字母的源
+  /// （如 `custom_js_Komiic`）被误判成「不存在」——轻则整源从探索页消失，
+  /// 重则 `validate` 返回 `accessDenied`，页面「能建但源全被过滤」。
   bool _enabled(String key) => sourceEnabled?.call(key) ?? true;
+
+  /// 注册表内部索引键的唯一归一化：**大小写不敏感**。
+  ///
+  /// 为什么内部要归一化：`ComicSource` 的 key 由源作者决定，实测真实源里就有
+  /// `Komiic` / `ManHuaGui` 这种含大写的（venera 原样保留，注册进 `ComicSource`
+  /// 后是 `custom_js_Komiic` / `custom_js_ManHuaGui`）。而探索页、请求与续页令牌
+  /// 拿到的 key 可能来自快照、URL、续页句柄，大小写不保证。存储与查找都走这一个
+  /// 函数，才能保证 `providerOf('custom_js_Komiic')` 与
+  /// `providerOf('custom_js_komiic')` 命中同一项。
+  ///
+  /// 为什么之前会崩：`register` 存**原始** key、`providerOf` 查**归一化** key，
+  /// 含大写字母的源永远查不到 → 探索页 `registry.providerOf(key)!` 抛
+  /// `Null check operator used on a null value` → release 下整页灰屏。
+  ///
+  /// ⚠️ 只用于 `_providers` 的索引键、[providerKeys] 的键，以及续页令牌 / 上下文
+  /// 指纹的**比较**。对外一律保留原始大小写：
+  /// - [sourceEnabled] / `ComicSource.find` 是精确匹配，传小写 = 源不存在；
+  /// - 描述符 / 页面状态 / 快照 ID / `installations.json` 都按原始 key 落盘与展示，
+  ///   改口径会让已装源失联。
+  static String _normalizeKey(String sourceKey) =>
+      sourceKey.trim().toLowerCase();
+
   ExploreSourceDescriptor _descriptor(ExploreProvider provider) =>
       transformDescriptor?.call(provider.descriptor) ?? provider.descriptor;
 
@@ -82,18 +118,22 @@ class ExploreRegistry {
   final Map<String, _ExploreSession> _sessions = <String, _ExploreSession>{};
 
   /// 注册（或替换）一个源。返回 `this` 便于链式组装。
+  ///
+  /// 索引键走 [_normalizeKey]：同一个源无论用哪种大小写注册/查找都指向同一项；
+  /// 只有大小写不同的两个 key 视为**同一个源**（后注册者覆盖）。描述符里的
+  /// `sourceKey` 保持原样 —— 页面、`ComicSource.find`、快照 ID 都用原始 key。
   ExploreRegistry register(ExploreProvider provider) {
-    _providers[provider.descriptor.sourceKey] = provider;
+    _providers[_normalizeKey(provider.descriptor.sourceKey)] = provider;
     return this;
   }
 
   void unregister(String sourceKey) {
     invalidateSource(sourceKey);
-    _providers.remove(sourceKey);
+    _providers.remove(_normalizeKey(sourceKey));
   }
 
   bool hasSource(String sourceKey) =>
-      _providers.containsKey(sourceKey.trim().toLowerCase());
+      _providers.containsKey(_normalizeKey(sourceKey));
 
   /// 全部源的描述，按注册顺序。
   List<ExploreSourceDescriptor> listSources() {
@@ -109,32 +149,61 @@ class ExploreRegistry {
   List<ExploreSourceState> listSourceStates() => listSources()
       .map((descriptor) => ExploreSourceState(
           descriptor: descriptor,
-          loggedIn: _providers[descriptor.sourceKey]!.isLoggedIn))
+          // 索引键与 [register] 同走 [_normalizeKey]，因此这里必然命中。
+          // 曾经这里用原始 key 直接查（存储也是原始），看起来一致；真正崩的是
+          // 页面随后调用的 [providerOf]（存储原始 / 查找归一化），见本类
+          // [_normalizeKey] 的说明。
+          loggedIn: _providers[_normalizeKey(descriptor.sourceKey)]!.isLoggedIn))
       .toList(growable: false);
 
   /// 单个源的描述；未知源返回 `null`。
+  ///
+  /// [sourceKey] 大小写不敏感；是否启用的判断一律用 Provider 描述符里的**原始**
+  /// sourceKey（见 [_enabled]），不能用入参 —— 入参可能是小写快照值。
   ExploreSourceDescriptor? describe(String sourceKey) {
-    final provider = _providers[sourceKey.trim().toLowerCase()];
-    return provider == null || !_enabled(sourceKey) ? null : _descriptor(provider);
+    final provider = _providers[_normalizeKey(sourceKey)];
+    return provider == null || !_enabled(provider.descriptor.sourceKey)
+        ? null
+        : _descriptor(provider);
   }
 
+  /// 按 sourceKey 取 Provider；大小写不敏感，未知源返回 `null`。
+  ///
+  /// 页面拿到的 key 来自 `descriptor.sourceKey`（原始大小写），这里归一化后查找
+  /// 才能命中 `custom_js_Komiic` 这类含大写的源。
   ExploreProvider? providerOf(String sourceKey) =>
-      _providers[sourceKey.trim().toLowerCase()];
+      _providers[_normalizeKey(sourceKey)];
 
   /// 已注册源的 key 快照（**不**经过启用/可见性过滤）。
+  ///
+  /// key 是 [_normalizeKey] 之后的**内部索引键**（大小写不敏感）。绑定层的增量
+  /// 同步（`ExploreBindings.syncJsSources`）必须用同一口径构造待同步集合，
+  /// 否则 `providerKeys` 里的 `custom_js_komiic` 与 `desired` 里的
+  /// `custom_js_Komiic` 永远对不上：每次同步都会把 JS Provider 先摘掉再注册，
+  /// 进行中的请求会被 `_loadForContext` 的 `identical` 判成「账号或站点已变化」。
   ///
   /// 与 [listSources] 的区别：那个是「UI 可见的源」，这个是「注册表里有什么」。
   /// 绑定层用它做增量同步（新装的 JS 源要补注册、卸载的要摘掉），
   /// 不能拿可见列表来算差集 —— 被用户隐藏的源仍然注册着，不该被误删。
+  ///
+  /// ⚠️ 不能拿这里的 key 去 `ComicSource.find`：那是精确匹配，需要 Provider
+  /// 描述符里的原始 sourceKey。
   List<String> get providerKeys =>
       List<String>.unmodifiable(_providers.keys.toList(growable: false));
 
   /// 当前上下文指纹（`sourceKey -> fingerprint`）。
   ///
   /// 绑定层用它比较"身份/站点是否变了"，变了就 release 对应源上的会话。
+  ///
+  /// key 是**原始 sourceKey**（`provider.descriptor.sourceKey`），不是归一化索引：
+  /// 本方法的比对结果会经 `ExploreBindings.refreshContext()` 的返回值交给页面，
+  /// 而页面（如 `ExploreResultPage._verifyContext`）拿它和 `widget.sourceKey`
+  /// （描述符原始 key）比较。返回小写会让含大写字母的 JS 源
+  /// （`custom_js_Komiic`）在账号/站点变化后永远命中不了 —— 结果页不重载，
+  /// 继续显示上一个账号的内容。绑定层只做整表比较，两种口径都能用。
   Map<String, String> contextFingerprints() => <String, String>{
-        for (final entry in _providers.entries)
-          entry.key: entry.value.contextFingerprint,
+        for (final provider in _providers.values)
+          provider.descriptor.sourceKey: provider.contextFingerprint,
       };
 
   // ── 会话 ──────────────────────────────────────────────────────────────────
@@ -166,11 +235,12 @@ class ExploreRegistry {
   ///
   /// 返回被清掉的会话数量。
   int invalidateSource(String sourceKey) {
-    final key = sourceKey.trim().toLowerCase();
+    final key = _normalizeKey(sourceKey);
     final victims = <String>[];
     for (final entry in _sessions.entries) {
-      final hasSourceHandle =
-          entry.value.handles.values.any((token) => token.sourceKey == key);
+      // 令牌里的 key 大小写可能来自旧版本/旧快照，按归一化口径比较。
+      final hasSourceHandle = entry.value.handles.values
+          .any((token) => _normalizeKey(token.sourceKey) == key);
       if (hasSourceHandle) {
         victims.add(entry.key);
       }
@@ -230,8 +300,13 @@ class ExploreRegistry {
   ///
   /// 校验通过返回规范化后的真实请求（选项已回落到描述符默认值、续页游标已解出）；
   /// 失败返回结构化错误。
+  ///
+  /// key 口径：**查找用 [_normalizeKey]、对外用原始 key**。`sourceKey` 入参可能
+  /// 来自快照/URL（大小写不保证），但续页令牌会跨进程落盘、快照恢复侧拿的是
+  /// 描述符里的原始 key，所以解析结果的 `sourceKey` 一律回填 Provider 描述符里的
+  /// 原始值，两侧才同口径。
   ExploreResult<ExploreResolvedRequest> validate(ExploreRequest request) {
-    final key = request.sourceKey.trim().toLowerCase();
+    final key = _normalizeKey(request.sourceKey);
     final provider = _providers[key];
     if (provider == null) {
       return ExploreFailure(
@@ -239,7 +314,10 @@ class ExploreRegistry {
             ExploreErrorCode.unsupported, '未知的探索源：${request.sourceKey}'),
       );
     }
-    if (!_enabled(key)) {
+    // ⚠️ 启用回调必须收到**原始** key：`ComicSource.find` 是精确匹配，传归一化
+    // 小写会让 `custom_js_Komiic` 这类源被判成不存在（accessDenied）。
+    final canonicalKey = provider.descriptor.sourceKey;
+    if (!_enabled(canonicalKey)) {
       return const ExploreFailure(
           ExploreError(ExploreErrorCode.accessDenied, '漫画源已停用'));
     }
@@ -303,7 +381,7 @@ class ExploreRegistry {
       final decoded = resolveContinuation(
         raw: request.continuation!,
         sessionId: rawSessionId,
-        sourceKey: key,
+        sourceKey: canonicalKey,
         entryId: entry.id,
         optionId: optionId,
         categoryKey: categoryKey,
@@ -317,7 +395,7 @@ class ExploreRegistry {
     return ExploreSuccess(ExploreResolvedRequest(
       request: ExploreRequest(
         sessionId: rawSessionId,
-        sourceKey: key,
+        sourceKey: canonicalKey,
         entryId: entry.id,
         options: optionId == null
             ? ExploreOptions.none
@@ -335,6 +413,10 @@ class ExploreRegistry {
   }
 
   /// 校验续页句柄并返回其游标。
+  ///
+  /// 句柄里的 sourceKey 大小写不敏感比较：旧版本令牌（例如修复前写进快照的
+  /// 小写 `k` 段）与描述符里的原始 key 必须被视为同一上下文，否则快照恢复
+  /// （`mintContinuationFromRaw`）会静默判成「续页已失效」。
   ExploreResult<ExploreContinuationToken> resolveContinuation({
     required String raw,
     required String sessionId,
@@ -358,7 +440,9 @@ class ExploreRegistry {
     }
     final normalizedOption = optionId ?? '';
     if (token.sessionId != sessionId ||
-        token.sourceKey != sourceKey ||
+        // 源 key 大小写不敏感：令牌里的 key 可能来自旧版本（小写）或含大写字母
+        // 的真实源（`custom_js_Komiic`），两者指同一个源。
+        _normalizeKey(token.sourceKey) != _normalizeKey(sourceKey) ||
         token.entryId != entryId ||
         token.optionKey != normalizedOption ||
         token.categoryKey != categoryKey) {
@@ -427,6 +511,10 @@ class ExploreRegistry {
   /// 为什么存 raw 而不是裸 cursor：raw 里同时带着 `k/e/o/c` 四个上下文段，
   /// 重铸时可以就地校验；只存 `u` 的话，一份被改坏或来自别的入口的快照会让
   /// 续页请求**静默打到错误入口**。两者在快照里一样长，存 raw 严格更安全。
+  ///
+  /// sourceKey 大小写不敏感比较：快照读取方（结果页/列表控制器）传的是描述符里
+  /// 的原始 key，而修复前的令牌 `k` 段曾被写成小写；两者必须视为同一源，否则
+  /// `custom_js_Komiic` 的快照会被静默判成「续页已失效」。
   String? mintContinuationFromRaw({
     required String raw,
     required String sessionId,
@@ -437,7 +525,7 @@ class ExploreRegistry {
   }) {
     final decoded = _codec.decode(raw);
     if (decoded == null) return null;
-    if (decoded.sourceKey != sourceKey ||
+    if (_normalizeKey(decoded.sourceKey) != _normalizeKey(sourceKey) ||
         decoded.entryId != entryId ||
         decoded.optionKey != (optionId ?? '') ||
         decoded.categoryKey != _categoryKeyOf(category)) {
@@ -520,6 +608,9 @@ class ExploreRegistry {
     }
     final fingerprint = provider.contextFingerprint;
     final result = await load();
+    // 这里用的是 `resolved.request.sourceKey`（validate 回填的**原始** key）。
+    // providerOf/provider 查找本身大小写不敏感，两种口径都能命中；但启用回调
+    // 走 `ComicSource.find` 精确匹配，所以下面必须传原始 key。
     final current = providerOf(resolved.request.sourceKey);
     final currentLoggedIn = current?.isLoggedIn ?? false;
     if (current != null &&
@@ -530,7 +621,7 @@ class ExploreRegistry {
         ExploreError(ExploreErrorCode.loginRequired, '登录状态已变化，请重新登录'),
       );
     }
-    if (!_enabled(resolved.request.sourceKey) ||
+    if (!_enabled(provider.descriptor.sourceKey) ||
         !identical(current, provider) ||
         currentLoggedIn != loggedIn ||
         current?.contextFingerprint != fingerprint) {

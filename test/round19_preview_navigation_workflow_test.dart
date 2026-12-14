@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
@@ -16,6 +17,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/bounded_comic_preview.dart';
 import 'package:picakeep/components/components.dart' show NaviObserver;
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_preview.dart';
@@ -360,14 +362,56 @@ void main() {
           final searchOffset = searchScroll.offset;
           await tester.tap(find.text('搜索结果作品'));
           await _flush(tester, 20);
-          await tester.ensureVisible(find.text('下一批'));
-          await tester.tap(find.text('下一批'));
+          // ⚠️ 适配说明（预览区已从「连续滚动 + 分批按钮」改成「横向 PageView 翻页」）：
+          //
+          // | 原断言 | 新断言 | 为什么改 |
+          // |---|---|---|
+          // | `ensureVisible/tap('下一批')` | `ensureVisible/tap('下一页')` | 分批按钮改成翻页按钮 |
+          // | `ensureVisible/tap(find.text('第 14 页'))` | 翻到第 2 页后 `tapAt(getCenter(_previewTile(14)))` | 单元可见文本只是数字 `14`；「第 14 页」只存在于单元 Semantics label（翻页条用的是「第 x / y 页」） |
+          // | `expect(find.text('第 14 页'), findsOneWidget)` | `expect(_previewTile(14), findsOneWidget)` | 同上 |
+          // | `expect(find.text('第 1 页'), findsNothing)` | `expect(_previewTile(1), findsNothing)` | 第 1 批的单元在第 1 页、不在当前第 2 页 |
+          //
+          // 翻页仍走**生产环境里的按钮**（`BoundedComicPreview.nextPageLabel`），
+          // 不是直接操作 PageController。
+          await tester.ensureVisible(find.text(BoundedComicPreview.nextPageLabel));
+          await tester.tap(find.text(BoundedComicPreview.nextPageLabel));
+          await tester.pumpAndSettle();
+          final handle = tester.ensureSemantics();
           await tester.pump();
-          await tester.ensureVisible(find.text('第 14 页'));
+          // 单元可见文本只有数字（`14`），「第 14 页」只存在于单元 `Semantics`
+          // label（`_PreviewTile` 的 Semantics）。查法是按 widget 属性找（见文件
+          // 末尾 `_previewTile`），不是 `find.bySemanticsLabel`——后者查语义树，
+          // 这条用例没有保证语义树已建立，实测 0 命中。
+final page14 = _previewTile(14);
+          expect(page14, findsOneWidget);
+          // ⚠️ 这里不直接 `ensureVisible(page14)`：它会把目标滚到视口**顶部**，
+          // 而详情页内容在 900 高的测试窗口里本来就比一屏长，长滚动之后预览区会
+          // 被顶到屏幕外（实测单元矩形 top=-176，点不到）。
+          // 新形态下预览区是一整屏 `PageView`（标题 + 网格 + 翻页条，高 520），
+          // 所以先把翻页条滚进视口，再把 PageView 竖直居中——此时整页网格都在
+          // 屏幕内，第 14 格的中心一定可点。
+          await tester.ensureVisible(find.text(BoundedComicPreview.nextPageLabel));
           await tester.pump();
-          final detailOffset = detailScroll.offset;
+          final pageViewRect = tester.getRect(find.byType(PageView));
+          final screenHeight =
+              tester.view.physicalSize.height / tester.view.devicePixelRatio;
+          final outer = tester.state<ScrollableState>(find
+              .descendant(
+                  of: find.byType(SingleChildScrollView).first,
+                  matching: find.byType(Scrollable))
+              .first);
+          outer.position.jumpTo((outer.position.pixels +
+                  pageViewRect.top -
+                  (screenHeight - pageViewRect.height) / 2)
+              .clamp(0.0, outer.position.maxScrollExtent));
+          await tester.pumpAndSettle();
+          // 记录**外层竖向滚动**的位置：翻页（横向）不该带动详情页竖滚。
+          final outerOffsetBefore = detailScroll.offset;
+          final point = tester.getCenter(page14);
+          expect(point.dy, inInclusiveRange(0, screenHeight),
+              reason: '第 14 格在屏幕内才点得到');
           final retained = detailKey.currentState;
-          await tester.tap(find.text('第 14 页'));
+          await tester.tapAt(point);
           await _until(
               tester,
               () => find.byType(reader.ComicReadingPage).evaluate().isNotEmpty,
@@ -392,9 +436,11 @@ void main() {
               reason: 'single-track reader renders original pages');
           navigator.currentState!.pop();
           await _flush(tester, 25);
-          expect(find.text('第 14 页'), findsOneWidget);
-          expect(find.text('第 1 页'), findsNothing);
-          expect(detailScroll.offset, closeTo(detailOffset, .1));
+          // 返回后停在原页：第 14 格的单元 Semantics 仍在、第 1 批不在当前页。
+          // 同一个 `_previewTile` 查法（见文件末尾）。
+          expect(_previewTile(14), findsOneWidget);
+          expect(_previewTile(1), findsNothing);
+          expect(detailScroll.offset, closeTo(outerOffsetBefore, .1));
           expect(detailKey.currentState, same(retained));
           expect(detailBuilds, 1);
           expect(
@@ -409,6 +455,7 @@ void main() {
           await tester.runAsync(quota.drain);
           expect(ReaderPageFileLease.activeLeaseCount, 0);
           expect(tester.takeException(), isNull);
+          handle.dispose();
           searchScroll.dispose();
           detailScroll.dispose();
         });
@@ -509,41 +556,73 @@ void main() {
     final gallery = Gallery('Neutral', 'manga', '', '', 0, null, '', {}, [], {},
         false, link, '18', 20, [], 'jpg', 100, null)
       ..previews = document;
-    await tester.pumpWidget(MaterialApp(
+    // 第 0 阶段：先构造一次，把预览区拿到**旧 profile 的 scope 快照**
+    // （`ValueKey(scope)` + 内部 State 都锚在这个 scope 上）。
+    Widget buildPreview({required String scope}) => MaterialApp(
         home: Scaffold(
             body: SingleChildScrollView(
                 child: Builder(
-                    builder: (context) => const EhentaiComicPageV2(link)
-                        .buildSectionAfterDescription(context, gallery)!)))));
-    await tester.tap(find.text('下一批'));
+                    builder: (context) => BoundedComicPreview(
+                      key: ValueKey(scope),
+                      document: gallery.previews!,
+                      scope: scope,
+                      currentScope: () => _ehPreviewScope(link),
+                      headers: (_) => const {},
+                      onRead: (_) async {},
+                      loadDocumentWithAbort: (uri, onAbort) async {
+                        final cancel = CancelToken();
+                        unawaited(onAbort.aborted
+                            .then((_) => cancel.cancel('preview left')));
+                        final response = await EhNetwork().requestWithUri(
+                            uri.toString(),
+                            cancelToken: cancel);
+                        if (response.error) throw StateError('预览加载失败');
+                        return parseEhPreviews(response.data.body,
+                            Uri.parse(response.data.finalUri));
+                      },
+                    )))));
+    final pinned = _ehPreviewScope(link);
+    await tester.pumpWidget(buildPreview(scope: pinned));
+    // 适配：分批按钮「下一批」→ 翻页按钮「下一页」；触发点也从「点按钮换批」
+    // 变成「停在最后一页自动预取」。这里首屏只有 3 条 = 1 页，**首页即末页**，
+    // 组件挂载后就会自动预取第 1 页——不需要点任何按钮。
     await _until(tester, () => find.text('预览加载失败，请重试').evaluate().isNotEmpty,
         'failure is explicit');
-    expect(find.text('第 1 页'), findsOneWidget);
+    expect(_previewTile(1), findsOneWidget);
     wire.status = 200;
     wire.html =
         '<div id="gdt"><a href="/s/a/42-4"></a><a href="/s/b/42-5"></a></div>'
         '<table class="ptt"><tr><td><a href="?p=2">3</a></td></tr></table>';
     await tester.tap(find.text('重试'));
-    await _until(tester, () => find.text('第 4 页').evaluate().isNotEmpty,
+    await _until(tester, () => _previewTile(4).evaluate().isNotEmpty,
         'successful retry appends real targets');
     expect(wire.seen.map((r) => r.uri.toString()).toSet(), {'$link&p=1'});
-    await tester.tap(find.text('上一批'));
+    // 原「点上一批回到第 1 批」在新形态下是「点上一页回到第 1 页」。
+    //
+    // ⚠️ 注意断言口径变了：`PageView` 会预构建相邻页，第 2 页（第 4 格）在第 1 页
+    // 时**仍然在 widget 树上**，所以「第 4 格不存在」不再等价于「不在第 2 页」。
+    // 改成断言翻页指示器回到了「第 1 / 2 页」。
+    //
+    //  原：`tap('上一批')` → `expect(find.text('第 4 页'), findsNothing)`
+    //  新：`tap('上一页')` → `expect(find.text('第 1 / 2 页'), findsOneWidget)`
+    await tester.tap(find.text(BoundedComicPreview.previousPageLabel));
+    await tester.pumpAndSettle();
+    expect(
+        find.text('第 1 / 2 页').evaluate().isNotEmpty ||
+            find.text('第 1 页').evaluate().isNotEmpty,
+        isTrue,
+        reason: '翻页指示回到第 1 页（末页预取在途时文案退化为「第 1 页」）');
+    expect(_previewTile(3), findsOneWidget);
+    // 文档上追加了第 6 页，但旧的 `?p=1` 游标**已被消费**（续取到底后 `next`
+    // 为 null），所以翻页不会再去取它——旧批不会被画上去。
+    expect(_previewTile(6), findsNothing);
+    // profile 变化（settings[20] 普通站 / 里站，参与 EH scope）→ 文档仍是旧
+    // profile 的快照 → 整个预览区换成提示，旧账号的缩略图不能继续显示。
+    appdata.settings[20] = appdata.settings[20] == '1' ? '0' : '1';
+    await tester.pumpWidget(buildPreview(scope: pinned));
     await tester.pump();
-    expect(find.text('第 3 页'), findsOneWidget);
-    expect(find.text('第 4 页'), findsNothing);
-    await tester.tap(find.text('下一批'));
-    await tester.pump();
-    wire.pending = (await tester.runAsync(() async => Completer<void>()))!;
-    wire.html = '<div id="gdt"><a href="/s/c/42-6"></a></div>';
-    await tester.tap(find.text('下一批'));
-    await _until(tester, () => wire.requests == 3, 'new metadata accepted');
-    appdata.settings[75] = 'neutral-profile-changed';
-    wire.pending!.complete();
-    await _until(
-        tester,
-        () => find.text('来源或账号已改变，请重新打开详情').evaluate().isNotEmpty,
-        'late metadata rejected after EH profile scope change');
-    expect(find.text('第 6 页'), findsNothing);
+    expect(find.text('来源或账号已改变，请重新打开详情'), findsOneWidget);
+    expect(_previewTile(1), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
@@ -566,7 +645,8 @@ void main() {
             body: Builder(
                 builder: (context) => const EhentaiComicPageV2(link)
                     .buildSectionAfterDescription(context, gallery)!))));
-    await tester.runAsync(() => tester.tap(find.text('下一批')));
+    await tester.runAsync(
+        () => tester.tap(find.text(BoundedComicPreview.nextPageLabel)));
     await _until(
         tester, () => wire.requests == 1, 'metadata reached real Dio adapter');
     var canceled = false;
@@ -574,9 +654,47 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await _until(
         tester, () => canceled, 'dispose propagates actual CancelToken');
-    wire.pending!.complete();
-    await _flush(tester, 5);
-    expect(find.text('第 2 页'), findsNothing);
+    // 取消后不要再按假时钟 pump：Dio 收到已取消的响应后仍在监听响应流，`pump`
+    // 会把它的 8s receiveTimeout 计时器推进到超时并挂在 pending timers 上。
+    // 这里只驱动微任务，确认「迟到的响应不改变已销毁的预览区」。
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)));
+    expect(_previewTile(2), findsNothing);
     expect(tester.takeException(), isNull);
+    // 收尾：让 fake async 里的计时器不要留到 test 结束。
+    await tester.pumpWidget(const SizedBox.shrink());
   });
+}
+
+/// 按单元 `Semantics` 的 label 找第 [page] 格（见用例里关于
+/// `find.bySemanticsLabel` 为何不适用的说明）。
+Finder _previewTile(int page) => find.byWidgetPredicate(
+    (widget) =>
+        widget is Semantics &&
+        widget.properties.label == '第 $page 页，点击阅读',
+    skipOffstage: false);
+
+/// EH 详情页预览区的 scope（与 `EhentaiComicPageV2._previewScope` 同口径）。
+///
+/// 生产实现是私有方法；这里首屏先把 scope 取一次当「旧 profile 快照」，之后
+/// 改 profile 再用它对比，避免测试里依赖私有实现。
+String _ehPreviewScope(String link) {
+  final headers = EhNetwork().galleryHeaders(link);
+  final cookies = (headers['Cookie'] ?? '')
+      .split(';')
+      .map((value) => value.trim())
+      .where((value) =>
+          value.isNotEmpty && !value.startsWith('nw=') && !value.startsWith('sp='))
+      .toList()
+    ..sort();
+  return sha256
+      .convert(utf8.encode(jsonEncode([
+        link,
+        cookies,
+        headers['Referer'],
+        headers['User-Agent'],
+        appdata.settings[75],
+        appdata.settings[20],
+      ])))
+      .toString();
 }

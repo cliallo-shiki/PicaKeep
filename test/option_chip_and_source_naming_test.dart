@@ -7,7 +7,7 @@
 // 2. `resolveCustomSourceDisplayName`：「自定-」前缀已去掉、只在真撞名时加 `(JS)`；
 // 3. `SearchOptionDeclaration`：从真实 venera 源形态解析 → `SearchPageData.searchOptions`；
 // 4. `encodeSearchOptionArgument` / `decodeSearchOptionArgument`：`'mr'` ↔ `'["mr"]'`；
-// 5. `resolveSelectedSearchSourceKeys`：空配置 = 全部、只保留仍然存在的源；
+// 5. （原可见性纯函数已删除，见文件末尾说明）
 // 6. 搜索源管理页：勾选 / 取消勾选真正写进 `ComicSourceSettings.pageOrder['search']`。
 //
 // ## 为什么用真实源原文
@@ -24,7 +24,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/search_option_list.dart';
 import 'package:picakeep/components/option_chip.dart';
-import 'package:picakeep/pages/online_search/online_search_logic.dart';
 
 void main() {
   group('OptionChip 几何与语义', () {
@@ -135,8 +134,7 @@ void main() {
     });
   });
 
-  group('resolveCustomSourceDisplayName：去「自定-」前缀 + 撞名', () {
-    test('不撞名时直接用源自己声明的名字（没有「自定-」）', () {
+  group('resolveCustomSourceDisplayName：去「自定-」前缀 + 撞名', () {    test('不撞名时直接用源自己声明的名字（没有「自定-」）', () {
       expect(
         resolveCustomSourceDisplayName('包子漫画', takenNames: {'Picacg'}),
         '包子漫画',
@@ -360,35 +358,9 @@ void main() {
     });
   });
 
-  group('resolveSelectedSearchSourceKeys：搜索源可见性', () {
-    test('没配置过（空列表）= 全部显示', () {
-      expect(
-        resolveSelectedSearchSourceKeys(
-          configured: const [],
-          available: const ['picacg', 'ehentai', 'custom_js_jm'],
-        ),
-        {'picacg', 'ehentai', 'custom_js_jm'},
-      );
-    });
-
-    test('配置里残留的已卸载源不会凭空复活', () {
-      expect(
-        resolveSelectedSearchSourceKeys(
-          configured: const ['picacg', 'gone_source'],
-          available: const ['picacg', 'ehentai'],
-        ),
-        {'picacg'},
-      );
-    });
-
-    test('配置里一个有效源都没有时回落成全部（不让页面空着）', () {
-      expect(
-        resolveSelectedSearchSourceKeys(
-          configured: const ['gone_a', 'gone_b'],
-          available: const ['picacg'],
-        ),
-        {'picacg'},
-      );
-    });
-  });
+  // 原「resolveSelectedSearchSourceKeys：搜索源可见性」3 例已移除：
+  // 2026-12-11 起搜索源改为「顺序（pageOrder）与勾选（pageVisibility）分离」，
+  // 那个白名单语义的函数已删除。可见性语义改由
+  // `online_search_option_list_pipeline_test.dart` 的「搜索源管理」组覆盖
+  // （那里有 App.init + appdata，能真实操作 config）。
 }

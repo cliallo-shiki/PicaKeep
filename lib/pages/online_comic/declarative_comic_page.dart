@@ -148,6 +148,21 @@ class _DeclarativePreviewState extends State<_DeclarativePreview> {
   late String chapter = widget.detail.chapters.keys.first;
   late Future<ComicPreviewDocument> pending =
       widget.runtime.previews(widget.detail.id, chapter);
+
+  /// 同步递增：每换一次文档（切章节 / 重试）换一个 State。
+  ///
+  /// 它**只能**在事件回调里（下拉切换、点重试）自增，绝不能放在 `build` 里：
+  /// 父级每次 notify 都会重建本组件，`build` 里自增会让 key 每次都变 →
+  /// `BoundedComicPreview` 的 State 被销毁重建（连带 PageController 与已翻的页）。
+  void _reload() {
+    setState(() {
+      _documentSerial++;
+      pending = widget.runtime.previews(widget.detail.id, chapter);
+    });
+  }
+
+  int _documentSerial = 0;
+
   @override
   Widget build(BuildContext context) => Column(children: [
         DropdownButton<String>(
@@ -158,25 +173,32 @@ class _DeclarativePreviewState extends State<_DeclarativePreview> {
                 DropdownMenuItem(value: entry.key, child: Text(entry.value))
             ],
             onChanged: (value) {
-              if (value != null) {
-                setState(() {
-                  chapter = value;
-                  pending = widget.runtime.previews(widget.detail.id, chapter);
-                });
-              }
+              if (value == null) return;
+              setState(() {
+                chapter = value;
+                _documentSerial++;
+                pending = widget.runtime.previews(widget.detail.id, chapter);
+              });
             }),
         FutureBuilder<ComicPreviewDocument>(
             future: pending,
             builder: (c, snapshot) {
               if (snapshot.hasError) {
                 return TextButton(
-                    onPressed: () => setState(() => pending =
-                        widget.runtime.previews(widget.detail.id, chapter)),
-                    child: const Text('预览加载失败，重试'));
+                    onPressed: _reload, child: const Text('预览加载失败，重试'));
               }
               if (!snapshot.hasData) return const CircularProgressIndicator();
+              // 预览区自己是 box（横向 PageView，高度固定、自己管横向滚动），
+              // 直接放进 Column 即可。**不要**再套 `CustomScrollView(slivers:)`：
+              // 那会要求子节点是 sliver，box 塞进去布局期就抛
+              // 「A RenderSliver expected a RenderSliver child」。
               return BoundedComicPreview(
-                  key: ValueKey((widget.runtime.scope, chapter)),
+                  // State 内快照了条目列表与分页游标：换文档必须换 State。
+                  key: ValueKey((
+                    widget.runtime.scope,
+                    chapter,
+                    _documentSerial,
+                  )),
                   document: snapshot.data!,
                   scope: widget.runtime.scope,
                   currentScope: () => DeclarativeSources.isTaskCurrent(
@@ -186,22 +208,20 @@ class _DeclarativePreviewState extends State<_DeclarativePreview> {
                       ? widget.runtime.scope
                       : 'disabled',
                   headers: (_) => const {},
-                  loadThumbnail: (uri, abort) => widget.runtime.loadImage(
-                      uri.toString(),
-                      abortSignal: abort,
-                      maximumBytes: 8 * 1024 * 1024),
+                  loadThumbnail: (uri, abort) =>
+                      widget.runtime.loadImage(uri.toString(),
+                          abortSignal: abort,
+                          maximumBytes: 8 * 1024 * 1024),
                   onRead: (page) async {
                     await History.ensureForLocalRead(
                         target: declarativeReference(
                             widget.runtime.installationId, widget.detail.id),
-                        type:
-                            HistoryType(widget.runtime.definition.key.hashCode),
+                        type: HistoryType(
+                            widget.runtime.definition.key.hashCode),
                         title: widget.detail.title,
                         subtitle: widget.detail.subTitle,
                         cover: widget.detail.cover,
-                        ep: widget.detail.chapters.keys
-                                .toList()
-                                .indexOf(chapter) +
+                        ep: widget.detail.chapters.keys.toList().indexOf(chapter) +
                             1);
                     if (!c.mounted) return;
                     await Navigator.of(c).push(AppPageRoute(

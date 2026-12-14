@@ -268,3 +268,47 @@ venera 的 `search.load(keyword, options, page)` 第二参是 **`string[]`**。�
 
 - `multi-select` 的真值以 JSON 数组字符串提交给源（`'["0","1"]'`），与 venera `encodeSearchOptionArgument` 同口径；**单值老入口只能回放其中一个值**（见 §9.3）。
 - 探测失败会缓存「空结果」到本次会话结束（不重试），下次冷启动会再试——这是有意取舍：避免搜索页每次重建都去撞同一个失败的源。
+
+## 10. 搜索源排序（2026-12-11 追加）
+
+**问题**：搜索源管理页只能勾选 / 取消勾选，**不能调整顺序**。`ComicSourceSettings.pageOrder['search']` 本身就是有序列表（`searchableSources` 按它排序），但页面上没有任何入口能改这个顺序——用户想让自己常用的源排在目标列表前面时无路可走。用户要求：加排序功能，用**长按排序图标**的方式，图标放在勾选框左边（截图橙框位置）。
+
+**方案**：
+
+- 列表从 `CheckboxListTile` 换成 `ListTile` + `trailing: Row[拖拽手柄图标, Checkbox]`，手柄是 `Icons.drag_handle`，**位置在勾选框左边**（用户截图橙框处）。**起拖热区是整个条目**：`ReorderableDelayedDragStartListener` 包整行（长按条目任意处即可拖动），手柄图标只是视觉提示、不单独接手势。`ReorderableListView.builder` + `buildDefaultDragHandles: false`。
+- **每一行都能拖**（`enabled: !_saving`），不分勾没勾选——顺序与勾选是**两件独立的事**，用户可能想先把位置排好再决定勾不勾。
+- 顺序算法**复用** `foundation/template_field_order.dart` 的 `reorderTemplateFieldOrder`（27 号 / 32 号主题已经用同一份，`onReorder` 的「移除前索引」语义坑只在一个地方守着）。
+- 拖动后**先本地生效再落盘**：`_draggedOrder` 暂存新顺序并立即 `setState`，`saveConfig` 完成后清空、顺序回到 config。否则保存期间那次 rebuild 会把列表闪回旧顺序。
+
+### 10.1 关键修正：顺序与勾选必须分开存（2026-12-11 用户反馈）
+
+**第一版做错了**：把 `pageOrder['search']` 当**白名单**（在列表里 = 勾选），渲染成「已选在前、未选在后」两段。用户实际使用时发现：**取消勾选后这一项立刻跳到下半区去了**，而他的心智是「只是不显示，位置还在那儿，重新勾上应该回到原位」。
+
+于是改成与「关联页面管理」三个分区**同一套结构**：
+
+| 语义 | 存储 | 缺省 |
+|---|---|---|
+| 源的先后 | `pageOrder['search']`（全部候选源的 key，**与勾不勾选无关**） | 注册顺序 |
+| 是否显示 | `pageVisibility['search/<key>']`（`false` = 不勾选） | `true`（全部显示） |
+
+- 页面单列一序：`pageOrder` 里的 key + 不在其中的按注册顺序追加，**不再分已选/未选两段**。
+- 取消勾选只翻一个 bool，`pageOrder` 一字不改 → 位置不动、重新勾上回原位。
+- `searchableSources` 改为 `listedSources` ∩ 声明了搜索能力 ∩ `isPageVisible('search', key)`，再按 `pageOrder` 排序。
+- 「全部显示」按钮改为**清掉 `pageVisibility` 的 `search/` 前缀项**（= 全部勾选），**保留 `pageOrder`**——用户点它想显示全部，不是想重置排好的顺序。
+- 删除了 `resolveSelectedSearchSourceKeys`（白名单语义的纯函数，不再需要）；它原来的 3 条用例改由 `online_search_option_list_pipeline_test.dart` 的「顺序与勾选分离」组覆盖。
+
+**验收**：
+
+- `dart analyze lib` → **No issues found!**
+- `test/search_sources_sort_test.dart` **7 例**（全部真实长按拖动，非降级断言）：
+  1. 每一行都有 `Icons.drag_handle`、listener `enabled == true`、`index` 与行位置一致；
+  2. **取消勾选：手柄仍在、行序完全不变、`pageOrder` 不被改写**，只翻 `pageVisibility`；
+  3. **重新勾上回到原位**（不是追加到末尾）；
+  4. 长按把第 1 行拖到末位 → `pageOrder['search']` 落盘为 `['beta','gamma','alpha']`，列表 UI 同步；
+  5. 拖动只改顺序、不改变勾选集合；
+  6. **未勾选的源也能拖**：把未勾选的 beta 拖到末位 → `pageOrder` 变、beta 仍不勾选、`searchableSources` 仍不含它；
+  7. 搜索页 `searchableSources` 顺序与管理页顺序逐项一致。
+- `test/online_search_option_list_pipeline_test.dart` 的「顺序与勾选分离」组 **8 例**：默认全部可见、取消勾选不改写 `pageOrder`、重新勾上回原位、按 `pageOrder` 排、残留已卸载源被忽略、点条目取消只翻可见性、取消后条目仍在原位、最后一源不可取消、「全部显示」清可见性但保留顺序。
+- 合并跑本主题相关测试：`option_chip_and_source_naming` 25 + `online_search_option_list_pipeline` 18 + `online_search_multi_group_form` 6 + `r18_source_visibility_pages` 6 + `search_sources_sort` 7 = **62 例全绿**；`round19_search_accessibility_workflow` **30 例全绿**。
+
+**测试里记下的控件语义坑**：`ReorderableListView` 要求被拖项**顶端越过最后条目底边**才会把 `newIndex` 落到 `itemCount`，所以「拖到第 3 行位置」的实际位移要取 `3.5 × 行高`；按 `2 × 行高` 只会得到相邻交换。这是控件索引语义，不是页面缺陷（helper 里已注释）。

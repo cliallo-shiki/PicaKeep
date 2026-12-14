@@ -5,12 +5,15 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:picakeep/comic_source/favorite_data.dart';
+import 'package:picakeep/comic_source/js_source/load_outcome.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/models.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
 import 'package:picakeep/comic_source/js_source/search_option_list.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/comic_source/js_source/storage_handlers.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/custom_source_order.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
@@ -159,20 +162,35 @@ class ComicSource {
   }
 
   /// JS 源详情页入口：`comicPageBuilder` 同步而首次建引擎要 await，故用 FutureBuilder
-  /// 承接；引擎已建时直接渲染，初始化失败给错误页而不是白屏。
+  /// 承接；引擎已建时直接渲染，初始化失败给**带原因**的错误页而不是白屏。
   ///
   /// 公开：历史重开等**不走 ComicSource 注册表**的入口也要按 jsKey 直接构造详情页。
+  ///
+  /// ## 为什么错误页不再只写「JS 源初始化失败」
+  ///
+  /// 引擎取不到有三种真相：源没装、这个引擎跑不了这个源、这次没建起来。一句
+  /// 「初始化失败」既说不出病因，也给不出出路——用户只能反复重进同一页。
+  /// 现在由 `acquireJsRuntime` 归因，错误页展示原因 + 可执行出路。
   static OnlineComicPageBuilder jsComicPageBuilderFor(String jsKey) => (comic) =>
-      FutureBuilder<JsSourceRuntime?>(
-        future: JsSources.runtimeFor(jsKey),
+      FutureBuilder<JsRuntimeOutcome>(
+        future: acquireJsRuntime(jsKey),
         builder: (context, snapshot) {
-          final runtime = snapshot.data ?? JsSources.runtimes[jsKey];
+          final runtime =
+              snapshot.data?.runtimeOrNull ?? JsSources.runtimes[jsKey];
           if (runtime == null) {
             return Scaffold(
               appBar: AppBar(),
               body: snapshot.connectionState == ConnectionState.waiting
                   ? const Center(child: CircularProgressIndicator())
-                  : const Center(child: Text('JS 源初始化失败')),
+                  : Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          jsRuntimeFailureMessage(snapshot.data),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
             );
           }
           return JsComicPage(runtime, comic.id);
@@ -204,10 +222,20 @@ class ComicSource {
     final prefixedKey = jsSourceKeyOf(jsKey);
 
     /// 调源自己的 account 方法；源没实现该方法时返回 null。
+    ///
+    /// ## 为什么必须把「引擎取不到」与「源没这个方法」分开
+    ///
+    /// 两条路过去都返回 null，于是调用方（`login` 的兜底分支）只能猜：它先问
+    /// `account.login` 在不在，再问 `loginWithWebview` 在不在——而这两个探测
+    /// 同样会因引擎取不到而返回 false，最终落进最后一句「该源不支持账号密码
+    /// 登录」。**对一个只是引擎没起来的源，这是彻底错误的结论**：用户明明知道
+    /// 自己有一阵能登（紳士漫畫就是账密源），现在却被告诉"这个源不支持密码登录"，
+    /// 自然会去猜"是不是没登录的问题"。
+    ///
+    /// 所以这里把「引擎取不到」抛成带原因的异常，由 `login` 分支如实呈现。
     Future<Object?> callAccount(String method,
         [List<Object?> args = const []]) async {
-      final runtime = await JsSources.runtimeFor(jsKey);
-      if (runtime == null) return null;
+      final runtime = await requireJsRuntime(jsKey);
       final path = 'account.$method';
       if (!runtime.host.hasPath('__jsSource', path)) return null;
       runtime.beginOperation();
@@ -238,11 +266,32 @@ class ComicSource {
     // [accountCapabilityFor] 在用户打开它的登录入口时补上（只建那一个源的引擎）。
     final declared = JsSources.index[jsKey]?.account;
 
-    return AccountConfig(
+    // ⚠️ `AccountConfig` 里的回调必须读 `ComicSource.sources` 上**当前那一条**
+    // [ComicSource] 的 `account`，不能闭包捕获构造时的那一份：
+    // `refreshJsSourceRegistrations` 会 remove 后重新 add 同名源（装/卸源、搜索选项
+    // 变化都会触发），旧实例上的配置就成了孤儿。登录页拿着新实例去提交，走的却是
+    // 旧闭包，界面上什么都没发生——这类「点了没反应」最难查。
+    // `late final` 让它在**第一次真正调用时**才绑定，那时注册表已经稳定。
+    late final AccountConfig config;
+    config = AccountConfig(
       login: (username, password) async {
+        // 只有在源真的声明了 `account.login` 时才会有登录页把账密交过来（判据在
+        // `buildLoginFormPlan`）。万一别的入口绕过它推了一份账密，这里如实说明是
+        // 「入口不对」，而不是把它当成一次登录失败——这正是「误报不能账号密码
+        // 登录」那句话的出处，现在它只在真正走错入口时才会出现。
+        final registeredLogin = ComicSource.find(prefixedKey)?.account?.login;
+        if (registeredLogin != null && !identical(registeredLogin, config.login)) {
+          return const Res.error('该源不支持账号密码登录');
+        }
         final Object? result;
         try {
           result = await callAccount('login', [username, password]);
+        } on JsRuntimeUnavailableException catch (error) {
+          // 引擎都取不到时，绝不能落到下面「该源不支持账号密码登录」的结论去：
+          // 那是**入口判断**的答案，不是**故障**的答案。用户会以为自己的源不支持
+          // 密码登录，其实只是引擎没起来（最常见的是源版本与安装记录不一致，
+          // 重装即可恢复）。这里原样把病因与出路交给登录页。
+          return Res.error(error.userMessage);
         } catch (error) {
           // 源的 login 抛异常时统一转成 Res.error，与其它失败路径契约一致。
           return Res.error('登录失败：$error');
@@ -325,6 +374,22 @@ class ComicSource {
             name: JsSources.index[jsKey]?.name ?? jsKey),
       ),
     );
+    return config;
+  }
+
+  /// 该 JS 源是否声明 `comic.enableTagsTranslate`（详情页标签区据此决定翻不翻）。
+  ///
+  /// 纯内存读索引、不建引擎：调用点在详情页的 build 路径上，不能为一次布尔判断
+  /// 建引擎。索引里没有这一位（老版本装的源 / 源没声明）→ false，即显示原文，
+  /// 与 venera 的缺省值一致；用户重装该源后自动变准。
+  ///
+  /// [prefixedKey] 是注册进 `ComicSource` 的 `custom_js_<key>` 形态
+  /// （页面拿到的 `sourceKey` 就是它）；也接受裸 jsKey，方便运行期直接查。
+  static bool jsTagsTranslateEnabledFor(String prefixedKey) {
+    final jsKey = prefixedKey.startsWith('custom_js_')
+        ? prefixedKey.substring('custom_js_'.length)
+        : prefixedKey;
+    return JsSources.index[jsKey]?.enableTagsTranslate ?? false;
   }
 
   /// 源**实际声明**的账号能力；索引里有安装期元信息时直接返回，没有才现探。
@@ -346,15 +411,24 @@ class ComicSource {
   static Future<JsAccountCapability> accountCapabilityFor(String jsKey) {
     final record = JsSources.index[jsKey];
     final declared = record?.account;
-    // 快路径：安装期已登记，不建引擎。这也是新装源与已重装源的常态。
-    if (declared != null) return Future<JsAccountCapability>.value(declared);
     final installedAtMs = record?.installedAt.millisecondsSinceEpoch ?? 0;
     final cached = _jsCapabilityProbes[jsKey];
     // 同一次安装才复用缓存：重装（installedAt 变）后源的能力声明可能完全变了，
     // 沿用旧结果会让用户装了新版本仍看到上一版的登录入口。
+    //
+    // ⚠️ 快路径判定必须在查缓存**之前**，而且要和缓存走同一个口径：
+    //   1. 缓存先看——否则「老源现探成功」的结果会被下一次调用丢掉，又建一次引擎；
+    //   2. 再看索引里登记的能力——**即使缓存里已经有同一次安装的失败探测结果**。
+    //      失败探测常发生在源还没装载完成时（启动初期、引擎初始化超时），它的结论
+    //      是「读不到」；而索引里那份是安装期读源真实声明得到的，是权威事实。
+    //      过去这里先查缓存，导致一次瞬时失败把「已知的能力」按整次进程盖住：
+    //      登录页此后一律显示「暂时读不到该源的登录方式」。这不报错、不崩，只是
+    //      静态地给出错误结论——最难查的那一类。
     if (cached != null && cached.installedAtMs == installedAtMs) {
       return cached.future;
     }
+    // 权威事实（安装期登记，纯内存索引读取，不建引擎）：新装源与已重装源的常态。
+    if (declared != null) return Future<JsAccountCapability>.value(declared);
     final probe = _probeJsAccountCapability(jsKey);
     final entry = _JsCapabilityProbe(installedAtMs, probe);
     _jsCapabilityProbes[jsKey] = entry;
@@ -384,6 +458,21 @@ class ComicSource {
   static final Map<String, _JsCapabilityProbe> _jsCapabilityProbes =
       <String, _JsCapabilityProbe>{};
 
+  /// 重新安装 / 重试之前必须丢掉的能力探测缓存。
+  ///
+  /// ## 为什么需要它（登录页两个按钮都要用）
+  ///
+  /// [accountCapabilityFor] 的缓存命中优先于**重新探测**，而对「安装期登记了
+  /// `account`，但那份声明是坏的」的源（典型：`Setting not found` 的 jm / wnacg，
+  /// 用户第一次装到的是坏版本），缓存里存的正是那份坏声明。用户重装之后若不丢缓存，
+  /// 登录页下次仍会拿旧结果——重装按钮看起来「没起作用」，用户会以为重装也修不好。
+  ///
+  /// ⚠️ 只影响内存缓存：索引里那份权威声明由「重新安装」负责改写（`installedAt`
+  /// 变了缓存本来也会失效，这里兜住 `installedAt` 恰好相同的边界）。
+  static void forgetJsAccountCapabilityCache(String jsKey) {
+    _jsCapabilityProbes.remove(jsKey);
+  }
+
   /// 探测源的账号能力全貌（**只读结构，不读函数本体**）。
   ///
   /// 与安装期的 `JsSources.install` → `_readAccountCapability` 同一套读法：
@@ -397,6 +486,16 @@ class ComicSource {
   ///
   /// 会建一次引擎（`JsSources.runtimeFor` 首次调用才建），因此**只能**由
   /// [accountCapabilityFor] 在用户操作路径上调。
+  ///
+  /// ## 为什么取引擎走 `acquireJsRuntime` 而不是直接调 `runtimeFor`
+  ///
+  /// 探测失败时登录页要回答的**不是一个布尔值，而是「为什么」**：源没装、源文件
+  /// 被清理、设置声明与安装记录不一致、语法超出引擎、还是这次引擎没建起来。
+  /// `runtimeFor` 把这一切压成 `null`，于是过去登录页只能说「暂时读不到该源的
+  /// 登录方式」——用户不知道该重试还是该重装，也不知道看着的是故障还是源真没声明。
+  /// 归因层（`load_outcome.dart`）是这套判断的唯一出口，这里只把它的结论**原样**
+  /// 装进 [JsAccountCapability.maybe]：文案与「能否重试」都不在这里再加工，否则
+  /// 同一个坏源在登录页与详情页会是两种说法。
   static Future<JsAccountCapability> _probeJsAccountCapability(
       String jsKey) async {
     // 索引里登记过 `account` 能力吗？探测失败时用它缩小猜测范围：没登记过就
@@ -404,23 +503,22 @@ class ComicSource {
     final declaresAccount =
         JsSources.index[jsKey]?.declaredCapabilities.contains('account') ??
             false;
-    JsAccountCapability fallback() =>
-        JsAccountCapability.maybe(declaresAccount: declaresAccount);
-
-    final JsSourceRuntime? runtime;
-    try {
-      runtime = await JsSources.runtimeFor(jsKey);
-    } catch (error) {
-      // runtimeFor 自身已经吞掉初始化异常并返回 null，这里兜一层防它将来改契约。
+    final outcome = await acquireJsRuntime(jsKey);
+    if (outcome is! JsRuntimeReady) {
       LogManager.addLog(
-          LogLevel.warning, 'JS源', '$jsKey 建引擎时抛错，登录能力按未知处理：$error');
-      return fallback();
+        LogLevel.warning,
+        'JS源',
+        '$jsKey 的引擎取不到，无法探测登录能力：${jsRuntimeFailureMessage(outcome)}',
+      );
+      // 两句话都来自归因层：病因+出路整句给用户看，「能否重试」决定登录页给
+      // 「重试」还是「重新安装此源」，两处口径必然一致。
+      return JsAccountCapability.maybe(
+        declaresAccount: declaresAccount,
+        unavailableReason: jsRuntimeFailureMessage(outcome),
+        canRetry: jsRuntimeOutcomeCanRetry(outcome),
+      );
     }
-    if (runtime == null) {
-      LogManager.addLog(
-          LogLevel.warning, 'JS源', '$jsKey 的引擎建不起来，无法探测登录能力');
-      return fallback();
-    }
+    final runtime = outcome.runtime;
     // 探测是一轮「用户操作」：不重置宿主预算会沿用上一次操作累计的调用数与计时，
     // 源初始化较慢时第一次探测就可能被误判「超预算」。
     runtime.beginOperation();
@@ -476,9 +574,17 @@ class ComicSource {
       return capability;
     } catch (error) {
       // 引擎建起来了但读路径失败（源实例被源自己改坏 / 执行超时）。
+      //
+      // 这类失败**不在归因层里**：引擎已经就绪，坏的是"读 account 这一下"，可能
+      // 是源的 account 写成了会抛错的 getter，也可能是一次执行超时。重试确实可能
+      // 好，所以 canRetry 保持缺省的 true；但病因要说清楚，不能笼统说「读不到」。
       LogManager.addLog(
           LogLevel.warning, 'JS源', '$jsKey 探测登录能力失败：$error');
-      return fallback();
+      return JsAccountCapability.maybe(
+        declaresAccount: declaresAccount,
+        unavailableReason: 'JS 源引擎已就绪，但读取它的登录声明时出错（该源可能写坏了自己的 account）',
+        canRetry: true,
+      );
     }
   }
 
@@ -522,14 +628,17 @@ class ComicSource {
   }) async {
     if (!context.mounted) return;
     // 先建引擎：checkStatus / onLoginSuccess 都要在源自己的实例上执行。
-    final runtime = await JsSources.runtimeFor(jsKey);
+    final outcome = await acquireJsRuntime(jsKey);
     if (!context.mounted) return;
-    if (runtime == null) {
+    if (outcome is! JsRuntimeReady) {
+      // 原文案固定「JS 源初始化失败」，对"源没装 / 引擎不支持语法"这类确定性
+      // 缺失是误导（用户会一直重试）。这里按 [jsRuntimeFailureMessage] 如实说。
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('JS 源初始化失败，无法网页登录')),
+        SnackBar(content: Text('${jsRuntimeFailureMessage(outcome)}，无法网页登录')),
       );
       return;
     }
+    final runtime = outcome.runtime;
     await Navigator.of(context, rootNavigator: true).push<void>(
       MaterialPageRoute(
         builder: (_) => JsSourceWebviewLoginPage(
@@ -572,11 +681,15 @@ class ComicSource {
         // 就按不需要登录处理，登录与否交给 JS 源自身（isLogged/account 数据）判断。
         requiresLogin: false,
         account: _jsAccountConfig(jsKey),
+        // 网络收藏：源声明了 `favorites` 就挂 [FavoriteData]，网络收藏页的
+        // `favoriteData != null` 筛选会自动把它列出来（页面一行不用改）。
+        favoriteData: jsFavoriteDataFor(jsKey, displayName),
         comicPageBuilder: jsComicPageBuilderFor(jsKey),
         searchPageData: SearchPageData(
           loadPage: (keyword, page, option) async {
-            final runtime = await JsSources.runtimeFor(jsKey);
-            if (runtime == null) throw StateError('JS 源 $jsKey 初始化失败');
+            // 取不到引擎时抛带原因/出路的异常：搜索结果页原样展示它的
+            // `userMessage`，而不是过去那句只有「初始化失败」四个字的 StateError。
+            final runtime = await requireJsRuntime(jsKey);
             // 无游标的兼容入口只知道单个 option 值：按「单值兜底实参」发，
             // 与改动之前完全一致（`'mr'` → `['mr']`；空选项 → 空数组）。
             final result = await runtime.search(
@@ -606,8 +719,7 @@ class ComicSource {
             final arguments =
                 buildJsSearchArguments(jsOptionGroupsOf(jsKey), query.jsOptions);
             return (page, {bool refresh = false}) async {
-              final runtime = await JsSources.runtimeFor(jsKey);
-              if (runtime == null) throw StateError('JS 源 $jsKey 初始化失败');
+              final runtime = await requireJsRuntime(jsKey);
               final List<Object?> wire;
               if (arguments != null) {
                 wire = arguments;
@@ -632,6 +744,49 @@ class ComicSource {
     };
     sources.removeWhere(
         (s) => s.key.startsWith('custom_js_') && !alive.contains(s.key));
+
+    // 按用户保存的顺序重排已注册的 JS 自定源（108 计划）。
+    //
+    // ## 为什么在注册表这一层排，而不是只排两个页面
+    //
+    // `sources` 是**全局**注册表，搜索源列表 / 探索页 tab / 收藏源选择 / 账号页
+    // 都从它取顺序。用户点「排序自定源」时理解的是「自定源的显示顺序」，若只在
+    // 漫画源页 / 账号页生效，他去搜索页会发现还是安装顺序——同一份设置在不同
+    // 页面表现不同，比不提供排序更困惑。所以在注册表层直接排好，页面只消费结果。
+    //
+    // 页面里仍会再过一遍 [CustomSourceOrder.apply]：那是防御，挡
+    // `refreshJsSourceRegistrations` 之外的注册路径（声明式源热注册、测试宿主
+    // 直接往 `sources` 塞源），保证即使没走本函数，两页也按同一份顺序显示。
+    //
+    // ## 只动 JS 自定源
+    //
+    // `keyOf` 对内置源与声明式源返回 null，[CustomSourceOrder.apply] 会把这些
+    // 条目**原样留在原位**：内置源的顺序是产品硬约束，声明式源是另一条链路，
+    // 都不该被这个排序按钮影响。
+    applyCustomSourceOrderToRegistrations();
+  }
+
+  /// 按用户保存的顺序**原地重排**已注册的 JS 自定源。
+  ///
+  /// * 内置源 / 声明式源位置不动，只重排 `custom_js_*` 子集；
+  /// * **原地写回**（逐位 `sources[i] = ...`）而不是换一个新 List：`sources` 被
+  ///   多处持有引用（`listedSources`、页面、后台任务都直接读它），换实例会让
+  ///   那些引用继续看到旧顺序；
+  /// * 只改元素次序，不增删条目、不碰任何源对象的状态，所以正在进行的下载 /
+  ///   收藏 / 阅读不受影响（它们持有源对象本身，不是下标）。
+  ///
+  /// 公开给「排序自定源」页：用户拖动松手后调它让全局注册表立刻生效；
+  /// 启动与装/卸源路径由 [refreshJsSourceRegistrations] 末尾调用，天然覆盖。
+  static void applyCustomSourceOrderToRegistrations() {
+    final ordered = CustomSourceOrder.apply(
+      sources,
+      (source) => jsKeyOfSourceKey(source.key),
+    );
+    assert(ordered.length == sources.length,
+        '自定源排序只能重排、不能增删条目（${ordered.length} != ${sources.length}）');
+    for (var i = 0; i < ordered.length && i < sources.length; i++) {
+      sources[i] = ordered[i];
+    }
   }
 
   static ComicSource? find(String key) {
@@ -672,9 +827,85 @@ class ComicSource {
   static List<SearchOptionGroup> jsOptionGroupsOf(String jsKey) {
     final declared = JsSources.index[jsKey]?.declaredSearchOptions;
     if (declared != null && declared.isNotEmpty) {
-      return SearchOptionDeclaration.toOptionGroups(declared);
+      return _translateOptionGroups(
+          jsKey, SearchOptionDeclaration.toOptionGroups(declared));
     }
-    return _jsOptionGroups[jsKey] ?? const <SearchOptionGroup>[];
+    return _translateOptionGroups(
+        jsKey, _jsOptionGroups[jsKey] ?? const <SearchOptionGroup>[]);
+  }
+
+  /// 把选项组里的**源声明文案**（组标题 + 每个选项的显示文本）过一遍该源的
+  /// `translation` 表，与 venera `search_page.dart:531/539` 的 `.ts(sourceKey)` 同口径。
+  ///
+  /// 只翻译展示层：`SearchOption.value`（真正传给源的参数）原样保留——翻译表
+  /// 的键是英文**显示文本**，值可能是 `&sort=...` 这类查询串，绝不能动。
+  /// 没有翻译表时直接返回原列表，不为每个源构造一份新对象。
+  static List<SearchOptionGroup> _translateOptionGroups(
+      String jsKey, List<SearchOptionGroup> groups) {
+    if (groups.isEmpty || JsSources.index[jsKey]?.translations == null) {
+      return groups;
+    }
+    return [
+      for (final group in groups)
+        SearchOptionGroup(
+          label: JsSources.translateSourceText(jsKey, group.label),
+          type: group.type,
+          options: <String, String>{
+            for (final entry in group.options.entries)
+              entry.key: JsSources.translateSourceText(jsKey, entry.value),
+          },
+          defaultValue: group.defaultValue,
+        ),
+    ];
+  }
+
+  /// 某 JS 源的网络收藏数据；源没有可用的 `favorites` 能力时返回 null。
+  ///
+  /// ## 判定顺序（三态，与 `JsSourceRecord.favorites` 的注释一致）
+  ///
+  /// 1. 索引里**有**结构且 `canList == true` → 直接按它组装（正常路径）；
+  /// 2. 索引里**有**结构但 `canList == false` → 明确没有可用收藏方法，返回 null；
+  /// 3. 索引里**没有**结构（老版本装的源）→ 按能力位给**乐观声明**：能力位声明了
+  ///    `favorites` 就把 `loadComics` / `loadNext` 都当存在，先挂上入口。真正调用
+  ///    时若源没实现，`JsFavoritesRuntime` 会返回「未实现」，用户看到的是明确原因
+  ///    而不是「这个源根本没有网络收藏这个入口」——后者对老源是不可恢复的
+  ///    （用户不会想到要重装）。
+  ///
+  /// ## 为什么这里不建引擎
+  ///
+  /// 本方法在 [refreshJsSourceRegistrations] 里被调用，那是启动路径上的同步代码；
+  /// 为几十个源各建一个 JS 引擎会把启动拖垮。函数本体在第一次打开收藏页时才
+  /// 按固定路径现调（见 `js_source/favorite_data.dart` 的 `buildJsFavoriteData`）。
+  static FavoriteData? jsFavoriteDataFor(String jsKey, String title) {
+    final record = JsSources.index[jsKey];
+    final declaredCapabilities = record?.declaredCapabilities;
+    final declaresFavorites =
+        declaredCapabilities != null && declaredCapabilities.contains('favorites');
+    final declaration = record?.favorites ??
+        (declaresFavorites
+            ? const JsFavoritesDeclaration(
+                hasLoadComics: true,
+                hasLoadNext: true,
+                hasLoadFolders: true,
+                hasAddOrDelFavorite: true,
+              )
+            : const JsFavoritesDeclaration());
+    if (!declaration.canList) return null;
+    final prefixedKey = jsSourceKeyOf(jsKey);
+    return buildJsFavoriteData(JsFavoriteDataSpec(
+      jsKey: jsKey,
+      title: title,
+      declaration: declaration,
+      // 停用的源不应该真的发请求：网络收藏页虽然自己会拦 `isEnabled`，但停用
+      // 状态的判断属于「源能力」的一部分，放这里后它也覆盖批量下载等旁路。
+      enabled: () => ComicSource.find(prefixedKey)?.isEnabled ?? true,
+      onAllFolderIdResolved: (id) {
+        // 记下源自己声明的「全部收藏」folder id（ehentai `-1` / jm `0`）。
+        // 只用来写日志：真正的值由 favorite_data.dart 内部的记忆表维护，
+        // FavoriteData.allFavoritesId 是 final，装不下运行期才发现的值。
+        Log.info('JS源', '$jsKey 的「全部收藏」folder id 是 $id');
+      },
+    ));
   }
 
   /// 探测某 JS 源的选项组；结果进缓存并通知页面重建。失败返回空列表（不抛）。
@@ -1101,9 +1332,13 @@ class AccountConfig {
       LogManager.addLog(LogLevel.warning, 'ComicSource', '解析登录能力失败：$error');
       probed = null;
     }
-    final capability = probed ??
-        JsAccountCapability.maybe(declaresAccount: true);
-    return AccountLoginCapability.fromJs(capability);
+    if (probed != null) return AccountLoginCapability.fromJs(probed);
+    // 解析器没能给出结果（返回 null 或抛错）：这是**我们**这一层看不到病因的情况
+    // （探测层自己的失败已经带着归因文案回来了，不会走到这里）。登录页据此回退到
+    // 通用兜底文案，并保留重试——「不知道」不该被说成确定的事实。
+    return AccountLoginCapability.fromJs(
+      JsAccountCapability.maybe(declaresAccount: true),
+    );
   }
 
   /// 网页登录的打开动作：优先 [openWebviewLogin]（JS 源，吃解析出的能力），
@@ -1129,6 +1364,7 @@ class AccountConfig {
                   capability?.webviewOnLoginSuccess ?? false,
               registerWebsite: capability?.registerWebsite,
               cookieFields: capability?.cookieFields ?? const <String>[],
+              hasCookieValidate: capability?.hasCookieValidate ?? false,
             ),
           );
     }
@@ -1155,6 +1391,10 @@ class AccountLoginCapability {
     this.webviewOnLoginSuccess = false,
     this.registerWebsite,
     this.cookieFields = const <String>[],
+    this.hasCookieValidate = false,
+    this.observed = true,
+    this.unavailableReason,
+    this.canRetry = true,
   });
 
   /// 由 JS 源实际声明的能力映射。
@@ -1168,6 +1408,12 @@ class AccountLoginCapability {
         webviewOnLoginSuccess: capability.hasWebviewOnLoginSuccess,
         registerWebsite: capability.registerWebsite,
         cookieFields: capability.cookieFields,
+        hasCookieValidate: capability.hasCookieValidate,
+        // 这份能力是读源真实声明得到的，还是探测失败时的保守估计。
+        observed: capability.observed,
+        // 探测失败时的病因与能否重试，来自探测层（万亿级源头是归因层的统一文案）。
+        unavailableReason: capability.unavailableReason,
+        canRetry: capability.canRetry,
       );
 
   /// 账密表单该不该显示。
@@ -1184,14 +1430,66 @@ class AccountLoginCapability {
   /// 注册页 URL。
   final String? registerWebsite;
 
-  /// 源声明的 cookie 字段名（暂无 UI，留给将来的「粘贴 cookie」入口）。
+  /// 源声明的 cookie 字段名（顺序即源 `loginWithCookies.validate(values)` 的入参顺序）。
   final List<String> cookieFields;
+
+  /// 源是否声明了 `loginWithCookies.validate`。没有它就无法确认 Cookie 是否有效，
+  /// 登录页据此禁用字段并说明（与 venera `enabled: validateCookies != null` 同义）。
+  final bool hasCookieValidate;
+
+  /// 这份能力是**读源真实声明**得到的（true），还是探测失败时的保守估计（false）。
+  ///
+  /// ## 为什么登录页必须看它
+  ///
+  /// `JsAccountCapability.maybe()` 的保守估计会把账密登录置真（`hasLogin: true`），
+  /// 目的是「别把老源的入口整个藏掉」。但登录页若照着它画账密框，用户填完点提交
+  /// 才会撞上「该源不支持账号密码登录，请改用网页登录」——那正是**错误的入口**。
+  /// 所以登录页只在 `observed == true` 时才画表单，`observed == false` 时如实说
+  /// 「暂时读不到该源的登录方式」并给一条去账号管理页的入口（见 `LoginFormPlan`）。
+  ///
+  /// 内置源（没有解析器）恒为 true：它们的能力是随应用发版的静态事实。
+  final bool observed;
+
+  /// 探测失败时的**病因**（用户可见中文句子）；`observed == true` 时恒为 null。
+  ///
+  /// ## 为什么要携带整句话，而不是在登录页按病因再拼一次
+  ///
+  /// 「引擎取不到」在探索 / 搜索 / 详情 / 登录四处都会出现。若让登录页自己按
+  /// 错误码拼文案，同一件事在不同页面会得到不同说法（用户会以为是两个毛病）。
+  /// 所以这里的值**只可能**来自 `load_outcome.dart` 的 `jsRuntimeFailureMessage`
+  /// （原因 + 出路一整句）：探测层装进来，登录页原样显示，谁都不改写那一句。
+  ///
+  /// 为 null 的两种情形：① 探到了真实声明（`observed == true`）；② 探测层自己
+  /// 也没能归因（老调用路径 / 测试夹具）。后者登录页回退到
+  /// `kUnknownLoginCapabilityNotice`，保证界面永远有话说。
+  final String? unavailableReason;
+
+  /// [unavailableReason] 这条出路**能不能靠重试走通**。
+  ///
+  /// false = 确定性缺失（源没装 / 源文件缺失 / 语法超出引擎 / 设置声明不一致）：
+  /// 重试一万次也一样，登录页必须给「重新安装此源」这类真正有效的动作。
+  /// true = 暂态（引擎忙 / 初始化超时 / 启动装载未完成）：给「重试」。
+  ///
+  /// 默认 true：`observed == true` 时本字段不参与渲染，「暂态」是更安全的缺省
+  /// （多给一次重试不会把用户引向死路，少给一次则会让人无路可走）。
+  final bool canRetry;
 
   /// 是否有网页登录入口。
   bool get hasWebview => (webviewLoginUrl ?? '').isNotEmpty;
 
-  /// 是否一种登录方式都没有（此时登录页只能给出说明）。
-  bool get isEmpty => !supportsPasswordLogin && !hasWebview;
+  /// 是否有 Cookie 登录入口（源声明了字段；没有字段就没有可填的东西）。
+  ///
+  /// 判据只看 `cookieFields` 而不是 `hasCookieValidate`：没有 `validate` 的源仍然
+  /// 能提交（只是确认不了成败），登录页会把字段禁用并说明，而不是把入口整个藏掉。
+  bool get hasCookies => cookieFields.isNotEmpty;
+
+  /// 是否一种**可填的**登录方式都没有（此时登录页只能给出说明或网页登录链接）。
+  ///
+  /// 与 [JsAccountCapability.isEmpty] 的差异是有意的：那个是「源声明里有没有任何
+  /// 账号相关的东西」（含注册页），这里是「这一页有没有表单可画」。混用会把
+  /// 「只有注册页」的源误判成「有登录表单」。
+  bool get isEmpty =>
+      !supportsPasswordLogin && !hasWebview && !hasCookies;
 }
 
 class AccountInfoItem {

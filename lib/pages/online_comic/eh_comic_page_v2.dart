@@ -261,33 +261,37 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
   @override
   Widget? buildSectionAfterDescription(BuildContext context, Gallery data) {
     final scope = _previewScope(data);
+    // 预览区是横向 PageView（一种固定的 box 形态）：基类的 `afterDescription`
+    // 就是 box 插槽，这里**不能再包 `SliverToBoxAdapter`**——那会把一个普通
+    // box 当成 sliver 处理，布局期直接抛「A RenderSliver expected」。
     return BoundedComicPreview(
-        key: ValueKey(scope),
-        document: data.previews ?? const ComicPreviewDocument([]),
-        scope: scope,
-        currentScope: () => _previewScope(data),
-        onRead: (page) => readPreviewPage(context, data, page),
-        headers: (uri) {
-          final headers = EhNetwork().galleryHeaders(data.link);
-          if (uri.host != 'e-hentai.org' &&
-              uri.host != 'exhentai.org' &&
-              !uri.host.endsWith('.exhentai.org') &&
-              !uri.host.endsWith('.e-hentai.org')) {
-            headers.remove('Cookie');
-          }
-          return headers;
-        },
-        loadDocumentWithAbort: (uri, abort) async {
-          if (_previewScope(data) != scope) throw StateError('来源已改变');
-          final cancel = CancelToken();
-          unawaited(
-              abort.aborted.then((_) => cancel.cancel('Preview left detail')));
-          final response = await EhNetwork().requestWithUri(uri.toString(),
-              setNW: appdata.settings[47] == '1', cancelToken: cancel);
-          if (response.error) throw StateError('预览加载失败');
-          return parseEhPreviews(
-              response.data.body, Uri.parse(response.data.finalUri));
-        });
+      key: ValueKey(scope),
+      document: data.previews ?? const ComicPreviewDocument([]),
+      scope: scope,
+      currentScope: () => _previewScope(data),
+      onRead: (page) => readPreviewPage(context, data, page),
+      headers: (uri) {
+        final headers = EhNetwork().galleryHeaders(data.link);
+        if (uri.host != 'e-hentai.org' &&
+            uri.host != 'exhentai.org' &&
+            !uri.host.endsWith('.exhentai.org') &&
+            !uri.host.endsWith('.e-hentai.org')) {
+          headers.remove('Cookie');
+        }
+        return headers;
+      },
+      loadDocumentWithAbort: (uri, abort) async {
+        if (_previewScope(data) != scope) throw StateError('来源已改变');
+        final cancel = CancelToken();
+        unawaited(
+            abort.aborted.then((_) => cancel.cancel('Preview left detail')));
+        final response = await EhNetwork().requestWithUri(uri.toString(),
+            setNW: appdata.settings[47] == '1', cancelToken: cancel);
+        if (response.error) throw StateError('预览加载失败');
+        return parseEhPreviews(
+            response.data.body, Uri.parse(response.data.finalUri));
+      },
+    );
   }
 
   // ── 收藏（平台 + 本地双层）────────────────────────────────────────────────

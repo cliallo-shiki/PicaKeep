@@ -5,6 +5,10 @@
 /// 所有 hashCode 都在运行时用 `String.hashCode` 重算，不写死数值——
 /// `String.hashCode` 跨 Dart SDK 版本不保证稳定。
 ///
+/// 2026-12-11 起另有两条**不可回退**的契约：
+/// - 识别失败也返回非 null（保留 venera 原始 type），导入层必须照常落库；
+/// - 「来源未知」用 [VeneraTypeMapping.isUnknownSource] 标记，不再用 type==null。
+///
 /// 未覆盖 collision 回退分支：`String.hashCode` 的分布不可控，构造一个
 /// `'custom_<key>'.hashCode` 恰好落在 `{0,1,2,3,4,6,7,8,9}` 的 key 极难，
 /// 单测成本不可接受。TODO: 若将来需要覆盖，把 collision 判定抽成可注入 hash
@@ -24,12 +28,21 @@ void _expectMapped(
   expect(mapping.type, type);
   expect(mapping.isBuiltin, isBuiltin);
   expect(mapping.sourceKey, sourceKey);
+  expect(mapping.isUnknownSource, isFalse);
   expect(mapping.skipReason, isNull);
 }
 
-/// 断言：整行跳过，且原因文本与约定完全一致。
-void _expectSkipped(VeneraTypeMapping mapping, String reason) {
-  expect(mapping.type, isNull);
+/// 断言：来源无法识别，但**保留 venera 原始 type**（不再返回 null / 不再丢行）。
+///
+/// 2026-12-11 起「识别失败」不再是「跳过」：`type` 原样保留原始值并落库，
+/// 只有 [VeneraTypeMapping.isUnknownSource] / `skipReason` 标记来源不可识别。
+void _expectUnknownSource(
+  VeneraTypeMapping mapping, {
+  required int rawType,
+  required String reason,
+}) {
+  expect(mapping.type, rawType);
+  expect(mapping.isUnknownSource, isTrue);
   expect(mapping.isBuiltin, isFalse);
   expect(mapping.sourceKey, isNull);
   expect(mapping.skipReason, reason);
@@ -91,10 +104,11 @@ void main() {
       );
     });
 
-    test('M7 旧值 5 在收藏表里不存在 → 整行跳过（不猜成 custom）', () {
-      _expectSkipped(
+    test('M7 旧值 5 在收藏表里不存在 → 保留原值 5（来源未知，但不丢行）', () {
+      _expectUnknownSource(
         mapVeneraFavoriteType(5, const <String>['jm']),
-        '未知旧 type=5（表=收藏）',
+        rawType: 5,
+        reason: '未知旧 type=5（表=收藏）',
       );
     });
   });
@@ -154,10 +168,11 @@ void main() {
       );
     });
 
-    test('M14 旧值 6 在历史表里不存在 → 整行跳过', () {
-      _expectSkipped(
+    test('M14 旧值 6 在历史表里不存在 → 保留原值 6（来源未知，但不丢行）', () {
+      _expectUnknownSource(
         mapVeneraHistoryType(6, const <String>['nhentai']),
-        '未知旧 type=6（表=历史）',
+        rawType: 6,
+        reason: '未知旧 type=6（表=历史）',
       );
     });
   });
@@ -285,21 +300,35 @@ void main() {
     });
   });
 
-  group('无法识别的输入', () {
-    test('M24 收藏：hashCode 不在源 key 目录 → 跳过并说明原因', () {
-      _expectSkipped(
+  group('无法识别的输入（保留原始 type，不丢行）', () {
+    test('M24 收藏：hashCode 不在源 key 目录 → 原样保留大数并说明原因', () {
+      _expectUnknownSource(
         mapVeneraFavoriteType(
           999999,
           const <String>['pixiv', 'jm'],
         ),
-        'type=999999 无法匹配任何已知源 key',
+        rawType: 999999,
+        reason: 'type=999999 无法匹配任何已知源 key',
       );
     });
 
-    test('M25 历史：源 key 目录为空且不是旧枚举 → 跳过', () {
-      _expectSkipped(
+    test('M25 历史：源 key 目录为空且不是旧枚举 → 原样保留', () {
+      _expectUnknownSource(
         mapVeneraHistoryType(123456789, const <String>[]),
-        'type=123456789 无法匹配任何已知源 key',
+        rawType: 123456789,
+        reason: 'type=123456789 无法匹配任何已知源 key',
+      );
+    });
+
+    test('M27 真实包形态：外层哈希不匹配时原始值恰好等于裸 key 哈希', () {
+      // 用户实际数据里 wnacg 的 venera type 是 `'wnacg'.hashCode`；包内没有
+      // `wnacg` 的 .js（或 .data）时反查不到，必须原样保留这个数字。
+      final rawType = 'wnacg'.hashCode;
+      final mapping = mapVeneraFavoriteType(rawType, const <String>['nhentai']);
+      _expectUnknownSource(
+        mapping,
+        rawType: rawType,
+        reason: 'type=$rawType 无法匹配任何已知源 key',
       );
     });
 

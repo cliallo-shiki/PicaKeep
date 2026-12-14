@@ -167,10 +167,18 @@ void main() {
     });
 
     test('声明里根本没有这个键：仍然抛错（不静默返回 null）', () {
+      // 消息前缀必须精确是 `Setting not found: <key>`：归因层
+      // （`load_outcome.dart` 的 `looksLikeStaleSettingDeclaration`）靠它把这类
+      // 失败归成「设置声明与安装记录不一致」并给「重新安装」的出路。
+      // 括号里的诊断后缀（这份记录里有哪些键）是后加的，只用于排查。
       expect(
-          () => load('noSuchSetting'),
-          throwsA(isA<StateError>().having(
-              (error) => error.message, 'message', 'Setting not found: noSuchSetting')));
+        () => load('noSuchSetting'),
+        throwsA(isA<StateError>()
+            .having((error) => error.message, 'message',
+                startsWith('Setting not found: noSuchSetting'))
+            .having((error) => error.message, 'message',
+                contains('apiDomain'))),
+      );
     });
   });
 

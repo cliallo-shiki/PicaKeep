@@ -1,14 +1,262 @@
+// 登录页 —— 全应用**唯一**的登录表单页（内置源的账密表单 + 自定源的全部登录方式）。
+//
+// ## 为什么自定源也用它（2026-12-11 收敛，对齐 venera）
+//
+// 过去自定源（JS 源）的「登录」点进去是一个**方式选择页**
+// （`js_source_login_page.dart`：一行「网页登录」、一行「粘贴 Cookie 登录」），
+// 再点其中一行才进表单。于是同一个「登录」动作在两处形态不同：
+// - venera：漫画源页 → `Log in` → **一页**（`_LoginPage`，账密 / Cookie / 网页链接
+//   在同一页里按源声明组合渲染）；
+// - 内置源（Picacg / JM）：漫画源页 → 直接进账密表单，**没有**选择页；
+// - 我们过去：自定源多出中间那一层，用户也能明显看出「和内置源不一样」。
+//
+// 现在自定源的「登录」直接推开本页，当天能力（[AccountLoginCapability]）一次解析完，
+// 由 [buildLoginFormPlan] 纯函数决定这一页画哪几个区块。
+//
+// ## 三种方式的组合规则（纯函数 [buildLoginFormPlan]，单测直接断言它）
+//
+// | 源声明 | 页面内容 |
+// |---|---|
+// | 只有 `account.login`（jm.js / picacg.js 等） | 账密框 + 「继续」 |
+// | 只有 `loginWithCookies`（Cookie 字段非空） | Cookie 框 + 「继续」 |
+// | 只有 `loginWithWebview`（nhentai.js） | 「通过网页登录」一行，没有表单 |
+// | `login` + `webview`（ccc.js） | 账密框 + 「继续」+「通过网页登录」 |
+// | `webview` + `loginWithCookies`（ehentai.js） | **只有 Cookie 框** +「继续」+「通过网页登录」 |
+// | 什么都没声明 | 一句说明（绝不画表单） |
+// | 探测失败（`observed == false`） | **具体病因** + 可执行按钮（重试 / 重新安装此源）+「账号管理」入口（不按猜测画表单） |
+//
+// ## 探测失败时显示什么（2026-12-11 第二轮）
+//
+// 上一轮把「引擎取不到」拆成了三态（`js_source/load_outcome.dart`），但登录页仍显示
+// 静态的「暂时读不到该源的登录方式」——用户不知道是没装、是源坏了、还是网络问题。
+// 现在 `AccountLoginCapability.unavailableReason`（归因层给的「病因 + 出路」整句）与
+// `canRetry` 一起传进来：
+//
+// | 真实病因 | 显示 | 按钮 |
+// |---|---|---|
+// | 源未安装 / 源文件缺失 / 设置声明与安装记录不一致 | 对应那句病因+出路 | 重新安装此源 |
+// | 语法超出当前 JS 引擎 | 「请更新应用，或换用其它源」 | 重新安装此源（病因句自己说明更新应用） |
+// | 建造超时 / 临时异常 / 启动装载未完成 | 「稍后重试；若持续失败，可重新安装该源」 | 重试 |
+// | 能力读不到但归因层也没给原因 | 兜底 [kUnknownLoginCapabilityNotice] | 无（老形态） |
+//
+// ⚠️ 关键不变量（与 venera 一致）：**Cookie 字段非空时绝不同时画账密框**。
+// 这是 venera `_LoginPage` 里 `if (config.cookieFields == null)` 的那道闸；理由不是
+// 审美——同一个源若两套凭据都能提交，用户会先试一套、失败再试另一套，而这个源
+// 根本没有 `account.login`，账密框填了也只会得到「该源不支持账号密码登录」。
+//
+// ## 「误报不能账号密码登录」是怎么来的（已修）
+//
+// 旧链路：`account_page._openLogin` → `webviewLoginActionFor(capability)` 只看
+// **capability 里的 webview URL**，不认「源真正的登录首选项」→ 对 ehentai 直接开
+// 网页登录；同一个解析结果交给本页时只喂 `supportsPasswordLogin`（= `hasLogin` =
+// false），于是本页掉进 `_buildWebviewOnlyNotice`，画出**一句说明**，绝不可能是
+// 用户截图里那四个输入框。真正的「误报」出现在另一条路径上：旧选择页的
+// 「账号密码登录」入口（`SourceLoginEntryKind.password`）——或在 `maybe()` 保守估计
+// 下（老安装、索引里没有账号元信息，`hasLogin` 被保守置真）本页画出的账密表单——
+// 提交时走到 `ComicSource._jsAccountConfig` 的 `login` 里，发现源没有
+// `account.login` 只有 `loginWithWebview`，返回
+// 「该源不支持账号密码登录，请改用网页登录」。修复方式不是改那句话（它说得是对的），
+// 而是**不再给出这条错误入口**：账密框只在源真的声明了 `account.login` 时才画。
+//
+// ## 样式为什么是「居中 + maxWidth 400 + 24 号标题」
+//
+// 逐项对齐 venera `_LoginPage`：`Center` + `Container(padding: 16,
+// constraints: maxWidth 400)` + `AutofillGroup` + `Column(minAxisSize: min)`，
+// 输入框一律 `labelText` + `OutlineInputBorder`，Cookie 字段 `obscureText: true`
+// （venera 就是这么做的——这几个值是凭据，不是可见的业务数据），提交按钮居中。
+
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/pages/accounts/accounts_page.dart';
+import 'package:picakeep/pages/settings/source_cookie_login_dialog.dart';
+import 'package:picakeep/pages/settings/source_repository_page.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_operation_scope.dart';
 
-/// 通用账密登录页（Picacg / JM）。
+/// 「永远不画任何表单」时的提示文案：该源确实没有任何密码类登录方式。
 ///
-/// 只服务走 [AccountConfig.login] 的源；EH/NH 走各自的 [AccountConfig.onLogin] 网页流程。
+/// 抽成常量是为了让测试按同一个字符串断言，也便于将来统一改文案。
+const String kNoPasswordLoginNotice = '该源不支持账号密码登录，也没有声明 Cookie 字段';
+
+/// 探测失败（`observed == false`）时的**兜底**提示。
+///
+/// 为什么单独一条：`maybe()` 的保守估计会把 `hasLogin` 置真，照着它画账密表单正是
+/// 「填完才被告知不支持」的来源。此时应当如实说「读不到」，而不是猜。
+///
+/// ⚠️ 现在这句话只是**兜底**：探测层通常会在 `AccountLoginCapability.unavailableReason`
+/// 里带上具体病因（如「该源设置声明与安装记录不一致……请重新安装该源」），登录页优先
+/// 显示那一句。保留本常量是为了两种情况仍有一句能读的话——探测层自己也没能归因，
+/// 或调用方构造能力时没带原因（测试夹具、将来的其它源类型）。
+const String kUnknownLoginCapabilityNotice =
+    '暂时读不到该源的登录方式，请稍后重试，或到账号管理页查看';
+
+/// 探测失败时，「重试」按钮的文字。
+///
+/// 只有 `canRetry == true`（暂态：引擎忙 / 初始化超时 / 启动装载未完成）才给这个。
+const String kRetryLoginCapabilityLabel = '重试';
+
+/// 探测失败且**重试无用**（确定性缺失）时的按钮文字。
+///
+/// 指向「重新安装该源」——源没装 / 源文件缺失 / 设置声明与安装记录不一致，这三类
+/// 只有重装能修；语法超出引擎则重装也修不好，但那是「更新应用」的事，由
+/// `unavailableReason` 那句文案自己说清楚（这里不另造一条出路）。
+const String kReinstallSourceLabel = '重新安装此源';
+
+/// 登录页「没有表单」时要给的那句说明。
+enum LoginFormNotice {
+  /// 源确实什么都没声明（`observed == true`）。
+  noneDeclared,
+
+  /// 能力读不到（`observed == false`）：不知道 ≠ 没有。
+  unknown,
+}
+
+/// 登录表单要画的区块（纯数据）。
+///
+/// ## 为什么把它做成对象而不是三组 bool
+///
+/// 「哪几个区块一起出现」本身就是规则（见文件头的组合表），把它算成一个对象后，
+/// 页面 `build` 只负责排版、测试只断言这个对象，两边不必各自复述一遍规则。
+/// [capability] 为 null 时表示「还没解析出来」，此时画加载态而不是空表单——空表单
+/// 会让用户以为这个源不能登录。
+class LoginFormPlan {
+  const LoginFormPlan._({
+    required this.capability,
+    required this.password,
+    required this.cookieFields,
+    required this.cookieEditable,
+    required this.webviewUrl,
+    required this.registerWebsite,
+    required this.legacyAccounts,
+    required this.notice,
+    required this.noticeMessage,
+    required this.capabilityFailure,
+  });
+
+  /// 还没拿到能力：画加载态。
+  const LoginFormPlan.loading()
+      : this._(
+          capability: null,
+          password: false,
+          cookieFields: const <String>[],
+          cookieEditable: false,
+          webviewUrl: null,
+          registerWebsite: null,
+          legacyAccounts: false,
+          notice: null,
+          noticeMessage: null,
+          capabilityFailure: false,
+        );
+
+  /// 本次用来决定渲染的能力；null = 还在解析。
+  final AccountLoginCapability? capability;
+
+  /// 画账密框。与 [cookieFields] 非空**互斥**（见文件头的不变量）。
+  final bool password;
+
+  /// 要画的 Cookie 字段名，顺序即源 `validate(values)` 的入参顺序。
+  final List<String> cookieFields;
+
+  /// Cookie 字段是否可编辑。源没声明 `validate` 时无从确认登录是否成功，字段禁用、
+  /// 只把话说明白（与 venera 的 `enabled: config.validateCookies != null` 同一意思）。
+  final bool cookieEditable;
+
+  /// 「通过网页登录」的地址；null 表示不给这一行。
+  final String? webviewUrl;
+
+  /// 注册页地址；null 时不给「注册」。
+  final String? registerWebsite;
+
+  /// 给一条降级入口（能力读不到时去账号管理页）。
+  final bool legacyAccounts;
+
+  /// [legacyAccounts] 为 false 时，这里说明为什么没有表单可填。
+  final LoginFormNotice? notice;
+
+  /// [notice] == [LoginFormNotice.unknown] 时要显示的具体那句话；其它情况为 null。
+  ///
+  /// 优先是 `capability.unavailableReason`（归因层给的「病因 + 出路」整句），
+  /// 为空时回退到 [kUnknownLoginCapabilityNotice]。**放在 plan 里算好**而不是让
+  /// 页面自己判：这样「显示哪一句」和「给不给重试按钮」两件事在同一个纯函数里决定，
+  /// 单测不必起 Widget 树就能锁住。
+  final String? noticeMessage;
+
+  /// 探测失败**并已归因**（`unavailableReason` 有值）。
+  ///
+  /// 页面据此画「重试 / 重新安装此源」按钮。为什么只要 `notice == unknown` 不够：
+  /// 兜底文案说的是「稍后重试，或到账号管理页查看」——那句里没有任何按钮承诺；
+  /// 而有病因时用户拿到的应该是一个**能立刻做**的动作，不是再翻一页。
+  final bool capabilityFailure;
+
+  /// 有没有任何可提交的表单（账密或 Cookie）。
+  bool get hasForm => password || cookieFields.isNotEmpty;
+
+  /// 这一页是不是还有任何可操作的入口（表单 / 网页登录 / 注册 / 降级）。
+  bool get hasAnyAction =>
+      hasForm || webviewUrl != null || registerWebsite != null || legacyAccounts;
+}
+
+/// 把「本次解析出的能力」换算成这一页要画的内容。
+///
+/// 纯函数：[capability] 为 null 时给加载态，`observed == false` 时给降级入口 +
+/// **具体病因**（`unavailableReason` 有值时用它，否则退回 [kUnknownLoginCapabilityNotice]），
+/// 其余按文件头的组合表展开。**不要**在这里读 `source` 或环境状态。
+LoginFormPlan buildLoginFormPlan(AccountLoginCapability? capability) {
+  if (capability == null) return const LoginFormPlan.loading();
+  // 探测失败：`maybe()` 会把 supportsPasswordLogin 保守置真。照着它画账密表单正是
+  // 「填完才被告知不支持」的来源，所以这里只给一句说明 + 账号管理入口。
+  final observed = capability.observed;
+  final cookieFields = observed ? capability.cookieFields : const <String>[];
+  // ⚠️ 不变量：Cookie 字段非空 → 不画账密框（venera 的 `cookieFields == null` 闸）。
+  final password = observed &&
+      capability.supportsPasswordLogin &&
+      cookieFields.isEmpty;
+  final webviewUrl = observed && capability.hasWebview
+      ? capability.webviewLoginUrl
+      : null;
+  final cookieEditable = cookieFields.isNotEmpty && capability.hasCookieValidate;
+  final hasNativeRoute = password ||
+      cookieFields.isNotEmpty ||
+      cookieEditable ||
+      webviewUrl != null;
+  final registerWebsite = observed ? capability.registerWebsite : null;
+  // 探测失败的**具体病因**：来自归因层（`jsRuntimeFailureMessage`），探测层原样
+  // 装进 capability。为空时才回退到那句含糊的兜底文案——宁可说「读不到」，也不能
+  // 编一个病因（编错会把人引向"重装"或"重试"里错的那条）。
+  final unavailableReason = observed ? null : capability.unavailableReason;
+  return LoginFormPlan._(
+    capability: capability,
+    password: password,
+    cookieFields: cookieFields,
+    cookieEditable: cookieEditable,
+    webviewUrl: webviewUrl,
+    registerWebsite: registerWebsite,
+    // 能力读不到 + 源侧确实有 account：给降级入口（账号管理页会再解析一次）。
+    // 源侧连 account 都没有时给入口只会白跑一趟，此时只说明。
+    legacyAccounts: !observed,
+    notice: observed
+        ? (hasNativeRoute ? null : LoginFormNotice.noneDeclared)
+        : LoginFormNotice.unknown,
+    noticeMessage: observed
+        ? null
+        : (unavailableReason ?? kUnknownLoginCapabilityNotice),
+    capabilityFailure: unavailableReason != null,
+  );
+}
+
+/// 登录页。
+///
+/// [source] 是**本次要登录的那一个源**。两种入口都推到本页：
+/// 1. 内置源（Picacg / JM）与通用账密源：能力是静态字段，第一帧就画对；
+/// 2. 自定源（JS 源）：首帧后异步解析能力（`ComicSource.accountCapabilityFor`，
+///    只为这一个源、必要时建一次引擎），期间画加载态。
 class LoginPage extends StatefulWidget {
   const LoginPage({
     super.key,
@@ -25,13 +273,13 @@ class LoginPage extends StatefulWidget {
   /// 且子页返回不会释放在途操作。为 null（非账号入口）时页内自行控制。
   final AccountOperationController? operations;
 
-  /// 本次「该显示哪种登录入口」的解析结果（账号页 `_openLogin` 已解析并把网页登录
-  /// 那一路先走掉，正常不会进到本页）。
+  /// 上层已经解析出的能力（自定源那条路会先解析再推本页）。为 null 时本页自己
+  /// 解析：[AccountConfig.resolveLoginCapabilitySync] 能给内置源立即作答，给不了
+  /// （JS 源）才异步现探。
   ///
-  /// 为什么要显式传进来：JS 源的能力是**异步探测**出来的，本页只拿到
-  /// [AccountConfig]，无从得知这份结果；拿静态字段判断就会把「只声明网页登录的
-  /// 源」误判成「有账密表单」。为 null（其它入口直接把本页推起来）时退回
-  /// [AccountConfig.resolveLoginCapability] 现解析，语义一致。
+  /// 为什么要允许传进来：账号页 / 设置页在决定「点登录该做什么」时已经解析过一次，
+  /// 再让本页解析一次会重复建引擎；更重要的是两边用同一份结果，才不会出现
+  /// 「入口按 A 判断、表单按 B 渲染」。
   final AccountLoginCapability? loginCapability;
 
   @override
@@ -41,44 +289,70 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> {
   final _accountController = TextEditingController();
   final _passwordController = TextEditingController();
+
+  /// Cookie 字段的输入控制器，按源声明的字段名索引（顺序由字段表决定）。
+  final Map<String, TextEditingController> _cookieControllers = {};
+
+  /// 通用「粘贴 Cookie」的域名与 Cookie 输入控制器。
+  ///
+  /// 只在**源没有声明 Cookie 字段**时出现（见 [_buildFreeCookieSection]）：源声明了
+  /// 字段时用源的正确字段表单，多给一个自由粘贴框会让用户把错误格式的 Cookie
+  /// 写进去，反而更难排查。
+  final _freeCookieDomainController = TextEditingController();
+  final _freeCookieController = TextEditingController();
+
+  /// 通用粘贴是否正在提交（只禁用这一块，不阻塞上方表单）。
+  bool _freeCookieBusy = false;
+
+  /// 通用粘贴的就地错误（与主表单的 [_error] 分开：两套表单互不影响）。
+  String? _freeCookieError;
+
   bool _loading = false;
+
+  /// 能力探测进行中（含「重试」按钮触发的那一次）。
+  ///
+  /// 与 `_loading` 分开：那个是**提交**登录的门禁，这个是**解析**能力。
+  /// 复用同一个标志会让「重试点一下」也禁用提交按钮，状态语义混在一起。
+  bool _resolving = false;
+
   String? _error;
   final _ownOperations = AccountOperationController();
 
-  /// 本页实际用来决定「渲染哪张表单」的能力。
+  /// 本页实际用来决定「渲染哪几个区块」的能力。
   ///
-  /// 优先用上层传进来的 [LoginPage.loginCapability]；没传时自己解析一次
-  /// （其它入口直接把本页推起来的场景）。非 null 后不再重复解析。
+  /// 优先用上层传进来的 [LoginPage.loginCapability]；没传时先试同步解析（内置源），
+  /// 同步解析不出（JS 源）才异步现探。非 null 后不再重复解析。
   AccountLoginCapability? _capability;
-
-  /// 自行解析是否还在进行（只有没传 capability 时才可能为 true）。
-  bool _resolvingCapability = false;
 
   @override
   void initState() {
     super.initState();
     _capability = widget.loginCapability ??
         widget.source.account?.resolveLoginCapabilitySync();
+    _resetFreeCookieFields();
     if (_capability == null) _resolveCapability();
   }
 
   /// 解析登录方式；失败也不能卡在加载态——[AccountConfig.resolveLoginCapability]
   /// 内部已把探测失败转成保守估计，本身不会抛错。
+  ///
+  /// 加载态由 `_capability == null` 表达（`LoginFormPlan.loading()`），所以这里
+  /// 不再另设一个「解析中」标志：那只会多出一个可能与能力对象不同步的状态位。
+  /// 例外是 [_retryCapability]：它显式把能力置空再探，此时用 [_resolving] 只用于禁用按钮，
+  /// 不进渲染分支。
   Future<void> _resolveCapability() async {
     final account = widget.source.account;
     if (account == null) return;
-    setState(() => _resolvingCapability = true);
+    // 记下发起解析时的源：解析要等一次（可能建引擎），期间用户已换源时结果必须丢弃。
+    final probedSource = widget.source;
     final capability = await account.resolveLoginCapability();
-    if (!mounted) return;
-    setState(() {
-      _capability = capability;
-      _resolvingCapability = false;
-    });
+    if (!mounted || !identical(widget.source, probedSource)) return;
+    setState(() => _capability = capability);
   }
 
   /// 换源时必须重算：Flutter 会复用同类型 State（本页在测试与真实路由里都可能被
   /// 原地换 source），沿用上一份 capability 会把 A 源的注册入口 / 表单形态显示到
-  /// B 源上。
+  /// B 源上，连 Cookie 输入框的控制器都会对不上字段名。
   @override
   void didUpdateWidget(covariant LoginPage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -86,10 +360,11 @@ class _LoginPageState extends State<LoginPage> {
         identical(oldWidget.loginCapability, widget.loginCapability)) {
       return;
     }
+    _disposeCookieControllers();
     _capability = widget.loginCapability ??
         widget.source.account?.resolveLoginCapabilitySync();
-    _resolvingCapability = false;
     _error = null;
+    _resetFreeCookieFields();
     if (_capability == null) _resolveCapability();
   }
 
@@ -100,12 +375,65 @@ class _LoginPageState extends State<LoginPage> {
   void dispose() {
     _accountController.dispose();
     _passwordController.dispose();
+    _disposeCookieControllers();
+    _freeCookieDomainController.dispose();
+    _freeCookieController.dispose();
     _ownOperations.dispose();
     super.dispose();
   }
 
-  Future<void> _login() async {
+  /// 重置「粘贴 Cookie」的两个输入与状态（初始化 / 换源时调用）。
+  ///
+  /// 域名默认值分两步：先同步从源声明的设置默认值里猜（见
+  /// [guessSourceCookieDomain]）；猜不到再异步读源文件静态扫描
+  /// （[guessSourceCookieDomainAsync]）。两步的结果都只是**提示值**，用户可改——
+  /// 源没有声明域名，宿主不能替用户决定把凭据写到哪个域。
+  /// **不**覆盖用户已经输入的内容：本方法只在 init / 换源时跑。
+  void _resetFreeCookieFields() {
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    final guess = jsKey == null ? '' : guessSourceCookieDomain(jsKey);
+    _freeCookieDomainController.text = guess;
+    _freeCookieController.clear();
+    _freeCookieError = null;
+    _freeCookieBusy = false;
+    // 设置默认值猜不到时再读一次源文件静态扫描（baseUrl / url 字面量）。异步补，
+    // 不阻塞首帧；用户已经手动输入就不覆盖。
+    if (jsKey != null && guess.isEmpty) unawaited(_fillFreeCookieDomain(jsKey));
+  }
+
+  /// 异步补「粘贴 Cookie」的默认域名（见 [guessSourceCookieDomainAsync]）。
+  Future<void> _fillFreeCookieDomain(String jsKey) async {
+    final host = await guessSourceCookieDomainAsync(jsKey);
+    if (!mounted || host.isEmpty) return;
+    if (_freeCookieDomainController.text.trim().isNotEmpty) return;
+    setState(() => _freeCookieDomainController.text = host);
+  }
+
+  void _disposeCookieControllers() {
+    for (final controller in _cookieControllers.values) {
+      controller.dispose();
+    }
+    _cookieControllers.clear();
+  }
+
+  /// 取（必要时创建）某个 Cookie 字段的控制器。
+  ///
+  /// 为什么按字段名懒建：字段表来自异步解析的能力，`build` 里才第一次知道要哪些。
+  TextEditingController _cookieController(String field) =>
+      _cookieControllers.putIfAbsent(field, TextEditingController.new);
+
+  /// 提交：按本次计划里**实际画出来的那个表单**选路径。
+  ///
+  /// 两条路径互斥（见 [buildLoginFormPlan]），所以这里不会出现「两个表单都想提交」。
+  Future<void> _submit(LoginFormPlan plan) async {
     if (_loading || _operations.isBusy(widget.source.key)) return;
+    if (plan.cookieFields.isNotEmpty) {
+      await _submitCookies(plan);
+    } else if (plan.password) {
+      await _submitPassword();
+    }
+  }
+  Future<void> _submitPassword() async {
     final route = ModalRoute.of(context);
     final account = _accountController.text.trim();
     // 密码原样提交，不做 trim。
@@ -142,11 +470,211 @@ class _LoginPageState extends State<LoginPage> {
     }
   }
 
+  /// Cookie 提交：把用户填的值按声明顺序交给源自己的 `validate`。
+  ///
+  /// 提交本身不在 [AccountOperationController] 的死锁面上——Cookie 校验是一次网络
+  /// 往返（`validate` 里常有请求），而门禁要覆盖整个往返。所以登记成一次真实操作，
+  /// 期间同源的其它入口一律不可点。
+  Future<void> _submitCookies(LoginFormPlan plan) async {
+    final fields = plan.cookieFields;
+    final values = <String, String>{
+      for (final field in fields) field: _cookieController(field).text,
+    };
+    // 必填拦截放在提交前：`validate` 往往带一次网络请求，不该为「没填」等 30 秒。
+    final inputError = validateCookieLoginInput(fields, values);
+    if (inputError != null) {
+      setState(() => _error = inputError);
+      return;
+    }
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    if (jsKey == null) {
+      setState(() => _error = '该源不是 JS 源，无法提交 Cookie');
+      return;
+    }
+    final route = ModalRoute.of(context);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final result = await _operations.execute<CookieLoginResult>(
+        widget.source.key,
+        () => submitCookieLogin(widget.source, jsKey, fields, values),
+        operation: 'cookie-login',
+      );
+      if (!mounted) return;
+      if (!result.ok) {
+        setState(() {
+          _loading = false;
+          _error = result.message;
+        });
+        return;
+      }
+      if (route?.isCurrent == true) Navigator.of(context).pop(true);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = error is StateError ? error.message : error.toString();
+      });
+    }
+  }
+
+  /// 提交「粘贴 Cookie」：把一整段浏览器 Cookie 写进该源的 CookieJar 并标记登录。
+  ///
+  /// ## 为什么这条入口不走 [submitCookieLogin]
+  ///
+  /// 那条协议是给**声明了 `loginWithCookies`** 的源用的：宿主把值交给源的
+  /// `validate`，由源决定怎么写、怎么校验。这里恰恰是**源什么都没声明**的情形
+  /// （`wnacg` 的登录有滑动验证码，源的 `login` 永远失败），只能由宿主直接写 jar。
+  /// 域名由用户确认（默认值从源设置默认值里猜，见 [guessSourceCookieDomain]）。
+  ///
+  /// ## 成功后的动作
+  ///
+  /// 与其它登录方式一致：`pop(true)` 让账号页刷新登录态。Cookie 是否真的有效，
+  /// 只能由下一次请求验证——所以成功提示只说「已写入」，不承诺「登录成功」。
+  Future<void> _submitFreeCookies() async {
+    if (_freeCookieBusy) return;
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    if (jsKey == null) return;
+    final route = ModalRoute.of(context);
+    setState(() {
+      _freeCookieBusy = true;
+      _freeCookieError = null;
+    });
+    try {
+      final result = await submitFreeCookieLogin(
+        widget.source,
+        jsKey,
+        host: _freeCookieDomainController.text,
+        cookieText: _freeCookieController.text,
+      );
+      if (!mounted) return;
+      if (!result.ok) {
+        setState(() {
+          _freeCookieBusy = false;
+          _freeCookieError = result.message;
+        });
+        return;
+      }
+      final skippedNote =
+          result.skipped > 0 ? '，跳过 ${result.skipped} 条格式不合法的条目' : '';
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+        content: Text('已写入 ${result.count} 条 Cookie 并通过站点验证$skippedNote'),
+        duration: const Duration(seconds: 3),
+      ));
+      if (route?.isCurrent == true) {
+        Navigator.of(context).pop(true);
+      } else if (mounted) {
+        setState(() => _freeCookieBusy = false);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _freeCookieBusy = false;
+        _freeCookieError = '写入 Cookie 失败：$error';
+      });
+    }
+  }
+
+  /// 「通过网页登录」：交给源自己的网页登录链路（WebView + 源自带的 `checkStatus`）。  ///
+  /// 为什么不在本页直接开网页：网页登录必须由 `openWebviewLogin`（JS 源，持有源的
+  /// 引擎与登录后收尾）或 [AccountConfig.onLogin]（内置源自带登录页）来驱动；
+  /// 本页只负责把这件事转交出去，登录成功后由那条链路写回登录态。
+  Future<void> _openWebviewLogin(LoginFormPlan plan) async {
+    final account = widget.source.account;
+    if (account == null) return;
+    final open = account.webviewLoginActionFor(plan.capability);
+    if (open == null) {
+      // 源声明了网页登录但没写 URL（只有 checkStatus 之类）：拿空地址开网页只会
+      // 白屏，所以退回账号管理页，由那边给出同样的判断。
+      await _openAccountsPage();
+      return;
+    }
+    setState(() => _loading = true);
+    try {
+      await open(context);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _openAccountsPage() async {
+    await Navigator.push(context,
+        MaterialPageRoute(builder: (_) => const AccountsPage()));
+  }
+
+  /// 「重试」：把能力探测重新跑一遍（暂态失败时这就够了）。
+  ///
+  /// ## 为什么重试**不是**简单地再 await 一次同一个 Future
+  ///
+  /// `accountCapabilityFor` 按「安装时间」缓存探测结果，而缓存命中优先于重新探测。
+  /// 若只调 `resolveLoginCapability()`，拿到的还是缓存里那个失败结论——按钮点了
+  /// 什么也没发生，用户会以为"重试没用"。
+  ///
+  /// 所以这里先丢掉两层缓存再探：
+  /// 1. `ComicSource.forgetJsAccountCapabilityCache`：`ComicSource` 层的探测结果；
+  /// 2. `JsSources.forgetInitFailure`：上一次失败留下的原始错误（只影响日志与归因，
+  ///    不清会让本次重试的病因仍是上一次那个）；
+  /// 3. 引擎层不用特殊处理：建造失败本来就不留可复用的运行时，下一次 `runtimeFor`
+  ///    会真的重走「读文件 + 建引擎」。
+  ///
+  /// ⚠️ 不要在这里调 `JsSources.resetStoreForTesting`：那是测试接缝，会把已装载的
+  /// 存储拆掉，重试反而变成「存储不可用」。
+  ///
+  /// 期间回到加载态（`_capability = null`）：让用户看见「在重试」，而不是盯着同一句
+  /// 失败文案发呆——后者与"按钮坏了"在界面上无法区分。
+  ///
+  /// ⚠️ 不能改用 `widget.loginCapability`：那是上层（账号页）在**打开本页之前**
+  /// 探的那一份，带着它的是同一句旧病因，重试会原地不动地"再探一次"。
+  Future<void> _retryCapability() async {
+    if (_resolving) return;
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    if (jsKey != null) {
+      ComicSource.forgetJsAccountCapabilityCache(jsKey);
+      // 上一次失败留下的错误只用于诊断；不清掉的话本次重试若仍是「读不到」，
+      // 归因会沿用旧错误，把病因说成上一次那个（见 `JsSources.forgetInitFailure`）。
+      JsSources.forgetInitFailure(jsKey);
+    }
+    setState(() {
+      _capability = null;
+      _error = null;
+      _resolving = true;
+    });
+    await _resolveCapability();
+    if (mounted) setState(() => _resolving = false);
+  }
+
+  /// 「重新安装此源」：打开**装源入口**，让用户自己重装（不在登录页里静默重装）。
+  ///
+  /// ## 为什么不在本页直接调 `JsSources.install`
+  ///
+  /// 重装需要源文件（`SourceRepositoryPage` 从仓库拉、`JsSourcesPage` 从本地 `.js`
+  /// 导入），登录页手里没有这个文件；而且"装谁的、什么版本"应当由用户在装源页里
+  /// 看清楚——静默覆盖一个正在用的源是不可接受的副作用。
+  ///
+  /// 先开「装源」页而不是「已装源列表」：确定性缺失的出路是**装回/装新**，直接在
+  /// 列表里找源名字多一步。
+  Future<void> _openReinstallEntry() async {
+    // 只对 JS 源自定量身：重装后回到本页要重新探测（缓存里可能还是旧的坏声明）。
+    final jsKey = jsKeyOfSourceKey(widget.source.key);
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const SourceRepositoryPage()),
+    );
+    if (!mounted) return;
+    if (jsKey != null) {
+      ComicSource.forgetJsAccountCapabilityCache(jsKey);
+      // 用户刚在装源页可能装了新版本：重算一次能力，页面的说明才会跟着更新。
+      await _retryCapability();
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
   Future<void> _openRegister() async {
-    // 注册入口优先取本次解析出的能力（JS 源的 `registerWebsite` 只在运行期才知道），
-    // 解析不出来（或内置源没传 capability）时退回 `AccountConfig` 的静态值。
-    final url = _capability?.registerWebsite ??
-        widget.source.account?.registerWebsite;
+    final url = buildLoginFormPlan(_capability).registerWebsite;
+    final route = ModalRoute.of(context);
     if (url == null) return;
     var opened = false;
     try {
@@ -157,7 +685,7 @@ class _LoginPageState extends State<LoginPage> {
     } catch (_) {
       opened = false;
     }
-    if (!mounted || opened) return;
+    if (!mounted || opened || route?.isCurrent != true) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('无法打开注册页面：@url'.tlParams({'url': url}))),
     );
@@ -165,131 +693,312 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final capability = _capability;
-    // 只在「还没解析出结果」时显示加载态（只有自行解析那条路会走到，通常一两帧）。
-    if (capability == null || _resolvingCapability) {
-      return Scaffold(
-        appBar: AppBar(
-            title:
-                Text('登录 @source'.tlParams({'source': widget.source.name}))),
-        body: const Center(child: CircularProgressIndicator()),
-      );
-    }
-    // 源只声明了网页登录（venera 的 `loginWithWebview`，如 nhentai / ehentai.js）时，
-    // 账号页会走网页登录直接开网页、不会进到这里；但详情页错误视图等入口仍可能
-    // 推到本页。此时**不能渲染账密表单**——填完必然报「不支持账密登录」，那会把
-    // 「入口错了」误报成「登录失败」。JS 源的真实能力是异步探测出来的，所以判断
-    // 依据是 capability 而不是静态字段。
-    final supportsPassword = capability.supportsPasswordLogin;
-    final registerWebsite = capability.registerWebsite;
+    final plan = buildLoginFormPlan(_capability);
     return ListenableBuilder(
       listenable: _operations,
       builder: (context, child) {
         final busy = _loading || _operations.isBusy(widget.source.key);
         return Scaffold(
-          appBar: AppBar(
-              title:
-                  Text('登录 @source'.tlParams({'source': widget.source.name}))),
-          body: supportsPassword
-              ? _buildPasswordForm(context, busy, colorScheme, registerWebsite)
-              : _buildWebviewOnlyNotice(capability, registerWebsite),
+          // 与 venera 一致：标题栏不写字，标题由正文里那个 24 号的「登录」承担。
+          // 这样页面只有一处标题，不会出现「登录」与「登录 xxx」两行字抢注意力。
+          appBar: AppBar(title: const Text('')),
+          body: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: ConstrainedBox(
+                // venera 的 `maxWidth: 400`：平板 / 横屏下输入框不会被拉成一整行宽。
+                constraints: const BoxConstraints(maxWidth: 400),
+                child: AutofillGroup(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: _buildForm(plan, busy),
+                  ),
+                ),
+              ),
+            ),
+          ),
         );
       },
     );
   }
 
-  /// 账密表单（内置源与有 `account.login` 的 JS 源）。
-  Widget _buildPasswordForm(
-    BuildContext context,
-    bool busy,
-    ColorScheme colorScheme,
-    String? registerWebsite,
-  ) =>
-      ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          TextField(
-            controller: _accountController,
-            enabled: !busy,
-            // 通用文本输入：JM 是用户名，Picacg 允许邮箱，不强制按邮箱键盘限制。
-            keyboardType: TextInputType.text,
-            textInputAction: TextInputAction.next,
-            decoration: InputDecoration(
-              labelText: '用户名'.tl,
-              prefixIcon: const Icon(Icons.alternate_email),
-              border: const OutlineInputBorder(),
-            ),
+  /// 正文：标题 + 本次计划里的区块。排版顺序与 venera `_LoginPage` 一致。
+  List<Widget> _buildForm(LoginFormPlan plan, bool busy) {
+    final colorScheme = Theme.of(context).colorScheme;
+    if (plan.capability == null) {
+      // 还没解析出来：只画标题 + 加载圈，不画空表单（空表单会让用户以为源不能登录）。
+      return const [
+        _LoginTitle(),
+        SizedBox(height: 32),
+        Center(child: CircularProgressIndicator()),
+      ];
+    }
+    return [
+      const _LoginTitle(),
+      const SizedBox(height: 32),
+      if (plan.password) ...[
+        TextField(
+          controller: _accountController,
+          enabled: !busy,
+          // 通用文本输入：JM 是用户名，Picacg 允许邮箱，不强制按邮箱键盘限制。
+          keyboardType: TextInputType.text,
+          textInputAction: TextInputAction.next,
+          autofillHints: const [AutofillHints.username],
+          decoration: InputDecoration(
+            labelText: '用户名'.tl,
+            prefixIcon: const Icon(Icons.alternate_email),
+            border: const OutlineInputBorder(),
           ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _passwordController,
-            enabled: !busy,
-            obscureText: true,
-            onSubmitted: (_) => busy ? null : _login(),
-            decoration: InputDecoration(
-              labelText: '密码'.tl,
-              prefixIcon: const Icon(Icons.lock_outline),
-              border: const OutlineInputBorder(),
-            ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _passwordController,
+          enabled: !busy,
+          obscureText: true,
+          autofillHints: const [AutofillHints.password],
+          onSubmitted: (_) => busy ? null : _submit(plan),
+          decoration: InputDecoration(
+            labelText: '密码'.tl,
+            prefixIcon: const Icon(Icons.lock_outline),
+            border: const OutlineInputBorder(),
           ),
-          if (_error != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _error!,
-              style: TextStyle(color: colorScheme.error),
-            ),
-          ],
-          const SizedBox(height: 20),
-          FilledButton.icon(
-            onPressed: busy ? null : _login,
-            icon: busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
+        ),
+        const SizedBox(height: 16),
+      ],
+      // Cookie 字段：顺序即源 `validate(values)` 的入参顺序，不能重排。
+      for (final field in plan.cookieFields) ...[
+        TextField(
+          controller: _cookieController(field),
+          // 与 venera 同口径：源没有 `validate` 时字段禁用（提交了也确认不了成败）。
+          enabled: !busy && plan.cookieEditable,
+          // 这几个值是登录凭据（token / hash），不是可见的业务数据：与 venera 一样隐藏。
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: InputDecoration(
+            labelText: field,
+            border: const OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 16),
+      ],
+      if (plan.hasForm) ...[
+        if (_error != null) ...[
+          Text(_error!, style: TextStyle(color: colorScheme.error)),
+          const SizedBox(height: 12),
+        ],
+        Center(
+          child: FilledButton(
+            onPressed: busy ? null : () => _submit(plan),
+            child: busy
+                ? const SizedBox.square(
+                    dimension: 18,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.login),
-            label: Text('继续'.tl),
+                : Text('继续'.tl),
           ),
-          if (registerWebsite != null) ...[
+        ),
+      ] else if (plan.notice != null) ...[
+        _LoginNotice(
+          message: plan.notice == LoginFormNotice.noneDeclared
+              ? kNoPasswordLoginNotice.tl
+              // 具体病因优先（来自归因层），为空时才是那句兜底的「暂时读不到」。
+              : (plan.noticeMessage ?? kUnknownLoginCapabilityNotice).tl,
+        ),
+      ],
+      // 探测失败并已归因：给一个**立刻能做**的动作，而不是让用户自己猜"重试还是重装"。
+      //
+      // 两种病因对应两条完全不同的路（见 `canRetry`）：
+      // - 暂态（引擎忙 / 初始化超时 / 启动装载没跑完）→「重试」：再探一次就可能好；
+      // - 确定性缺失（没装 / 源文件丢了 / 设置声明不一致 / 语法超引擎）→「重试」是
+      //   骗人的，给「重新安装此源」：那才是唯一可能修好的动作。
+      // 语法超引擎这一支重装也修不好，但病因文案自己会说「请更新应用或换源」，
+      // 这里不再多造一个按钮（App 内没有"更新应用"这个可点的东西）。
+      if (plan.capabilityFailure) ...[
+        const SizedBox(height: 16),
+        Center(
+          child: plan.capability!.canRetry
+              ? OutlinedButton.icon(
+                  onPressed: busy || _resolving ? null : _retryCapability,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(kRetryLoginCapabilityLabel.tl),
+                )
+              : FilledButton.tonalIcon(
+                  onPressed: busy || _resolving ? null : _openReinstallEntry,
+                  icon: const Icon(Icons.download_for_offline_outlined, size: 18),
+                  label: Text(kReinstallSourceLabel.tl),
+                ),
+        ),
+      ],
+      if (plan.webviewUrl != null) ...[
+        const SizedBox(height: 24),
+        Center(
+          child: TextButton(
+            onPressed: busy ? null : () => _openWebviewLogin(plan),
+            child: Text('通过网页登录'.tl),
+          ),
+        ),
+      ],
+      if (plan.registerWebsite != null) ...[
+        const SizedBox(height: 8),
+        Center(
+          child: TextButton.icon(
+            onPressed: busy ? null : _openRegister,
+            icon: const Icon(Icons.app_registration, size: 18),
+            label: Text('注册'.tl),
+          ),
+        ),
+      ],
+      if (plan.legacyAccounts) ...[
+        const SizedBox(height: 16),
+        Center(
+          child: TextButton(
+            onPressed: busy ? null : _openAccountsPage,
+            child: Text('前往账号管理'.tl),
+          ),
+        ),
+      ],
+      // Cookie 面的已知限制：源没声明 validate 时提交了也确认不了成败，先说清楚。
+      if (plan.cookieFields.isNotEmpty && !plan.cookieEditable) ...[
+        const SizedBox(height: 12),
+        const _LoginNotice(message: '该源没有声明校验函数，无法确认 Cookie 是否有效'),
+      ],
+      // 通用「粘贴 Cookie」兜底：只在源**没有声明 Cookie 字段**时给。
+      //
+      // 有些站点的登录流程带滑动验证码（绅士漫畫 `/users-check_login.html`），
+      // 源的 `account.login` 永远拿不到「登錄成功」；源又没声明 `loginWithCookies`
+      // 或 `loginWithWebview`，用户在本 App 里就没有任何可用的登录方式（venera
+      // 同样）。而登录态最终就是一串 Cookie——用户可以在浏览器正常登录后复制过来，
+      // 宿主直接写进该源的 jar。这条入口不依赖源声明，所以**始终**给。
+      if (_shouldShowFreeCookieSection(plan)) ...[
+        const SizedBox(height: 24),
+        _buildFreeCookieSection(busy),
+      ],
+    ];
+  }
+
+  /// 这一页要不要给「粘贴 Cookie」兜底入口。
+  ///
+  /// - 只有 JS 源有「宿主代写 CookieJar」这条通道（内置源走自己的登录页）；
+  /// - 源声明了 Cookie 字段时**不给**：那时用源的正确字段表单，自由粘贴会让用户
+  ///   把格式不对的 Cookie 写进去，而源自己的 `validate` 又没机会纠错；
+  /// - 能力还没解析出来时不给（页面本来就是加载态）。
+  bool _shouldShowFreeCookieSection(LoginFormPlan plan) {
+    if (plan.capability == null) return false;
+    if (plan.cookieFields.isNotEmpty) return false;
+    return jsKeyOfSourceKey(widget.source.key) != null;
+  }
+
+  /// 通用「粘贴 Cookie」区块（折叠态，点开才显示输入框）。
+  ///
+  /// 折叠的原因：这是**兜底**入口，不是主路径。默认展开会让一个正常的账密源
+  /// 下方多出两张输入框，用户会以为「这里也要填」。
+  Widget _buildFreeCookieSection(bool busy) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final enabled = !busy && !_freeCookieBusy;
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: colorScheme.outlineVariant),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: ExpansionTile(
+        // 与 venera 页面一致的朴素形态：不要默认展开、不要花哨分隔线。
+        shape: const Border(),
+        collapsedShape: const Border(),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        title: Text('粘贴 Cookie 登录'.tl, style: const TextStyle(fontSize: 16)),
+        subtitle: Text(
+          '源没有声明 Cookie 字段时，可从浏览器复制 Cookie 手动写入（保存前会请求一次站点验证）'
+              .tl,
+          style: TextStyle(fontSize: 12, color: colorScheme.outline),
+        ),
+        children: [
+          TextField(
+            controller: _freeCookieDomainController,
+            enabled: enabled,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(
+              labelText: '站点域名',
+              hintText: '例如 example.com',
+              helperText: 'Cookie 只对填写的域名生效；站点用 www 子域时请填实际访问的域名',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _freeCookieController,
+            enabled: enabled,
+            autocorrect: false,
+            enableSuggestions: false,
+            minLines: 3,
+            maxLines: 6,
+            decoration: const InputDecoration(
+              labelText: 'Cookie',
+              hintText: 'name=value; name2=value2',
+              helperText: '从浏览器开发者工具复制整段 Cookie；也接受「Cookie: ...」整行',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          if (_freeCookieError != null) ...[
             const SizedBox(height: 8),
-            TextButton.icon(
-              onPressed: busy ? null : _openRegister,
-              icon: const Icon(Icons.app_registration, size: 18),
-              label: Text('注册'.tl),
+            Text(
+              _freeCookieError!,
+              style: TextStyle(color: colorScheme.error, fontSize: 13),
             ),
           ],
-        ],
-      );
-
-  /// 只支持网页登录（或无登录方式）时的说明页。
-  ///
-  /// 不提供按钮去开网页：网页登录必须在账号页那条链路上打开（`AccountConfig.onLogin`
-  /// 或 `openWebviewLogin`，它们持有源的引擎与登录后收尾）。这里只把话说清楚 +
-  /// 给出注册入口。
-  Widget _buildWebviewOnlyNotice(
-    AccountLoginCapability capability,
-    String? registerWebsite,
-  ) {
-    final hasWebview = capability.hasWebview;
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Text(
-          hasWebview
-              ? '该源需要用网页登录：回到账号管理点「登录」，在打开的网页里完成登录即可。'
-              : '该源不支持账号密码登录，也没有声明网页登录入口。',
-          style: const TextStyle(fontSize: 15),
-        ),
-        if (registerWebsite != null) ...[
-          const SizedBox(height: 16),
-          TextButton.icon(
-            onPressed: _openRegister,
-            icon: const Icon(Icons.app_registration, size: 18),
-            label: Text('去注册'.tl),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.tonal(
+              onPressed: enabled ? _submitFreeCookies : null,
+              child: _freeCookieBusy
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text('写入并标记登录'.tl),
+            ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 正文里的 24 号「登录」——venera `_LoginPage` 里那一行文本，居中。
+class _LoginTitle extends StatelessWidget {
+  const _LoginTitle();
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: Text('登录'.tl, style: const TextStyle(fontSize: 24)),
+      );
+}
+
+/// 一句说明（错误图标 + 文字，居中）。
+///
+/// 用 `Row(mainAxisSize: min)` 而不是整行铺满：venera 同一位置也是这个形态，读起来
+/// 像「一条说明」而不是「一个错误横幅」。
+class _LoginNotice extends StatelessWidget {
+  const _LoginNotice({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.error_outline, size: 18, color: colorScheme.error),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(message, style: TextStyle(color: colorScheme.error)),
+        ),
       ],
     );
   }

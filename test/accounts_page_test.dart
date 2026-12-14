@@ -429,9 +429,16 @@ void main() {
       await tester.tap(find.text('继续'));
       await tester.pump();
 
-      // 提交进行中：按钮已禁用，连点不会产生第二次提交
-      await tester.tap(find.text('继续'), warnIfMissed: false);
-      await tester.tap(find.text('继续'), warnIfMissed: false);
+      // 提交进行中：按钮已禁用，连点不会产生第二次提交。
+      //
+      // 加载态下按钮文字换成转圈（`继续` 这一帧已经不在了），所以连点要找的是
+      // 「还在但已禁用」的 FilledButton，而不是按文字找。
+      final submit = find.byType(FilledButton);
+      expect(submit, findsOneWidget);
+      expect(tester.widget<FilledButton>(submit).onPressed, isNull,
+          reason: '在途提交期间提交按钮必须禁用');
+      await tester.tap(submit.first, warnIfMissed: false);
+      await tester.tap(submit.first, warnIfMissed: false);
       await tester.pump();
       expect(calls, 1);
 

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_failure_diagnostics.dart';
@@ -397,5 +398,55 @@ void main() {
             .failure(stage: 'decode', error: StateError('test')),
         returnsNormally);
     throwing.dispose();
+  });
+
+  test('Dio unknown terminal records compact inner cause type and network flag',
+      () {
+    final lines = <String>[];
+    final session = ReaderFailureDiagnosticsSession(writer: lines.add);
+    final attempt = session
+        .page(
+            logicalIdentity: 'page',
+            chapter: 1,
+            page: 0,
+            readingMode: 'continuous')
+        .beginAttempt(generation: 0, qualityMode: 'sharpFirst');
+    DioException dioError(Object? inner) => DioException(
+        requestOptions: RequestOptions(path: 'https://private.invalid/page'),
+        type: DioExceptionType.unknown,
+        error: inner);
+
+    attempt.failure(
+        stage: 'fetch',
+        error: dioError(const SocketException('offline-secret')),
+        stackTrace: StackTrace.fromString(
+            '#0 fetch (C:/private/secret.dart:1)\n' * 60));
+    var event = jsonDecode(lines.single) as Map;
+    var snapshot = event['snapshot'] as Map;
+    expect(event['reason'], 'other');
+    expect(snapshot['dioType'], 'unknown');
+    expect(snapshot['innerType'], 'SocketException');
+    expect(snapshot['innerIsNetwork'], isTrue);
+    expect(lines.single, isNot(contains('private')));
+    expect(lines.single, isNot(contains('offline-secret')));
+
+    attempt.failure(
+        stage: 'probeString', error: dioError('server busy secret'));
+    event = jsonDecode(lines.last) as Map;
+    snapshot = event['snapshot'] as Map;
+    expect(snapshot['innerType'], 'String');
+    expect(snapshot['innerIsNetwork'], isFalse);
+    expect(lines.join('\n'), isNot(contains('server busy')));
+
+    attempt.failure(stage: 'probeNull', error: dioError(null));
+    event = jsonDecode(lines.last) as Map;
+    snapshot = event['snapshot'] as Map;
+    expect(snapshot['innerType'], isNull);
+    expect(snapshot['innerIsNetwork'], isFalse);
+    // Summary only: no raw object, message or full stack may inflate one event.
+    for (final line in lines) {
+      expect(line.length, lessThanOrEqualTo(3000));
+    }
+    session.dispose();
   });
 }

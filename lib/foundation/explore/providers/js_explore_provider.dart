@@ -37,6 +37,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:picakeep/comic_source/js_source/models.dart';
+import 'package:picakeep/comic_source/js_source/load_outcome.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
 // 分类探针脚本与选项编码从 `sources.dart` 的转出口拿：本文件已经在用
 // `sources.dart` 的运行时入口，重复 import `category_declaration.dart` 只会
@@ -427,8 +428,7 @@ class JsExploreProvider implements ExploreProvider {
     final injected = _injectedStructureProbe;
     if (injected != null) return injected();
     try {
-      final runtime = await JsSources.runtimeFor(jsKey);
-      if (runtime == null) throw const _JsSourceUnavailable();
+      final runtime = await _runtimeOrThrow();
       runtime.beginOperation();
       final raw = await Future<Object?>.sync(
           () => runtime.host.eval(buildExploreProbeScript(),
@@ -436,11 +436,37 @@ class JsExploreProvider implements ExploreProvider {
       final pages = JsExplorePageRecord.parseProbe(raw);
       return pages.isEmpty ? null : pages;
     } catch (error) {
-      // 运行时起不来按「不可用」上抛（走 network 类错误、可重试）；
+      // 运行时起不来按「不可用」上抛（由 _guard 转成**带真实原因**的错误）；
       // 其余异常只是结构读不到，返回 null 由调用方给出「结构未知」的说明。
       if (error is _JsSourceUnavailable) rethrow;
       Log.warning('探索', 'JS 源 $jsKey 补探探索页结构失败：$error');
       return null;
+    }
+  }
+
+  /// 取本源的引擎；取不到时抛 [_JsSourceUnavailable]，里面带着**用户可见的原因**。
+  ///
+  /// 为什么不再各处写 `runtimeFor(...) == null → throw _JsSourceUnavailable()`：
+  /// 那样一个 null 会被 [JsRuntimeUnavailable] 的三种结局抹平，`_guard` 只能说
+  /// 「初始化失败，请重试」——对一个没装、或写法超出引擎能力的源，那句话是**错的**，
+  /// 而且它给出的唯一出路（重试）永远无效。
+  Future<JsSourceRuntime> _runtimeOrThrow() async {
+    final outcome = await acquireJsRuntime(jsKey);
+    switch (outcome) {
+      case JsRuntimeReady(runtime: final runtime):
+        return runtime;
+      case JsRuntimeUnavailable(:final reason, :final remedy):
+        // 暂时性原因（启动还没跑完 / 存储暂不可用）才留「重试」；没装是确定性
+        // 缺失，重试对它是无效动作。
+        throw _JsSourceUnavailable(reason,
+            remedy: remedy, canRetry: outcome.canRetry);
+      case JsRuntimeBuildFailed():
+        throw _JsSourceUnavailable(
+          'JS 源引擎没能初始化',
+          remedy: buildFailureRemedy(outcome),
+          // 引擎语法不支持是确定性缺失：「重试」对它无效。
+          canRetry: !outcome.isIncompatible,
+        );
     }
   }
 
@@ -537,8 +563,7 @@ class JsExploreProvider implements ExploreProvider {
     final injected = _injectedCategoryProbe;
     if (injected != null) return injected();
     try {
-      final runtime = await JsSources.runtimeFor(jsKey);
-      if (runtime == null) throw const _JsSourceUnavailable();
+      final runtime = await _runtimeOrThrow();
       runtime.beginOperation();
       final raw = await Future<Object?>.sync(() => runtime.host.eval(
           buildCategoryRuntimeProbeScript(),
@@ -585,8 +610,7 @@ class JsExploreProvider implements ExploreProvider {
     if (injected != null) {
       method = await injected(index);
     } else {
-      final runtime = await JsSources.runtimeFor(jsKey);
-      if (runtime == null) throw const _JsSourceUnavailable();
+      final runtime = await _runtimeOrThrow();
       runtime.beginOperation();
       final raw = await Future<Object?>.sync(() => runtime.host.eval(
           buildJsExploreMethodProbeScript(index),
@@ -608,8 +632,7 @@ class JsExploreProvider implements ExploreProvider {
   ) async {
     final injected = _injectedInvoker;
     if (injected != null) return injected(index, method, argument);
-    final runtime = await JsSources.runtimeFor(jsKey);
-    if (runtime == null) throw const _JsSourceUnavailable();
+    final runtime = await _runtimeOrThrow();
     // 预算器按「一次用户操作」重置；不重置的话引擎建好 60 秒后首次宿主调用
     // 就会误报超预算（见 `JsSourceRuntimeOps.beginOperation`）。
     runtime.beginOperation();
@@ -1137,8 +1160,7 @@ class JsExploreProvider implements ExploreProvider {
   }) async {
     final injected = _injectedCategoryComicsInvoker;
     if (injected != null) return injected(category, param, options, page);
-    final runtime = await JsSources.runtimeFor(jsKey);
-    if (runtime == null) throw const _JsSourceUnavailable();
+    final runtime = await _runtimeOrThrow();
     runtime.beginOperation();
     final script = buildJsCategoryComicsCallScript(
       category: category,
@@ -1156,8 +1178,7 @@ class JsExploreProvider implements ExploreProvider {
   }) async {
     final injected = _injectedCategoryRankingInvoker;
     if (injected != null) return injected(option, page);
-    final runtime = await JsSources.runtimeFor(jsKey);
-    if (runtime == null) throw const _JsSourceUnavailable();
+    final runtime = await _runtimeOrThrow();
     runtime.beginOperation();
     final script = buildJsCategoryRankingCallScript(option: option, page: page);
     return Future<Object?>.sync(
@@ -1172,8 +1193,7 @@ class JsExploreProvider implements ExploreProvider {
   }) async {
     final injected = _injectedCategorySearchInvoker;
     if (injected != null) return injected(method, keyword, options, argument);
-    final runtime = await JsSources.runtimeFor(jsKey);
-    if (runtime == null) throw const _JsSourceUnavailable();
+    final runtime = await _runtimeOrThrow();
     runtime.beginOperation();
     final script = buildJsCategorySearchCallScript(
       method: method,
@@ -1193,8 +1213,7 @@ class JsExploreProvider implements ExploreProvider {
     if (injected != null) {
       method = await injected();
     } else {
-      final runtime = await JsSources.runtimeFor(jsKey);
-      if (runtime == null) throw const _JsSourceUnavailable();
+      final runtime = await _runtimeOrThrow();
       runtime.beginOperation();
       final raw = await Future<Object?>.sync(() => runtime.host.eval(
           buildJsCategorySearchMethodProbeScript(),
@@ -1236,8 +1255,7 @@ class JsExploreProvider implements ExploreProvider {
       groups = await injected();
     } else {
       try {
-        final runtime = await JsSources.runtimeFor(jsKey);
-        if (runtime == null) throw const _JsSourceUnavailable();
+        final runtime = await _runtimeOrThrow();
         // ⚠️ 只读 `search.optionList` 这一个值：整包读 `search` 会把 `load`
         // 函数读回来（`_JSFunction` 无法序列化），源也可能把 search 写成 getter。
         final raw =
@@ -1373,10 +1391,15 @@ class JsExploreProvider implements ExploreProvider {
   ) async {
     try {
       return await body();
-    } on _JsSourceUnavailable {
+    } on _JsSourceUnavailable catch (error) {
+      // 这条路径**不再**统一说「初始化失败，请重试」：
+      // - 「这个源没装 / 引擎跑不了它」是确定性事实，配「重试」是骗人的；
+      // - 原文案对用户没有任何病因信息，同一个坏源在搜索/下载/详情里还有别的说法。
+      // 现在由 [_runtimeOrThrow] 带出原因与出路，这里只负责原样呈现；错误码区分
+      // 暂态（network，可重试）与确定性缺失（unsupported，重试无效）。
       return _failure(
-        ExploreErrorCode.network,
-        'JS 源初始化失败，请重试',
+        error.canRetry ? ExploreErrorCode.network : ExploreErrorCode.unsupported,
+        error.userMessage,
       );
     } catch (error, stack) {
       Log.warning('探索', 'JS 源 $jsKey 加载探索页失败：$error\n$stack');
@@ -1391,9 +1414,23 @@ class JsExploreProvider implements ExploreProvider {
   ///
   /// 源里的错误文本没有标准格式，这里按关键词做**保守**归类；归不了的一律
   /// [ExploreErrorCode.network]（可重试），绝不把任意 403 猜成登录失败。
+  ///
+  /// ## 「引擎不认识这个源」必须排在 network 之前
+  ///
+  /// 源文件用了 QuickJS 不支持的特性（`class` 字面量、可选链之外的提案语法等）时，
+  /// 引擎抛的是 `SyntaxError: unexpected token ...`。它过去被归成 [network] +
+  /// 「网络连接失败」，用户照着提示换网络、点重试，永远不会有结果——这是一条
+  /// 确定性缺失，被伪装成了暂时故障。这里把它单独归成 [unsupported]，文案直接
+  /// 说「更新应用 / 换源」。
   ExploreError _errorOf(Object error) {
     final raw = error.toString().replaceFirst('JsSourceError: ', '').trim();
     final message = raw.isEmpty ? '请求失败' : _truncate(raw, 200);
+    if (looksLikeEngineIncompatibility(error)) {
+      return ExploreError(
+        ExploreErrorCode.unsupported,
+        '这个源用到了当前版本 JS 引擎不支持的语法，请更新应用，或换用其它源（$message）',
+      );
+    }
     final lower = raw.toLowerCase();
     if (lower.contains('not logged') ||
         lower.contains('login') ||
@@ -1443,9 +1480,35 @@ class JsExploreProvider implements ExploreProvider {
   }
 }
 
-/// 运行期不可用（引擎建不起来）：与「源返回错误」分开，用于给出可重试的说明。
+/// 运行期不可用（引擎取不到）：与「源返回错误」分开，用于给出**可执行**的说明。
+///
+/// ## 为什么必须带原因与出路，而不是一句「初始化失败」
+///
+/// 引擎取不到有三种互不相同的真相：源没装、这个版本的 QuickJS 跑不了这个源、
+/// 这次没建起来。把它们压成同一句话的代价是：用户照着「重试」点了八次，而其中
+/// 两种情况重试一万次也不会变。这里把 [reason]（哪里不对）与 [remedy]（该做什么）
+/// 一起带出去，[canRetry] 说明「重试」这条路到底有没有意义。
 class _JsSourceUnavailable implements Exception {
-  const _JsSourceUnavailable();
+  const _JsSourceUnavailable(
+    this.reason, {
+    required this.remedy,
+    required this.canRetry,
+  });
+
+  /// 病因（中文短句），如「该 JS 源未安装」。
+  final String reason;
+
+  /// 出路（中文短句），如「请在设置 → 漫画源重新安装该源」。
+  final String remedy;
+
+  /// 「重试」是否有意义。false 表示确定性缺失（没装 / 引擎不支持该语法）。
+  final bool canRetry;
+
+  /// UI 直接展示的一句话：病因 + 出路。两个都短，拼起来仍然可读。
+  String get userMessage => '$reason。$remedy';
+
+  @override
+  String toString() => 'JsSourceUnavailable($reason)';
 }
 
 /// 生成「探测第 [index] 个 explore 页有 load 还是 loadNext」的 JS 表达式。

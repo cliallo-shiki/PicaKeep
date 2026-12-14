@@ -222,6 +222,13 @@ void main() {
     appdata.settings[50] = 'en';
     appdata.settings[comicTileDisplayConfigSettingIndex] = '{}';
     appdata.settings[pixivDownloadDirSettingIndex] = '';
+    // 本文件用 picacg 收藏做批量下载投影；R18 可见性开关默认关闭时，内置
+    // picacg 会被判为「R18 开关未打开」而不可用（候选链会改试 JS 源），
+    // 与「操作队列投影」这个被测对象无关。显式打开可见性保持用例语义。
+    appdata.settings[comicSourceSettingsIndex] =
+        (ComicSourceSettings.fromSettings(appdata.settings)
+              ..r18SourcesVisible = true)
+            .encode();
     root = await Directory(p.join(
             workspace.path, 'case-${DateTime.now().microsecondsSinceEpoch}'))
         .create();

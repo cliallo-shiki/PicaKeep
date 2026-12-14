@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:picakeep/tools/tags_translation.dart'
+    show tagTranslateCategory, tagTranslateWithNs;
+
 /// JS 源详情页的可复用区块（纯展示，不认识 `JsComicDetail`）。
 ///
 /// 为什么单独成文件而不是塞进 `pages/online_comic/js_comic_page.dart`：
@@ -83,16 +86,24 @@ class JsInfoStat {
 // 作者 / 更新时间行
 // ============================================================
 
-/// 「作者」「更新于」这行元信息。
+/// 「作者」「上传时间」「更新于」这行元信息。
 ///
 /// 布局决策（为什么这样排）：
 /// - **一行两个 `Flexible`**，而不是 `Row` 里塞定宽：作者名可能很长（日文原名 +
 ///   罗马音），更新时间短。用 `flex` 比例 3:2 让作者占更多宽度，超长时省略号；
 /// - **图标 14dp + `bodySmall`**：这是「次要识别信息」，比标题弱、比统计行强，
 ///   字号跟统计行走同一档，避免页面上出现四五种字号；
-/// - 两项都为 null 时整块不渲染（返回 `SizedBox.shrink()`），调用方不必判断。
+/// - **上传时间独占第二行**：它与更新时间在语义上是一对（venera 信息区就是
+///   上下一行展示的），挤进同一个 Row 会让两个时间都短到只剩省略号；只有
+///   上传时间、没有更新时间时也照样占那一行。
+/// - 三项都为 null/空串时整块不渲染（返回 `SizedBox.shrink()`），调用方不必判断。
 class JsUploaderRow extends StatelessWidget {
-  const JsUploaderRow({super.key, this.uploader, this.updateTime});
+  const JsUploaderRow({
+    super.key,
+    this.uploader,
+    this.updateTime,
+    this.uploadTime,
+  });
 
   /// 作者 / 上传者。空串与 null 都视为「没有」。
   final String? uploader;
@@ -101,16 +112,41 @@ class JsUploaderRow extends StatelessWidget {
   /// 这里不做解析——解析错的日期比不解析更糟。
   final String? updateTime;
 
+  /// 上传时间（venera `ComicDetails.uploadTime`）。同样按原文串展示。
+  ///
+  /// 与 [updateTime] 是两个独立字段：源可能只给其中一个（ehentai 只给
+  /// `uploadTime`），两行都非空时**两行都显示**，不做「有其一就掩盖另一个」。
+  final String? uploadTime;
+
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
     final colorScheme = Theme.of(context).colorScheme;
     final author = uploader?.trim() ?? '';
-    final time = updateTime?.trim() ?? '';
-    if (author.isEmpty && time.isEmpty) return const SizedBox.shrink();
+    final update = updateTime?.trim() ?? '';
+    final upload = uploadTime?.trim() ?? '';
+    if (author.isEmpty && update.isEmpty && upload.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final style =
         textTheme.bodySmall?.copyWith(color: colorScheme.onSurfaceVariant);
-    return Row(
+
+    Widget timeLine(IconData icon, String time, {required int flex}) => Row(
+          children: [
+            Icon(icon, size: 14, color: colorScheme.onSurfaceVariant),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                time,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style,
+              ),
+            ),
+          ],
+        );
+
+    final firstRow = Row(
       children: [
         if (author.isNotEmpty)
           Expanded(
@@ -131,26 +167,89 @@ class JsUploaderRow extends StatelessWidget {
               ],
             ),
           ),
-        if (author.isNotEmpty && time.isNotEmpty) const SizedBox(width: 12),
-        if (time.isNotEmpty)
-          Flexible(
-            flex: 2,
-            child: Row(
-              children: [
-                Icon(Icons.update,
-                    size: 14, color: colorScheme.onSurfaceVariant),
-                const SizedBox(width: 4),
-                Flexible(
-                  child: Text(
-                    time,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: style,
-                  ),
-                ),
-              ],
-            ),
+        if (author.isNotEmpty && update.isNotEmpty) const SizedBox(width: 12),
+        if (update.isNotEmpty)
+          Expanded(flex: 2, child: timeLine(Icons.update, update, flex: 2)),
+      ],
+    );
+
+    final hasFirstRow = author.isNotEmpty || update.isNotEmpty;
+    if (upload.isEmpty) return firstRow;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (hasFirstRow) firstRow,
+        if (hasFirstRow) const SizedBox(height: 4),
+        timeLine(Icons.schedule, upload, flex: 1),
+      ],
+    );
+  }
+}
+
+// ============================================================
+// 星级评分行（只展示）
+// ============================================================
+
+/// 星级评分行：5 个星图标 + 两位小数的数值（venera 信息区同款）。
+///
+/// ## 只展示，不点击评分
+///
+/// venera 的星星可以点击评分，但那要求源实现 `comic.rateComic`（还有登录态与
+/// 权限），`ComicDetails` 本身并不带这个能力位。本轮只对齐**展示**：给一个
+/// 可点却没反应的星星比不给更糟。等将来接入评分回调时，把 `onRate` 加回来即可，
+/// [_starIcon] 的画法不用动。
+///
+/// ## 半星规则
+///
+/// 与 venera 的 `StarRating` 一致：第 i 颗星在 `stars >= i` 时实心、`stars >= i-0.5`
+/// 时半星，否则空心；颜色用 `colorScheme.tertiary`（与内置源星标同一档）。
+/// 刻意**没有**照抄内置源 `_EhRatingSection` 的 `i <= stars.round()`：那会让
+/// 4.79 显示成 5 颗全亮，与旁边写着的 `4.79` 自相矛盾（见 [_starIcon] 的注释）。
+///
+/// [stars] 为空时整行返回 `SizedBox.shrink()`，调用方无需判断。
+class JsRatingRow extends StatelessWidget {
+  const JsRatingRow({super.key, required this.stars});
+
+  /// 0–5 星的评分；null / NaN 时整行不渲染。
+  final double? stars;
+
+  /// 单个星位的图标：第 [index] 颗星（1-based）。
+  ///
+  /// 规则与 venera 的 `StarRating` 一致：每颗星代表 1 分，
+  /// - 评分 ≥ index → 实心；
+  /// - 评分 ≥ index - 0.5 → 半星；
+  /// - 否则空心。
+  ///
+  /// 与内置源 `_EhRatingSection` 的差异：那边用 `i <= stars.round()`，
+  /// 4.79 会被四舍五入成 5 颗全亮，与旁边 `toStringAsFixed(2)` 写着的 4.79
+  /// 自相矛盾；本组件以「实际得分覆盖到哪」为准，4.79 → 4 实心 + 1 半星。
+  static IconData _starIcon(double stars, int index) {
+    if (stars >= index) return Icons.star_rounded;
+    if (stars >= index - 0.5) return Icons.star_half_rounded;
+    return Icons.star_border_rounded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final value = stars;
+    if (value == null || value.isNaN) return const SizedBox.shrink();
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 1; i <= 5; i++)
+          Icon(
+            _starIcon(value, i),
+            color: colorScheme.tertiary,
+            size: 20,
           ),
+        const SizedBox(width: 6),
+        Text(
+          value.toStringAsFixed(2),
+          style: textTheme.bodySmall
+              ?.copyWith(color: colorScheme.onSurfaceVariant),
+        ),
       ],
     );
   }
@@ -181,7 +280,31 @@ class JsTagsSection extends StatelessWidget {
     required this.tags,
     required this.onTagTap,
     this.categoryIsTag = false,
+    this.enableTranslation = false,
+    this.stars,
   });
+
+  /// 数据回填后，标签区标题下方再画一行星级（可选）。
+  ///
+  /// 挂点见 `js_comic_page.dart` 的 `buildTagsSectionOverride`：基类在「信息」
+  /// 标题与标签区之间没有插槽，而星级属于整部作品的评分、需要在标签之前，所以
+  /// 由标签区自己带一行。
+  final double? stars;
+
+  /// 是否把标签/分类名换成中文译名。只在源声明 `comic.enableTagsTranslate`
+  /// 时为 true（见 `ComicSource.jsTagsTranslateEnabledFor`）。
+  ///
+  /// 选了「给 [JsTagsSection] 加参数」而不是让 JS 详情页改用
+  /// `OnlineComicTagsSection`：后者能少写一个组件，但会把 `pages/` 下的通用标签
+  /// 区拽进 `pages/` → `pages/` 的依赖，而且会丢掉本组件的两个 JS 源特性
+  /// （空分类名不画 chip、`categoryIsTag`）。
+  ///
+  /// ## 翻译时回调给页面的是什么
+  ///
+  /// [onTagTap] 传的始终是**原文**（标签值 / 原始分类名）：搜索请求、收藏标签
+  /// 都要用源站认识的原文，翻译只作用于显示。分类名换译名后，回调仍然回传原始
+  /// 分类名——与 `OnlineComicTagsSection` 的口径一致（那边也是 `onTagTap(v, e.key)`）。
+  final bool enableTranslation;
 
   /// 分类名 → 标签列表。空 Map / 组全空 → 整块不渲染。
   final Map<String, List<String>> tags;
@@ -200,7 +323,11 @@ class JsTagsSection extends StatelessWidget {
       for (final entry in tags.entries)
         if (entry.value.isNotEmpty) entry,
     ];
-    if (entries.isEmpty) return const SizedBox.shrink();
+    final rating = JsRatingRow(stars: stars);
+    if (entries.isEmpty) {
+      // 没有标签但有评分：别把评星一起吞掉（评分不依赖标签）。
+      return stars == null ? const SizedBox.shrink() : rating;
+    }
 
     // 分类标题的轮换配色：与通用标签区同一套色板，颜色只用来「区分分组」，
     // 不承载语义（所以不按内容挑色，避免用户误以为颜色有含义）。
@@ -218,6 +345,18 @@ class JsTagsSection extends StatelessWidget {
       colorScheme.onErrorContainer,
       colorScheme.onSurfaceVariant,
     ];
+
+    // 显示文案：开启翻译时分类名与标签值都换成中文译名。
+    //
+    // namespace 这里直接传原始分类名：`tagTranslateCategory` 内部已
+    // `toLowerCase()`，`tagTranslateWithNs` 内部走 `normalizeTagNamespace` 也做
+    // 了 trim+lower，所以不需要调用方再套一层（venera 传 `e.key.toLowerCase()`
+    // 是因为它自己的表查找区分大小写）。空分类名（平铺标签）传空串，
+    // `normalizeTagNamespace('')` 归一成 `tags`，与通用标签区口径一致。
+    String displayCategory(String raw) =>
+        enableTranslation ? tagTranslateCategory(raw) : raw;
+    String displayTag(String raw, String category) =>
+        enableTranslation ? tagTranslateWithNs(raw, category) : raw;
 
     Widget chip(String label, {required bool isCategory, required int index}) =>
         Container(
@@ -249,6 +388,10 @@ class JsTagsSection extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (stars != null) ...[
+          rating,
+          const SizedBox(height: 8),
+        ],
         for (final (index, entry) in entries.indexed)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
@@ -264,19 +407,23 @@ class JsTagsSection extends StatelessWidget {
                           borderRadius: BorderRadius.circular(10),
                           onTap: onTagTap == null
                               ? null
+                              // 回调回传原始分类名（请求值），显示用译名。
                               : () => onTagTap!(entry.key, entry.key),
-                          child: chip(entry.key,
+                          child: chip(displayCategory(entry.key),
                               isCategory: true, index: index),
                         )
-                      : chip(entry.key, isCategory: true, index: index),
+                      : chip(displayCategory(entry.key),
+                          isCategory: true, index: index),
                 for (final tag in entry.value)
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
+                    // 回调回传原始标签值：搜索/收藏都按源站原文工作。
                     onTap: onTagTap == null
                         ? null
                         : () => onTagTap!(tag, entry.key),
                     onLongPress: () => copy(context, tag),
-                    child: chip(tag, isCategory: false, index: index),
+                    child: chip(displayTag(tag, entry.key),
+                        isCategory: false, index: index),
                   ),
               ],
             ),

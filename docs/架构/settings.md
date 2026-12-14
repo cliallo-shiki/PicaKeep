@@ -1,39 +1,65 @@
 # 设置布局与导入导出（settings）
 
-> 已核实范围：`lib/foundation/settings_layout_map.dart`、`lib/foundation/settings_layout_migration.dart`、`lib/foundation/user_data_transfer.dart`、`lib/base.dart` 的默认数组与三处归一化、`docs/计划/round-01/18-计划-设置槽位重排与兼容迁移.md`、`57-计划-操作队列通知设置项.md`、`59-审查-执行审查-操作队列通知设置项.md`、`Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。**真机/构建验证未做**（见 `交接待办.md`）。
+> 已核实范围：`lib/foundation/settings_layout_map.dart`、`lib/foundation/settings_layout_migration.dart`、`lib/foundation/user_data_transfer.dart`、`lib/foundation/source_repository.dart`、`lib/base.dart` 的默认数组与三处归一化、`docs/计划/round-01/18-计划-设置槽位重排与兼容迁移.md`、`57-计划-操作队列通知设置项.md`、`59-审查-执行审查-操作队列通知设置项.md`、`101-计划-漫画源页源仓库列表与检查更新.md`、`Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。**真机/构建验证未做**（见 `交接待办.md`）。
 
 `settings` 是 `List<String>` 的**位置寻址**数组：索引即槽位，语义由布局表唯一决定。改槽位/加设置前先读本文与 057 登记表。
 
-## 当前布局（2026-12-04 起：231 槽）
+## 当前布局（2026-12-11 起：232 槽）
 
 | 事实 | 值 | 证据 |
 |---|---|---|
-| 槽数 | `kSettingsSlotCount = 231`（0..230） | `settings_layout_map.dart` |
+| 槽数 | `kSettingsSlotCount = 232`（0..231） | `settings_layout_map.dart` |
 | 版本槽 | 226 `kSettingsLayoutVersionSlot`，**固定不移动**（58 号审查前的旧规则「版本槽永远是最后一位」已作废） | 同上 |
-| 当前版本章 | `kCurrentSettingsLayoutVersion = '2'`；`'1'` = 18 计划旧最终布局（必须升级）；`'a1'` = 阶段一过渡 | 同上 |
+| 当前版本章 | `kCurrentSettingsLayoutVersion = '3'`；`'2'` = 57 计划 231 布局（必须升级）；`'1'` = 18 计划旧最终布局（必须升级）；`'a1'` = 阶段一过渡 | 同上 |
 | 前缀 | 0..94 冻结（95 项，不参与重排） | 同上 |
-| 14 段重排区 | 95..225：94 活 + 37 预留（`kSettingsLayoutSegments` / `kSettingsLayoutReservedRanges`；2026-12-09 起，此前为 88 活 + 43 预留） | 同上 |
-| 扩展段 | 227..230：操作队列通知四槽（`kSettingsLayoutExtensionSegments`），不属于 14 段 | 同上 |
-| 默认数组 | `base.dart` 231 项；末尾 4 项 `'0'/'0'/'2000'/'0'` | `base.dart` |
+| 14 段重排区 | 95..225：**95 活 + 36 预留**（`kSettingsLayoutSegments` / `kSettingsLayoutReservedRanges`；2026-12-09 转正 132/133/222–225，2026-12-11 转正 138；此前为 88 活 + 43 预留） | 同上 |
+| 扩展段 | 227..231：「操作队列通知与源仓库」5 活 0 预留（`kSettingsLayoutExtensionSegments`），不属于 14 段 | 同上 |
+| 默认数组 | `base.dart` 232 项；末尾 `'0'/'0'/'2000'/'0'/''` | `base.dart` |
 
-## 按实际占用转正（2026-12-09）
+### 101 计划：231 → 232（源仓库地址槽，2026-12-11）
 
-登记表此前把 6 个**已经在被业务读写**的槽记成「预留」，导致
+用户明确要求「对应区域的用完了就增加槽位」，所以这是一次**正式的 R12 布局变更**，
+不是私开槽位：
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 新槽 | **231** = 源仓库地址（`kSourceRepositoryUrlSettingIndex`），默认 `''` = venera 官方仓库 | `foundation/source_repository.dart`、`base.dart` 232 项 |
+| 为什么不占预留 | 「其他/系统」219–225 **已零预留**（2026-12-09 转正后），14 段内没有合适空位；231 是扩展段尾 | `kSettingsLayoutReservedRanges` |
+| 为什么不复用 221 | 221 是**派生槽**：每次保存都用 `ComicSourceSettings` 整份重编码，不在模型里的字段会被静默清掉（224 注释记过同一个坑） | `comic_source_preferences.dart` `_save` |
+| 段名 | 「操作队列通知」→「**操作队列通知与源仓库**」（段名只用于文档与算术校验，不参与运行期判据） | `kSettingsLayoutExtensionSegments` |
+| 版本章 | `'2'` → **`'3'`**（`kSettingsLayoutVersionV3`）；`kSettingsLayoutVersionV2` 保留为历史章 | 同上 |
+| 迁移新分支 | `_SettingsLayoutKind.v2Layout`：`231+'2'` → 复制 0..230 + 226 盖 `'3'` + 231 取默认值；备份 `settings.pre-layout-v3.from-231.bak` | `settings_layout_migration.dart` |
+| 导入 | `SettingsPackageLayout.previousV2Layout`（`231+'2'` 旧包）可识别并升级取值；231 槽对旧包 `covers=false`；**231 不进导入白名单**（换设备不一定适用） | `settings_layout_migration.dart`、`user_data_transfer.dart` |
+
+⚠️ **232 只认 `'3'`**；`232+'2'`/`232+''` 等长度与章错配一律阻断留证。
+`231` 已从「未知长度」变成「可升级的 57 布局」，任何把 231 写进阻断长度清单的
+代码/测试都必须同步移除。
+
+## 按实际占用转正（2026-12-09 / 2026-12-11）
+
+登记表此前把**已经在被业务读写**的槽记成「预留」，导致
 `test/settings_layout_map_test.dart` 的 ④⑤⑦ 断言与实际不符。本次按用户指示
 「根据实际来更新」把它们转正；**14 段覆盖区间与合计 131 完全不变**，所以没有在
-226 之后追加任何补偿槽，也没有改 `kSettingsSlotCount` / 版本章 / `base.dart` 取值。
+226 之后追加任何补偿槽，也没有改 `kSettingsSlotCount` / 版本章。
 
 | 槽 | 语义（占用方） | 转正前 | 转正后 |
 |---:|---|---|---|
 | 132 | JM 图片重组调度策略 JSON（`jmRecombineScheduleSettingIndex`，默认 `'{}'`） | 阅读器段预留首格 | 在用 |
 | 133 | 阅读器图像管线策略新档（空串哨兵，但业务已取用） | 阅读器段预留 | 在用 |
+| **138** | **本地收藏「源打开优先度」（`sourceOpenPrioritySettingIndex`，默认 `'0'` = 内置源优先）** | **收藏与查询段预留首格** | **在用（2026-12-11）** |
 | 222 | 更新下载渠道（`kUpdateChannelSettingIndex`，默认 `''` = 正式档） | 其他/系统段预留 | 在用 |
 | 223 | 引导完成标记（`kSettingsGuideCompletionSlot`） | 其他/系统段预留 | 在用 |
 | 224 | 漫画源「停用/删除不再提示」（`confirmPreferenceIndex`） | 其他/系统段预留 | 在用 |
 | 225 | 其他/系统段尾兜底位 | 其他/系统段预留 | 在用 |
 
-段表算术：**94 活 + 37 预留 = 131**（`kSettingsLayoutSegments` 的 14 段；
-「阅读器与图像」9+1、「其他/系统」7+0）。
+段表算术：**95 活 + 36 预留 = 131**（`kSettingsLayoutSegments` 的 14 段；
+「收藏与查询」4+1、「阅读器与图像」9+1、「其他/系统」7+0）。
+
+**138 的取号理由**：收藏条目的打开优先度属于「收藏」模块，必须占**本模块段尾
+预留**（057 R12）——「收藏与查询」段 135..139 里 135/136/137 在用、138/139 预留，
+从低索引起的第一个预留槽就是 138，占用后 135..138 在用 + 139 预留，尾部连续。
+默认值 `'0'`（内置源优先）；空串/脏值在读取端回落默认档
+（`SourceOpenPriority.fromStorage`），并在进入「设置 → 本地收藏」时归一化落盘。
 
 **为什么 222–225 要一起转正而不是只动 224**：段表要求「在用槽从段首连续排满、
 预留紧跟其后贴段尾」。224 夹在 222/223 之后，只把 224 标成在用会把段切成
@@ -54,23 +80,25 @@
 
 ## 迁移（`settings_layout_migration.dart`）
 
-- 包布局判读：legacy（≤185）、legacyWithGuideMarker（186）、transitionIdentity（227 + `'a1'`）、**previousFinalLayout（227 + `'1'`）**、finalNewLayout（231 + `'2'`）；其余长度/章组合一律阻断。
-- 旧盘/镜像冷读：`prepareSettingsLayout` → 备份（`settings.pre-layout-v2.bak`、`settings.pre-layout-v2.from-a1.bak`、`settings.pre-layout-v2.from-227.bak`）→ 原子单次写 → 重写 prefs 镜像。
+- 包布局判读：legacy（≤185）、legacyWithGuideMarker（186）、transitionIdentity（227 + `'a1'`）、**previousFinalLayout（227 + `'1'`）**、**previousV2Layout（231 + `'2'`）**、finalNewLayout（232 + `'3'`）；其余长度/章组合一律阻断（含 232 + 非 `'3'`、231 + 非 `'2'`）。
+- 旧盘/镜像冷读：`prepareSettingsLayout` → 备份（`settings.pre-layout-v2.bak`、`settings.pre-layout-v2.from-a1.bak`、`settings.pre-layout-v2.from-227.bak`、`settings.pre-layout-v3.from-231.bak`）→ 原子单次写 → 重写 prefs 镜像。
+- 四条升级分支的搬值规则不同：`'a1'` 按 90 条真映射**重排**；`'1'` 复制 0..225；`'2'` 复制 0..230；三者都只补「更靠后的扩展槽默认值」并盖 `'3'`。
 - **226 只有迁移模块能写**：`readSettings` / `updateSettings` / `readDataFromJson` / `UserDataTransfer` / 任何 `normalize*` 一律不得写它。
-- 231 新盘被旧二进制读到会按「不支持长度」阻断（不是兼容降级）；回滚 = 用备份恢复旧数组。
+- 232 新盘被旧二进制读到会按「不支持长度」阻断（不是兼容降级）；回滚 = 用备份恢复旧数组。
 
 ## 导入导出（`user_data_transfer.dart`）
 
-- 导出：`.picadata` 内 `appdata` 打包**完整 231 项**（含版本章 `'2'`）。
-- 导入覆盖域：前缀 0..94（跳过保护表）+ 高号白名单 `{108, 137, 191, 227, 228, 229, 230}`；受保护表 `{180, 182, 183, 22, 13, 90, 91}` 永不导入。
-- 包布局决定覆盖：231 + `'2'` 新包可覆盖白名单高槽（含操作队列通知四槽）；227 + `'1'` 旧包按 previousFinal 映射只覆盖 0..225，四槽 `covers=false`（**保本机**），避免旧备份把新设置冲成默认。
-- 关键判据只用「原始包长度 + 索引查表」，**绝不用 mapped.length**（mapped 恒为 231，会假阳）。
+- 导出：`.picadata` 内 `appdata` 打包**完整 232 项**（含版本章 `'3'`）。
+- 导入覆盖域：前缀 0..94（跳过保护表）+ 高号白名单 `{108, 137, 191, 227, 228, 229, 230}`；受保护表 `{180, 182, 183, 22, 13, 90, 91}` 永不导入；**231 源仓库地址也不进白名单**（换设备不一定适用的网络来源偏好）。
+- 包布局决定覆盖：232 + `'3'` 新包可覆盖白名单高槽（含操作队列通知四槽）；231 + `'2'` 包与 227 + `'1'` 旧包对扩展槽 `covers=false`（**保本机**），避免旧备份把新设置冲成默认。
+- 关键判据只用「原始包长度 + 索引查表」，**绝不用 mapped.length**（mapped 恒为 232，会假阳）。
 
 ## 取号规则（057 登记表）
 
 - 新设置优先占本模块段尾预留（`kSettingsLayoutReservedRanges`）；「其他/系统」段
   2026-12-09 起已零预留，该段的系统级新设置必须走 R12 布局变更；
-- **扩展区 227..230 已由 57 计划占用**；230 之后追加需 R12 重排/新版本章，或把同功能的新项并进既有 JSON 槽；
+- **扩展区 227..231 已被占用**（227–230 操作队列通知、231 源仓库地址）；231 之后
+  追加需 R12 重排/新版本章，或把同功能的新项并进既有 JSON 槽；
 - 登记表与统计见 `Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。
 
 ## 非内置源的设置面板（77 §11，2026-12-08）
@@ -90,6 +118,38 @@
 
 ⚠️ 改这里时不要碰 `settings` 槽位表，也不要让面板写 `ComicSource.data` —— 源自己读不到那份。
 
+### 设置声明「必须读全才能落盘」（2026-12-11，诊断）
+
+**症状**：用户在设置里删除源 → 重新安装后，登录页仍显示「该源的设置声明与安装记录
+不一致（源请求了未登记的设置项）……请重新安装该源」，重装无效，形成死循环。
+
+**根因**：安装期用 `if (rawSettings is Map)` 读 `__jsSource.settings`，读不到时
+**静默跳过**、照常写索引并报「安装成功」。索引里那份 `declaredSettings` 是运行期
+`load_setting` 的**唯一**回退依据（`storage_handlers.dart`），写成空表即等于告诉运行期
+「这个源没有任何设置项」；源的 `init()` 一旦 `loadSetting(...)` 就抛
+`Setting not found`，引擎永远建不起来。四舍五入是「安装记录坏了，重装只是把坏记录再写一遍」。
+
+**触发形态**（真实源都在）：
+- `settings` 是 **getter**（`wnacg.js:762`），每次访问现取现建；
+- 源的类字段初始化顺序：基类 `settings = null` 先跑，子类字段后才覆盖。
+
+**现行约束（防回归）**：
+
+| 约束 | 实现 |
+|---|---|
+| 读不到完整声明 → **中止安装**，绝不写空表 | `sources.dart` 的 `collectDeclaredSettings`，失败抛 `JsSourceError` |
+| 「完整」判据与 `loadSetting` 同口径 | `normalizeDeclaredSettings` + 同一个 `parseSourceSettings` |
+| 老坏索引 **自愈**，不逼用户重装 | `load_setting` 自愈接缝 `recoverDeclaredSettings`（先问活引擎，再静态解析源文本） |
+| `Setting not found` 必须能分辨三种真相 | 消息带括号诊断：无任何声明 / 有其它声明但缺这一项 / 声明算不出值 |
+| 净化哨兵不能用 `static const Object()` | const 规范化会让源里任何 `Object()` 与它 `identical` 而被整项误删；改 `static final` |
+
+**自愈的静态解析器**：`parseDeclaredSettingsFromSource` 认 `settings = {...}` 类字段与
+`get settings() { ... return {...} }` getter 两种形态，跳过 `String.raw\`...\`` 标签模板、
+箭头函数、`function` 字面量，并登记 getter 体的字面量局部变量（`domainOptions`）。真机
+`wnacg.js` / `jm.js` 实测分别解析出 4 项 / 7 项，与源声明逐项一致。
+
+**验证**：`test/js_source_declared_settings_recovery_test.dart`（18 例）。
+
 ## 漫画源页的分区与自定源登录入口（77 §14，2026-12-09）
 
 `comic_sources_settings` 的 `build` 现在把两类源**明确分成两块**（此前 4 个内置源后面
@@ -100,11 +160,11 @@
 | 分区标题形态 | `SettingsGroupHeader`（`settings_common_widgets.dart`）：浅色小字 + 上 20dp 留白，**不是** `ListTile`、不配主分割线 | 同左 |
 | 标题条件渲染 | 「内置源」只在有可见内置源时画；「自定源（N）」整块（含标题）在无自定源时不画，只留一句「还没有自定源」 | `comic_sources_settings.dart` |
 | 内置源面板 | **仍零变化**：`for (builtIn…) ExpansionTile(...)` 循环体逐字未改，diff 只在循环前插入一行标题 | 同左 |
-| 自定源账号区 | `JsAccountLoginSection`（`pages/settings/source_account_login_section.dart`）：**按源声明的能力**逐项渲染账密 / 网页 / 粘贴 Cookie | 同左 |
-| 入口判定规则 | `resolveSourceAccountEntries(capability)` 纯函数（`pages/settings/source_account_entries.dart`） | 同左 |
-| 能力获取时机 | 该源**第一次展开**时调一次 `ComicSource.accountCapabilityFor(jsKey)`；新装源纯内存读、老源建**这一个**引擎现探并缓存。页面 `build` 不做批量探测 | `JsAccountLoginSection._ensureCapability` |
-| 降级 | 能力未知 / 探测失败 → 一条「账号管理」跳 `AccountsPage` + 「暂时读不到该源的登录方式」 | 同上 |
-| `loginWithCookies` 提交 | 宿主**不写 Cookie**：按 `fields` 顺序整理 `values` 交给源的 `validate`（域名由源自己指定、自己跨域复制） | `pages/settings/source_cookie_login_dialog.dart` |
+| 自定源账号区 | `JsAccountLoginSection`（`pages/settings/source_account_login_section.dart`）——**2026-12-11 起只是一行「登录 ›」**，点进去直接是登录表单页（见下方「登录页一页化」）。原「展开区里按能力逐项渲染三种入口」的形态已删除 | 同左 |
+| 登录页（唯一） | `pages/accounts/login_page.dart`；组合规则是纯函数 `buildLoginFormPlan(capability)`（77 §15） | 同左 |
+| 能力获取时机 | 进登录页时解析**这一个**源：新装源纯内存读索引、老源建一次引擎现探并缓存。设置页 / 账号页的 `build` 不做批量探测 | `LoginPage._resolveCapability` |
+| 降级 | 能力读不到（`observed == false`）→ 一句「暂时读不到该源的登录方式」+「前往账号管理」；**一条表单都不画**（不按保守的 `hasLogin` 猜账密表单） | `LoginFormPlan.legacyAccounts` |
+| `loginWithCookies` 提交 | 宿主**不写 Cookie**：按 `fields` 顺序整理 `values` 交给源的 `validate`（域名由源自己指定、自己跨域复制） | `pages/settings/source_cookie_login_dialog.dart` 的 `submitCookieLogin` |
 | 登录成功镜像 | `data['token'] = 'logged_in'`，**不写假账号名** | `submitCookieLogin` |
 
 「没声明」与「不知道」必须分开：`const JsAccountCapability()` 的 `observed` 默认 `true`
@@ -118,7 +178,7 @@
 | 事实 | 值 | 证据 |
 |---|---|---|
 | 页面结构 | `添加自定源`（顶部）→ `默认搜索源` → `关联页面可见性与顺序` → `内置源`分组 → `自定源（N）`分组 | `comic_sources_settings.dart` 的 `build` |
-| 添加入口内容 | **只有一条**「添加自定源 ›」→ 既有 `JsSourcesPage`。venera 那排按钮（URL 输入 / 漫画源列表 / 使用配置文件 / 帮助 / 检查更新）**一个都没做**：源仓库导入在本仓仍是 P1 占位、没有源开发文档、批量更新没有可批量的版本表 | 同左 `_addSourceTile` |
+| 添加入口内容 | ~~只有一条「添加自定源 ›」~~ → **2026-12-11（101 计划）改为 venera `buildCard` 的完整形态**：标题行（`dashboard_customize`）+ URL 输入框（右侧 ✓ 直接下载安装）+ 四个 `FilledButton.tonalIcon`（漫画源列表 / 使用配置文件 / 帮助 / 检查更新）。四个按钮都接真实能力，详见下方「漫画源页顶部添加区」 | `comic_sources_settings.dart` 的 `_addSourceSection` |
 | 源标题行 | 名字 + **版本徽章** + **圆形启用开关** + **编辑/更新/删除**三个图标按钮（**三按钮只属于自定源**）；点名字展开内容。开关**不配**「已启用 / 已停用」文字（2026-12-09 用户要求去掉，状态由 `Semantics(toggled)` + `Tooltip` 承担） | `components/source_entry.dart` 的 `SourceEntryHeaderRow`（2026-12-10 从页面私有类上提为公共组件） |
 | 折叠策略 | **内容默认折叠**（自定源可达 30 个），标题行仍是 venera 形态。不用 `ExpansionTile`（trailing 只有一个位置），手写标题行 + 条件渲染 | 同左，`_expanded` 持有展开状态 |
 | 单行 / 双行（2026-12-09 改为**按源实测**） | 用 `TextPainter`（带当前 `textScaler`）量名字与徽章宽度，加固定开销（左 16 + 名字徽章间 8 + 徽章与 trailing 间 16 + 开关 48 + 间距 6 + 三按钮 120 + 余量 4）与 `constraints.maxWidth` 比，塞得下就单行。**没有固定屏宽阈值**：短名（カドコミ）360dp 即单行，长名（12 字）411dp 仍降级——同一列表行高不一致是**有意**的，用户已明确接受 | 同左 `build` 的 `LayoutBuilder` |
@@ -126,8 +186,8 @@
 | 紧凑尺寸 | 三按钮 **40×40**（`tapTargetSize: shrinkWrap` + `padding: zero` + `constraints(min 40)` + 图标 20 + `visualDensity: standard`）；版本徽章字号 **11**（下限）、内边距 6/1、圆角 6；开关视觉 **36**（`compactSmall`）而热区仍 48 | `SourceEntryActionButton`、`SourceHeaderLayoutMixin`、`CircularIotToggleSize.compactSmall` |
 | ~~窄屏（< 420dp）固定阈值~~ | **已废弃**（2026-12-09）：原「开关与三按钮从 trailing 降到 subtitle、徽章换第二行」的固定阈值判据被按源实测取代 | — |
 | 内置源版本徽章 | 内置源没有"源版本"，显示**应用自身版本**（`package_info_plus`，读不到时留空，绝不写 `0.0.0`） | `packageVersion` / `primePackageVersion` |
-| 登录入口 | 自定源展开区里**只有一行「登录 ›」**，点进去是独立页 `pages/accounts/js_source_login_page.dart`；三种登录方式在该页按 `resolveSourceAccountEntries` 列出 | 同左 `_loginTile`、`JsSourceLoginPage` |
-| 能力探测时机 | 进独立登录页时探**这一个**源（新装源纯内存、老源建一次引擎并缓存）；设置页 build 不探测 | `JsSourceLoginPage._resolve` |
+| 登录入口 | 自定源展开区里**只有一行「登录 ›」**；点它**直接**进登录表单页 `pages/accounts/login_page.dart`（**没有**中间那层「登录方式选择页」，见下方「登录页一页化」） | `_loginTile` → `openSourceLoginPage` |
+| 能力探测时机 | 进登录页时解析**这一个**源（新装源纯内存、老源建一次引擎并缓存）；设置页 build 不探测 | `LoginPage._resolveCapability` |
 | 登录态判据 | `sourceAccountLoggedIn`：本地 `token` **或** 源侧 `.data['account']` | `js_source_login_page.dart` |
 | 停用确认 | 标题行开关关掉时弹「停用『X』？」+ **不再提示**勾选；正文即原先页顶常驻的那段说明（常驻说明已删除） | `_confirmOnce` / `disableSourceConfirmMessage` |
 | 删除 | 二次确认（**同样有"不再提示"**），文案写明「下载的漫画、收藏、历史与设置全部保留」；实际只调 `JsSources.remove`（删 `.js`/`.data`/cookie 目录 + 索引）再 `refreshJsSourceRegistrations` | `_removeSource` / `removeSourceConfirmMessage` |
@@ -142,6 +202,28 @@
 「其他/系统」段 219–225 全部计入在用槽，`kSettingsLayoutReservedRanges` 对该段登记
 空区间（`226..225`，0 槽）。`test/settings_layout_map_test.dart` 的 ⑤ 已改为
 「默认非空的槽不得留在预留表」，不再是「预留槽默认必须为空」。
+
+## 漫画源页顶部添加区与源仓库（2026-12-11，101 号计划）
+
+用户要求把 venera「主页 → 漫画源」顶部那块整块搬过来，并加上「检查更新」。改动前这里
+只有一条「添加自定源 ›」，理由曾是"本仓没有源仓库 / 源文档 / 批量更新来源"——这三样在
+本次全部补齐。
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 顶部块形态 | venerate `buildCard`：标题行 + URL 输入框（右侧 ✓）+ 两行 `Wrap` 的四个 tonal 按钮 | `comic_sources_settings.dart` `_addSourceSection` |
+| 源仓库地址 | **venera 官方** `https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/index.json`（与 venera `appdata.dart:370` 逐字一致） | `source_repository.dart` `kDefaultSourceListUrl` |
+| 仓库地址存哪 | **settings 231 槽**（`kSourceRepositoryUrlSettingIndex`，默认 `''` = 官方）；脏值 / 非 http(s) 一律回落官方 | 同上；布局变更见下文 |
+| 仓库 JSON 协议 | **数组**，每项 `key / name / version / fileName / url? / description?`；缺 `key` 或重复 `key` 的条目丢弃，根不是数组才抛 | `parseSourceRepository` |
+| 下载地址拼接 | venera 的「最后一个斜杠 + 文件名」，**并补了它没处理的边界**：末尾带斜杠的目录直接追加、末尾不带斜杠的目录补 `/`、只有主机名的地址补 `/` | `resolveRepoSourceUrl` |
+| 仓库列表页 | 独立页 `pages/settings/source_repository_page.dart`（Repo URL 输入框 + 帮助 / 刷新 + 每项「安装 / 更新 / ✓」） | 同左 |
+| 检查更新三态 | `-1` 网络/格式错误、`0` 无更新（或本机没装源）、`>0` 有 N 个；确认框列出「名字：当前 → 新版本」，逐条升级、单条失败不中断整批 | `SourceActions.checkSourceUpdates` / `checkSourceUpdates` |
+| URL 直装 | 输入框 ✓ / 回车 → `fetchSourceText` + `JsSources.install`；**安装前二次确认**「JS 源是第三方代码…」 | `SourceActions.installSourceFromUrl` |
+| 帮助 | venera JS API 文档（本仓无独立源文档，用户写的源就是 venera 格式） | `kSourceRepositoryHelpUrl` |
+| 「使用配置文件」 | `JsSourcesPage`（原有「从文件导入」）；页内第三条入口改为「从源仓库安装」 | `js_sources_page.dart` |
+
+**登录 / 租户隔离前提**：仓库页的「已安装」判据只查 `JsSources.index`，不读网络，
+装完后 `setState` 立刻变 ✓；返回上一页时调用方**无条件**重画（不依赖跨页标志）。
 
 ## 账号管理页复用漫画源页的源入口（2026-12-10，99 号计划）
 
@@ -167,7 +249,8 @@
 - **源「编辑」是只读**：venera 提供原地编辑 `.js` 并重载。本仓没有"重装同一 key 的
   已装源"入口，写完会立刻产生"文件与索引不一致"，所以只给查看。
 - **源「更新」依赖源作者在文件里写 `url`**：没有 `url` 的源无法在线更新（如实提示）。
-  批量检查更新未做（没有版本表来源）。
+  批量检查更新由「检查更新」按钮承担（101 计划，见下节），走的是**源仓库版本表**，
+  与单源的 `url` 是两条独立来源。
 - **内置源没有编辑/更新/删除按钮**（2026-12-09 用户要求，推翻旧的"保留位置"决策）：
   内置源的代码在应用内，没有可操作的安装文件，三个按钮对它只有噪声。因此
   `_editSource` / `_updateSource` / `_removeSource` 的内置源分支**已无调用入口**
@@ -191,9 +274,10 @@
 | 写盘+重启冒烟 | `test/settings_layout_smoke_test.dart`（含 57 计划 F6 四槽用例） |
 | 操作队列通知四槽 | `test/operation_queue_notification_settings_test.dart`、`test/settings_operation_queue_notification_page_test.dart` |
 | 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
-| 漫画源分区与能力入口 | `test/source_account_entries_test.dart`（判定规则）、`test/comic_source_settings_capability_test.dart`（分区标题 / 独立登录页的能力组合与降级 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
+| 漫画源分区与能力入口 | `test/js_source_login_form_plan_test.dart`（`buildLoginFormPlan` 的组合规则：三种能力的任意组合 / `observed == false` 不画表单 / Cookie 非空不画账密框）、`test/comic_source_settings_capability_test.dart`（分区标题 / 登录页一步直达 / 各组合的界面结果 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
 | 账号页复用源入口（2026-12-10，99 号） | `test/accounts_page_source_groups_test.dart`（分组顺序 / 自定源元素齐全 / 三按钮真可用 / 两页几何一致 / 内置源零变化 / 混合列表上滑 / 登录态翻转不移动位置）、`test/accounts_page_scroll_stability_test.dart`（防弹回） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
+| 源仓库与检查更新（2026-12-11，101 号） | `test/source_repository_test.dart`（协议解析 / 拼接边界 / 版本比较 / 检查更新三态 / 条目状态 / 231 槽落盘） |
 | 标题行紧凑化（2026-12-09） | `test/comic_source_settings_header_compact_test.dart`（内置源无三按钮 / 三按钮 40dp / 徽章字号 11 / 开关视觉 36 热区 48 / 无「已启用」文字但 Semantics+Tooltip 仍在 / 单行双行按源名实测分流 / 降级形态徽章与三按钮同行 / 320dp×2× 不溢出） |
 | 生产级停用→持久化→重启 | `test/round19_source_management_ui_workflow_test.dart`（真实 `App.init`；标题行开关 + 确认框） |
 

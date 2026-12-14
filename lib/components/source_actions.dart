@@ -11,7 +11,11 @@ import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/source_repository.dart' hide compareSourceVersion;
+import 'package:picakeep/foundation/source_repository.dart'
+    as repository show checkSourceUpdates;
 import 'package:picakeep/pages/accounts/js_source_login_page.dart';
+import 'package:picakeep/pages/settings/js_sources_page.dart';
 
 // ── 「不再提示」与确认文案：纯逻辑，供页面与测试共用 ─────────────────────────
 
@@ -408,8 +412,9 @@ class SourceActions {
   Future<bool> confirm(
     BuildContext context,
     String title,
-    String message,
-  ) async =>
+    String message, {
+    String confirmLabel = '确认',
+  }) async =>
       await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
@@ -421,7 +426,7 @@ class SourceActions {
                       child: const Text('取消')),
                   FilledButton(
                       onPressed: () => Navigator.pop(context, true),
-                      child: const Text('确认')),
+                      child: Text(confirmLabel)),
                 ],
               )) ==
       true;
@@ -652,6 +657,199 @@ class SourceActions {
         );
       },
     );
+  }
+
+  /// 从 URL 安装一个源（venera 顶部添加区的「URL + ✓」）。
+  ///
+  /// ## 为什么走 [perform]
+  ///
+  /// 下载与安装都要建 JS 引擎，慢则在几秒量级；页面的忙碌门禁同时挡住重复点击
+  /// 与「检查更新」这类会改索引的并发操作。失败时不静默：`perform` 会把异常换成
+  /// 「操作失败：…」提示（[fetchSourceText] 抛的文案已经带 HTTP 状态）。
+  ///
+  /// ## 与「更新」的区别
+  ///
+  /// 这里是**安装**：同 key 会静默覆盖（与 venera 的「重新加载」同一语义），这正是
+  /// 用户手填 URL 想要的。安装成功后清空输入框并刷新列表。
+  Future<void> installSourceFromUrl(
+    BuildContext context,
+    TextEditingController controller,
+  ) async {
+    final url = controller.text.trim();
+    if (!isHttpUrl(url)) {
+      _message('请输入有效的 .js 源地址（http/https）');
+      return;
+    }
+    // 源是第三方代码：安装前必须让用户知道它能做什么。与「从文件导入」同一段文案
+    // （`JsSourcesPage`），避免同一个风险在两处用两种说法。
+    if (!await confirm(
+      context,
+      '安装 JS 源',
+      '将从以下地址下载并安装源：\n$url\n\n'
+          'JS 源是第三方代码，可访问网络并读写本源的存储。只安装你信任的源。',
+      confirmLabel: '安装',
+    )) {
+      return;
+    }
+    await perform(() async {
+      final text = await fetchSourceText(url);
+      final key = await JsSources.install(text, sourceUrl: url);
+      if (key == null) throw StateError('源安装失败（格式不对或引擎初始化失败），见日志');
+      ComicSource.refreshJsSourceRegistrations(); // 热注册，免重启。
+      if (controller.text.trim() == url) controller.clear();
+      onChanged?.call();
+      _message('已安装：${JsSources.index[key]?.name ?? key}');
+    });
+  }
+
+  /// 「使用配置文件」：选本地 `.js` 安装。
+  ///
+  /// 实现住在 `JsSourcesPage`（它是"导入 + 管理已装源"的归宿），本方法只负责
+  /// 打开它并在返回后刷新——**不复制**文件选择与安装逻辑，避免两处对同一种风险
+  /// （第三方代码）写出两种提示。
+  Future<void> importSourceFromFile(
+    BuildContext context, {
+    VoidCallback? onChanged,
+  }) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const JsSourcesPage()),
+    );
+    onChanged?.call();
+  }
+
+  /// 批量检查更新（venera 的「检查更新」按钮）。
+  ///
+  /// ## 三种返回（与 venera `checkComicSourceUpdate` 同语义）
+  ///
+  /// - 本机没有源的 / 没有可更新 → 提示「已是最新」；
+  /// - 网络或仓库格式错误 → 提示「网络错误」并附原因；
+  /// - 有 N 个可更新 → 弹框列出 `名字: 当前 → 新版本`，确认后逐条升级。
+  ///
+  /// ## 为什么逐条升级而不是整批失败即止
+  ///
+  /// 仓库里 30 多个源，一个源的新版本坏掉（文件 404 / key 变了）不该让另外 29 个
+  /// 也升不了。每条失败单独计数并在最后汇总，成功的立刻生效。
+  ///
+  /// [onChanged] 在**任何一条**装成功后调用一次，页面据此重画版本徽章。
+  Future<void> checkSourceUpdates(
+    BuildContext context, {
+    VoidCallback? onChanged,
+  }) async {
+    await perform(() async {
+      final installed = <String, String>{
+        for (final record in JsSources.index.values) record.key: record.version,
+      };
+      // 名字带 `Repository` 是为了与上面这个同名方法区分：本文件里的
+      // `checkSourceUpdates` 是「用户点按钮 → 弹框 → 逐条升级」的交互，而
+      // `foundation/source_repository.dart` 里的同名函数只做「比对并返回结果」。
+      final result = await repository.checkSourceUpdates(
+        installedVersions: installed,
+        listUrl: readSourceListUrl(),
+      );
+      if (!context.mounted) return;
+      if (result.status < 0) {
+        _message('网络错误：${result.error ?? '无法获取源仓库'}');
+        return;
+      }
+      if (result.status == 0) {
+        _message(installed.isEmpty ? '还没有安装任何源' : '已是最新版本');
+        return;
+      }
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('发现 ${result.status} 个源可更新'),
+          // 源可能有几十个：用可滚动列表，别让对话框撑出屏幕。
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final key in result.keys)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Text(
+                        '${result.updates[key]!.entry.displayName}：'
+                        '${result.updates[key]!.currentVersion} → '
+                        '${result.updates[key]!.nextVersion}',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('稍后'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('更新'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !context.mounted) return;
+      await _applySourceUpdates(
+        result,
+        onChanged: onChanged,
+      );
+    });
+  }
+
+  /// 逐条下载并覆盖安装 [check] 里的可更新源。
+  ///
+  /// 复用 [updateSource] 的同一套安装语义（`JsSources.install` 同 key 覆盖 +
+  /// 新文件声明的 key 必须与旧的相同），但这里是批量：单个失败不中断整批。
+  Future<void> _applySourceUpdates(
+    SourceUpdateCheck check, {
+    VoidCallback? onChanged,
+  }) async {
+    final listUrl = readSourceListUrl();
+    var updated = 0;
+    final failures = <String>[];
+    for (final key in check.keys) {
+      final info = check.updates[key]!;
+      final record = JsSources.index[key];
+      if (record == null) continue; // 检查期间被删掉了
+      final uri = info.entry.downloadUrl(listUrl);
+      if (uri == null) {
+        failures.add('${info.entry.displayName}（仓库没给可用的下载地址）');
+        continue;
+      }
+      try {
+        final text = await fetchSourceText(uri.toString());
+        // key 校验与单个更新同一口径：新版本声明了别的 key 就拒绝，否则会在
+        // 「更新 A」时多装出一个 B（旧 A 还在，列表里出现两个同名源）。
+        final declaredKey = declaredJsSourceKey(text);
+        if (declaredKey == null || declaredKey != key) {
+          failures.add(
+              '${info.entry.displayName}（新版本声明的 key 是「${declaredKey ?? '无'}」，已跳过）');
+          continue;
+        }
+        final installed = await JsSources.install(text, sourceUrl: uri.toString());
+        if (installed == null) {
+          failures.add('${info.entry.displayName}（安装失败）');
+          continue;
+        }
+        updated++;
+        onChanged?.call();
+      } catch (error) {
+        failures.add('${info.entry.displayName}（$error）');
+      }
+    }
+    ComicSource.refreshJsSourceRegistrations(); // 热注册，免重启。
+    onChanged?.call();
+    final message = StringBuffer();
+    message.write(updated > 0 ? '已更新 $updated 个源' : '没有源更新成功');
+    if (failures.isNotEmpty) {
+      message.write('；${failures.length} 个失败：${failures.join('、')}');
+    }
+    _message(message.toString());
   }
 
   /// 更新一个自定源：检查更新并重装。

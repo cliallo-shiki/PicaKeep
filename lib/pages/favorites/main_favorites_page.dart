@@ -235,6 +235,29 @@ class MainFavoritesPage extends StatefulWidget {
   static Future<void> Function(ComicSourceSettings config)?
       debugNetworkSourceOrderSaver;
 
+  /// 收起态「只显示 3 行」的口径，仅供测试直接验算。
+  ///
+  /// 生产里这几个算法都由 [_NetworkSourcesSection] 私有持有（页面级私有的
+  /// 嵌套类，测试拿不到）；而"高度与 `itemCount` 同口径"恰恰是最需要被单独
+  /// 钉住的契约——它一旦漂移，表现是最后一行被裁一半（只在某些屏宽才出现，
+  /// 靠整页 UI 用例很难覆盖到所有宽度）。所以在这里开一个只读窗口，
+  /// **不改变生产路径的任何行为**。
+  @visibleForTesting
+  static ({
+    int Function(double sectionWidth) columns,
+    int Function(double sectionWidth, int sourceCount) rows,
+    int Function(double sectionWidth, int sourceCount) visibleCount,
+  }) get debugNetworkSourcesCollapsedLayout => (
+        columns: _NetworkSourcesSection.collapsedColumns,
+        rows: _NetworkSourcesSection.collapsedRows,
+        visibleCount: _NetworkSourcesSection.collapsedVisibleCount,
+      );
+
+  /// 收起态「只显示几行」的上限，仅供测试断言。
+  @visibleForTesting
+  static int get debugNetworkSourcesCollapsedMaxRows =>
+      _NetworkSourcesSection.kCollapsedMaxRows;
+
   @override
   State<MainFavoritesPage> createState() => _MainFavoritesPageState();
 }
@@ -3923,8 +3946,29 @@ class _FavoriteGroupsReorderPageState
 ///   同类型比较新旧值，换类型会让 Flutter 销毁子树、没有旧值可比 ⇒ 直接跳变。
 /// - 曲线 `Curves.easeOutBack`（末端轻微过冲，读起来是"弹开/收起"而不是匀速拉长），
 ///   时长 320ms；系统「减弱动画」时退化为瞬时。
-/// - 收起态高度按栅格内容**算出来**（标题行 + 行数×48 + 行间距），
+/// - 收起态高度按栅格内容**算出来**（行数×48 + 行间距 + 底部留白），
 ///   展开态高度 = 父级给的抽屉可用高度。
+///
+/// ## 收起态「只显示 3 行」（用户 2026-12-11）
+///
+/// 用户原话："平时就显示前三行就行了，因为我们做了切换，等按切换就会全部都能
+/// 显示，所以说平时是折叠的状态"。之前收起态把全部源铺开（18 个源 = 9 行），
+/// 网络区比屏幕还高，折叠也就失去了意义。
+///
+/// ⚠️ 是 **3 行不是 3 个源**：手机两列 ⇒ 最多 6 个，宽屏按实际列数放大
+/// （1000 dp 三列 = 9 个，1400 dp 五列 = 15 个）。
+/// 被截掉的源靠右下角的 [NetworkSourcesToggleFab] 展开查看（不额外加"还有 N 个"
+/// 提示 —— 用户说"因为我们做了切换"，切换入口已经在了）。
+///
+/// ## 高度与 `itemCount` 必须同口径
+///
+/// 收起态高度是**手算**的（`AnimatedContainer` 的 `height` 要数值，不能"内容
+/// 撑开"），而实际排布由 `GridView` 自己算。两边只要有一处口径不同就会错位：
+/// - 高度算多了 ⇒ 最后一行下面空一截，折叠态看起来"没贴住"；
+/// - 高度算少了 ⇒ 最后一行被 `ClipRect` 切掉一半，正好卡在裁切线上。
+///
+/// 所以列数只认 [collapsedColumns] 一个函数，行数只认 [collapsedContentHeight]
+/// 与构建处同一套常量（见 [_kCollapsedRowHeight] 等），不允许在某一侧另写一份。
 class _NetworkSourcesSection extends StatelessWidget {
   const _NetworkSourcesSection({
     required this.expanded,
@@ -3950,21 +3994,101 @@ class _NetworkSourcesSection extends StatelessWidget {
   static const Duration _duration = Duration(milliseconds: 320);
   static const Curve _curve = Curves.easeOutBack;
 
-  /// 收起态内容高度：标题行 + 若干行栅格 + 底部留白。
+  /// 收起态最多显示的**行数**（用户 2026-12-11："平时就显示前三行"）。
   ///
-  /// 与收起态栅格同一套参数：`maxCrossAxisExtent: 320` ⇒ 手机上两列，
-  /// 行高 48、行间距 6。这里**手算**是为了给 `AnimatedContainer` 一个明确的
-  /// 起止高度（它需要数值，不能是"内容撑开"）。
+  /// ⚠️ 是行不是源：行里放几个源取决于列数（[collapsedColumns]），手机两列
+  /// ⇒ 最多 6 个源；宽屏列数更多（1000 dp 三列 = 9 个，1400 dp 五列 = 15 个）。
+  /// 超出部分只在展开态可见。
+  static const int kCollapsedMaxRows = 3;
+
+  /// 收起态栅格的单行高度（`mainAxisExtent`）。
+  static const double _kCollapsedRowHeight = 48.0;
+
+  /// 收起态栅格的行间距（`mainAxisSpacing`）。
+  static const double _kCollapsedRowSpacing = 6.0;
+
+  /// 收起态栅格的水平内边距（`EdgeInsets.fromLTRB(12, ...)` 的左右值）。
+  ///
+  /// 它同时参与 [collapsedColumns] 的宽度换算：`LayoutBuilder` 拿到的是
+  /// **扣内边距之前**的整段宽度，栅格实际可用宽度要减掉两侧各这么多。
+  static const double _kCollapsedHorizontalPadding = 12.0;
+
+  /// 收起态栅格底部留白（`EdgeInsets.fromLTRB(..., 8)` 的下边值）。
+  static const double _kCollapsedBottomPadding = 8.0;
+
+  /// 收起态栅格的列间水平间距（`crossAxisSpacing`）。
+  static const double _kCollapsedCrossAxisSpacing = 12.0;
+
+  /// 收起态栅格的列宽上限（`maxCrossAxisExtent`）。
+  ///
+  /// 与展开态 `kNetworkSourcesGridMaxCrossAxisExtent` 同值，改要一起改。
+  static const double _kCollapsedMaxCrossAxisExtent = 320.0;
+
+  /// 收起态栅格的列数。
+  ///
+  /// ⚠️ 两件事必须都对，否则高度和实际排布会错位（表现：最后一行被裁一半，
+  /// 或折叠态下面空出半截）：
+  ///
+  /// 1. [sectionWidth] 是 `LayoutBuilder` 给的**整段宽度**（未扣内边距）。
+  ///    栅格在 `Padding(左右各 [_kCollapsedHorizontalPadding])` 里，真正参与
+  ///    计算的是扣完之后的宽度。
+  /// 2. 公式必须与 `SliverGridDelegateWithMaxCrossAxisExtent` **逐字一致**：
+  ///
+  ///    ```text
+  ///    crossAxisCount = ceil(crossAxisExtent / (maxCrossAxisExtent + crossAxisSpacing))
+  ///    ```
+  ///
+  ///    （见 `flutter/lib/src/rendering/sliver_grid.dart` 的 `getLayout`。）
+  ///    **间距要算进分母**：先前这里写的是 `ceil(宽度 / 320)`、漏了间距，
+  ///    在 1000 dp 宽屏上算出 4 列而栅格实际只排 3 列 ⇒ 高度按 4 列算得出 3 行、
+  ///    栅格却要 4 行 ⇒ 第 4 行被 `ClipRect` 裁掉。
+  /// 3. **不设列数上限**。原先有个 `clamp(1, 4)`，但 `maxCrossAxisExtent` 这个
+  ///    delegate 本身不封顶：1400 dp 时栅格真排 5 列，而 clamp 后的计算说 4 列
+  ///    ⇒ 又回到"高度和排布不同口径"。宽度直接由屏宽决定，栅格有多少列，
+  ///    这里就必须算多少列。
+  static int collapsedColumns(double sectionWidth) {
+    final contentWidth = sectionWidth - _kCollapsedHorizontalPadding * 2;
+    if (!contentWidth.isFinite || contentWidth <= 0) return 1;
+    final columns = (contentWidth /
+            (_kCollapsedMaxCrossAxisExtent + _kCollapsedCrossAxisSpacing))
+        .ceil();
+    // 下限 1 是栅格自身的约束（列数为 0 时子项宽度无解），也是公式里
+    // `math.max(1, ...)` 那一句的同义。
+    return columns < 1 ? 1 : columns;
+  }
+
+  /// 收起态栅格**实际渲染的行数**（已按 [kCollapsedMaxRows] 截断）。
+  ///
+  /// 高度和 `itemCount` 都从这里出发，不再各算一份。
+  static int collapsedRows(double sectionWidth, int sourceCount) {
+    final columns = collapsedColumns(sectionWidth);
+    return (sourceCount / columns).ceil().clamp(0, kCollapsedMaxRows);
+  }
+
+  /// 收起态栅格**实际渲染的源个数**：行数 × 列数，再按总数封顶。
+  ///
+  /// 这一项直接当 `GridView.builder` 的 `itemCount`。它与 [collapsedRows]
+  /// 同一套计算 ⇒ 栅格只会排满 [collapsedRows] 行，绝不会多排出去被裁掉。
+  ///
+  /// 例：18 个源、两列 ⇒ 2 列 × 3 行 = 6 个；18 个源、五列 ⇒ 5 × 3 = 15 个；
+  /// 4 个源、两列 ⇒ 2 行 × 2 列 = 4 个（全部显示，不多不少）。
+  static int collapsedVisibleCount(double sectionWidth, int sourceCount) {
+    final columns = collapsedColumns(sectionWidth);
+    final visible = collapsedRows(sectionWidth, sourceCount) * columns;
+    return visible < sourceCount ? visible : sourceCount;
+  }
+
+  /// 收起态内容高度（栅格本身，不含标题行——标题「网络」由外层抽屉的 sliver
+  /// 渲染，**不在本区域内**）。
+  ///
+  /// 用 [collapsedRows] 而不是"全部源的行数"，这样 18 个源也只占 3 行；源数
+  /// 不足 3 行时（如 4 个源两列 = 2 行）只按 2 行算，不留空白。
   static double _collapsedHeight(double maxWidth, int sourceCount) {
-    final columns = (maxWidth / 320).ceil().clamp(1, 4);
-    final rows = (sourceCount / columns).ceil();
-    const rowHeight = 48.0;
-    const rowSpacing = 6.0;
-    const bottomPadding = 8.0;
-    // 标题「网络」由外层抽屉的 sliver 渲染，**不在本区域内**，所以这里只算
-    // 栅格本身的高度。
-    if (rows == 0) return bottomPadding;
-    return rows * rowHeight + (rows - 1) * rowSpacing + bottomPadding;
+    final rows = collapsedRows(maxWidth, sourceCount);
+    if (rows == 0) return _kCollapsedBottomPadding;
+    return rows * _kCollapsedRowHeight +
+        (rows - 1) * _kCollapsedRowSpacing +
+        _kCollapsedBottomPadding;
   }
 
   @override
@@ -3996,19 +4120,32 @@ class _NetworkSourcesSection extends StatelessWidget {
                   )
                 : Padding(
                     key: const ValueKey('network-sources-collapsed'),
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                    padding: const EdgeInsets.fromLTRB(
+                      _kCollapsedHorizontalPadding,
+                      0,
+                      _kCollapsedHorizontalPadding,
+                      _kCollapsedBottomPadding,
+                    ),
                     child: GridView.builder(
                       // 高度由外层 `AnimatedContainer` 给定；这里只排布，不滚。
+                      //
+                      // 用户 2026-12-11："折叠时的那三行不用滚动嗷" —— 只有
+                      // 展开态才需要滚（`NetworkSourcesReorderList` 自己滚）。
                       physics: const NeverScrollableScrollPhysics(),
                       padding: EdgeInsets.zero,
                       gridDelegate:
                           const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 320,
-                        mainAxisExtent: 48,
-                        mainAxisSpacing: 6,
-                        crossAxisSpacing: 12,
+                        maxCrossAxisExtent: _kCollapsedMaxCrossAxisExtent,
+                        mainAxisExtent: _kCollapsedRowHeight,
+                        mainAxisSpacing: _kCollapsedRowSpacing,
+                        // 列数算法 [collapsedColumns] 的分母里包含这一项，
+                        // 两边必须引用同一个常量。
+                        crossAxisSpacing: _kCollapsedCrossAxisSpacing,
                       ),
-                      itemCount: sources.length,
+                      // 只渲染前 `kCollapsedMaxRows` 行能放下的那些源（用户
+                      // 2026-12-11："平时就显示前三行"）。与 `_collapsedHeight`
+                      // 同一个函数算出来，行数与高度不可能对不上。
+                      itemCount: collapsedVisibleCount(width, sources.length),
                       itemBuilder: (context, index) {
                         final src = sources[index];
                         return _NetworkSourceTile(

@@ -20,6 +20,42 @@ String? _strOrNull(Object? v) => _str(v).isEmpty ? null : _str(v);
 int? _intOrNull(Object? v) =>
     v is num ? v.toInt() : int.tryParse(_str(v).trim());
 
+/// 容错解析一个浮点数（venera `ComicDetails.stars` 是 `double?`）。
+///
+/// 真实源里同一个字段出现过三种形态：`4.5`（number）、`4`（int）、
+/// `"4.50"` / `"4.5 stars"`（字符串）。解析不了一律 null —— 星级只是展示，
+/// 为脏数据抛错会把整页详情打掉。
+///
+/// 字符串额外剥掉一层 `"4.5 分"` 这类尾部单位：只取开头的数字段，
+/// 取不到仍返回 null（不猜成 0，否则所有缺评分的作品都会显示 0.00 星）。
+double? _doubleOrNull(Object? v) => parseJsStars(v);
+
+/// JS 详情里的 `stars` → 0–5 星评分；解析不出或不在合理区间时返回 null。
+///
+/// 为什么单独导出成顶层纯函数：它不依赖引擎，测试可以直接构造输入验证
+/// 「double / int / 字符串 / 缺失」四种形态，不必起 flutter_qjs。
+double? parseJsStars(Object? raw) {
+  if (raw == null) return null;
+  final double? parsed;
+  if (raw is num) {
+    parsed = raw.toDouble();
+  } else if (raw is bool) {
+    return null;
+  } else {
+    // 只认开头那段数字（可带正负号与小数点）：venera 侧源普遍是纯数字字符串，
+    // 个别源会带单位后缀，剥掉即可；'abc' / '' 取不到数字段 → null。
+    final match = RegExp(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)')
+        .matchAsPrefix(_str(raw).trim());
+    if (match == null) return null;
+    parsed = double.tryParse(match.group(0)!);
+  }
+  // 评分口径是 5 星制（ehentai 的 10 分制在源侧已除以 2）。越界值当作
+  // 「源写错了」而不是截断：截断成 5.00 会让用户以为真有满分评价。
+  if (parsed == null || parsed.isNaN || parsed.isInfinite) return null;
+  if (parsed < 0 || parsed > 5) return null;
+  return parsed;
+}
+
 /// 取两个候选值中先出现的非空字符串（空串视为缺失）。
 String _firstStr(Object? a, Object? b) =>
     _str(a).isNotEmpty ? _str(a) : _str(b);
@@ -55,6 +91,8 @@ class JsComicDetail {
     this.chapters = const {}, this.chapterGroups = const {},
     this.maxPage, this.likesCount,
     this.commentCount, this.uploader, this.updateTime,
+    this.uploadTime, this.stars,
+    this.thumbnails,
     this.recommendation = const [],
   });
 
@@ -69,6 +107,34 @@ class JsComicDetail {
   final Map<String, List<String>> chapterGroups;
   final int? maxPage, likesCount, commentCount;
   final String? uploader, updateTime;
+
+  /// 上传时间（venera `ComicDetails.uploadTime`）。源给的原文串，不解析也不
+  /// 归一成日期；空串在解析时已归一成 null。与 [updateTime] 是两个字段，
+  /// 页面必须分开展示（源可能只给其中一个）。
+  final String? uploadTime;
+
+  /// 星级评分（venera `ComicDetails.stars`，5 星制）。null 表示源没给评分。
+  /// 解析见 [parseJsStars]。
+  final double? stars;
+
+  /// 页面预览缩略图的 URL 列表（venera `ComicDetails.thumbnails`）。
+  ///
+  /// ## 与 venera 的对齐口径
+  ///
+  /// venera 的 `thumbnails` 是**纯 URL 字符串数组**，没有页码、没有裁切信息：
+  /// 下标即页码（第 0 项 = 第 1 页）。`comic.loadInfo` 可以带一部分，剩下的由
+  /// `comic.loadThumbnails(id, next)` 分页补齐（见 `JsRuntimeOps.thumbnails`）。
+  ///
+  /// ## 为什么这里是「一部分 + next」而不是完整列表
+  ///
+  /// 与 venera 同构：首次 `loadInfo` 往往只给前几张（省流量），滚动时再按
+  /// `next` 游标续取。所以详情页拿到的 `thumbnails` 可能只是首批，完整列表
+  /// 要配合 [JsThumbnailsPage.next] 一起用。
+  ///
+  /// null 表示源没给预览（**不渲染预览区**）；空列表表示源声明了但没有内容
+  /// （渲染「暂无预览」）。两者语义不同，解析时不要把空列表归一成 null。
+  final List<String>? thumbnails;
+
   final List<Map<String, dynamic>> recommendation;
 }
 
@@ -171,8 +237,28 @@ JsComicDetail jsDetailFromMap(Map<dynamic, dynamic> js, {String? fallbackId}) {
     likesCount: _intOrNull(js['likesCount']),
     commentCount: _intOrNull(js['commentCount']),
     uploader: _strOrNull(js['uploader']), updateTime: _strOrNull(js['updateTime']),
+    uploadTime: _strOrNull(js['uploadTime']),
+    stars: _doubleOrNull(js['stars']),
+    // 注意 `_strList` 会把非 List 归一成空列表；但 `thumbnails` 缺省与空列表
+    // 语义不同（null = 源没给预览、不渲染预览区；空列表 = 声明了但没内容），
+    // 所以这里只在键**存在**时才转成列表。
+    thumbnails: js.containsKey('thumbnails') ? _strList(js['thumbnails']) : null,
     recommendation: _mapList(js['recommend'] ?? js['recommendation']),
   );
+}
+
+/// `comic.loadThumbnails(id, next)` 的一次返回（venera `parser.dart:1096`）。
+///
+/// venera 侧的形态是 `Res(List<String>, subData: next)`：
+/// - `thumbnails`：这一批的缩略图 URL；
+/// - `next`：下一页游标（字符串）；null 表示没有更多。
+///
+/// 与 `loadInfo` 自带的 [JsComicDetail.thumbnails] 合起来才是完整列表：
+/// 首批取自 `loadInfo`，之后每次带上一页的 `next` 续取。
+class JsThumbnailsPage {
+  const JsThumbnailsPage({required this.thumbnails, this.next});
+  final List<String> thumbnails;
+  final String? next;
 }
 
 /// 把 venera 的「隐藏链接」标记从章节标题里剥掉，只留下方括号内的显示文本。
@@ -246,10 +332,35 @@ class JsAccountCapability {
     this.hasCookieValidate = false,
     this.registerWebsite,
     this.observed = true,
+    this.unavailableReason,
+    this.canRetry = true,
   }) : _unknown = false;
 
   /// 源声明了 `account.login(username, password)`（账密登录）。
   final bool hasLogin;
+
+  /// 探测**失败**时的病因（用户可见的中文句子）；`observed == true` 时恒为 null。
+  ///
+  /// ## 为什么这句文案不由探测层或登录页自己拼
+  ///
+  /// 同一个「引擎取不到」在探索、搜索、详情、登录四处出现，各写各的就会让同一个坏源
+  /// 在不同页面给出不同说法（用户会以为是两个不同的毛病）。文案的唯一出口是
+  /// `load_outcome.dart` 的 `jsRuntimeFailureMessage`（原因 + 出路一整句），
+  /// 这里**只做携带**：探测层把它的输出原样装进来，登录页原样显示，谁都不改写。
+  ///
+  /// ## 为什么必须和 [canRetry] 一起带
+  ///
+  /// 只有病因、没有「能不能重试」这一位时，UI 只能一律给「重试」——对「源没装」
+  /// 「语法超出引擎」这类确定性缺失，重试一万次也不会变，等于给了一条死路。
+  /// 见 `jsRuntimeOutcomeCanRetry`。
+  final String? unavailableReason;
+
+  /// 病因是否**可以重试**（false = 确定性缺失：没装 / 源文件缺失 / 语法不兼容 /
+  /// 设置声明不一致）。
+  ///
+  /// 默认 true：`observed == true`（探到了真实声明）时这个字段没有意义，而「未知」
+  /// 与「暂时性失败」都应当保留重试这条路，缺省值取更安全的那个。
+  final bool canRetry;
 
   /// 这份能力是**读源实际声明**得到的（true），还是探测失败时由调用方按老行为
   /// 推断出来的（false，见 [maybe]）。
@@ -279,8 +390,21 @@ class JsAccountCapability {
   /// [declaresAccount] 取 `JsSourceRecord.declaredCapabilities` 里有没有
   /// `account`。目前它只用于日志与将来扩展；保留参数是为了让「该源到底有没有
   /// 账号对象」这一已知事实不被丢掉。
-  factory JsAccountCapability.maybe({required bool declaresAccount}) =>
-      JsAccountCapability(hasLogin: declaresAccount, observed: false);
+  ///
+  /// [unavailableReason] / [canRetry] 是本次探测失败的真实病因与能否重试，
+  /// **原样来自归因层**（`jsRuntimeFailureMessage` / `jsRuntimeOutcomeCanRetry`）；
+  /// 不传时退化成原来的「只知道读不到」，登录页据此回退到通用兜底文案。
+  factory JsAccountCapability.maybe({
+    required bool declaresAccount,
+    String? unavailableReason,
+    bool canRetry = true,
+  }) =>
+      JsAccountCapability(
+        hasLogin: declaresAccount,
+        observed: false,
+        unavailableReason: unavailableReason,
+        canRetry: canRetry,
+      );
 
   /// 「完全未知」——**探测还没跑过 or 探测彻底失败**，连「有没有 account 对象」
   /// 都不知道。
@@ -298,6 +422,9 @@ class JsAccountCapability {
         hasCookieValidate = false,
         registerWebsite = null,
         observed = false,
+        // 「什么都不知道」是暂态（可能只是还没探过）：不给确定性结论，保留重试。
+        unavailableReason = null,
+        canRetry = true,
         _unknown = true;
 
   /// 「已登录但拿不到账号资料」——网页登录成功后 CookieJar 里有凭据，但源没有
@@ -321,6 +448,9 @@ class JsAccountCapability {
         hasCookieValidate = false,
         registerWebsite = null,
         observed = true,
+        // 已登录且探过：没有「失败原因」可言，两个字段都取中性值。
+        unavailableReason = null,
+        canRetry = true,
         _unknown = false;
 
   /// 是否是 [JsAccountCapability.unknown] 造出来的「什么都不知道」实例。
@@ -647,6 +777,29 @@ class JsCategoryPart {
     );
   }
 }
+
+/// 安装期探测 `comic.enableTagsTranslate` 时用的 eval name。
+///
+/// 公开常量：测试用假引擎按 name 分派，改名会让「这次 eval 走的是翻译声明
+/// 探测还是能力调用」的断言立刻失败。
+const String tagsTranslateProbeEvalName = '<probe tags translate>';
+
+/// 生成「读取 `comic.enableTagsTranslate`」的 JS 表达式（安装期用）。
+///
+/// venera 侧的取值是 `_getValue("comic.enableTagsTranslate") ?? false`，即**只认
+/// 严格 true**；这里在 JS 侧就归一成布尔，Dart 侧拿到的一定是 `bool`。
+/// `comic` 本身可能是 getter、`null` 或者被源整段重写，整段用 try 包住，
+/// 访问失败一律按 false（不翻译，显示原文）——这是最安全的缺省。
+///
+/// 纯字符串常量拼接、不依赖引擎，测试可直接断言脚本里的关键片段。
+String buildTagsTranslateProbeScript() => '(() => {'
+    ' try {'
+    '  const src = globalThis.__jsSource;'
+    '  const comic = src && src.comic;'
+    '  if (!comic || typeof comic !== "object") return false;'
+    '  return comic.enableTagsTranslate === true;'
+    ' } catch (e) { return false; }'
+    ' })()';
 
 /// 一个分类选项值（`"value-label"` 里的两半）。
 class JsCategoryOptionValue {

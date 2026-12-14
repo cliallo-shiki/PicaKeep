@@ -23,11 +23,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/cover_owner_bindings.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/source_type_index.dart';
 import 'package:picakeep/foundation/user_data_transfer.dart';
 import 'package:picakeep/foundation/venera_import_service.dart';
 import 'package:sqlite3/open.dart' as sqlite_open;
@@ -168,6 +170,58 @@ Uint8List get _jmJsSource => Uint8List.fromList(
       utf8.encode('class Jm extends ComicSource { key = "jm"; }'),
     );
 
+/// 初始化本地收藏链路（与 V10 相同的前置）。
+Future<LocalFavoritesManager> _initFavorites(String dataPath) async {
+  final manager = LocalFavoritesManager();
+  await LocalFavoriteGroupService.instance.debugReset();
+  await LocalFavoriteGroupService.instance.init(
+    dataRoots: <String>[dataPath],
+    groupRootPath: p.join(dataPath, 'groups'),
+    contextIndexDirectory: p.join(dataPath, 'pending-context'),
+  );
+  await manager.init(dataRoots: <String>[dataPath]);
+  return manager;
+}
+
+/// 造一个 local_favorite.db：固定一个收藏夹「我的收藏」+ 逐行 (id, name, type)。
+Uint8List _buildFavoriteDb(List<(String, String, int)> rows) {
+  return _buildSqliteDb((db) {
+    db.execute(
+      'CREATE TABLE folder_order (folder_name TEXT, order_value INTEGER)',
+    );
+    db.execute(
+      'CREATE TABLE folder_sync (folder_name TEXT, source_key TEXT, '
+      'source_folder TEXT)',
+    );
+    db.execute(
+      'CREATE TABLE "我的收藏" (id TEXT, name TEXT, author TEXT, '
+      'cover_path TEXT, type INTEGER, tags TEXT, display_order INTEGER)',
+    );
+    db.execute(
+      'INSERT INTO folder_order (folder_name, order_value) VALUES (?, ?)',
+      <Object?>['我的收藏', 0],
+    );
+    var order = 0;
+    for (final (id, name, type) in rows) {
+      db.execute(
+        'INSERT INTO "我的收藏" (id, name, author, cover_path, type, tags, '
+        'display_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        <Object?>[id, name, '', 'cover/$id.jpg', type, '[]', order++],
+      );
+    }
+  });
+}
+
+/// 读「我的收藏」夹里的行（用独立连接，避免持有收藏管理器的事务）。
+List<Row> _readFavoriteRows(String dataPath) {
+  final db = sqlite3.open(p.join(dataPath, 'local_favorite.db'));
+  try {
+    return db.select('SELECT * FROM "我的收藏"');
+  } finally {
+    db.dispose();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -199,6 +253,11 @@ void main() {
     }
     await dir.create(recursive: true);
 
+    // 持久化索引是文件级全局状态：每个用例从「空表」开始，避免上个用例的
+    // type→源 记录让本用例反查出意外的显示名。
+    SourceTypeIndex.resetForTesting();
+    ComicSourceTypeRegistry.invalidateCaches();
+
     // 每个用例一份干净的历史库；`VeneraImportService` 只通过单例工厂取库，
     // 因此必须把 cache 指向测试实例。
     HistoryManager.cache?.dispose();
@@ -210,6 +269,8 @@ void main() {
   tearDown(() async {
     HistoryManager.cache?.dispose();
     HistoryManager.cache = null;
+    SourceTypeIndex.resetForTesting();
+    ComicSourceTypeRegistry.invalidateCaches();
 
     // 收藏夹链路的句柄与 sidecar 必须在本轮临时目录删除前收敛；未初始化时
     // 这些调用都是空操作。
@@ -688,6 +749,179 @@ void main() {
     } finally {
       targetDb.dispose();
     }
+  });
+
+  // ── 来源类型索引 + 来源未知不丢数据 ──────────────────────────────────────
+
+  test('V11 收藏：来源无法识别的行也落库（不再整行丢弃）', () async {
+    final manager = await _initFavorites(dataPath);
+    // 包内没有 wnacg 的 .js/.data → 哈希反查不到 key，旧实现会整行丢弃。
+    final wnacgHash = 'wnacg'.hashCode;
+    final favoriteDb = _buildFavoriteDb(<(String, String, int)>[
+      ('f1', '条目一', wnacgHash),
+    ]);
+
+    final result = await _import(
+      root,
+      'unknown_source_favorite.venera',
+      _buildVeneraZip(favoriteDb: favoriteDb),
+    );
+
+    expect(result.ok, isTrue, reason: '${result.message} / ${result.warnings}');
+    final rows = _readFavoriteRows(dataPath);
+    expect(rows, hasLength(1), reason: '来源不明也必须保留用户收藏');
+    expect(rows.single['target'], 'f1');
+    expect(rows.single['type'], wnacgHash, reason: '保留 venera 原始 type');
+    expect(manager.folderNames, contains('我的收藏'));
+
+    expect(
+      result.warnings.any((warning) => warning.contains('来源无法识别')),
+      isTrue,
+      reason: '${result.warnings}',
+    );
+    // 没有 key 就不能编一条索引记录出来（那等于猜源）。
+    expect(SourceTypeIndex.lookup(wnacgHash), isNull);
+  });
+
+  test('V12 收藏：成功映射时写入持久化索引，源名来自包内 .js', () async {
+    await _initFavorites(dataPath);
+    final wnacgHash = 'wnacg'.hashCode;
+    final customHash = 'custom_wnacg'.hashCode;
+    final favoriteDb = _buildFavoriteDb(<(String, String, int)>[
+      ('f1', '条目一', wnacgHash),
+    ]);
+
+    final result = await _import(
+      root,
+      'index_favorite.venera',
+      _buildVeneraZip(
+        favoriteDb: favoriteDb,
+        comicSource: <String, Uint8List>{
+          'wnacg.js': Uint8List.fromList(utf8.encode(
+            'class Wnacg extends ComicSource { '
+            'name = "紳士漫畫"; key = "wnacg"; }',
+          )),
+        },
+      ),
+    );
+
+    expect(result.ok, isTrue, reason: '${result.message} / ${result.warnings}');
+    final rows = _readFavoriteRows(dataPath);
+    expect(rows, hasLength(1));
+    // 测试里没有真的装源（JsSources 未 load），`storageTypeOf` 不会归一成裸 key。
+    expect(rows.single['type'], customHash);
+
+    final record = SourceTypeIndex.lookup(customHash);
+    expect(record, isNotNull, reason: '导入必须把 type→源 写进持久化索引');
+    expect(record!.sourceKey, 'wnacg');
+    expect(record.displayName, '紳士漫畫');
+    expect(record.isBuiltIn, isFalse);
+    // 裸 key 哈希形态（已装源时收藏会被归一成它，即用户实测的 823512256）也要登记。
+    expect(SourceTypeIndex.lookup(wnacgHash)?.sourceKey, 'wnacg');
+
+    // 测试环境里源天然未安装：反查必须走索引，显示名不能退化成数字。
+    expect(
+      ComicSourceTypeRegistry.sourceKeyOf(
+        SourceTypeDomain.favorite,
+        customHash,
+      ),
+      'wnacg',
+    );
+    expect(
+      ComicSourceTypeRegistry.displayNameOf(
+        SourceTypeDomain.favorite,
+        customHash,
+      ),
+      '紳士漫畫',
+    );
+    expect(
+      ComicSourceTypeRegistry.displayNameOf(
+        SourceTypeDomain.favorite,
+        wnacgHash,
+      ),
+      '紳士漫畫',
+    );
+  });
+
+  test('V13 历史：来源无法识别的行也落库，并显示「未知来源」', () async {
+    final hcomicHash = 'hcomic'.hashCode;
+    final historyDb = _buildHistoryDb(
+      historyRows: <List<Object?>>[
+        <Object?>[
+          'h1',
+          '标题',
+          '',
+          '',
+          1700000000,
+          hcomicHash,
+          1,
+          2,
+          null,
+          10,
+          0,
+        ],
+      ],
+      withImageFavorites: false,
+    );
+
+    final result = await _import(
+      root,
+      'unknown_history.venera',
+      _buildVeneraZip(historyDb: historyDb),
+    );
+
+    expect(result.ok, isTrue, reason: '${result.message} / ${result.warnings}');
+    final rows = HistoryManager()
+        .database
+        .select('SELECT * FROM history WHERE target = ?', <Object?>['h1']);
+    expect(rows, hasLength(1), reason: '来源不明也不能丢历史行');
+    expect(rows.single['type'], hcomicHash, reason: '保留 venera 原始 type');
+
+    expect(
+      result.warnings.any((warning) => warning.contains('来源无法识别')),
+      isTrue,
+      reason: '${result.warnings}',
+    );
+    expect(HistoryType(hcomicHash).name, '未知来源(#$hcomicHash)');
+  });
+
+  test('V14 索引落盘并可在「重启」后重新加载（源名不丢）', () async {
+    await _initFavorites(dataPath);
+    final customHash = 'custom_wnacg'.hashCode;
+    final favoriteDb = _buildFavoriteDb(<(String, String, int)>[
+      ('f1', '条目一', 'wnacg'.hashCode),
+    ]);
+    await _import(
+      root,
+      'index_reload.venera',
+      _buildVeneraZip(
+        favoriteDb: favoriteDb,
+        comicSource: <String, Uint8List>{
+          'wnacg.js': Uint8List.fromList(utf8.encode(
+            'class Wnacg extends ComicSource { '
+            'name = "紳士漫畫"; key = "wnacg"; }',
+          )),
+        },
+      ),
+    );
+
+    final indexFile = File(p.join(dataPath, SourceTypeIndex.fileName));
+    expect(indexFile.existsSync(), isTrue, reason: '索引必须落到数据目录');
+
+    // 模拟应用重启：丢弃内存表（路径仍解析到 App.dataPath）。
+    SourceTypeIndex.resetForTesting();
+    ComicSourceTypeRegistry.invalidateCaches();
+    expect(SourceTypeIndex.isLoaded, isFalse);
+
+    // 首帧渲染路径：displayNameOf 同步触发懒加载，不需要先 await ensureLoaded。
+    expect(
+      ComicSourceTypeRegistry.displayNameOf(
+        SourceTypeDomain.favorite,
+        customHash,
+      ),
+      '紳士漫畫',
+    );
+    expect(SourceTypeIndex.isLoaded, isTrue);
   });
 
   // ── 自定义源脚本（.js）装载 ──────────────────────────────────────────────

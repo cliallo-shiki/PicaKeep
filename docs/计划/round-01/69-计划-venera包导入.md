@@ -1,8 +1,8 @@
-状态: 已完成
+状态: 持续中（§0–§12 已完成；§13「源标识持久化索引与导入不丢数据」2026-12-11 新增，实现中）
 类型: 计划
 涵盖: 设置 → 导入导出新增 `.venera` 包导入通道：收藏夹与作品收藏、阅读历史、图片收藏行展开、Cookie、账号的转换与写入；含 UI 扩展名分派与测试。不含已下载目录扫描、在线反搜匹配、设置导入、桌面端直读。
 创建时间: 2026-12-05 15:15
-最后修改时间: 2026-12-05 20:30
+最后修改时间: 2026-12-11 12:52
 来源/作者: 主代理兜底（子代理 `plan-venera-package` 连续三次未落盘，按《多代理统筹规范》§13.4 由主代理接手；经三轮独立审查：第一轮 5 条 must-fix、第二轮 3 条新问题、第三轮通过）
 关联计划: `docs/计划/round-01/60-调研-venera导入功能重合对照.md`（事实基线，必读）
 编号说明: 同轮 `round-01` 内已占用 00~68，本计划取 69；不复用断号
@@ -780,3 +780,102 @@ venera 的 `type` 列存的是 `sourceKey.hashCode`（`venera/lib/foundation/com
 - **残余风险/未验证假设**
   - `.js` 源 key 的提取正则与 venera 真实 parser 是否完全一致 → 未在真机包上验证 → 用真实 `.venera` 包跑一次 §7.2。
   - 收藏 `tags` 非 JSON 时的逗号兜底 → 同上。
+
+---
+
+## 13. 源标识持久化索引与「导入不丢数据」（2026-12-11）
+
+**性质：修复 + 新增能力**（同主题追加章节，不新开编号）。
+
+### 13.1 问题
+
+用户从 venera 包导入后，收藏条目底行显示成裸数字：
+
+```
+2026-12-09 15:00:32 | 823512256      ← 本应显示源名
+2026-12-09 15:00:32 | 236897507
+```
+
+用真实数据包（`1796496419.venera`，`local_favorite.db`「精灵」夹 115 行）实测，12 个 type 全部是 venera 的 `key.hashCode`：
+
+| venera type | 条数 | 对应源 key |
+|---|---|---|
+| `264196719` | 1402 | `nhentai` |
+| `823512256` | 814 | `wnacg` |
+| `769844263` | 59 | `jm` |
+| `236897507` | 31 | `hcomic` |
+| `258019538` | 26 | `hitomi` |
+| `740690276` | 11 | `jcomic` |
+| `385625716` | 10 | `ehentai` |
+| `557997769` | 6 | `copy_manga` |
+| `637999886` | 5 | `Komiic` |
+| `29663848` | 4 | `hot_manga` |
+| `981441865` | 2 | `ManHuaGui` |
+| `42816288` | 2 | `manwaba` |
+
+**注意：venera 用 Dart 的 `String.hashCode`，不是 Java 的。** 用 Java 算法复刻会全部对不上（`nhentai` 的 Java hash 是 `1915256025`，Dart 是 `264196719`）。见 venera `lib/foundation/comic_type.dart:32-38`。
+
+两个真问题：
+
+1. **源卸载后无法反查 key**：`type` 是 `key.hashCode`、**不可逆**；`_jsSourceKeyFromInstalledSources`（`comic_source_type_registry.dart:412-421`）只遍历 `JsSources.installedSourceNames`，源一卸载就永久查不出是哪个源 → 显示名退化成 `'$type'`（L294-295），打开逻辑也找不到降级目标。
+2. **导入时匹配不到源就整行丢弃**：`venera_import_service.dart:641-644` 与 L716 附近，`mapping.type == null` 时 `continue`，**用户收藏数据永久丢失**。
+
+用户原话：
+
+> 「不管有没有源导入我们都应该有对应的源显示才对……并且没有对应的js源安装也只是打不开而已还能显示才对」
+
+### 13.2 方案
+
+**A. 新建 `lib/foundation/source_type_index.dart`**：持久化「`type` hash → `{ sourceKey, displayName, isBuiltIn }`」反向索引。
+- 存储：**独立 JSON 文件**（不是 settings 槽位 —— 这是数据不是配置；settings 有 231 槽位上限与严格登记制度，动态映射表塞进去不合适）。用户已确认选此方案。
+- 写入：venera 包导入时（那时能从包内 `.js` 拿到 key 与 `name`，**与是否安装无关**）。
+- 读取：`ComicSourceTypeRegistry` 的最后一级兜底（`sourceKeyOf` / `displayNameOf` 已在装源反查之后）。
+- 容错：JSON 损坏 → 当空表 + 记日志，不中断启动。
+- 卸载源时**不删记录**（历史收藏仍要显示名）；仅用户清除数据时整体清空。
+
+**B. 导入时写入索引**：`user_data_transfer_venera.dart` 把 `sourceKeys`（现为 `List<String>`）扩展为可携带 `name`；新增 `extractVeneraJsSourceName`（与既有 `extractVeneraJsSourceKey` 并列，正则 `static (const)? String name = "..."`）。提不到 name 时退化为 `sourceKey`。
+
+**C. 匹配不到源时不丢数据**：`mapVeneraFavoriteType` 改为返回「保留原始 venera type」的映射（`isUnknownSource: true`），`_importFavorites` / `_importHistories` **不再 `continue`**，仍记 warning 但照常落库。
+- ⚠️ 这引入一种**新的合法落库形态**（原始 venera 大数）。`storageTypeOf` 现有逻辑 `sourceKeyOf(type)?.hashCode ?? type` 会把它改写成裸 key hash —— 需确认对 `isUnknownSource` 是否安全，必要时跳过改写。
+
+**D. 显示兜底**：索引也没有记录时，把 `'$type'` 换成友好文案（如 `未知来源(#823512256)`，保留数字便于排查）。
+
+### 13.3 验收
+
+1. 导入后收藏条目显示源名（不是数字）：「精灵」夹 115 行分别显示 `nhentai` / `紳士漫畫` / `hcomic` / `禁漫`。
+2. **卸载对应 JS 源后重启**，收藏仍显示源名（靠索引，不靠安装状态）。
+3. 包内缺某源 `.js` 时，该 type 的行**仍然落库**（数量对得上），只是显示「未知来源」。
+4. JSON 索引文件损坏 → 应用正常启动，退化为原行为。
+5. 重复导入幂等，索引不重复膨胀。
+6. `dart analyze lib` 0 问题；定向测试全绿。
+7. 真机验证：导入用户那个 `1796496419.venera`，收藏夹页面无裸数字。
+
+### 13.4 已知风险
+
+- `storageTypeOf` 改写新形态 type 可能破坏去重 / 下载 id 候选 / 封面属主三条链路 → 必须逐条核对后再决定是否跳过改写。
+- 索引文件与 JS 源安装状态之间可能不一致（用户手动删源文件）→ 以索引记录为显示依据，不影响功能。
+- 旧数据（本改动前已导入的）不会被自动修复；用户明确「我们这个还没更新发布」，**不要求兼容旧数据**，重新导入即可。
+
+## 14. 实施记录：type → 源标识持久化索引与导入不丢数据（2026-12-11）
+
+**问题**：① `type` 是 `key.hashCode`、不可逆，反查只遍历已装源，卸载即永久失效；② 导入时映射失败整行 `continue`，用户收藏/历史永久丢失。
+**方案**：新增 `SourceTypeIndex`（独立 JSON），导入时登记全部已知落库形态；映射失败保留原始 venera type 并照常落库；注册表加第四级兜底。
+**验收**：`dart analyze lib` 0 问题；`source_type_index_test` 13 例、`comic_source_type_registry_index_test` 9 例、`venera_type_mapping_test` 27 例、`user_data_transfer_venera_test` 12 例、`venera_import_service_test` 22 例全过；真机未验（本会话禁 build/run）。
+
+### 14.1 与 §13.2 方案的差异（都有实测依据）
+
+- **名字正则按真实源码写法**：venera 源是类字段 `name = "紳士漫畫"`（`assets/js_source/init.js` 基类即如此），不是 `static String name`。`extractVeneraJsSourceName` 用与 `key` 相同形状的 `\bname["']?\s*[:=]\s*["']([^"']+)["']`，单条正则同时覆盖类字段 / `static` / 对象字面量；`.data` 只有文件名时名字留空，由调用方退化成 key。
+- **`sourceKeys` 保持 `List<String>`，并列新增 `sourceKeyNames: Map<String,String>`**：映射层入参是 key 列表、显示名只在索引写入时用；并列结构让两侧职责不混，且不改 `mapVenera*Type` 的签名（调用点零改动）。
+- **索引要登记「落库形态」而不只是 `mapping.type`**：用户实测的 `823512256` 正是 `'wnacg'.hashCode` —— `_insertComic` 的 `storageTypeOf` 在**源已装**时会把 `custom_<key>` 哈希归一成裸 key 哈希，只登记 `mapping.type` 达不到「导入后收藏显示源名」。现在每个源登记：映射形态、裸 key 哈希、`custom_js_<key>` 哈希、收藏落库归一形态；撞内置枚举（0~9）的一律跳过。
+- **`storageTypeOf` 不查索引**（§13.4 风险项的处理）：用前两级（历史别名 → 已装源）归一，索引只作反查/展示依据。这样落库形态与改动前逐字节一致，新形态（原始 venera 大数）原样保留，不搅动去重 / 下载 id 候选 / 封面属主。
+- 索引显示名兜底：安装状态优先（已装源名）→ 索引 `displayName`（卸载后仍显示真名）→ 裸 key → `未知来源(#<type>)`。缓存靠 `SourceTypeIndex.revision` 比对清零，索引加载/写入后不会残留数字名。
+
+### 14.2 发现但未改（属另一处既有缺陷，改动会外溢）
+
+`comic_source_type_registry.dart` 的 `_jsSourceKeyFromInstalledSources` / `_addJsSourceTypeVariants` 第二个候选串拼成了 `'custom_' + 'custom_js_' + key`（即 `custom_custom_js_wnacg`），注释意图是 `custom_js_<key>` —— 导致**已装源**也认不出 `custom_js_<key>.hashCode` 形态。修它会连带改变 `storageTypeOf` 对 JS 页面写入收藏的落库形态（`custom_js_` → 裸 key 哈希），而裸 key 哈希目前在 `local_favorites.dart` 的 `_sourceDeclaresType` 里又不被接受，风险超出本次边界。本次改为让导入索引登记 `custom_js_<key>` 形态，**从 venera 导入过源的用户**的 JS 页面收藏/历史也能显示源名；手工装源的用户仍受该缺陷影响，建议另开主题修（修时同时补 `_sourceDeclaresType` 的裸 key 形态）。
+
+### 14.3 未做
+
+- `SourceTypeIndex.clear()` 只提供 API，未接到「清除数据」入口（`lib/pages/settings/**` 属本次禁改边界）。
+- 旧数据（本改动前导入的）不自动修复，重新导入即可（§13.4 已定）。
+- 真机导入 `1796496419.venera` 复验（§13.3 第 7 条）仍未做。

@@ -362,8 +362,12 @@ void main() {
     final source = ComicSource.require('picacg');
     final oldToken = source.data['token'];
     final oldSettings = List<String>.of(appdata.settings);
+    // 本用例验证「多章作品延后选章」的下载入口；picacg 属于 R18 内置源，
+    // 可见性开关默认关闭时会被候选链判为「R18 开关未打开」而不可用。
+    // 显式打开可见性，保持用例关注点不变。
     final sourceSettings = ComicSourceSettings.fromSettings(appdata.settings)
-      ..enabled['picacg'] = true;
+      ..enabled['picacg'] = true
+      ..r18SourcesVisible = true;
     sourceSettings.writeTo(appdata.settings);
     source.data['token'] = 'fixture-token';
     final adapter = _PicacgAdapter(comicId);

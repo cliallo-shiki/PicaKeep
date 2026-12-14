@@ -1,7 +1,7 @@
-状态: 已完成（用户 2026-12-02 确认验收通过）
+状态: 持续中（§0–§9 已于 2026-12-02 验收通过；§10「源打开候选链与双向降级」2026-12-11 新增，实现中）
 类型: 计划
 创建时间: 2026-12-02 01:40
-最后修改时间: 2026-12-02 06:00
+最后修改时间: 2026-12-11 12:50
 来源/作者: 写计划子代理（p2-write-plan-favorites，受 lead 委派）
 关联计划: 调研 `docs/调研/本地收藏打开与提示归属/01-调研-本地收藏komiic打开失败与提示归属.md`（作者 r4-favorites-kom）；独立复核 `docs/计划/round-01/43-审查-调研核验-本地收藏komiic打开与提示归属.md`（结论「通过」，含 6 条 should-fix）。本计划为「修复」性质，按项目轮次编号取 44。
 涵盖: 本地收藏页（收藏 tab → 夹内容）中 Komiic 条目的三个子现象：S1 点按/阅读打不开；S2 多选「更多操作」中「下载选中」失效、「更新信息」显示不支持；S3 失败提示不显示在收藏页而串到「已下载」页。修复范围含：**统一持久化 type 与运行期 type 的等价判定**（Komiic 落库为 `'Komiic'.hashCode` 而非 8）、为 Komiic 补在线打开映射（`resolveOnlineTargetSpec`/`buildOnlineComicPage` → `KomiicComicPageV2`）、失败提示改走项目既有 Overlay 轻提示（`operation_feedback.dart`，脱离无 Scaffold 的 SnackBar 通道）、「更新信息」源映射补 Komiic/Pixiv、`candidateDownloadIds()` 补 `komiic<id>` 候选，以及配套既有测试契约更新、新增测试、文档与待办同步。**不含**：新增页面或模块、改动收藏库读入归一（`fromRow`）、给主 tab 加常驻 Scaffold、改动 settings/网络/数据库 schema、修复阅读器与本主题无关的其它能力。
@@ -583,3 +583,116 @@ void _showLocalFavoriteFeedback(BuildContext context, String message,
 - 原计划中标注的「真机未验 / 桌面未验收 / 真机复验未做」各项，按用户确认关闭。
 - 本计划状态由「部分完成」改为「已完成」。
 - 遗留说明：自动化证据与执行回写保持原样，本段只记录用户验收结论，不重复执行细节。
+
+---
+
+## 10. 源打开候选链与双向降级（2026-12-11）
+
+**性质：新增能力**（同属「本地收藏打开」主题，按 `AGENTS.md`「编号 = 主题」追加章节，不新开编号）。
+
+> 覆盖范围：**收藏页 + 历史页**两条打开链路（用户 2026-12-11 明确要求一起做：先是「对应的打开问题，在 历史 里也能正常的打开吗」，追问后答「那就一起吧」）。历史侧入口 `lib/pages/history_open.dart`，文件头自述「背景见 044 计划」，与本主题同源。
+
+### 10.1 问题
+
+收藏条目点按只走**单一来源**、**失败即终止**，缺三件事：
+
+1. **无降级**：`OpenFavoriteComicHelper.resolveOpenTarget`（`lib/pages/favorites/local_favorites.dart:589-618`）在 `_resolveCustomSource` 返回 `FavoriteOpenUnavailable` 时直接 return，**走不到内置源分支**。JS 源没装/停用 → 明明有同站点内置源也打不开。
+2. **无反向降级**：内置源因 R18 开关关闭或手动停用时，不会改用同站点的 JS 源。
+3. **无优先度**：同一站点同时存在内置与 JS 两种实现时，用户无法选择默认用哪个。
+
+用户原话：
+
+> 「js源没装的话可以降级到内置源，当然只有对应的内置源才有这个降级……而js源本身有的时候就依旧由js源处理」
+> 「降级是可以相互的，当我们内置源未开的时候就使用js源，如果js源没装就是内置源兜底，如果内置源未打开并且js源也没装，就提示未打开」
+
+### 10.2 方案
+
+**A. 候选链**：按优先度列出全部候选（内置侧 + JS 侧），逐个尝试，全失败时合并原因。
+
+**B. 优先度设置**：新增 `SourceOpenPriority { builtInFirst, jsFirst }`，**默认 `builtInFirst`**（内置源由本项目维护，接口变更能自行修复；JS 源依赖第三方作者更新）。设置项落在 **设置 → 本地收藏**（`lib/pages/settings/local_favorite_settings.dart`），占 **138 槽位**（`收藏与查询` 段 135–139 的预留槽，转正后 4 活 + 1 预留，段内合计不变）。
+
+**C. 站点等价判定**：只认 `ComicSource.builtIn` 的 **6 个真实实现**（`picacg` / `ehentai` / `jm` / `nhentai` / `komiic` / `pixiv`）。`hitomi` / `htManga` / `copyManga` 只有遗留枚举值、**没有内置实现**，不生成内置候选。
+- ⚠️ **不新增别名表**：`sourceKeyOf(favorite, 7)` 返回 `copy_manga`（不是 `copyManga`，见 `_buildFavoriteLegacyTable`），与 JS 源 `custom_js_copy_manga` 归一后本就相等，天然能打开 Pica 原项目导入的拷贝漫画收藏。
+- ⚠️ **必须小写归一**：`sourceKeyOf(favorite, 8)` 返回 `Komiic`（大写 K），JS 源归一后是 `komiic`，裸 `==` 会让 Komiic 双向降级永远失败。
+
+**D. R18 降级成功后仍要提示**：内置源因 R18 关闭不可用、改用 JS 源成功打开时，**依旧提示「R18 开关未打开」**（用户明确要求）。原因：R18 开关影响的不只是能否打开，还影响内容可见性。
+- ⚠️ 提示必须在**新路由内**投递：收藏页 `feedbackContext` 绑定在收藏路由上，push 后该路由不再 `isCurrent`，`operation_feedback` 宿主会在约 100ms 内 dispose 且被新路由盖住 —— push 前/后直接 `_notify` 都看不见。方案：`FavoriteOpenOnline` 增加 `notice` 字段，新路由首帧后经 `showOperationFeedback(..., status: partial)` 投递。
+
+**E. 前置依赖：`type → 源标识` 持久化索引**（另见 69 号文档同轮章节）
+`type` 是 `key.hashCode`、**不可逆**；现有反查只遍历 `JsSources.installedSourceNames`（`comic_source_type_registry.dart:412-421`），源一卸载就永久反查不出 key，候选链因此拿不到「该降到哪个内置源」。需持久化索引补这一级。
+
+**F. 历史侧（`lib/pages/history_open.dart`）同样接入**
+
+历史侧现状与收藏侧缺陷同源，且多一处独有缺陷：
+
+| 位置 | 现状 | 问题 |
+|---|---|---|
+| `decideHistoryOpenTarget` L201-203 | `type == hitomi \|\| htmanga` → 直接返回「本版本没有该来源」 | ⚠️ **硬编码拒绝**：装了对应 JS 源也永远打不开 |
+| L220-225 | `source == null` → 「未找到该漫画的在线来源」 | 不降级 |
+| L226-230 | `!source.isEnabled` → 「已停用」 | 不降级；且**完全不判 R18** |
+
+要求：
+1. **候选链核心按 `SourceTypeDomain` 参数化**，收藏/历史共用同一实现
+2. **删掉 hitomi/htmanga 硬编码拒绝** → 走候选链；未装源时提示「JS 源「hitomi」未安装」，比原文案准确
+3. **保留 localAlbum 的「已不在资料库」**（不是真实源，不进候选链）
+4. `normalizeHistoryOnlineId(source.key, raw)` 与 `_idUnavailableReason` **保持逐候选调用**（各源 id 归一规则不同）
+5. **`decideHistoryOpenAction`（052「怎么去」层）一行不改** —— 文件头注明 044 层与 052 层职责边界不可混用
+6. 优先度设置**两边共用同一个 138 槽位**，不新增第二个设置项
+
+⚠️ **type 域差异（最易出错处）**：
+```dart
+收藏: 0:picacg 1:ehentai 2:jm 3:hitomi 4:htManga 6:nhentai 7:copyManga 8:komiic 9:pixiv
+历史: 0:picacg 1:ehentai 2:jm 3:hitomi 4:htmanga 5:nhentai 6:other 7:localAlbum 8:pixiv
+```
+同一数字两边含义不同（收藏 `8`=komiic，历史 `8`=pixiv；收藏 `6`=nhentai，历史 `6`=other）。**历史侧没有 komiic**，内置候选只有 5 个（picacg/ehentai/jm/nhentai/pixiv），**不是 6 个**。所有 registry 调用必须传对 domain。
+
+### 10.3 验收
+
+1. 只有内置候选 → 用内置打开；只有 JS 候选 → 用 JS 打开；两者都有 → 按优先度顺序尝试（默认内置先）。
+2. **JS 源未装 + 有同站点内置源** → 降级内置打开成功。
+3. **内置源因 R18 关闭 + 有同站点 JS 源** → 降级 JS 打开成功 **且** 提示含「R18」。
+4. 内置 R18 关 + JS 未装 → 合并提示，指出是 R18 开关问题。
+5. `hitomi` / `htManga` / `copyManga` / `wnacg` 类型 → 只有 JS 候选，无内置兜底（符合「只有对应内置源才有降级」）。
+6. `sourceKeyOf(7) = copy_manga` → 能匹配 `custom_js_copy_manga`（Pica 原项目导入的拷贝漫画可打开）。
+7. `Komiic` ↔ `komiic` 大小写差异下双向降级成立。
+8. **零回归**：本地下载优先、Pixiv 特殊路径、声明式 `installationId` 校验三条一字不改。
+9. `dart analyze lib` 0 问题；定向测试全绿。
+
+**历史侧补充验收**：
+
+10. 历史 hitomi/htmanga 条目 + 装了对应 JS 源 → **能打开**（回归硬编码缺陷）。
+11. 历史 hitomi 条目 + 没装 JS 源 → 提示「JS 源未安装」类文案，不再是「本版本没有该来源」。
+12. 历史 localAlbum 条目 → 仍「本地漫画已不在资料库」，不生成候选。
+13. **历史侧 `type=8` 必须解释成 `pixiv`**（不是 komiic）—— 最易被收藏域逻辑污染，必须有断言。
+14. 历史侧 R18 关闭 + 有 JS 源 → 降级 JS 打开。
+15. `decideHistoryOpenAction` 的三档行为、`HistoryOpenLocal` 的 position/hint 逻辑一字不改。
+16. 优先度设置对两条链路同时生效。
+
+### 10.4 哈希判据必须保留原始大小写（2026-12-11 实现中修）
+
+**问题**：`source_open_candidates.dart` 的 `_sourceDeclaresType` 初版用 `siteKeyOfSourceKey(source.key)` 算哈希，而该函数会 `toLowerCase`。落库 type 用的是**源声明的原始大小写 key**，因此大写 key 的源全部匹配失败。
+
+实测（`ManHuaGui`，真实源 key 确为大写）：
+
+```
+type='custom_ManHuaGui'.hashCode  → 候选 1 个，但 unavailableReason='JS 源「ManHuaGui」未安装'
+type='custom_manhuagui'.hashCode  → 可用（小写对照）
+```
+
+**后果**：装了 `ManHuaGui` / `Komiic` 这类源的用户，从 venera 导入的对应收藏与历史**打不开**，且误报「JS 源未安装」。
+
+**根因**：同一函数承担了两种语义，二者对大小写的要求相反：
+
+| 用途 | 函数 | 大小写 |
+|---|---|---|
+| 判断「两个源是否同一站点」（候选配对） | `siteKeyOfSourceKey` | **必须小写**（`Komiic` ≡ `komiic`） |
+| 判断「这个 type 是不是该源产生的」（哈希比较） | `bareSourceKeyOfSourceKey` | **必须原样** |
+
+**修复**：
+1. 新增 `bareSourceKeyOfSourceKey(sourceKey)`：剥 `custom_js_` / `custom_` 前缀，**保留原始大小写**；
+2. `siteKeyOfSourceKey` 改为 `bareSourceKeyOfSourceKey(...).toLowerCase()`，站点配对口径零变化；
+3. `_sourceDeclaresType` 改用 `bare` 算哈希，并**保留第四条 `bare.hashCode == typeValue`**：
+   - 理由：`storageTypeOf` 在源已装时会把导入形态归一成 `'<裸key>'.hashCode` 落库（69 号文档要求）。删掉这条会让大写源的 venera 导入收藏仍然打不开（实测该形态修复前 0 候选）。
+4. 两条打开链路已无本地副本，均走本文件唯一实现，**不存在判据漂移**。
+
+**测试**：收藏候选链 20 → **24**（新增 4 例：`custom_ManHuaGui` 导入形态 / `custom_js_ManHuaGui` 运行期 / 裸 key 哈希 / `Komiic`↔`komiic` 交叉 + 站点等价）；历史候选链 10 → **11**（大写对照 1 例）。

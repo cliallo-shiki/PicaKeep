@@ -270,7 +270,11 @@ void main() {
       JsSources.runtimes.remove(_jsKey);
       final result = await invokeSettingCallback(_jsKey, 'refreshDomains');
       expect(result.error, isTrue);
-      expect(result.errorMessageWithoutNull, contains('还没装载完成'));
+      // 不再只说「还没装载完成」：必须带上真实原因（未装载 / 未安装 / 引擎失败）
+      // 与出路，用户才知道该重启还是该重装。
+      expect(result.errorMessageWithoutNull, contains('引擎取不到'));
+      expect(result.errorMessageWithoutNull, isNot(contains('未安装或初始化失败')),
+          reason: '「未安装」与「初始化失败」是两种真相，不能糊成一句');
     });
 
     test('空设置键直接拒绝', () async {

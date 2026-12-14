@@ -106,29 +106,63 @@ class SourceEntryActionButton extends StatelessWidget {
 /// 必须一眼可分，否则用户会以为分组标题也是一个源。分组之间的主分割线由页面自己
 /// 画（`SettingsSectionDivider`），这里不重复。
 ///
+/// ## 右侧的排序按钮（108 计划，2026-12-11）
+///
+/// 「自定源」组的标题右侧挂一个 [SourceEntryActionButton]（`swap_vert` 图标），
+/// 点进排序页。它复用源行动作按钮的 40dp 盒子，而不是裸 `IconButton`：
+/// 裸 `IconButton` 默认 48dp 还会再加一层 `padded` 热区，把标题行撑高、也让
+/// 「标题行」和「源行」的图标视觉尺寸不一致。
+///
+/// ⚠️ 按钮**只在「自定源」组给**（[onSort] 非 null）：内置源顺序是产品硬约束，
+/// 不提供用户排序。没有按钮时标题行高度保持原样（42dp），有按钮时 52dp
+/// ——两个页面都按这个高度估算分组行，改尺寸要两处一起改（见 `accounts_page.dart`
+/// 的 `_kGroupHeaderExtent`）。
+///
 /// ⚠️ 这一组分组的文字**故意不走翻译表**：与它并列的「已启用，点击停用」「查看源
 /// 文件」等条目同样是原文，加不加翻译要在文案口径上一次决定（见
 /// `docs/架构/settings.md` 的已知边界），单加这一处会造成同一块界面中英混排。
 class SourceSectionHeader extends StatelessWidget {
-  const SourceSectionHeader(this.label, {super.key, this.count});
+  const SourceSectionHeader(this.label, {super.key, this.count, this.onSort});
 
   final String label;
 
   /// 只在「自定源」上给：数量本身就是用户判断"我装了多少源"的信息。
   final int? count;
 
+  /// 右侧排序按钮的回调；null = 不画按钮（内置源 / 其它调用方）。
+  final VoidCallback? onSort;
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final title = Text(
+      count == null ? label : '$label（$count）',
+      style: TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
+        color: colorScheme.onSurfaceVariant,
+      ),
+    );
+    final sort = onSort;
+    if (sort == null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
+        child: title,
+      );
+    }
+    // 有按钮时压缩上边距：文字中心落在 8 + 40/2 = 28dp，与无按钮形态的
+    // 20 + 18/2 = 29dp 几乎重合，两种标题在视觉上仍是同一条基线。
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
-      child: Text(
-        count == null ? label : '$label（$count）',
-        style: TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w600,
-          color: colorScheme.onSurfaceVariant,
-        ),
+      padding: const EdgeInsets.fromLTRB(16, 8, 4, 4),
+      child: Row(
+        children: [
+          Expanded(child: title),
+          SourceEntryActionButton(
+            tooltip: '排序自定源',
+            icon: Icons.swap_vert,
+            onPressed: sort,
+          ),
+        ],
       ),
     );
   }

@@ -33,6 +33,7 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
+import 'package:picakeep/pages/accounts/login_page.dart';
 import 'package:picakeep/pages/settings/comic_sources_settings.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -294,7 +295,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('点「登录」进入自定源的独立登录页（与漫画源页同一目的地）', (tester) async {
+    testWidgets('点「登录」直接进登录表单页（与漫画源页同一目的地）', (tester) async {
       installCustom();
       await pumpAccounts(tester);
       await tester.tap(find.descendant(
@@ -303,7 +304,19 @@ void main() {
       ));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.text('登录 $kCustomName'), findsOneWidget);
+      // 2026-12-11 起不再有中间那层「登录方式选择页」：点一下就落在 `LoginPage`
+      // 本身上（标题栏不写字，正文里 24 号的「登录」是这张表单的标题）。
+      //
+      // ⚠️ 账号总览页上本来就有多个「登录」行（还有别的自定源），所以这里不能按
+      // 文字找标题；用「本页是否有一份账密表单」+「旧的标题文案不存在」来判定。
+      expect(find.byType(LoginPage), findsOneWidget);
+      expect(find.text('用户名'), findsOneWidget);
+      expect(find.text('密码'), findsOneWidget);
+      expect(find.textContaining('登录 $kCustomName'), findsNothing);
+      // 2026-12-11 起登录页常驻「粘贴 Cookie 登录」折叠入口（109 计划的通用
+      // Cookie 通道）：它给的是「源没声明 loginWithCookies 时的兜底」，不改变
+      // 「点登录直接落在 LoginPage 上」这件事本身，所以这里断言**存在**。
+      expect(find.text('粘贴 Cookie 登录'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

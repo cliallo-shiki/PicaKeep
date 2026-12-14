@@ -77,16 +77,25 @@ HistoryOpenUnavailable _unavailable(
 }
 
 void main() {
+  late String previousComicSourceSettings;
+
   setUpAll(() {
     // 源注册表要应用启动时才由 `ComicSource.init()` 填充，这里手工装内置源，
     // 与 `test/history_cover_test.dart` 的既有写法一致。
     ComicSource.sources
       ..clear()
       ..addAll(ComicSource.builtIn);
+    // 本组用例验证的是「在线详情页怎么构造」，不是 R18 可见性；默认设置里
+    // R18 内置源是隐藏的，会让 picacg/jm/ehentai/nhentai 走不到详情页分支。
+    // 打开可见性后再断言，等价于改造前「不看可见性直接打开」的既有行为。
+    previousComicSourceSettings = appdata.settings[comicSourceSettingsIndex];
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
   });
 
   tearDownAll(() {
     ComicSource.sources.clear();
+    appdata.settings[comicSourceSettingsIndex] = previousComicSourceSettings;
   });
 
   group('内置在线源 → 对应详情页', () {
@@ -182,10 +191,14 @@ void main() {
       expect(target.reason, contains('本地漫画已不在资料库'));
     });
 
-    test('hitomi / htmanga：本版本没有该来源', () {
+    test('hitomi / htmanga：本仓没有内置实现 → 提示 JS 源未安装（不再硬拒）', () {
+      // 改造前这里硬编码返回「本版本没有该来源，无法打开」，即使装了同站点
+      // JS 源也永远打不开。现在走统一候选链：没有内置实现 → 找同站点 JS 源。
       for (final type in [HistoryType.hitomi, HistoryType.htmanga]) {
         final target = _unavailable(type, '12345');
-        expect(target.reason, contains('没有该来源'));
+        expect(target.reason, contains('未安装'));
+        expect(target.reason, contains('JS 源'));
+        expect(target.reason, isNot(contains('本版本没有该来源')));
       }
     });
 

@@ -359,14 +359,17 @@ void main() {
   });
 
   group('运行期不可用 / 源抛错的安全降级', () {
-    test('引擎建不起来（默认调用器 + 未装载）→ network 错误，不抛异常', () async {
-      // 测试环境没有 JsSourceStore → `JsSources.runtimeFor` 返回 null。
+    test('引擎建不起来（默认调用器 + 未装载）→ 可重试的 network 错误，不抛异常', () async {
+      // 测试环境没有 JsSourceStore → 归因层把它判成「启动装载未完成」。
       final provider = _provider(
         pages: <JsExplorePageRecord>[_page('首页', 'multiPartPage')],
       );
       final result = await provider.loadOverview(_request());
       expect(result.errorOrNull?.code, ExploreErrorCode.network);
-      expect(result.errorOrNull!.message, contains('初始化失败'));
+      // 文案必须说出**病因 + 出路**，不能只有「初始化失败」四个字：
+      // 后者既不能定位，也没告诉用户重试有没有意义。
+      expect(result.errorOrNull!.message, contains('还没有装载'));
+      expect(result.errorOrNull!.message, contains('重启应用'));
     });
 
     test('源抛 403 → accessDenied；Not logged in → loginRequired；其它 → network',
@@ -709,6 +712,77 @@ void main() {
           identical(registry.providerOf('custom_declarative'), declarative),
           isTrue,
         );
+      });
+
+      test('JS 源 key 含大写（Komiic）时按大小写不敏感索引，且同步幂等', () {
+        // 真实源：`komiic.js` 的 key 是 `Komiic`（venera 原样保留）。
+        const jsKey = 'Komiic';
+        const prefixedKey = 'custom_js_Komiic';
+        JsSources.index = <String, JsSourceRecord>{
+          jsKey: record(jsKey, pages: <JsExplorePageRecord>[
+            _page('首页', 'multiPartPage'),
+          ]),
+        };
+        final registry = ExploreRegistry();
+        ExploreBindings.syncJsSources(registry);
+
+        // 页面拿的是描述符里的**原始** key，`providerOf` 必须命中。修复前这里返回
+        // null → 探索页 `providerOf(key)!` 抛空 → release 下整页灰屏。
+        final provider = registry.providerOf(prefixedKey);
+        expect(provider, isA<JsExploreProvider>());
+        expect(identical(registry.providerOf('custom_js_komiic'), provider),
+            isTrue);
+        // 注册进 Provider 的 sourceKey 保留原始大小写：页面展示、ComicSource.find
+        // （精确匹配）与快照 ID 都用它，不能被归一化。
+        expect(provider!.descriptor.sourceKey, prefixedKey);
+        expect(registry.listSources().single.sourceKey, prefixedKey);
+        expect(registry.listSourceStates().single.descriptor.sourceKey,
+            prefixedKey);
+
+        // 幂等：第二次同步不能换实例。修复前 `providerOf(归一化 key)` 恒 null，
+        // 每次都走 register 换新 Provider，在途请求会被 `_loadForContext` 的
+        // `identical` 判成「账号或站点已变化」。
+        ExploreBindings.syncJsSources(registry);
+        expect(identical(registry.providerOf(prefixedKey), provider), isTrue,
+            reason: '形态未变时必须保持同一 Provider 实例');
+        expect(registry.listSources().single.sourceKey, prefixedKey);
+      });
+
+      test('refreshContext 返回原始 sourceKey（结果页拿它与 widget.sourceKey 比较）', () {
+        const jsKey = 'Komiic';
+        const prefixedKey = 'custom_js_Komiic';
+        JsSources.index = <String, JsSourceRecord>{
+          jsKey: record(jsKey, pages: <JsExplorePageRecord>[
+            _page('首页', 'multiPartPage'),
+          ]),
+        };
+        final registry = ExploreRegistry();
+        ExploreBindings.syncJsSources(registry);
+        // 无历史指纹：本轮所有已注册源都算「变化」。
+        final changed = ExploreBindings.forTesting(registry).refreshContext();
+        expect(changed, contains(prefixedKey),
+            reason: 'ExploreResultPage._verifyContext 用 '
+                'changed.contains(widget.sourceKey)（原始 key）判重载；'
+                '这里返回归一化小写会让大写源在账号/站点变化后不重载');
+        expect(changed, isNot(contains('custom_js_komiic')));
+      });
+
+      test('大写 key 的 JS 源被卸载后，增量同步能把它摘掉', () {
+        const jsKey = 'Komiic';
+        const prefixedKey = 'custom_js_Komiic';
+        JsSources.index = <String, JsSourceRecord>{
+          jsKey: record(jsKey, pages: <JsExplorePageRecord>[
+            _page('首页', 'multiPartPage'),
+          ]),
+        };
+        final registry = ExploreRegistry();
+        ExploreBindings.syncJsSources(registry);
+        expect(registry.providerOf(prefixedKey), isNotNull);
+
+        JsSources.index = <String, JsSourceRecord>{};
+        ExploreBindings.syncJsSources(registry);
+        expect(registry.providerOf(prefixedKey), isNull);
+        expect(registry.providerKeys, isEmpty);
       });
     });
   });

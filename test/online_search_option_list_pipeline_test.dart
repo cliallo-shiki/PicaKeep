@@ -346,7 +346,7 @@ void main() {
     });
   });
 
-  group('搜索源管理：pageOrder["search"]', () {
+  group('搜索源管理：顺序（pageOrder）与勾选（pageVisibility）分离', () {
     /// 造 3 个可搜索源，避免依赖真实内置源。
     ComicSource fakeSource(String key, String name) => ComicSource.named(
           key: key,
@@ -367,20 +367,65 @@ void main() {
         ]);
     });
 
-    test('没配置过时三个源都可见', () {
-      expect(OnlineSearchLogic().searchableSources.map((s) => s.key),
-          ['alpha', 'beta', 'gamma']);
-    });
-
-    test('配置后只显示勾选的源', () {
+    /// 直接写一条配置（绕过页面，用于准备前置状态）。
+    void writeConfig(void Function(ComicSourceSettings config) mutate) {
       final config = ComicSourceSettings.fromSettings(appdata.settings);
-      config.pageOrder[comicSourceSearchSection] = ['alpha', 'gamma'];
+      mutate(config);
       appdata.settings[comicSourceSettingsIndex] = config.encode();
-      expect(OnlineSearchLogic().searchableSources.map((s) => s.key),
-          ['alpha', 'gamma']);
+    }
+
+    List<String> searchableKeys() =>
+        OnlineSearchLogic().searchableSources.map((s) => s.key).toList();
+
+    test('没配置过时三个源都可见，顺序为注册顺序', () {
+      expect(searchableKeys(), ['alpha', 'beta', 'gamma']);
     });
 
-    testWidgets('取消勾选写回配置，源从可搜索列表里消失', (tester) async {
+    test('取消勾选只是不显示：顺序字段不被改写', () {
+      writeConfig((config) => config.pageVisibility['$comicSourceSearchSection/beta'] = false);
+      expect(searchableKeys(), ['alpha', 'gamma']);
+      // 关键：顺序配置里**不应**因为取消勾选而少一项（早期实现是白名单，会删掉 key）。
+      expect(
+          ComicSourceSettings.fromSettings(appdata.settings)
+                  .pageOrder[comicSourceSearchSection] ??
+              const <String>[],
+          isEmpty,
+          reason: '勾选只翻可见性 bool，不动 pageOrder');
+    });
+
+    test('重新勾上回到原位（不是追加到末尾）', () {
+      writeConfig((config) {
+        config.pageVisibility['$comicSourceSearchSection/beta'] = false;
+      });
+      expect(searchableKeys(), ['alpha', 'gamma']);
+      writeConfig((config) {
+        config.pageVisibility['$comicSourceSearchSection/beta'] = true;
+      });
+      expect(searchableKeys(), ['alpha', 'beta', 'gamma'],
+          reason: 'beta 回到原来第 2 位，而不是被追加到末尾');
+    });
+
+    test('顺序按 pageOrder 排，与勾选相互独立', () {
+      writeConfig((config) {
+        config.pageOrder[comicSourceSearchSection] = ['gamma', 'alpha', 'beta'];
+      });
+      expect(searchableKeys(), ['gamma', 'alpha', 'beta']);
+      // 在这个顺序下取消中间那个，剩余两个保持相对顺序。
+      writeConfig((config) {
+        config.pageVisibility['$comicSourceSearchSection/alpha'] = false;
+      });
+      expect(searchableKeys(), ['gamma', 'beta']);
+    });
+
+    test('顺序里残留的已卸载源被忽略', () {
+      writeConfig((config) {
+        config.pageOrder[comicSourceSearchSection] = ['gone_source', 'gamma'];
+      });
+      expect(searchableKeys(), ['gamma', 'alpha', 'beta'],
+          reason: 'gone_source 不存在；gamma 排第一，其余按注册顺序补在后面');
+    });
+
+    testWidgets('点条目取消勾选：只翻可见性，pageOrder 不变', (tester) async {
       await tester.pumpWidget(
           const MaterialApp(home: SearchSourcesSettingsPage()));
       await tester.pumpAndSettle();
@@ -390,24 +435,44 @@ void main() {
       await tester.tap(beta);
       // _saving 期间有 LinearProgressIndicator（无限循环动画），pumpAndSettle 会超时。
       await tester.pump();
-      // 等到「配置里出现了一条有序列表」（= 真的落过盘），而不是等空列表：
-      // 没配置过时 `pageOrder['search']` 也是空的，那个条件一开始就成立。
-      await _waitForSearchSources(
-          tester, (keys) => keys.isNotEmpty && !keys.contains('beta'));
+      await _waitForConfig(
+          tester,
+          (config) => !config.isPageVisible(comicSourceSearchSection, 'beta'));
 
-      final saved = ComicSourceSettings.fromSettings(appdata.settings)
-              .pageOrder[comicSourceSearchSection] ??
-          const <String>[];
-      expect(saved, containsAll(['alpha', 'gamma']));
-      expect(saved, isNot(contains('beta')));
-      expect(OnlineSearchLogic().searchableSources.map((s) => s.key),
-          ['alpha', 'gamma']);
+      final saved = ComicSourceSettings.fromSettings(appdata.settings);
+      expect(saved.isPageVisible(comicSourceSearchSection, 'beta'), isFalse);
+      expect(saved.pageOrder[comicSourceSearchSection] ?? const <String>[], isEmpty,
+          reason: '取消勾选不该写 pageOrder');
+      expect(searchableKeys(), ['alpha', 'gamma']);
+    });
+
+    testWidgets('取消后条目仍在原位（不跳到下半区）', (tester) async {
+      await tester.pumpWidget(
+          const MaterialApp(home: SearchSourcesSettingsPage()));
+      await tester.pumpAndSettle();
+
+      List<String> rowKeys() => tester
+          .widgetList<ReorderableDelayedDragStartListener>(find.byType(
+              ReorderableDelayedDragStartListener))
+          .map((w) => (w.key! as ValueKey<String>).value)
+          .toList();
+
+      final before = rowKeys();
+      await tester.tap(find.byKey(const ValueKey('search-source-beta')));
+      await tester.pump();
+      await _waitForConfig(
+          tester,
+          (config) => !config.isPageVisible(comicSourceSearchSection, 'beta'));
+
+      expect(rowKeys(), before,
+          reason: '取消勾选只改勾选态，列表行序完全不变');
     });
 
     testWidgets('最后一个源不能被取消（至少保留一个）', (tester) async {
-      final config = ComicSourceSettings.fromSettings(appdata.settings);
-      config.pageOrder[comicSourceSearchSection] = ['alpha'];
-      appdata.settings[comicSourceSettingsIndex] = config.encode();
+      writeConfig((config) {
+        config.pageVisibility['$comicSourceSearchSection/beta'] = false;
+        config.pageVisibility['$comicSourceSearchSection/gamma'] = false;
+      });
       await tester.pumpWidget(
           const MaterialApp(home: SearchSourcesSettingsPage()));
       await tester.pumpAndSettle();
@@ -417,28 +482,32 @@ void main() {
 
       expect(find.text('至少保留一个搜索源'), findsOneWidget);
       expect(
-          ComicSourceSettings.fromSettings(appdata.settings).pageOrder[
-              comicSourceSearchSection]!,
-          ['alpha']);
+          ComicSourceSettings.fromSettings(appdata.settings)
+              .isPageVisible(comicSourceSearchSection, 'alpha'),
+          isTrue);
     });
 
-    testWidgets('「全部显示」清空配置', (tester) async {
-      final config = ComicSourceSettings.fromSettings(appdata.settings);
-      config.pageOrder[comicSourceSearchSection] = ['alpha'];
-      appdata.settings[comicSourceSettingsIndex] = config.encode();
+    testWidgets('「全部显示」清掉可见性覆盖，但保留顺序', (tester) async {
+      writeConfig((config) {
+        config.pageOrder[comicSourceSearchSection] = ['gamma', 'alpha', 'beta'];
+        config.pageVisibility['$comicSourceSearchSection/beta'] = false;
+      });
       await tester.pumpWidget(
           const MaterialApp(home: SearchSourcesSettingsPage()));
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('全部显示'));
       await tester.pump();
-      await _waitForSearchSources(tester, (keys) => keys.isEmpty);
+      await _waitForConfig(
+          tester, (config) => config.isPageVisible(comicSourceSearchSection, 'beta'));
 
-      expect(
-          ComicSourceSettings.fromSettings(appdata.settings).pageOrder[
-              comicSourceSearchSection]!,
-          isEmpty);
-      expect(OnlineSearchLogic().searchableSources, hasLength(3));
+      final saved = ComicSourceSettings.fromSettings(appdata.settings);
+      expect(saved.pageVisibility.keys
+          .where((k) => k.startsWith('$comicSourceSearchSection/')), isEmpty);
+      expect(saved.pageOrder[comicSourceSearchSection],
+          ['gamma', 'alpha', 'beta'],
+          reason: '全部显示不该重置用户排好的顺序');
+      expect(searchableKeys(), ['gamma', 'alpha', 'beta']);
     });
   });
 }
@@ -447,22 +516,19 @@ void main() {
 ///
 /// settings 提交走真实文件 IO（fake clock 推不动 dart:io 的 Future），所以用
 /// `runAsync` 给 IO 真实时间窗口；最多等 5 秒（与 r18 开关测试同一做法）。
-Future<void> _waitForSearchSources(
+Future<void> _waitForConfig(
   WidgetTester tester,
-  bool Function(List<String> keys) settled,
+  bool Function(ComicSourceSettings config) settled,
 ) async {
   final deadline = DateTime.now().add(const Duration(seconds: 5));
   while (DateTime.now().isBefore(deadline)) {
-    final keys = ComicSourceSettings.fromSettings(appdata.settings)
-            .pageOrder[comicSourceSearchSection] ??
-        const <String>[];
-    if (settled(keys)) return;
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    if (settled(config)) return;
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 50)),
     );
     await tester.pump();
   }
-  fail('等待 pageOrder["search"] 写盘超时：当前 '
-      '${ComicSourceSettings.fromSettings(appdata.settings).pageOrder[comicSourceSearchSection]}');
+  fail('等待配置写盘超时：pageOrder=${ComicSourceSettings.fromSettings(appdata.settings).pageOrder[comicSourceSearchSection]} '
+      'pageVisibility=${ComicSourceSettings.fromSettings(appdata.settings).pageVisibility}');
 }
-

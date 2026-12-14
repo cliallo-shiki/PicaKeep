@@ -19,6 +19,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_data_source.dart';
@@ -71,10 +72,17 @@ void main() {
     ComicSource.sources
       ..clear()
       ..addAll(ComicSource.builtIn);
+    // 本文件验证的是「点击 → 打开/提示」的路由行为，不是 R18 可见性。
+    // 默认设置里 R18 内置源是隐藏的（`r18SourcesVisible == false`），会让
+    // picacg/jm/ehentai/nhentai 走到「R18 开关未打开」的降级提示分支，
+    // 与本文件要断言的行为无关，故显式打开可见性。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
   });
 
   tearDownAll(() {
     ComicSource.sources.clear();
+    appdata.settings[comicSourceSettingsIndex] = '';
   });
 
   late Database primary;
@@ -183,7 +191,8 @@ void main() {
     expect((page as KomiicComicPageV2).comicId, 'abcd1234');
   });
 
-  testWidgets('hitomi 历史 → 提示「本版本没有该来源」且不 push', (tester) async {
+  testWidgets('hitomi 历史 → 提示 JS 源未安装且不 push（不再硬拒「本版本没有」）',
+      (tester) async {
     _seed(primary, '12345', type: HistoryType.hitomi.value);
     Widget Function()? captured;
     debugHistoryPagePusher = (builder) async => captured = builder;
@@ -194,8 +203,10 @@ void main() {
     // SnackBar 入场动画。
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(captured, isNull, reason: '不存在的源不得 push 页面');
-    expect(find.text('本版本没有该来源，无法打开'), findsOneWidget);
+    // 本仓确实没有 hitomi 内置实现，但用户可能装了同站点 JS 源；改造前的
+    // 硬编码「本版本没有该来源」会让这条路永远走不通，现在改走统一候选链。
+    expect(captured, isNull, reason: '未装 JS 源时不得 push 页面');
+    expect(find.text('JS 源「hitomi」未安装'), findsOneWidget);
   });
 
   testWidgets('本地命中 → 捕获 LocalComicDetailPage（不再直接进阅读页）',

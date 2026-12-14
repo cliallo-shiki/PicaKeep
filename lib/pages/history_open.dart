@@ -26,7 +26,6 @@ import 'package:collection/collection.dart' show IterableExtension;
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
-import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_type_registry.dart';
@@ -39,6 +38,8 @@ import 'package:picakeep/foundation/history_open_mode.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/remote_library_data_source.dart';
+// 打开候选链（与收藏页共用同一份构造逻辑，见该文件头注释）。
+import 'package:picakeep/foundation/source_open_candidates.dart';
 import 'package:picakeep/network/base_comic.dart';
 // 页面层保留了同名的 `extractJmNumericId` / `extractNhentaiNumericId`
 // （见 favorite_source_id.dart 顶注），这里只用 LocalComicDetailPage，
@@ -46,7 +47,6 @@ import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/local_comic_detail_page.dart'
     hide extractJmNumericId, extractNhentaiNumericId;
 import 'package:picakeep/pages/online_comic/declarative_comic_page.dart';
-import 'package:picakeep/tools/history_cover.dart';
 import 'package:picakeep/tools/read_history_helper.dart';
 import 'package:picakeep/tools/translations.dart';
 
@@ -64,10 +64,18 @@ class HistoryOpenLocal extends HistoryOpenTarget {
 
 /// 在线条目：进对应源的详情页，由详情页再决定阅读。
 class HistoryOpenOnline extends HistoryOpenTarget {
-  const HistoryOpenOnline(this.sourceKey, this.page);
+  const HistoryOpenOnline(this.sourceKey, this.page, {this.notice});
 
   final String sourceKey;
   final Widget page;
+
+  /// 打开成功但需要补一条提示的说明（如 R18 开关未打开、已改用 JS 源）。
+  ///
+  /// 与收藏侧 `FavoriteOpenOnline.notice` 同语义：只用于「内容相关」的降级提醒，
+  /// 普通降级（JS 未装 → 内置兜底）不提示。投递由打开方在新路由里完成
+  /// （见 `_HistoryOpenNoticeScope`），因为 push 之后旧页的 ScaffoldMessenger
+  /// 上下文不再是提示的可靠宿主。
+  final String? notice;
 }
 
 /// 无法打开：必须给用户一条明确提示，不做静默失败。
@@ -183,12 +191,17 @@ void _notify(String message) {
 /// **顺序不可调整**：
 /// 1. 本地优先（历史 target 与下载 id 形态不同，靠 `candidateDownloadIds()` 桥接；
 ///    先看 type 会把已下载条目错误送去在线详情页）；
-/// 2. hitomi/htmanga 先给「本版本没有该来源」，避免被后面的空 target / 无源覆盖；
-/// 3. 声明式必须在 [comicSourceForHistory] 之前（后者对 `declarative:` 返回 null）；
-/// 4. localAlbum 在本地未命中时给「已不在资料库」；
-/// 5. 之后才判空 target；
-/// 6. 内置/自定义在线源统一走 `comicPageBuilder`，禁止按 `type.value` 手写 switch
-///    （`HistoryType` 与 `FavoriteType` 编号不通用，Komiic 还是 hashCode）。
+/// 2. 声明式必须在候选链之前（它按 `installationId` 精确匹配，候选链只按站点，
+///    表达不了「旧安装身份不得被同名重装接管」这条约束）；
+/// 3. localAlbum 在本地未命中时给「已不在资料库」；
+/// 4. 之后才判空 target；
+/// 5. 其余内置/JS/自定源一律走**候选链**（与收藏页共用
+///    `buildSourceOpenCandidates`）：按优先度设置先试内置或先试 JS，同站点
+///    双向降级，全部不可用时合并原因。**禁止**再按 `HistoryType` 手写 switch
+///    （`HistoryType` 与 `FavoriteType` 编号不通用，收藏 8=komiic、历史 8=pixiv）。
+///
+/// 历史侧**不再**对 hitomi/htmanga 硬编码「本版本没有该来源」：本仓确实没有它们
+/// 的内置实现，但用户可能装了同站点的 JS 源，硬拒会让历史条目永远打不开。
 @visibleForTesting
 HistoryOpenTarget decideHistoryOpenTarget(
   History item, {
@@ -196,10 +209,6 @@ HistoryOpenTarget decideHistoryOpenTarget(
 }) {
   if (localItem != null) {
     return HistoryOpenLocal(localItem);
-  }
-
-  if (item.type == HistoryType.hitomi || item.type == HistoryType.htmanga) {
-    return const HistoryOpenUnavailable('本版本没有该来源，无法打开');
   }
 
   final declared = parseDeclarativeReference(item.target);
@@ -216,39 +225,97 @@ HistoryOpenTarget decideHistoryOpenTarget(
     return const HistoryOpenUnavailable('历史记录缺少作品标识，无法打开');
   }
 
-  // JS 源与声明式并列：上面几条都查不到时才走这里，既有分支行为不变。
-  final jsKey = _jsSourceKeyForHistory(item);
-  final source = comicSourceForHistory(item) ??
-      (jsKey == null ? null : ComicSource.find(jsKey));
-  if (source == null) {
+  // `other` 是「托管下载 / 其它来源」的占位类型，不是任何真实站点：
+  // 不生成候选，直接给改造前的文案（避免出现「JS 源「other」未安装」这种
+  // 把人引到错误方向的提示）。放在「空 target」之后，保持改造前的判读顺序。
+  if (item.type == HistoryType.other) {
     return const HistoryOpenUnavailable('未找到该漫画的在线来源，无法打开');
   }
-  if (!source.isEnabled) {
-    return HistoryOpenUnavailable(
-      '「@name」已停用，请先在漫画源管理中启用'.tlParams({'name': source.name}),
-    );
-  }
-  final builder = source.comicPageBuilder;
-  if (builder == null) {
-    return const HistoryOpenUnavailable('该来源暂不支持打开在线详情');
-  }
 
-  final id = normalizeHistoryOnlineId(source.key, raw);
-  if (id == null) {
-    return HistoryOpenUnavailable(_idUnavailableReason(source.key));
-  }
-
-  final comic = CustomComic(
-    item.title,
-    item.subtitle,
-    item.cover,
-    id,
-    const <String>[],
-    '',
-    source.key,
+  // 历史域（[SourceTypeDomain.history]）：**不能**复用收藏域的解释口径，
+  // 两侧枚举值编号不同（收藏 8=komiic / 历史 8=pixiv，收藏 6=nhentai /
+  // 历史 6=other），传错域会把历史条目送到别的源。
+  final candidates = buildSourceOpenCandidates(
+    domain: SourceTypeDomain.history,
+    typeValue: item.type.value,
+    sources: ComicSource.sources,
+    settings: appdata.settings,
   );
-  return HistoryOpenOnline(source.key, builder(comic));
+  if (candidates.isEmpty) {
+    // 没有任何站点信息（如历史侧 `other`）：保持改造前的文案。
+    return const HistoryOpenUnavailable('未找到该漫画的在线来源，无法打开');
+  }
+
+  final failures = <String>[];
+  SourceOpenCandidate? r18BlockedBuiltIn;
+  for (final candidate in candidates) {
+    final unavailableReason = candidate.unavailableReason;
+    if (unavailableReason != null) {
+      failures.add(unavailableReason);
+      if (candidate.r18Blocked) {
+        r18BlockedBuiltIn ??= candidate;
+      }
+      continue;
+    }
+    final source = ComicSource.find(candidate.sourceKey);
+    if (source == null) {
+      failures.add('${candidate.label}未安装');
+      continue;
+    }
+    if (!source.isEnabled) {
+      // 候选可用性已统一判过停用；这里只是防御（`isEnabled` 可能在两次读之间变）。
+      failures.add('「@name」已停用，请先在漫画源管理中启用'
+          .tlParams({'name': source.name}));
+      continue;
+    }
+    final builder = source.comicPageBuilder;
+    if (builder == null) {
+      failures.add(candidate.isBuiltIn
+          ? '该来源暂不支持打开在线详情'
+          : '${candidate.label}暂不支持打开在线详情');
+      continue;
+    }
+
+    // id 归一必须**逐候选**做：每个源的标识形态不同（ehentai 要完整画廊链接、
+    // jm/nhentai 要纯数字、pixiv 要数字），先归一后选源会把规则张冠李戴。
+    final id = normalizeHistoryOnlineId(source.key, raw);
+    if (id == null) {
+      failures.add(_idUnavailableReason(source.key));
+      continue;
+    }
+
+    final page = builder(CustomComic(
+      item.title,
+      item.subtitle,
+      item.cover,
+      id,
+      const <String>[],
+      '',
+      source.key,
+    ));
+    // R18 开关未打开、内置源被隐藏却由其它源打开成功时仍要提示：用户明确要求
+    // 「这时仍会提示开关未打开」，因为内容是否完整取决于那个开关。
+    final notice =
+        !candidate.isBuiltIn && r18BlockedBuiltIn != null
+            ? _r18FallbackNotice(r18BlockedBuiltIn, candidate)
+            : null;
+    return HistoryOpenOnline(source.key, page, notice: notice);
+  }
+
+  if (failures.isNotEmpty) {
+    return HistoryOpenUnavailable(failures.join('；'));
+  }
+  return const HistoryOpenUnavailable('未找到该漫画的在线来源，无法打开');
 }
+
+/// R18 开关未打开、内置源被隐藏却由其它源打开成功时的提示文案。
+///
+/// 与收藏侧同款：必须写明开关在哪，否则用户只能看到一个「降级」表象。
+String _r18FallbackNotice(
+        SourceOpenCandidate blocked, SourceOpenCandidate opened) =>
+    'R18 开关未打开，内置源「${blocked.displayName}」不可用，'
+    '已改用 ${opened.label} 打开；'
+    '到「设置 → 浏览」开启「R18（18+）内置源」';
 
 HistoryOpenTarget _decideDeclarative(
   ({String installationId, String comicId}) declared,
@@ -270,46 +337,6 @@ HistoryOpenTarget _decideDeclarative(
     runtime.definition.key,
     DeclarativeComicPage(runtime, declared.comicId),
   );
-}
-
-/// JS 源历史行的来源反查；内置/自定义源都查不到时才调用。
-///
-/// 自定义源（含 JS 源）的历史 type 是 `sourceKey.hashCode`
-/// （`read_history_helper.dart` 的 `_historyTypeForDownload`，其中
-/// `CustomDownloadedItem.sourceKey` 对 JS 源是**裸 key**，如 `wnacg`），所以这里
-/// 要同时认三种形态：裸 key、`custom_<key>`、`custom_js_<key>`——统一交给
-/// [ComicSourceTypeRegistry]，页面层不自己维护哈希形态。
-///
-/// 两轮查找，顺序有意义：
-/// 1. 注册表反查（兼容所有落库形态）；
-/// 2. 逐源比对 `'custom_js_<key>'.hashCode`（老行为）。
-///
-/// 不能只用第 1 轮：`JsSources.load()` 完成前索引为空，注册表会返回 null，此时
-/// 逐源比对仍能命中（它只看已注册源本身，不依赖索引）。
-///
-/// 未装载（未注册）的已卸源返回 null，照旧给「未找到来源」。
-String? _jsSourceKeyForHistory(History item) {
-  // 历史侧与收藏侧枚举值不同，必须用 history domain（见 registry 头注释）。
-  final declared = ComicSourceTypeRegistry.sourceKeyOf(
-      SourceTypeDomain.history, item.type.value);
-  if (declared != null) {
-    final wanted = ComicSourceTypeRegistry.normalizeSourceKey(
-        jsKeyOfSourceKey(declared) ?? declared);
-    for (final source in ComicSource.sources) {
-      final key = source.key;
-      if (!isJsSourceKey(key)) continue;
-      final bare = ComicSourceTypeRegistry.normalizeSourceKey(
-          jsKeyOfSourceKey(key) ?? key);
-      if (bare == wanted) return key;
-    }
-  }
-  for (final source in ComicSource.sources) {
-    final key = source.key;
-    if (isJsSourceKey(key) && HistoryType(key.hashCode) == item.type) {
-      return key;
-    }
-  }
-  return null;
 }
 
 /// 052：按设置档位与 044 的目标，决定"怎么去"。
@@ -495,8 +522,13 @@ Future<void> _runHistoryOpenAction(
       switch (target) {
         case HistoryOpenLocal(:final item):
           await _push(() => LocalComicDetailPage(comic: item));
-        case HistoryOpenOnline(:final page):
-          await _push(() => page);
+        case HistoryOpenOnline(:final page, :final notice):
+          // R18 之类的「内容相关降级提示」必须在**新路由内**投递：push 之后
+          // 旧页面的 Scaffold 已被盖住，先提示再 push 会看不清。普通打开
+          // （notice == null）保持逐字节原行为，不多包一层。
+          await _push(() => notice == null
+              ? page
+              : _HistoryOpenNoticeScope(page: page, notice: notice));
         case HistoryOpenUnavailable():
           break; // 决策层不会产出这种组合；保持穷举
       }
@@ -530,6 +562,42 @@ Future<void> _runHistoryOpenAction(
 }
 
 enum _HistoryAskChoice { detail, readNow }
+
+/// 打开在线详情页后补一条提示（如 R18 开关未打开、已改用 JS 源打开）。
+///
+/// 为什么不用 [_notify] 提前发：`_notify` 走 `App.globalContext` 的
+/// `ScaffoldMessenger`，push 之后旧页已被新路由盖住，提示会看不清或随旧
+/// Scaffold 一起被替换。这里在新路由自己的 context 上首帧后发，归属新路由，
+/// 提示叠在新页面之上。
+///
+/// 不阻塞打开：`build` 只返回 [page]；首帧前用户就退出时 `mounted == false`，
+/// 直接跳过，不残留任何定时器。
+class _HistoryOpenNoticeScope extends StatefulWidget {
+  const _HistoryOpenNoticeScope({required this.page, required this.notice});
+
+  final Widget page;
+  final String notice;
+
+  @override
+  State<_HistoryOpenNoticeScope> createState() =>
+      _HistoryOpenNoticeScopeState();
+}
+
+class _HistoryOpenNoticeScopeState extends State<_HistoryOpenNoticeScope> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(widget.notice)),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.page;
+}
 
 /// 「每次询问」档的底部菜单；返回 `null` = 用户取消。
 Future<HistoryOpenAction?> _showHistoryOpenMenu(

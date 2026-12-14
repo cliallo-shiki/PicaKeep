@@ -67,6 +67,7 @@ import 'package:picakeep/tools/download_notification_controller.dart';
 import 'package:uuid/uuid.dart';
 import 'package:picakeep/comic_source/declarative/runtime.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/comic_source/js_source/load_outcome.dart';
 import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/models.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
@@ -2154,9 +2155,13 @@ class OnlineDownloadManager {
   /// 「运行时不可用」混成同一条文案。
   Future<Res<List<String>>> _loadJsChapter(
       OnlineDownloadTask task, int index) async {
-    final runtime = await _jsRuntimeFor(task);
+    final outcome = await _jsRuntimeFor(task);
+    final runtime = outcome.runtimeOrNull;
     if (runtime == null) {
-      return const Res<List<String>>.error('JS 源未安装或引擎初始化失败');
+      // 不再统一说「未安装或引擎初始化失败」：这句话把三种真相（没装 / 引擎跑不了
+      // 这个源 / 这次没建起来）糊成一句，用户既不知道能不能重试，也不知道该干什么。
+      return Res<List<String>>.error(
+          '${jsRuntimeFailureMessage(outcome)}（无法下载该章节）');
     }
     final detail = task.jsDetail;
     if (index < 0 || index >= detail.chapters.length) {
@@ -2175,14 +2180,22 @@ class OnlineDownloadManager {
   /// 缓存要校验 `host.isInitialized`：`JsSources.remove` 会 dispose 运行时，
   /// 同一 key 重装后旧实例已不可用；只按「缓存非空」复用会让续传一直撞在
   /// 「引擎尚未初始化」上，直到任务被重建。
-  Future<JsSourceRuntime?> _jsRuntimeFor(OnlineDownloadTask task) async {
+  ///
+  /// 返回 [JsRuntimeOutcome] 而不是 `JsSourceRuntime?`：调用方失败时要给出**病因**
+  /// （没装 / 引擎跑不了这个源 / 这次没建起来），返回 null 只能让每个调用点各编
+  /// 一句「未安装或引擎初始化失败」。缓存命中时按 [JsRuntimeReady] 包装。
+  Future<JsRuntimeOutcome> _jsRuntimeFor(OnlineDownloadTask task) async {
     final cached = task._jsRuntime;
-    if (cached != null && cached.host.isInitialized) return cached;
+    if (cached != null && cached.host.isInitialized) {
+      return JsRuntimeReady(cached);
+    }
     final jsKey = jsKeyOfSourceKey(task.sourceKey);
-    if (jsKey == null || JsSources.index[jsKey] == null) return null;
-    final runtime = await JsSources.runtimeFor(jsKey);
-    task._jsRuntime = runtime;
-    return runtime;
+    if (jsKey == null) {
+      return const JsRuntimeUnavailable('该下载任务不是 JS 源');
+    }
+    final outcome = await acquireJsRuntime(jsKey);
+    task._jsRuntime = outcome.runtimeOrNull;
+    return outcome;
   }
 
   List<String> _chapterNames(OnlineDownloadTask task) => task.isDeclarative
@@ -2316,8 +2329,9 @@ class OnlineDownloadManager {
           task.sourceKey.toLowerCase(), url, file, const <String, String>{});
       return;
     }
-    final runtime = await _jsRuntimeFor(task);
-    if (runtime == null) throw StateError('JS 源未安装或引擎初始化失败');
+    final outcome = await _jsRuntimeFor(task);
+    final runtime = outcome.runtimeOrNull;
+    if (runtime == null) throw StateError(jsRuntimeFailureMessage(outcome));
     final detail = task.jsDetail;
     // 封面的 `onImageLoad` 也吃 chapterId：取第一话作为上下文（多数源只用它拼
     // Referer，不会因为不是内页就拒绝）。

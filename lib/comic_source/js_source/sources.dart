@@ -6,14 +6,20 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/source_setting_declaration.dart';
 
 import 'dispatch.dart';
 import 'engine.dart';
 import 'category_declaration.dart';
 import 'explore_declaration.dart';
+// 网络收藏能力的纯解析（探针脚本 / 索引解析）：
+//   * 探针脚本与 Dart 解析在本文件安装期用；
+//   * 运行期调用（loadComics / loadNext / addOrDelFavorite）在注册层的闭包里用。
+import 'favorite_data.dart';
 import 'host/host_cookie.dart';
 import 'models.dart';
 import 'search_option_list.dart';
+import 'source_translation.dart';
 import 'storage_handlers.dart';
 import 'store.dart';
 
@@ -24,6 +30,10 @@ export 'explore_declaration.dart';
 
 // 分类目录的纯解析同理：安装期探针 + 老索引静态解析 + 运行期补探脚本。
 export 'category_declaration.dart';
+
+// 网络收藏（favorites）的声明模型与调用扩展：注册层只 import `sources.dart`，
+// 重新导出让「JS 源」这一层对外只有一个入口（与上面两条同因）。
+export 'favorite_data.dart';
 
 const _storageMethods = <String>{'load_setting', 'load_data', 'save_data', 'delete_data', 'isLogged'};
 
@@ -172,11 +182,28 @@ class JsSources {
   }
 
   /// 仅测试用：卸掉接入的存储层，恢复"未初始化"状态。
+  ///
+  /// ⚠️ 必须连 [isLoaded] 一起复位：只把 `_store` 置空而留着 `_loaded == true`，
+  /// 会让「未初始化」的判定（[unusableReason]）把状态说成"存储不可用"而不是
+  /// "还没装载"——测试夹具与生产语义在这里必须一致，否则用例测的是假状态。
   @visibleForTesting
   static void resetStoreForTesting() {
     _store = null;
     _initJs = null;
+    _loaded = false;
     _dataCache.clear();
+    _lastInitFailures.clear();
+    _sourceTextCache.clear();
+  }
+
+  /// 仅测试用：把源文本塞进自愈缓存，模拟「装载时预读过了 `.js`」。
+  ///
+  /// 为什么要这个接缝：自愈必须**同步**（`load_setting` 是同步宿主方法），
+  /// 而它读源文件只能走装载期预热的那份缓存。测试不建引擎也读不了盘，
+  /// 只能这样把缓存准备好——否则测到的是「缓存没预热」而不是自愈本身。
+  @visibleForTesting
+  static void primeSourceTextForTesting(String jsKey, String text) {
+    _sourceTextCache[jsKey] = text;
   }
 
   /// 仅测试用：清空「搜索选项探测」的去重记录。
@@ -213,12 +240,44 @@ class JsSources {
     return _searchOptionProbes[jsKey] == installedAt;
   }
 
+  /// 该源的 `.js` 源文件此刻是否可读（**只读盘，不建引擎**）。
+  ///
+  /// 用途：`runtimeFor` 返回 null 时区分「源文件丢了」与「引擎建不起来」。
+  /// 前者是**装坏了**（磁盘清理、安装中断、外部删文件），重装即可恢复；后者
+  /// 可能是暂时故障。两种都只说「初始化失败」就等于把用户引向"重试"这条死路。
+  ///
+  /// 返回 false 也可能是存储未初始化；调用方应先确认 [unusableReason] 为空。
+  static Future<bool> hasSourceFile(String jsKey) async {
+    final store = _store;
+    if (store == null) return false;
+    try {
+      return await store.readSource(jsKey) != null;
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 检查源文件失败：$error');
+      return false;
+    }
+  }
+
   /// 标记某源已探过（`installedAt` 变化后自动失效）。
   static void markSearchOptionsProbed(String jsKey) {
     final installedAt =
         index[jsKey]?.installedAt.millisecondsSinceEpoch ?? 0;
     _searchOptionProbes[jsKey] = installedAt;
   }
+
+  /// 忘掉某源「加载失败」的记录，让下一次 [runtimeFor] 真正重建引擎。
+  ///
+  /// ## 为什么需要它（登录页的「重试」按钮）
+  ///
+  /// 登录页给「重试」时，用户期待的是**真的再试一次**。但建造失败并不留下可复用的
+  /// 状态——`runtimeFor` 每次都会重走读文件 + 建引擎，所以「重试」在引擎这一层
+  /// 本来就是有效动作，不需要额外清缓存。
+  ///
+  /// 这条方法只为**诊断与日志**服务：`lastInitFailureOf` 记的是"最近一次失败"，
+  /// 用户主动重试时先丢掉它，才能让本次重试的结论（失败原因）不被上一次的旧错误
+  /// 误导成"还是同一个病"。不要把它当控制流判据——能否重试只看失败发生在哪个
+  /// 阶段（见 `load_outcome.dart`）。
+  static void forgetInitFailure(String jsKey) => _lastInitFailures.remove(jsKey);
 
   /// `load()` 是否**成功**执行过。
   ///
@@ -234,6 +293,65 @@ class JsSources {
   /// 被调用几百次，每个 key 现取一次 `record.name` 比查一张扁平 Map 更费；
   /// 本表随 [index] 一起替换，`get` 是 O(1)。
   static Map<String, String> get installedSourceNames => _installedSourceNames;
+
+  /// 用某源自带的 `translation` 表翻译一段**源声明文案**（设置标题 / 选项文本 /
+  /// 搜索选项组标签 / 源抛出的错误消息）。
+  ///
+  /// [jsKey] 是源内部 key（`wnacg`，**不带** `custom_js_` 前缀）。纯内存查索引，
+  /// 不建引擎、不读盘：调用点在 `build` 与设置面板的每帧路径上。
+  ///
+  /// 查不到翻译表、当前语言没有对应表、或表里没有这一条 → 原样返回 [text]。
+  /// 老索引（字段为 null）与「确实没有翻译表」在这里表现一致，都不影响其它功能。
+  static String translateSourceText(String jsKey, String text) =>
+      translateSourceTextInTable(index[jsKey]?.translations, text);
+
+  /// 翻译**源抛出的错误消息**（`throw 'Custom domain is not set'` 这类）。
+  ///
+  /// 错误消息常被宿主包一层（`执行源函数失败：...`），精确匹配命中不了，所以
+  /// 这里用 [translateSourceMessageInTable] 做「整串优先 + 长键子串替换」。
+  /// 只用于**展示**：归因、日志、重试判断仍看原始错误文本。
+  static String translateSourceMessage(String jsKey, String message) =>
+      translateSourceMessageInTable(index[jsKey]?.translations, message);
+
+  // ── 「源为什么用不了」的唯一判据 ────────────────────────────────────────────
+  //
+  // 同一件事（引擎建不起来 / 源不在索引里）在仓里散着五六种说法：引擎层的中文
+  // 诊断串、探索层的「JS 源初始化失败，请重试」、搜索层的 StateError、下载层的
+  // 「JS 源未安装或引擎初始化失败」……用户看到的其实是"到底哪里坏了"的猜谜。
+  //
+  // 这里只回答 **准备阶段**的问题：源在不在、存储能不能用、装载跑没跑完。
+  // "建引擎有没有成功"刻意**不**在这里判 —— 那要真的去建一次（异步、有副作用），
+  // 放在这里会让每个调用方都能顺手把几十个源全建起来。建造阶段的结果由
+  // `load_outcome.dart` 的 `acquireJsRuntime` 统一归因。
+
+  /// 该源用不了时返回**中文原因**；能用（或至少没被准备阶段挡住）时返回 null。
+  ///
+  /// 同步、不发网络、**不建引擎**，可以放在页面 `build` 路径上。
+  static String? unusableReason(String jsKey) {
+    if (!_loaded) {
+      return 'JS 源还没有装载（应用启动未完成，或本次 JS 源装载失败）';
+    }
+    if (_store == null || _initJs == null) {
+      return 'JS 源存储不可用（初始化失败）';
+    }
+    if (!index.containsKey(jsKey)) {
+      return '该 JS 源未安装（可能已被删除，或来源列表还没刷新）';
+    }
+    return null;
+  }
+
+  /// 该源此刻是否可能可用（同步、不建引擎）。
+  ///
+  /// ⚠️ 返回 true **不代表**引擎一定建得起来：只说明「该干的都干了，可以试着用」。
+  /// 需要确定的答案请 `await acquireJsRuntime(jsKey)`（见 `load_outcome.dart`）。
+  static bool canOpen(String jsKey) => unusableReason(jsKey) == null;
+
+  /// 原因是不是**暂时性故障**（等一等 / 重试可能恢复），而不是确定性缺失。
+  ///
+  /// 为什么界面要区分：给「未安装」配「重试」按钮是骗人的（永远好不了）；给
+  /// 「初始化失败」只留「卸载」又抹掉了正常的恢复路径。
+  static bool isTransientUnusableReason(String reason) =>
+      reason.contains('还没有装载') || reason.contains('存储不可用');
 
   static bool _loaded = false;
 
@@ -273,15 +391,35 @@ class JsSources {
     // 同步启动路径，不能为几十个源各建一个引擎；而本方法本来就是异步装载、
     // 且已经在读盘。
     await _upgradeLegacyDeclarations(store);
+    // 预热源文本缓存：设置声明自愈（[recoverDeclaredSettings]）必须同步可用，
+    // 而这里本来就要为老索引升级读一遍 `.js`，顺带留下文本不增加 I/O 次数。
+    // 只缓存设置声明残缺的源：别的源自愈时也不需要它，没必要为几十个源常驻内存。
+    _sourceTextCache.clear();
+    for (final entry in index.entries) {
+      if (!isDeclaredSettingsIncomplete(entry.value.declaredSettings)) continue;
+      try {
+        final text = await store.readSource(entry.key);
+        if (text != null) _sourceTextCache[entry.key] = text;
+      } catch (error) {
+        Log.warning('JS源', '${entry.key} 的源文件预读失败（自愈时按缺失处理）：$error');
+      }
+    }
     _loaded = true;
     Log.info('JS源', '已装载 ${index.length} 个源（惰性，未建引擎）');
   }
 
-  /// 为老版本安装的源补齐探索页 / 分类目录结构（**不建引擎**，只读 `.js` 文本）。
+  /// 源文本缓存（只给设置声明自愈用）。
+  ///
+  /// 为什么只缓存声明残缺的源：正常情况下这份缓存永远用不到，为 30+ 个源常驻
+  /// 几百 KB 文本没有价值。装载时已经读盘，命中即用；未命中的源走引擎那条路。
+  static final Map<String, String> _sourceTextCache = <String, String>{};
+
+  /// 为老版本安装的源补齐探索页 / 分类目录 / 网络收藏结构（**不建引擎**，只读
+  /// `.js` 文本）。
   ///
   /// ## 为什么必须补
   ///
-  /// `explorePages` / `category` 都是后加的索引字段，用户已有的源在
+  /// `explorePages` / `category` / `favorites` 都是后加的索引字段，用户已有的源在
   /// `installations.json` 里没有。不补的话这些源在探索页永远没有分类页签
   /// （除非重装），而「重装全部源」不该是升级的唯一出路。
   ///
@@ -298,7 +436,11 @@ class JsSources {
   static Future<void> _upgradeLegacyDeclarations(JsSourceStore store) async {
     final pending = <String>[
       for (final entry in index.entries)
-        if (entry.value.explorePages == null || entry.value.category == null)
+        if (entry.value.explorePages == null ||
+            entry.value.category == null ||
+            entry.value.translations == null ||
+            (entry.value.favorites == null &&
+                entry.value.declaredCapabilities.contains('favorites')))
           entry.key,
     ];
     if (pending.isEmpty) return;
@@ -338,6 +480,31 @@ class JsSources {
           recordChanged = true;
         }
       }
+      if (record.favorites == null &&
+          record.declaredCapabilities.contains('favorites')) {
+        // 网络收藏：能力位说「有」，索引里没结构（老版本装的源）。
+        // 静态解析能认出方法名就写确定结构；认不出（源里根本没有 `favorites =`）
+        // 就写「空声明」——它比 null（未知）更弱，注册层不会给乐观入口，避免
+        // 一个其实没有收藏能力的源凭空多一个点进去报错的标签。
+        final parsed = parseFavoritesDeclarationFromSource(text);
+        if (parsed == null) {
+          Log.warning('JS源', '$jsKey 声明了 favorites 能力但源码里找不到 favorites 对象');
+          updated = updated.copyWith(favorites: const JsFavoritesDeclaration());
+        } else {
+          updated = updated.copyWith(favorites: parsed);
+        }
+        recordChanged = true;
+      }
+      if (record.translations == null) {
+        // 翻译表（venera `translation`）：后加的索引字段，老安装没有。静态解析只认
+        // 字面量——真实源的翻译表全是字符串字面量，够用；解析不出（源里没这段）
+        // 就写**空表**：null 会让本函数每次冷启动都重读一遍 `.js`，几十个源白白
+        // 多几十次磁盘读取，而「没有翻译表」和「不知道」在展示层是同一个行为。
+        final parsed = parseSourceTranslationsFromSource(text);
+        updated = updated.copyWith(
+            translations: parsed ?? const <String, Map<String, String>>{});
+        recordChanged = true;
+      }
       if (recordChanged) {
         next[jsKey] = updated;
         changed = true;
@@ -352,6 +519,7 @@ class JsSources {
       Log.warning('JS源', '探索页/分类结构写回索引失败（下次冷启动会重试）：$error');
     }
   }
+
   /// 取运行时；首次调用才建引擎并初始化，返回 null 表示未安装或初始化失败。
   static Future<JsSourceRuntime?> runtimeFor(String jsKey) async {
     final existing = runtimes[jsKey];
@@ -386,17 +554,40 @@ class JsSources {
       budgetFor(jsKey).reset();
       final runtime = JsSourceRuntime(record: record, host: host, store: store);
       runtimes[jsKey] = runtime;
+      _lastInitFailures.remove(jsKey);
       return runtime;
     } catch (error, stack) {
       Log.error('JS源', '$jsKey 初始化失败：$error\n$stack');
+      // 记住原始错误：`runtimeFor` 的契约一直是「吞错返回 null」，但只返回 null
+      // 就让上层既说不出原因、也分不清「这个引擎根本跑不了这个源」和「这次没建
+      // 起来」。`load_outcome.dart` 据此给出诚实的出路（重装 / 更新应用 / 重试）。
+      _lastInitFailures[jsKey] = error;
       host.dispose();
       return null;
     }
   }
 
+  /// 每个源最近一次「建引擎失败」的原始错误；成功一次即清除。
+  ///
+  /// 只给 [JsInitFailureAnalysis] 用（见 `load_outcome.dart`），不参与控制流：
+  /// 是否允许重试只看「失败发生在哪个阶段」，不看这个对象存不存在。
+  static final Map<String, Object> _lastInitFailures = <String, Object>{};
+
+  /// 该源最近一次建引擎失败的原始错误；没失败过（或已成功）返回 null。
+  ///
+  /// 仅供诊断与文案归因；**不要**用它决定"要不要重试"——那是阶段问题，见
+  /// `load_outcome.dart` 的说明。
+  static Object? lastInitFailureOf(String jsKey) => _lastInitFailures[jsKey];
+
+  /// 仅测试用：清掉失败记录，避免用例之间串味。
+  @visibleForTesting
+  static void resetInitFailuresForTesting() => _lastInitFailures.clear();
+
   static Future<void> remove(String jsKey) async {
     runtimes.remove(jsKey)?.dispose();
     _dataCache.remove(jsKey);
+    // 该源的网络收藏游标一并作废：重装后是新的源，旧游标里的站点链接很可能已失效。
+    resetJsFavoriteState(jsKey);
     // 先提交内存新索引，再落盘：`saveIndex` 读的是同一个 [index]。
     final nextIndex = Map<String, JsSourceRecord>.from(index)..remove(jsKey);
     _commitIndex(nextIndex);
@@ -497,11 +688,41 @@ class JsSources {
     }
   }
 
+  /// 把运行期补探到的网络收藏能力结构写回某个源的索引记录（内存 + 磁盘）。
+  ///
+  /// ## 为什么需要「补写」
+  ///
+  /// `favorites` 是后加的索引字段。老版本装的源没有它 → 注册层只能按能力位给
+  /// **乐观声明**（把 `loadComics` / `loadNext` 都当存在）。一旦真的调用发现方法
+  /// 不存在，就必须把「确认过的真实结构」落盘，否则每次冷启动都会重新乐观一次，
+  /// 让用户反复撞同一个错误。
+  ///
+  /// 与 `recordExplorePages` 一样**刻意不调 `onIndexChanged`**：那个回调会让
+  /// 注册表重建 `FavoriteData`，把正在进行的翻页游标／页面状态一起换掉。
+  /// 新结构在下一次注册时自然生效（失败的那次调用已经给了用户明确原因）。
+  static Future<void> recordFavoritesDeclaration(
+      String jsKey, JsFavoritesDeclaration declaration) async {
+    final record = index[jsKey];
+    if (record == null) return;
+    if (record.favorites == declaration) return;
+    final nextIndex = Map<String, JsSourceRecord>.from(index)
+      ..[jsKey] = record.copyWith(favorites: declaration);
+    _commitIndex(nextIndex);
+    try {
+      await _store?.saveIndex(index);
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 的网络收藏能力写回索引失败（下次冷启动再试）：$error');
+    }
+  }
+
   static Future<void> disposeAll() async {
     for (final runtime in runtimes.values) {
       runtime.dispose();
     }
     runtimes.clear();
+    // 网络收藏的翻页游标与「全部」id 只属于「这些引擎还活着」的这段时间：
+    // 引擎全释放后游标一定过期（ehentai 的 next 是带一次性参数的站点链接）。
+    resetJsFavoriteState();
   }
 
   /// 安装一个源：静态解析类名 → 用临时引擎读出元信息 → 写盘 → 登记索引。
@@ -569,23 +790,18 @@ class JsSources {
       final url = _asString(host.readPath('__jsSource', 'url')) ?? '';
 
       // settings 里可能含 callback 函数（_JSFunction），必须净化后才能落盘。
-      final rawSettings = host.readPath('__jsSource', 'settings');
-      final declaredSettings = <String, Map<String, dynamic>>{};
-      if (rawSettings is Map) {
-        for (final entry in rawSettings.entries) {
-          final settingKey = '${entry.key}';
-          final setting = _sanitizeSetting(entry.value);
-          if (setting == null) continue;
-          // callback 项的函数本体在净化时被丢掉（无法序列化进索引），但「源里
-          // 到底有没有这个函数」要留一位给面板：只有这一位能让面板区分「点了
-          // 会报错」和「老源可能还能用」。探测失败（抛错）不写 false，见
-          // [probeSettingCallback] 的三态说明。
-          if (setting['type'] == 'callback') {
-            final hasCallback = probeSettingCallback(host, settingKey);
-            if (hasCallback != null) setting['hasCallback'] = hasCallback;
-          }
-          declaredSettings[settingKey] = setting;
-        }
+      //
+      // ⚠️ 这一步失败必须**中止安装**，不能把空表写进索引：索引里那份声明是
+      // `load_setting` 的唯一回退依据（`storage_handlers.dart`）。写成空表就等于
+      // 告诉运行期「这个源没有任何设置项」，源的 `init()` 一旦 `loadSetting(...)`
+      // 就抛 `Setting not found`、引擎永远建不起来；而界面据此提示「重新安装」，
+      // 重装又走到同一条路径——用户会陷入重装也修不好的死循环。
+      // 旧代码在这里 `if (rawSettings is Map)` 静默跳过非 Map 情况，正是该死循环。
+      final declaredSettings = await collectDeclaredSettings(host);
+      if (declaredSettings == null) {
+        throw JsSourceError(
+            '该源的设置声明读不出来（安装期多次重读仍不完整），'
+            '已中止安装以免写出只能用一半的安装记录');
       }
 
       // 能力探测：源把能力对象挂在实例上，null 表示不支持。
@@ -615,6 +831,28 @@ class JsSources {
           ? (_readCategoryDeclaration(host) ?? JsCategoryDeclaration.unknown)
           : JsCategoryDeclaration.none;
 
+      // 标签翻译声明（venera `comic.enableTagsTranslate`）：装源时读一次布尔，
+      // 读不到按 false（与 venera 的 `?? false` 同口径）。只读布尔、不读
+      // `comic` 整包 —— 里面全是 loadInfo / loadEp 这类函数，整包读回会带
+      // `_JSFunction`，审计能力元信息时记录过的那个坑会让源直接装不上。
+      final enableTagsTranslate = _readEnableTagsTranslate(host);
+
+      // 源自带的翻译表（venera `translation`，索引里存 `translations`）：装源时
+      // 读一次就够。值全是字符串字面量，但不信任源——规范化会过滤非字符串项，
+      // 免得 `jsonEncode` 在写索引时崩掉。
+      final translations = _readTranslations(host);
+
+      // 网络收藏能力（venera `favorites`）：只读「有没有这些方法 + multiFolder」，
+      // 函数本体一律不读（同上：`_JSFunction` 无法序列化，读了让源装不上）。
+      //
+      // 能力位没声明 `favorites` → 写一个空的声明（`canList == false`），语义是
+      // 「明确没有网络收藏」，注册层据此不挂 `FavoriteData`。
+      // 能力位声明了但探不到结构（eval 抛错）→ 也写空声明，让注册层按能力位给
+      // 乐观声明（见 `JsSourceRecord.favorites` 的三态说明）。
+      final favorites = declaredCapabilities.contains('favorites')
+          ? _readFavoritesDeclaration(host)
+          : const JsFavoritesDeclaration();
+
       final record = JsSourceRecord(
         key: key,
         name: name,
@@ -628,6 +866,9 @@ class JsSources {
         account: account,
         explorePages: explorePages,
         category: category,
+        enableTagsTranslate: enableTagsTranslate,
+        favorites: favorites,
+        translations: translations,
       );
 
       // 全部解析成功后才写盘。顺序：.js → .data → 索引 → 最后才提交内存。
@@ -646,7 +887,10 @@ class JsSources {
       _dataCache[key] = initialData == null
           ? <String, dynamic>{}
           : Map<String, dynamic>.from(initialData);
-      Log.info('JS源', '已安装 $key（$name）v$version');
+      // 「N 项」是排查「重装后设置声明仍然缺失」的第一手证据：源真正声明了几项
+      // 一眼可见，不必再去翻 installations.json。空声明走不到这里（上面已中止）。
+      Log.info('JS源', '已安装 $key（$name）v$version，'
+          '设置声明 ${declaredSettings.length} 项（${declaredSettings.keys.join(",")}）');
       // 索引已经提交：通知上层注册表把新源加进来源列表（导入后无需重启）。
       onIndexChanged?.call();
       return key;
@@ -656,8 +900,12 @@ class JsSources {
       // 装不上」分开报给用户。
       rethrow;
     } catch (error, stack) {
-      Log.error('JS源', '安装失败：$error\n$stack');
-      // 先把真实原因交给调用方（导入要逐条给原因），再做回滚。
+      // 一、把失败原因写清楚再交给调用方（导入会逐条展示给用户）。这条路径
+      //     最需要「说人话」：用户已经照旧提示重装过、还是不行，再给一句
+      //     「安装失败」等于什么都没说。
+      final reason = error is JsSourceError ? error.message : '$error';
+      Log.error('JS源', '安装失败：$reason\n$stack');
+      // 二、先回调真实原因，再做回滚（回调里不要抛错）。
       onFailure?.call(error, stack);
       // 回滚：失败时删掉可能已写的源文件，避免留下孤儿（索引里没有它）。
       if (writtenKey != null) {
@@ -681,40 +929,51 @@ class JsSources {
   /// 把 JS 侧读回来的值转成字符串；非字符串返回 null。
   static String? _asString(Object? value) => value == null ? null : '$value';
 
-  /// 不可序列化的值的占位标记（内部用，不出现在结果里）。
-  static const Object _dropValue = Object();
-
-  /// 把 JS 侧读回来的值转成可 JSON 序列化的 Dart 值。
+  /// 把 JS 侧读回来的值转成可 JSON 序列化的 Dart 值；不可序列化的值整项丢弃。
   ///
-  /// settings 里的 callback 项是函数，flutter_qjs 转成 _JSFunction 后 jsonEncode
-  /// 会抛 "Instance of '_JSFunction'"；这类值整项丢弃、不落盘。
-  static Object? _sanitizeValue(Object? value) {
+  /// 只给 [probeSettingCallback] 与账号元信息这类**非 settings 链路**用。settings
+  /// 的声明必须走 [collectDeclaredSettings]：那里会解析同一份声明、逐键比较类型，
+  /// 这里返回的「净化后值」看不出源到底声明了什么，掩盖了「类字段被覆盖成 null」
+  /// 一类的结构问题（见 [collectDeclaredSettings] 的说明）。
+  static Object? _sanitizeValue(Object? value) =>
+      _sanitizeValueInner(value, _dropValue);
+
+  /// 不可序列化的值的占位标记（内部用，不出现在结果里）。
+  ///
+  /// ⚠️ 必须是 `static final` 而不是 `static const`：Dart 对 `const Object()` 会做
+  /// 规范化，`const Object() == const Object()` 且 `identical` 为 true，而 Dart 能
+  /// 通过 `identical` 判等的最短路径直接返回 true，不比较对象身份。若这里是
+  /// const，源声明里任何一个字面量 `const Object()` 都会被诱饵判定为「不可序列化」
+  /// 而整项被丢掉。改成 final 后每次运行取同一个**非 const**实例，只有本函数自己
+  /// 返回的哨兵才会与它 identical。
+  static final Object _dropValue = Object();
+
+  /// 递归净化；[sentinel] 是「无法序列化」的唯一标记值。
+  ///
+  /// 显式传参而不是读静态字段：两个函数共用同一份实现时必须拿到**同一个**实例，
+  /// 否则 `identical` 判断会跨函数失效。纯函数形态也让回归测试能直接注入自己的
+  /// 哨兵，断言「字面量 Object() 不会被误判」。
+  static Object? _sanitizeValueInner(Object? value, Object sentinel) {
     if (value == null || value is String || value is num || value is bool) {
       return value;
     }
     if (value is List) {
       final out = <Object?>[];
       for (final item in value) {
-        final sanitized = _sanitizeValue(item);
-        if (!identical(sanitized, _dropValue)) out.add(sanitized);
+        final sanitized = _sanitizeValueInner(item, sentinel);
+        if (!identical(sanitized, sentinel)) out.add(sanitized);
       }
       return out;
     }
     if (value is Map) {
       final out = <String, dynamic>{};
       for (final entry in value.entries) {
-        final sanitized = _sanitizeValue(entry.value);
-        if (!identical(sanitized, _dropValue)) out['${entry.key}'] = sanitized;
+        final sanitized = _sanitizeValueInner(entry.value, sentinel);
+        if (!identical(sanitized, sentinel)) out['${entry.key}'] = sanitized;
       }
       return out;
     }
-    return _dropValue;
-  }
-
-  /// 把一个 settings 声明项净化；整项不可用时返回 null。
-  static Map<String, dynamic>? _sanitizeSetting(Object? value) {
-    final sanitized = _sanitizeValue(value);
-    return sanitized is Map<String, dynamic> ? sanitized : null;
+    return sentinel;
   }
 
   /// 安装期探测：源实例的 `settings[settingKey].callback` 是不是函数。
@@ -735,8 +994,9 @@ class JsSources {
   /// 表达式只返回 `typeof item.callback === "function"` 的布尔结果。把函数读到
   /// Dart 侧会得到 `_JSFunction`，既无法序列化（落盘会抛），也没有调用价值。
   ///
-  /// 成本：每个 callback 项一次 eval。真实源里 callback 项通常 0–2 个（`jm`
-  /// 两个），而安装本身就要建引擎并执行整个源文件，这点开销可以忽略。
+  /// 成本：每个 callback 项（+ 冻结声明的保底一次）一次 eval。真实源里 callback
+  /// 项通常 0–2 个（`jm` 两个），而安装本身就要建引擎并执行整个源文件，这点开销
+  /// 可以忽略。
   static bool? probeSettingCallback(JsEngineHost host, String settingKey) {
     try {
       final result = host.eval(
@@ -755,6 +1015,202 @@ class JsSources {
       Log.warning('JS源', '探测设置项「$settingKey」的 callback 失败（按未知处理）：$error');
       return null;
     }
+  }
+
+  /// 安装期真正「读设置声明」的唯一实现：读一遍 → 逐键解析 → 核对类型。
+  ///
+  /// ## 为什么不能只 `readPath('__jsSource', 'settings')` 再整包净化
+  ///
+  /// 那份「读回来的对象」可能**不是源作者写的那份声明**：
+  ///
+  /// - `settings` 是类字段时，会被基类的 `settings = null` 先行初始化，随后才被
+  ///   子类字段覆盖；源若有 `init()` 或任意运行期代码重新赋值 `this.settings`，
+  ///   读的时机不同结果就不同；
+  /// - `settings` 是 getter 时（`wnacg.js` 就是），每次访问都**现取现建**，读到的
+  ///   是那一刻 `this` 与静态字段共同算出的对象。
+  ///
+  /// 一旦某一刻把 `this.settings` 读成 `null` / 空对象，旧的安装流程照样会「成功」
+  /// 并把空表写进索引：索引里此后**没有任何一份声明**，而源 `init()` 里的
+  /// `loadSetting('refreshDomainsOnStart')` 立刻抛 `Setting not found`，引擎永远
+  /// 建不起来。用户按界面提示「删除 → 重装」，只会重复这条路径（安装窗口从不给
+  /// 源自己的异步代码执行机会），于是**重装也照样坏**。
+  ///
+  /// 所以这里不信任「一次读到的形态」，只信**解析结果**：
+  ///
+  /// 1. 读一次 `settings`，[normalizeDeclaredSettings] 逐键解析成索引形态；
+  /// 2. 空、或某项解析不出 `type`、或某些项不是对象 → 视为「本次没读全」；
+  /// 3. 冻结当前读到的对象（避免后续读取又触发 getter 现算），让出事件循环让源
+  ///    自己排队的微任务 / 已到期定时器跑完，再读一次；
+  /// 4. 任何一次读到完整声明就立刻返回；否则每隔一会儿重试，三轮为限；
+  /// 5. 全都不完整 → 返回 null，**不写进索引**。宁可让安装失败并给出原因，也不能
+  ///    在索引里留一份「声明为空」，那会变成「每次启动都报未登记设置项」的死循环。
+  ///
+  /// ## 返回值
+  ///
+  /// 返回索引形态 `{键: {title, type, ...}}`；`null` 表示「这次读到的设置声明
+  /// 结构不可用」。调用方（[install]）必须把它当失败处理。
+  static Future<Map<String, Map<String, dynamic>>?> collectDeclaredSettings(
+    JsEngineHost host,
+  ) async {
+    var snapshot = normalizeDeclaredSettings(
+        _readSettingsValue(host), host: host);
+    if (snapshot != null && _isTrustworthyDeclaredSettings(snapshot)) {
+      return snapshot;
+    }
+    Log.warning('JS源',
+        '安装期的设置声明读不完整（第一次读到 ${snapshot?.length ?? 0} 项），'
+        '尝试冻结并重读');
+    _freezeCurrentSettings(host);
+    // 让位：源自己排队但还没跑的微任务（Promise.then / queueMicrotask）与已到期
+    // 的定时器都在这一刻跑完。不让位就重读，等于再读一遍同一个坏值；这也正是
+    // 「界面提示重装、重装后照样坏」的成因之一——安装窗口从来没给这些回调机会。
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+    for (var attempt = 0; attempt < _settingsRecoveryRounds; attempt++) {
+      final next = normalizeDeclaredSettings(
+          _readSettingsValue(host), host: host);
+      if (next != null && _isTrustworthyDeclaredSettings(next)) {
+        if (attempt > 0) {
+          Log.info('JS源', '第 ${attempt + 1} 次读取拿到了完整设置声明：'
+              '${next.length} 项（${next.keys.join(",")}）');
+        }
+        return next;
+      }
+      snapshot = next;
+      if (attempt + 1 < _settingsRecoveryRounds) {
+        _freezeCurrentSettings(host);
+        await Future<void>.delayed(
+            Duration(milliseconds: 1 + attempt * 3));
+      }
+    }
+    Log.error('JS源',
+        '设置声明在 $_settingsRecoveryRounds 次尝试后仍不可用'
+        '（最后一次读到 ${snapshot?.length ?? 0} 项）');
+    return null;
+  }
+
+  /// 声明「算不算读全了」：能把每一项解析出 `type` 才算。
+  ///
+  /// 只判断「有没有 key」不够——源的声明可能整体错位（如把数组当对象），
+  /// 那种形态解析器会整项跳过，索引里留下一条永远用不上的声明。
+  static bool _isTrustworthyDeclaredSettings(
+      Map<String, Map<String, dynamic>> candidate) {
+    if (candidate.isEmpty) return false;
+    final parsed = parseSourceSettings(candidate, sourceLabel: '安装期');
+    if (parsed.isEmpty) return false;
+    // 声明的键与解析出的键必须一致：解析器每题都要一个非空 type，缺了就跳过。
+    return parsed.length == candidate.length;
+  }
+
+  /// 带保护地读一次 `settings`；引擎抛错时按「读不到」处理（返回 null）。
+  ///
+  /// 不在这里吞成空表：空表与「没有设置项」在索引里不可区分，正是坏索引的来源。
+  static Object? _readSettingsValue(JsEngineHost host) {
+    try {
+      return host.readPath('__jsSource', 'settings');
+    } catch (error) {
+      Log.warning('JS源', '读取源设置声明失败（会重试）：$error');
+      return null;
+    }
+  }
+
+  /// 把源当前的 `settings` 冻结成快照，让后续的重复读取不再运行 getter。
+  ///
+  /// 为什么必须冻结：`wnacg.js` 的 `settings` 是 getter，每次访问都会用
+  /// `Wnacg.domains` 重新拼一遍选项。若存在**运行期**代码改 `Wnacg.domains`，
+  /// 两次读到的对象就不同——这里用 defineProperty 把读到的**这一份**钉住，
+  /// 后续读取返回同一个对象，才能区分「源真的改了声明」与「getter 每次现算」。
+  static void _freezeCurrentSettings(JsEngineHost host) {
+    try {
+      // 揭示顺序只能是「defineProperty → delete 自有属性 → 重读原型访问器」：
+      // - 直接 delete 会让 getter 被**重新调用**，钉住的是一份新对象；
+      // - 先 defineProperty 把当前值按数据属性写进实例遮蔽原型，再把实例上的
+      //   自有属性删掉，删除操作只会碰到刚写的那份数据，不触发原型上的 getter。
+      // 之后 `this.settings` 在实例链上先命中原型访问器，返回的仍是同一个对象。
+      host.eval(
+        '(() => {'
+        ' const src = globalThis.__jsSource;'
+        ' if (!src) return;'
+        ' const current = src.settings;'
+        ' Object.defineProperty(src, "settings", {'
+        '   value: current, writable: true, enumerable: true, configurable: true });'
+        ' delete src.settings;'
+        ' return true;'
+        ' })()',
+        name: '<freeze settings>',
+      );
+    } catch (error) {
+      // 冻结失败不影响主流程：后续读取仍然拿得到值，只是可能每次不同。
+      Log.warning('JS源', '冻结设置声明快照失败（继续常规读取）：$error');
+    }
+  }
+
+  /// 一次「读声明 + 让位」的往返次数上限。
+  ///
+  /// 取值偏小：安装本身是在 UI isolate 上同步跑的，每次让位都要等一个事件循环
+  /// 周期。真实源里这个窗口只需要跑完微任务；源若是在长定时器里破坏声明，
+  /// 再多等几轮也追不上（那种源重装必然失败，会给用户明确原因而不是写坏索引）。
+  static const int _settingsRecoveryRounds = 3;
+
+  /// 把 JS 侧读回来的原始 `settings` 值整理成索引里存的那一形态。
+  ///
+  /// 这一步只做**结构判断**，不做「猜默认值」：猜默认值是运行期
+  /// `resolveSourceSettingValue` 的职责，这里多猜一层只会让索引与源再次不同步。
+  ///
+  /// - 不是 Map（`null` / `undefined` / 数组 / 字符串）→ null：调用方据此走重读；
+  /// - 某一项不是对象 → **整份**判为 null：这是「读到一半」的典型形态（如把数组
+  ///   当对象读），局部接受会得到一份缺项的声明，正是 `Setting not found` 的来源；
+  /// - 一项都解析不出 `type` → 整份判为 null（空对象同理），理由见
+  ///   [collectDeclaredSettings] 的说明。
+  ///
+  /// ## 为什么要和 [SourceSettingDeclaration] 用同一个解析器判定
+  ///
+  /// 索引里存的东西只有一个消费者：`loadSetting`。所以判据必须是「`loadSetting`
+  /// 能不能用这一项」，而不是「看起来像不像一项声明」。解析器跳过的项，在
+  /// `loadSetting` 里就是 `Setting not found`，必须在写盘前拦住。
+  static Map<String, Map<String, dynamic>>? normalizeDeclaredSettings(
+    Object? raw, {
+    JsEngineHost? host,
+  }) {
+    if (raw is! Map) return null;
+    // 空对象必须判为不可用：`{}` 与「源没有设置项」在索引里不可区分，写成空表
+    // 就等于告诉运行期「这个源一个设置都没有」——源 `init()` 里一旦 loadSetting
+    // 就抛 `Setting not found`，而界面只会提示重装。宁可让安装失败并给原因。
+    if (raw.isEmpty) return null;
+    final out = <String, Map<String, dynamic>>{};
+    for (final entry in raw.entries) {
+      final settingKey = '${entry.key}';
+      if (settingKey.isEmpty) return null;
+      final setting = _sanitizeDeclaredSetting(entry.value);
+      if (setting == null) {
+        Log.warning('JS源', '设置项「$settingKey」不是可用的声明对象，整份声明作废');
+        return null;
+      }
+      // callback 项的函数本体在净化时被丢掉（无法序列化进索引），但「源里到底
+      // 有没有这个函数」要留一位给面板：只有这一位能让面板区分「点了会报错」和
+      // 「老源可能还能用」。探测失败（抛错 / 没有引擎）不写 false，见
+      // [probeSettingCallback] 的三态说明。
+      if (setting['type'] == 'callback' && host != null) {
+        final hasCallback = probeSettingCallback(host, settingKey);
+        if (hasCallback != null) setting['hasCallback'] = hasCallback;
+      }
+      out[settingKey] = setting;
+    }
+    return out;
+  }
+
+  /// 单独一项的净化：必须是对象，且至少能解析出 `type`。
+  ///
+  /// 用同一个 [parseSourceSettings] 判定而不是自己读 `type` 字段：解析器还有
+  /// 「宽松取值」（数字 / 布尔转文本）与「空键跳过」等规则，两处各写一份必然
+  /// 漂移，漂移的结果就是索引与 `loadSetting` 的判断不一致。
+  static Map<String, dynamic>? _sanitizeDeclaredSetting(Object? value) {
+    if (value is! Map) return null;
+    final sanitized = _sanitizeValue(value);
+    if (sanitized is! Map<String, dynamic>) return null;
+    // 用一个临时键走解析器，只为复用它的类型判定口径。
+    const probeKey = '__picakeep_probe_setting__';
+    final parsed = parseSourceSettings({probeKey: sanitized});
+    return parsed.isEmpty ? null : sanitized;
   }
 
   /// 读取源的账号能力元信息（安装期，临时引擎仍在）。
@@ -823,6 +1279,70 @@ class JsSources {
     } catch (error) {
       Log.warning('JS源', '读取账号能力声明失败：$error');
       return null;
+    }
+  }
+
+  /// 读取 `comic.enableTagsTranslate`（安装期，临时引擎仍在）。
+  ///
+  /// ## 为什么用一段 eval 而不是 `readPath('__jsSource', 'comic.enableTagsTranslate')`
+  ///
+  /// 两条原因：
+  /// 1. `readPath` 会把这个值**原样**转成 Dart 值；源写成 `"true"`（字符串）时
+  ///    拿回的是 `'true'`，直接落进索引就是一个永远为假的字段。这里在 JS 侧
+  ///    显式 `=== true` 归一成布尔，与 venera 的 `?? false` 取值口径一致；
+  /// 2. `comic` 可能是 getter 或 `null`（源没写 comic 对象），走 eval 能整段
+  ///    try 住，不会因为一次属性访问抛错而让整个源装不上。
+  ///
+  /// 任何失败都返回 false：翻译是纯粹的展示增强，取不到声明就不翻（显示原文），
+  /// 这是 venera 缺省值的本意，也不影响安装。
+  static bool _readEnableTagsTranslate(JsEngineHost host) {
+    try {
+      final result = host.eval(buildTagsTranslateProbeScript(),
+          name: tagsTranslateProbeEvalName);
+      return result == true;
+    } catch (error) {
+      Log.warning('JS源', '读取 comic.enableTagsTranslate 失败（按 false 处理）：$error');
+      return false;
+    }
+  }
+
+  /// 读取源自带的翻译表（安装期，临时引擎仍在）。
+  ///
+  /// `translation` 是纯数据对象（locale → 原文 → 译文），没有函数，直接
+  /// `readPath` 整包读回即可；但仍走 [normalizeSourceTranslations] 过滤，
+  /// 因为源文件是不可信输入，写坏的值不该让索引序列化失败。
+  ///
+  /// 返回 null 表示读不到（源没声明 / 读取抛错）：安装继续，展示时回退原文；
+  /// 返回空表表示读到了对象但没有可用译文。两者的区别只影响「装载期要不要
+  /// 再静态补一次」，见 [JsSourceRecord.translations]。
+  static Map<String, Map<String, String>>? _readTranslations(
+      JsEngineHost host) {
+    try {
+      return normalizeSourceTranslations(
+          host.readPath('__jsSource', 'translation'));
+    } catch (error) {
+      Log.warning('JS源', '读取 translation 失败（按无翻译表处理）：$error');
+      return null;
+    }
+  }
+
+  /// 读取源声明的 `favorites`（网络收藏）能力结构（安装期，临时引擎仍在）。
+  ///
+  /// 与探索页 / 分类目录的探针同因：`load` / `loadNext` / `addOrDelFavorite` 都是
+  /// JS 函数，只能读「有没有」，不能整包读回来。
+  ///
+  /// 返回**空声明**（`canList == false`）表示探不到：调用方结合能力位决定要不要
+  /// 按「乐观声明」处理。注意不能返回 null —— `JsSourceRecord.favorites == null`
+  /// 的语义是「老索引里的未知」，与「刚装好、明确探过」必须区分开。
+  static JsFavoritesDeclaration _readFavoritesDeclaration(JsEngineHost host) {
+    try {
+      final raw = host.eval(buildJsFavoritesProbeScript(),
+          name: jsFavoritesProbeEvalName);
+      return jsFavoritesDeclarationFromProbe(raw) ??
+          const JsFavoritesDeclaration();
+    } catch (error) {
+      Log.warning('JS源', '读取 favorites 声明失败（交给能力位按乐观处理）：$error');
+      return const JsFavoritesDeclaration();
     }
   }
 
@@ -927,6 +1447,7 @@ class JsSources {
         dataOf: (key) => _dataCache.putIfAbsent(key, () => <String, dynamic>{}),
         declaredSettingsOf: (key) => index[key]?.declaredSettings ?? const {},
         persist: (key, data) => persistSafely(() => _persistData(key, data)),
+        recoverDeclaredSettings: recoverDeclaredSettings,
       );
     }
     final runtime = runtimes[jsKey];
@@ -936,6 +1457,82 @@ class JsSources {
       return dispatchMessage(message, sourceKey: jsKey);
     }
     return dispatchMessage(message, sourceKey: jsKey, evaluate: runtime.host.eval);
+  }
+
+  /// 从磁盘上的源文件重新读出设置声明（`load_setting` 发现索引残缺时的自愈）。
+  ///
+  /// ## 为什么这是**同步**函数
+  ///
+  /// `load_setting` 是同步宿主方法（源拿它当普通值用，见 storage_handlers.dart
+  /// 文件头）。这条路径不能 await，也不该为了修一份坏索引把用户的一次加载变成
+  /// 异步。代价是这里只能做「读一次」：
+  ///
+  /// 1. 优先用**当前正在跑的引擎**读（它刚执行完源文件，声明就在手边）；
+  /// 2. 引擎不在 / 读不到时，用静态解析器从 `.js` 文本里解析（`wnacg.js` 这类
+  ///    getter 形态会被剥离成等价的对象字面量）；
+  /// 3. 仍然不完整就返回 null，让调用方抛带真相的错误。
+  ///
+  /// ## 为什么值得做
+  ///
+  /// 早期版本的安装流程会把**空的设置声明**写进索引（详见 [collectDeclaredSettings]
+  /// 的说明）。这类索引不会自己好：源的 `init()` 每次都在同一个位置抛
+  /// `Setting not found`，界面只会提示「重新安装该源」。用户照做了也未必好，
+  /// 于是陷入死循环。源文件本身是好的，把声明读回来就能直接修好，用户无感。
+  ///
+  /// 写回失败（磁盘只读等）不影响本次返回：内存索引已经改好，本次运行可用，
+  /// 下次冷启动会再试一次。
+  static JsDeclaredSettings? recoverDeclaredSettings(String jsKey) {
+    final record = index[jsKey];
+    if (record == null) return null;
+    if (!isDeclaredSettingsIncomplete(record.declaredSettings)) {
+      return record.declaredSettings;
+    }
+    final recovered = _readDeclaredSettingsForRepair(jsKey);
+    if (recovered == null || recovered.isEmpty) {
+      Log.warning('JS源', '$jsKey 的设置声明残缺，且无法从源文件恢复（需要重新安装该源）');
+      return null;
+    }
+    final nextIndex = Map<String, JsSourceRecord>.from(index)
+      ..[jsKey] = record.copyWith(declaredSettings: recovered);
+    _commitIndex(nextIndex);
+    Log.info('JS源', '$jsKey 的设置声明已从源文件恢复（${recovered.length} 项：'
+        '${recovered.keys.join(",")}）');
+    final store = _store;
+    if (store != null) {
+      persistSafely(() async {
+        await store.saveIndex(index);
+        Log.info('JS源', '$jsKey 恢复后的设置声明已写回索引');
+      });
+    }
+    // 设置面板缓存的是「声明列表」，换了一份必须让它重读。
+    onIndexChanged?.call();
+    return recovered;
+  }
+
+  /// 真正去读一份可信声明：先问活着的引擎，再从 `_sourceTextCache` 静态解析。
+  ///
+  /// 不用 `store.readSource` 是因为那是异步的，而 `load_setting` 必须同步返回。
+  /// 缓存由 [load] 预热（启动时本来就要读一遍 `.js` 做老索引升级），引擎在跑的
+  /// 情况下更是直接命中第一条路径，所以第二条只兜「引擎刚建、声明仍残缺」。
+  static JsDeclaredSettings? _readDeclaredSettingsForRepair(String jsKey) {
+    final runtime = runtimes[jsKey];
+    if (runtime != null) {
+      try {
+        final raw = runtime.host.readPath('__jsSource', 'settings');
+        final parsed = normalizeDeclaredSettings(raw, host: runtime.host);
+        if (parsed != null && !isDeclaredSettingsIncomplete(parsed)) {
+          return parsed;
+        }
+        Log.warning('JS源', '$jsKey 运行中的实例也给不出完整声明，改用静态解析');
+      } catch (error) {
+        Log.warning('JS源', '$jsKey 从运行中的实例读设置声明失败，改用静态解析：$error');
+      }
+    }
+    final text = _sourceTextCache[jsKey];
+    if (text == null) return null;
+    final parsed = parseDeclaredSettingsFromSource(text);
+    if (parsed == null) return null;
+    return normalizeDeclaredSettings(parsed);
   }
 
   /// .data 当不透明 JSON：先删磁盘上已不存在的键，再逐键写回，保留自定义键。
@@ -965,6 +1562,586 @@ class JsSourceKeyConflict implements Exception {
 
   @override
   String toString() => 'JsSourceKeyConflict($key)';
+}
+
+/// 从源文本里静态解析 `settings` 声明，返回**索引形态**的 Map；解析不了返回 null。
+///
+/// ## 这段解析器为什么存在
+///
+/// 设置声明自愈（`JsSources.recoverDeclaredSettings`）必须同步完成，而 `load_setting`
+/// 处在一个同步宿主调用里，没法 await 一次「起临时引擎 / 异步读盘」。这里提供
+/// 一条同步、不建引擎的读法：直接把源文件里 `settings` 那一段结构摘出来。
+///
+/// 能认出三种真实形态（都来自 venera 配置仓）：
+///
+/// 1. 类字段：`settings = { ... }`（jm.js / picacg.js 等绝大多数源）；
+/// 2. getter：`get settings() { ... return { ... } ... }`（wnacg.js）。返回体里
+///    允许有局部变量与 `options: domainOptions` 这种引用——见 [_JsLiteralReader]；
+/// 3. 带注释的声明（真实源几乎每一行都有注释）。
+///
+/// ## 为什么不用 eval 去跑这段文本
+///
+/// 解析器只做**取值**，绝不执行源代码：自愈发生在用户使用时，再跑一遍源文件等于
+/// 把不可信代码执行两遍（副作用、网络、定时器都会翻倍）。代价是只认字面量——
+/// 算不出来的字段（如 `options: someFunction()`）会按「缺省」处理，而缺省不会让
+/// 声明残缺（`switch` / `input` 本来就有类型兜底），所以不影响自愈的价值。
+///
+/// ## 返回值的边界
+///
+/// 找不到 `settings` 段、括号不配对、或解析出一份空对象时返回 null：调用方据此
+/// 判定「这次修不了」，而不是拿到一份假声明去覆盖索引。
+Map<String, dynamic>? parseDeclaredSettingsFromSource(String jsText) {
+  final start = _findSettingsDeclarationStart(jsText);
+  if (start == null) return null;
+  final reader = _JsLiteralReader(jsText, start);
+  // getter 形态的声明常把选项指向函数体内的局部变量（`wnacg.js` 的
+  // `options: domainOptions`）。先把 getter 体里形如 `let name = <字面量>`
+  // 的绑定登记进 [locals]，再解析声明本体，否则 select 会丢掉选项。
+  reader.locals.addAll(_collectLocalLiterals(jsText, start));
+  final parsed = reader.readObject();
+  if (parsed == null || parsed.isEmpty) return null;
+  return parsed;
+}
+
+/// 从源文本里静态解析 `translation` 声明（venera JS API 的翻译表）。
+///
+/// ## 为什么需要它
+///
+/// `translations` 是后加的索引字段，老版本安装的源在 `installations.json` 里没有。
+/// 不补的话，用户不重装就永远看英文设置项——而重装全部源不该是修一个显示问题的
+/// 唯一出路。解析只认**字面量**（真实源的翻译表全是 `'zh_CN': {'英文': '中文'}`
+/// 这种形态），不执行源文件：装载期（`JsSources.load`）本来就要为其它老源读一次
+/// `.js`，顺带解析不增加 I/O 次数。
+///
+/// 返回 `null` 表示源里没有 `translation` 字段（或结构损坏）；返回空表表示有字段
+/// 但没有任何可用译文（`manga_dex.js` 写的是三个空对象）。调用方对两者都按
+/// 「展示原文」处理，但只有 null 才值得下次再试。
+SourceTranslations? parseSourceTranslationsFromSource(String jsText) {
+  final start = _findDeclarationValueStart(jsText, 'translation');
+  if (start == null) return null;
+  final parsed = _JsLiteralReader(jsText, start).readObject();
+  if (parsed == null) return null;
+  return normalizeSourceTranslations(parsed);
+}
+
+/// 从声明起点**之前**的 getter 体里收集 `let/const/var 名 = <字面量>`。
+///
+/// 只认字面量初值（对象 / 数组 / 字符串 / 数字 / 布尔）。带函数调用或运算的
+/// 初值（`String(i + 1)` / `a + b`）解析不出来，就**不登记**——让它留空，比
+/// 记住一个错的值安全：`select` 的选项列表少了就退回「第一个选项」口径，
+/// 而一个错的值会被当真写进设置。
+Map<String, Object?> _collectLocalLiterals(String jsText, int settingsStart) {
+  final out = <String, Object?>{};
+  // getter 体从 `get settings()` 开始，到声明起点为止。用最近的一次出现来定位。
+  final getterIndex = jsText.lastIndexOf('get settings()', settingsStart);
+  if (getterIndex < 0) return out;
+  final brace = jsText.indexOf('{', getterIndex);
+  if (brace < 0 || brace > settingsStart) return out;
+  final body = jsText.substring(brace + 1, settingsStart);
+  final pattern = RegExp(
+      r'(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?=[\[{])',
+  );
+  for (final match in pattern.allMatches(body)) {
+    final name = match.group(1)!;
+    final valueStart = brace + 1 + match.end;
+    final reader = _JsLiteralReader(jsText, valueStart);
+    final Object? value;
+    reader._skipTrivia();
+    if (reader.index < jsText.length && jsText[reader.index] == '[') {
+      value = reader._readArray();
+    } else if (reader.index < jsText.length && jsText[reader.index] == '{') {
+      value = reader.readObject();
+    } else {
+      value = null;
+    }
+    if (value != null) out[name] = value;
+  }
+  // 简单标量初值（`let title = "..."`）单独走一遍，正则里没包含它们是因为
+  // 标量后面紧跟的分隔符不好判，这里用宽松匹配兜住真实源的常见写法。
+  final scalar = RegExp(
+      r'''(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(["'])([^"'\\]*)\2''',
+  );
+  for (final match in scalar.allMatches(body)) {
+    final name = match.group(1)!;
+    out.putIfAbsent(name, () => match.group(3)!);
+  }
+  return out;
+}
+
+/// 找到 `settings` 声明的「值起点」下标（指向 `{` 或 getter 返回体前的 `{`）。
+///
+/// 只认 `settings` 出现在类体里的两种写法：`settings = <值>`、`get settings() {`。
+/// 其它出现位置（如 `this.settings = null`）一律跳过——那是**破坏**声明的写法，
+/// 不是声明本身。
+int? _findSettingsDeclarationStart(String jsText) =>
+    _findDeclarationValueStart(jsText, 'settings');
+
+/// 找某个类字段声明（`<field> = { ... }` 或 `get <field>() { ... return { ... } }`）
+/// 的「值起点」下标；找不到返回 null。
+///
+/// 抽成通用形态是为了让 `settings`（设置声明）与 `translation`（翻译表）共用同一
+/// 套边界规则：都必须排除 `this.xxx =` 这类**重新赋值**，都不能把注释里的
+/// `xxx = {` 当成声明。两个字段的写法在真实源里完全一致（类字段），只有
+/// `wnacg.js` 的 `settings` 用了 getter 形态。
+int? _findDeclarationValueStart(String jsText, String field) {
+  final escaped = RegExp.escape(field);
+  // 类字段：`<field> = {`（允许中间有换行，禁掉 `==` 与 `=>` 误判）。
+  final pattern = RegExp('(?:^|[;{}\\s])$escaped\\s*=\\s*\\{');
+  for (final match in pattern.allMatches(jsText)) {
+    // 排除 `this.<field> =` / `xxx.<field> =`：那是重新赋值，不是声明。
+    final before = jsText.substring(0, match.start).trimRight();
+    if (before.endsWith('.')) continue;
+    final brace = match.end - 1;
+    if (brace >= 0 && jsText[brace] == '{') return brace;
+  }
+  // getter 形态：`get <field>() {` 之后可能出现注释与局部变量，返回体里最后一个
+  // `return {` 才是声明本体；先定位 getter 体范围，再在其中找 `return {`。
+  final getter =
+      RegExp('get\\s+$escaped\\s*\\(\\s*\\)\\s*\\{').firstMatch(jsText);
+  if (getter == null) return null;
+  final bodyStart = getter.end - 1;
+  final bodyEnd = _matchBrace(jsText, bodyStart);
+  if (bodyEnd == null) return null;
+  final body = jsText.substring(bodyStart, bodyEnd);
+  final returnBrace = RegExp(r'\breturn\s*\{').firstMatch(body);
+  if (returnBrace == null) return null;
+  return bodyStart + returnBrace.end - 1;
+}
+
+/// 从 `{` 的下标找到配对的 `}` 下标（跳过字符串与注释）；不配对返回 null。
+int? _matchBrace(String text, int openIndex) {
+  var depth = 0;
+  var i = openIndex;
+  final length = text.length;
+  while (i < length) {
+    final ch = text[i];
+    if (ch == '/' && i + 1 < length) {
+      final next = text[i + 1];
+      if (next == '/') {
+        final lineEnd = text.indexOf('\n', i);
+        i = lineEnd < 0 ? length : lineEnd + 1;
+        continue;
+      }
+      if (next == '*') {
+        final end = text.indexOf('*/', i + 2);
+        i = end < 0 ? length : end + 2;
+        continue;
+      }
+    }
+    if (ch == '"' || ch == "'" || ch == '`') {
+      final end = _skipString(text, i);
+      if (end == null) return null;
+      i = end;
+      continue;
+    }
+    if (ch == '{') {
+      depth++;
+    } else if (ch == '}') {
+      depth--;
+      if (depth == 0) return i;
+    }
+    i++;
+  }
+  return null;
+}
+
+/// 从 `(` 的下标找到配对的 `)` 下标（跳过字符串与注释）；不配对返回 null。
+int? _matchParen(String text, int openIndex) {
+  var depth = 0;
+  var i = openIndex;
+  final length = text.length;
+  while (i < length) {
+    final ch = text[i];
+    if (ch == '/' && i + 1 < length) {
+      final next = text[i + 1];
+      if (next == '/') {
+        final lineEnd = text.indexOf('\n', i);
+        i = lineEnd < 0 ? length : lineEnd + 1;
+        continue;
+      }
+      if (next == '*') {
+        final end = text.indexOf('*/', i + 2);
+        i = end < 0 ? length : end + 2;
+        continue;
+      }
+    }
+    if (ch == '"' || ch == "'" || ch == '`') {
+      final end = _skipString(text, i);
+      if (end == null) return null;
+      i = end;
+      continue;
+    }
+    if (ch == '(') {
+      depth++;
+    } else if (ch == ')') {
+      depth--;
+      if (depth == 0) return i;
+    }
+    i++;
+  }
+  return null;
+}
+
+/// 跳过一个 JS 字符串 / 模板字面量，返回其后的下标；未闭合返回 null。
+int? _skipString(String text, int start) {
+  final quote = text[start];
+  var i = start + 1;
+  while (i < text.length) {
+    final ch = text[i];
+    if (ch == r'\') {
+      i += 2;
+      continue;
+    }
+    if (ch == quote) return i + 1;
+    // 模板字面量里的 `${...}` 只做括号配平，不求值。
+    if (quote == '`' && ch == r'$' && i + 1 < text.length && text[i + 1] == '{') {
+      final close = _matchBrace(text, i + 1);
+      if (close == null) return null;
+      i = close + 1;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+
+/// 极简 JS 对象字面量读取器：只认字面量与「局部变量引用」。
+///
+/// ## 为什么不直接 jsonDecode
+///
+/// 源里的声明不是 JSON：
+/// - 键是裸标识符（`refreshDomainsOnStart:`）；
+/// - 值里常有尾逗号、单引号字符串、`String.raw\`...\`` 正则字面量；
+/// - getter 形态会把 `options` 指向函数里算出来的局部变量（`wnacg.js` 的
+///   `domainOptions`）。
+///
+/// 所以这里自己扫：认对象 / 数组 / 字符串 / 数字 / 布尔 / null，遇到标识符就查
+/// [locals]（调用方先登记好局部变量）。认不出的值回退为 null——**不抛错**，因为
+/// 声明里少一个字段不影响其余部分可用。
+class _JsLiteralReader {
+  _JsLiteralReader(this.text, this.index);
+
+  final String text;
+  int index;
+
+  /// 已知的局部变量：`{变量名: 已解析的值}`，给 getter 形态里的 `options: domainOptions` 用。
+  final Map<String, Object?> locals = <String, Object?>{};
+
+  void _skipTrivia() {
+    while (index < text.length) {
+      final ch = text[index];
+      if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+        index++;
+        continue;
+      }
+      if (ch == '/' && index + 1 < text.length) {
+        if (text[index + 1] == '/') {
+          final lineEnd = text.indexOf('\n', index);
+          index = lineEnd < 0 ? text.length : lineEnd + 1;
+          continue;
+        }
+        if (text[index + 1] == '*') {
+          final end = text.indexOf('*/', index + 2);
+          index = end < 0 ? text.length : end + 2;
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  /// 读一个对象字面量；`index` 必须指向 `{`。读不动返回 null。
+  Map<String, Object?>? readObject() {
+    _skipTrivia();
+    if (index >= text.length || text[index] != '{') return null;
+    index++;
+    final out = <String, Object?>{};
+    while (true) {
+      _skipTrivia();
+      if (index >= text.length) return null;
+      if (text[index] == '}') {
+        index++;
+        return out;
+      }
+      final String key;
+      if (text[index] == '"' || text[index] == "'") {
+        final value = _readString();
+        if (value == null) return null;
+        key = value;
+      } else {
+        final name = _readIdentifier();
+        if (name == null) return null;
+        key = name;
+      }
+      _skipTrivia();
+      if (index >= text.length || text[index] != ':') return null;
+      index++;
+      final value = _readValue();
+      out[key] = value.value;
+      _skipTrivia();
+      if (index < text.length && text[index] == ',') {
+        index++;
+        continue;
+      }
+      if (index < text.length && text[index] == '}') {
+        index++;
+        return out;
+      }
+      return null;
+    }
+  }
+
+  _Box _readValue() {
+    _skipTrivia();
+    if (index >= text.length) return const _Box(null);
+    final ch = text[index];
+    if (ch == '{') {
+      final obj = readObject();
+      return _Box(obj);
+    }
+    if (ch == '[') return _Box(_readArray());
+    if (ch == '"' || ch == "'" || ch == '`') {
+      return _Box(_readString());
+    }
+    if (ch == '-' || _isDigit(ch)) return _Box(_readNumber());
+    // 函数（`callback: () => this.xxx()` / `function () {...}`）：整段跳过、
+    // 值记 null。**必须跳过而不是报错**——callback 项是真实源里最常见的一项，
+    // 它的函数体里还常带 `{`，不跳就会把后面的键全吞进函数体。
+    final skipped = _skipFunctionLiteral();
+    if (skipped) return const _Box(null);
+    final word = _readIdentifier();
+    if (word == null) return const _Box(null);
+    switch (word) {
+      case 'true':
+        return const _Box(true);
+      case 'false':
+        return const _Box(false);
+      case 'null':
+      case 'undefined':
+        return const _Box(null);
+      case 'function':
+        return _Box(_skipFunctionBody());
+    }
+    // 标识符：可能是标签模板字面量的标签（`String.raw`...``），也可能只是普通
+    // 字符串值（`type: callback`）。先把标签与紧随的反引号整串吃掉，标签模板只是
+    // validator 这类「提示用」字段，值丢了不影响声明可用性。
+    {
+      final save = index;
+      _skipTrivia();
+      if (index < text.length && text[index] == '`') {
+        final end = _skipString(text, index);
+        index = end ?? text.length;
+        return const _Box(null);
+      }
+      index = save;
+    }
+    // 标识符：先查局部变量，再当成裸字符串值（`type: callback` 这种写法在真实
+    // 源里不存在，但宽松处理比整项丢失安全）。
+    if (locals.containsKey(word)) return _Box(locals[word]);
+    return _Box(word);
+  }
+
+  /// 跳过 `() => expr` / `(a, b) => expr` / `async (...) => expr` 形态的函数值。
+  ///
+  /// 返回 true 表示「确实吃掉了」一个函数表达式，调用方直接把值当 null。
+  ///
+  /// 边界：只处理箭头函数与 `function` 关键字开头的两种。真实源的 callback 全是
+  /// 这两种；认不出的形态在 [_readValue] 里会落到标识符分支，最坏结果是这一项
+  /// 的值不准确（callback 本来就不需要值），不会破坏后续键的解析。
+  bool _skipFunctionLiteral() {
+    final save = index;
+    _skipTrivia();
+    // `async` 前缀
+    final head = _peekIdentifier();
+    if (head == 'async') {
+      index += 'async'.length;
+      _skipTrivia();
+    }
+    if (index < text.length && text[index] == '(') {
+      final close = _matchParen(text, index);
+      if (close == null) {
+        index = save;
+        return false;
+      }
+      var cursor = close + 1;
+      _skipTriviaAt(cursor);
+      cursor = _skippedIndex;
+      if (cursor < text.length && text[cursor] == '=' &&
+          cursor + 1 < text.length && text[cursor + 1] == '>') {
+        index = cursor + 2;
+        _skipArrowBody();
+        return true;
+      }
+    }
+    index = save;
+    return false;
+  }
+
+  /// 跳过箭头函数的体：`{ ... }` 或「到本行/本元素结束为止的表达式」。
+  void _skipArrowBody() {
+    _skipTrivia();
+    if (index < text.length && text[index] == '{') {
+      final close = _matchBrace(text, index);
+      index = close == null ? text.length : close + 1;
+      return;
+    }
+    // 表达式体：扫到深度 0 的 `,` / `}` / `]` 为止（字符串与括号内部不算）。
+    var depth = 0;
+    while (index < text.length) {
+      final ch = text[index];
+      if (ch == '"' || ch == "'" || ch == '`') {
+        final end = _skipString(text, index);
+        if (end == null) return;
+        index = end;
+        continue;
+      }
+      if (ch == '(' || ch == '[' || ch == '{') {
+        depth++;
+      } else if (ch == ')' || ch == ']' || ch == '}') {
+        if (depth == 0) return;
+        depth--;
+      } else if (ch == ',' && depth == 0) {
+        return;
+      }
+      index++;
+    }
+  }
+
+  /// `function (...) {...}`：跳过参数表与函数体，返回 null 值。
+  Object? _skipFunctionBody() {
+    _skipTrivia();
+    final open = text.indexOf('(', index);
+    if (open < 0) {
+      index = text.length;
+      return null;
+    }
+    final close = _matchParen(text, open);
+    if (close == null) {
+      index = text.length;
+      return null;
+    }
+    var cursor = close + 1;
+    while (cursor < text.length && text[cursor] != '{') {
+      cursor++;
+    }
+    final bodyClose = _matchBrace(text, cursor);
+    index = bodyClose == null ? text.length : bodyClose + 1;
+    return null;
+  }
+
+  String? _peekIdentifier() {
+    final start = index;
+    final word = _readIdentifier();
+    index = start;
+    return word;
+  }
+
+  /// 跳过空白与注释后的位置（供 [_skipFunctionLiteral] 复用而不改 index）。
+  int _skippedIndex = 0;
+  void _skipTriviaAt(int from) {
+    final save = index;
+    index = from;
+    _skipTrivia();
+    _skippedIndex = index;
+    index = save;
+  }
+
+  List<Object?>? _readArray() {
+    index++; // [
+    final out = <Object?>[];
+    while (true) {
+      _skipTrivia();
+      if (index >= text.length) return null;
+      if (text[index] == ']') {
+        index++;
+        return out;
+      }
+      final value = _readValue();
+      out.add(value.value);
+      _skipTrivia();
+      if (index < text.length && text[index] == ',') {
+        index++;
+        continue;
+      }
+      if (index < text.length && text[index] == ']') {
+        index++;
+        return out;
+      }
+      return null;
+    }
+  }
+
+  String? _readString() {
+    final start = index;
+    final end = _skipString(text, start);
+    if (end == null) return null;
+    index = end;
+    final raw = text.substring(start + 1, end - 1);
+    return _unescape(raw, text[start]).replaceAll(
+        RegExp(r'\$\{[^}]*\}'), r'');
+  }
+
+  num? _readNumber() {
+    final start = index;
+    if (index < text.length && (text[index] == '-' || text[index] == '+')) index++;
+    while (index < text.length &&
+        (_isDigit(text[index]) || text[index] == '.')) {
+      index++;
+    }
+    return num.tryParse(text.substring(start, index));
+  }
+
+  String? _readIdentifier() {
+    final start = index;
+    while (index < text.length) {
+      final ch = text[index];
+      final isIdent = ch.codeUnitAt(0) >
+              (0x7f) || // 非 ASCII 一律当标识符字符（中文键名）
+          (_isLetter(ch) || _isDigit(ch) || ch == '_' || ch == r'$' || ch == '.');
+      if (!isIdent) break;
+      index++;
+    }
+    if (index == start) return null;
+    return text.substring(start, index);
+  }
+
+  static bool _isDigit(String ch) => ch.codeUnitAt(0) >= 0x30 && ch.codeUnitAt(0) <= 0x39;
+  static bool _isLetter(String ch) {
+    final c = ch.codeUnitAt(0);
+    return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+  }
+
+  /// 处理字符串里的转义（只处理声明里真实出现的几种，其余原样保留）。
+  static String _unescape(String raw, String quote) {
+    if (!raw.contains(r'\')) return raw;
+    final buffer = StringBuffer();
+    for (var i = 0; i < raw.length; i++) {
+      final ch = raw[i];
+      if (ch != r'\' || i + 1 >= raw.length) {
+        buffer.write(ch);
+        continue;
+      }
+      final next = raw[++i];
+      switch (next) {
+        case 'n':
+          buffer.write('\n');
+        case 'r':
+          buffer.write('\r');
+        case 't':
+          buffer.write('\t');
+        default:
+          buffer.write(next);
+      }
+    }
+    return buffer.toString();
+  }
+}
+
+/// 「可能没有值」的包装：`null` 本身是合法值，不能用返回值判「读失败」。
+class _Box {
+  const _Box(this.value);
+
+  final Object? value;
 }
 
 /// 把设置键编码成 JS **双引号**字符串字面量（用于 `settings["..."]` 下标）。

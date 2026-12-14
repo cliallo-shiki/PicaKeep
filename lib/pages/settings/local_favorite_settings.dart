@@ -49,6 +49,21 @@ class _LocalFavoritesSettingsState extends State<LocalFavoritesSettings> {
         values: const ["0", "1"],
         titles: ["打开详情页".tl, "直接阅读".tl],
       ),
+      // 源优先度：只影响「同一站点同时有内置源与 JS 源时先试哪个」，两个方向
+      // 都会尝试；本地下载命中时根本不进这一步（见 OpenFavoriteComicHelper）。
+      //
+      // `initialValue` 走解析而不是直接读 138：138 在 2026-12-11 之前是空哨兵
+      // （`''`），直接读会让老用户看到一个空白选择框；解析口径与候选链一致
+      // （空串 / 脏值 = 默认档）。用户选一次就会把合法值写回 138。
+      SelectSetting(
+        title: "打开收藏时优先使用的源".tl,
+        subTitle: "同一站点同时有内置源与 JS 源时先试哪一个；不可用时自动改用另一个。".tl,
+        settingsIndex: sourceOpenPrioritySettingIndex,
+        initialValue:
+            sourceOpenPriorityFromSettings(appdata.settings).storageValue,
+        values: const ["0", "1"],
+        titles: ["优先内置源".tl, "优先 JS 源".tl],
+      ),
       SelectSetting(
         title: "本地收藏添加位置".tl,
         settingsIndex: 53,

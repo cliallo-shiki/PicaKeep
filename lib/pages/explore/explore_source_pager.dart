@@ -45,6 +45,7 @@ class ExploreSourcePager extends StatefulWidget {
     required this.onSelected,
     required this.itemBuilder,
     this.onNeighborVisible,
+    this.onManageSources,
     this.topGap = 0,
   }) : assert(sources.length > 0, '没有可用来源时由页面显示空态，不构建分页器');
 
@@ -75,6 +76,15 @@ class ExploreSourcePager extends StatefulWidget {
 
   /// 页签与内容区之间的安全区留白（由页面按状态栏实测给出）。
   final double topGap;
+
+  /// 页签条末尾「排序来源」入口的点击回调。
+  ///
+  /// 传 null 表示不显示该入口（分页器因此退回"页签数 == 来源数"的纯形态，
+  /// 与加这个入口之前完全一致）。
+  ///
+  /// ⚠️ 这个入口**不是**一个来源：它会占一个 `TabController` 下标（`TabBar` 的
+  /// 硬约束），但对内容区只是一页占位。语义是**排序 + 显隐**，不承担「添加源」。
+  final VoidCallback? onManageSources;
 
   @override
   State<ExploreSourcePager> createState() => _ExploreSourcePagerState();
@@ -117,6 +127,19 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
     return index < 0 ? 0 : index;
   }
 
+  /// 是否显示页签条末尾的「排序来源」入口。
+  bool get _hasManagerTab => widget.onManageSources != null;
+
+  /// `TabBar` 的页签数量 = 来源数 +（有入口时）1。
+  ///
+  /// 入口必须占一个下标，否则没法让它跟着 `TabBar` 的滚动内容一起排（`TabBar`
+  /// 硬断言 `tabs.length == controller.length`）。代价是内容区多一页占位。
+  int get _tabCount => widget.sources.length + (_hasManagerTab ? 1 : 0);
+
+  /// 某个下标是不是「排序来源」入口（而不是真实来源）。
+  bool _isManagerIndex(int index) =>
+      _hasManagerTab && index == widget.sources.length;
+
   @override
   void initState() {
     super.initState();
@@ -143,7 +166,10 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
 
   TabController _createController() {
     final controller = TabController(
-      length: widget.sources.length,
+      // ⚠️ 不是 `sources.length`：「排序来源」入口也是 `TabBar` 里的一个 tab
+      // （要它跟着横向滚动，就只能占一个下标），所以内容区也多一页占位。
+      // `_tabCount` 把这条规则收在一处，build 与这里不会各算一遍。
+      length: _tabCount,
       initialIndex: _selectedIndex,
       animationDuration: _animationDuration,
       vsync: this,
@@ -253,6 +279,28 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
     });
   }
 
+  /// 「排序来源」入口是否是页签条的第一个（也是唯一一个）附加项。
+  ///
+  /// ## 为什么它被算进 `TabController.length`
+  ///
+  /// 用户要的是这个入口**排在所有来源之后、跟着页签一起横向滚动**（同 venera
+  /// 分类页的「+ 添加」）。`TabBar` 有一条硬断言 `tabs.length ==
+  /// controller.length`，想让一个"不是来源"的东西混进那排滚动内容里，就只能
+  /// 让它占一个下标。于是：
+  ///
+  /// * `PageView` 多一页（[SourceManagerPlaceholder]，内容为空）；
+  /// * 点它时先把 controller 弹回真实选中项，再打开管理页 —— 不清账的话用户
+  ///   返回后会停在那一页空白上。
+  ///
+  /// 另一条路是自绘页签条（venera 的做法），但那要重做指示器的坐标与手势同步，
+  /// 项目里已有 9 条 `explore_source_pager_test` 守着这些行为，收益不抵风险。
+  ///
+  /// ## 为什么能做到「跟着横向滚动」
+  ///
+  /// 入口是 `TabBar` 的最后一个 `Tab`（内容是 `Icons.sort`），所以它和其他页签
+  /// 处在**同一条滚动内容**里 —— 页签多了往回滑，入口就自然跟到最右。它不是
+  /// 钉在屏幕右沿的浮层。
+
   @override
   Widget build(BuildContext context) {
     final sources = widget.sources;
@@ -264,10 +312,24 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
           controller: _tabController,
           isScrollable: true,
           tabAlignment: TabAlignment.start,
+          // 指示器"滑过去"而不是跳过去：用户要求与收藏页分组页签条同一观感
+          // （那边是 1200ms / easeOutExpo 的 `AnimatedPositioned`）。`TabBar`
+          // 自带这条能力，不必自绘 —— 时长仍由 controller 的动画驱动。
+          indicatorAnimation: TabIndicatorAnimation.elastic,
+          indicatorSize: TabBarIndicatorSize.label,
           // 点页签时 `TabBar` 自己先 `animateTo(index)`，controller 监听器已经把
           // 这次选择报出去了（并记进 [_reportedSelection]）；这里补一次去重，
           // 保证"点一下 = 一次选择回调"。
           onTap: (index) {
+            if (_isManagerIndex(index)) {
+              // 入口不是页面：先把 controller 弹回真实选中项（否则 `PageView`
+              // 会停在末尾那页空白上），再打开管理页。
+              if (_tabController.index != activeIndex) {
+                _tabController.animateTo(activeIndex);
+              }
+              widget.onManageSources?.call();
+              return;
+            }
             if (index < 0 || index >= sources.length) return;
             final sourceKey = sources[index].sourceKey;
             if (sourceKey == widget.selectedKey) return;
@@ -277,6 +339,16 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
           },
           tabs: [
             for (final source in sources) Tab(height: 42, text: source.label),
+            if (_hasManagerTab)
+              // 语义是**排序 + 显隐**，不承担「添加源」（源靠导入 .js 安装），
+              // 所以用 `Icons.sort` 而不是 `Icons.add`。
+              const Tab(
+                height: 42,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 8),
+                  child: Icon(Icons.sort, size: 20),
+                ),
+              ),
           ],
         ),
       ),
@@ -286,6 +358,9 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
           children: [
             for (var index = 0; index < sources.length; index++)
               _buildSlot(context, sources[index], index == activeIndex),
+            // 入口那一页的占位。正常看不到（点入口会立刻弹回），只在横滑掠过
+            // 或动画途中出现半帧；放一句提示而不是纯空白，避免"页面坏了"的错觉。
+            if (_hasManagerTab) const SourceManagerPlaceholder(),
           ],
         ),
       ),
@@ -311,6 +386,50 @@ class _ExploreSourcePagerState extends State<ExploreSourcePager>
       // 未访问的源由页面返回空盒子：这里照常包一层保活壳，但内容为空，
       // 因此不会触发任何加载。
       child: widget.itemBuilder(context, source.sourceKey),
+    );
+  }
+}
+
+/// 「排序来源」入口在页签条上的文案与语义：**排序 + 显隐**，不是「添加源」。
+///
+/// 源只能靠导入 `.js` / 声明式定义安装，这个入口只调整顺序与可见性，所以图标
+/// 用 `Icons.sort` —— `Icons.add` 会让人以为点一下能装一个新源。
+///
+/// 放在库级常量而不是内联：测试要按它找入口（文案改了测试就该跟着改）。
+const String exploreSourceManagerTooltip = '排序来源';
+
+/// 「排序来源」入口那一页的占位内容。
+///
+/// 正常情况下用户看不到它：点入口会立刻把 controller 弹回真实选中项。只有
+/// 快速横滑掠过时会出现半帧，所以给一句提示而不是留一片纯空白 —— 后者会被
+/// 当成"这一页坏了"。
+class SourceManagerPlaceholder extends StatelessWidget {
+  const SourceManagerPlaceholder({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.sort,
+              size: 40,
+              color: Theme.of(context).colorScheme.outline,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '来源的顺序与显隐在上方的排序入口里调整',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:picakeep/foundation/log.dart';
 
+import 'favorite_data.dart';
 import 'models.dart';
 import 'search_option_list.dart';
 
@@ -15,7 +16,8 @@ class JsSourceRecord {
     required this.minAppVersion, required this.url, required this.installedAt,
     this.sourceUrl, this.declaredSettings = const {}, this.declaredCapabilities = const [],
     this.account, this.declaredSearchOptions = const [], this.explorePages,
-    this.category,
+    this.category, this.enableTagsTranslate = false, this.favorites,
+    this.translations,
   });
   final String key; // 源内部 key，如 'jm'；索引与磁盘文件都按它定位
   final String name, version, minAppVersion, url;
@@ -77,6 +79,53 @@ class JsSourceRecord {
   /// 一个 JS 引擎去读结构会把启动拖垮。装源/升级时读一次，之后纯内存。
   final JsCategoryDeclaration? category;
 
+  /// 源是否声明 `comic.enableTagsTranslate: true`（venera 同名声明）。
+  ///
+  /// 装源时从源实例的 `comic` 对象里读出并持久化；读不到（老源 / 源没写）就是
+  /// false —— 与 venera 的 `_getValue("comic.enableTagsTranslate") ?? false` 同口径。
+  /// 只有 ehentai / hitomi / nhentai 这类标签本身是英文、有官方译名表的源才声明
+  /// true；对所有 JS 源一律开翻译会把中文标签源（hcomic / komga）的原文也拿去
+  /// 查表，指不定换成别的词。
+  ///
+  /// 为什么不做运行期懒探测：这是个纯布尔声明，装源时临时引擎已经在跑，顺带读
+  /// 一次零成本；而运行期探测要为用户打开详情页再建一次引擎，收益不成比例。
+  /// 老源（索引里没这一位）按 false 处理 —— 代价只是不翻译，重装即恢复。
+  final bool enableTagsTranslate;
+
+  /// 源声明的 `favorites`（网络收藏）能力结构，见 [JsFavoritesDeclaration]。
+  ///
+  /// ## 三态语义（与 [explorePages] / [category] 一致）
+  ///
+  /// - `null`：老版本装的源（索引里没这个字段）→ 未知。注册层会用索引里的能力位
+  ///   （`declaredCapabilities` 含 `favorites`）给一个**乐观**的声明（声明里列出的
+  ///   方法先按存在处理），首次真正打开该源网络收藏时若调用失败会自动修正；
+  /// - `canList == false`：明确没有可用的收藏加载方法（不挂 [FavoriteData]）；
+  /// - 其它：安装期探测到的真实结构。
+  ///
+  /// 为什么必须持久化：网络收藏页的源标签集合是
+  /// `ComicSource.sources.where((s) => s.favoriteData != null)`，而 `favoriteData`
+  /// 在 `refreshJsSourceRegistrations()` 里组装 —— 那是启动路径上的**同步**代码，
+  /// 不能为几十个源各建一个 JS 引擎去问「你有没有 favorites」。
+  final JsFavoritesDeclaration? favorites;
+
+  /// 源自带的翻译表（venera JS API 的 `translation` 字段）：
+  /// `locale → 原文 → 译文`，见 `source_translation.dart`。
+  ///
+  /// ## 三态语义（与 [explorePages] 一致，但**空表有意义**）
+  ///
+  /// - `null`：**老版本装的源**，索引里没有这个字段 → 结构未知。装载期
+  ///   （`JsSources.load` 的升级步骤）会从磁盘 `.js` 文本静态补解析并写回；
+  /// - `{}`：已确认源里没有可用译文（源没写 `translation`，或只写了空对象）；
+  /// - 非空：安装期从源实例读到的真表。
+  ///
+  /// **必须持久化**：设置面板每次展开都要翻译标题 / 选项 / 按钮，不能为此建一次
+  /// 引擎；而且翻译是纯展示数据，装源时读一次就够，没必要每次冷启动重扫源文件。
+  ///
+  /// ⚠️ 只存字符串（[normalizeSourceTranslations] 过滤）：源里的 `translation`
+  /// 与 `settings` 不同，正常情况全是字符串；但源文件是不可信输入，万一写成函数，
+  /// 整包塞进索引会让 `saveIndex` 在 `jsonEncode` 时抛错。
+  final Map<String, Map<String, String>>? translations;
+
   Map<String, dynamic> toJson() => {
         'key': key, 'name': name, 'version': version, 'minAppVersion': minAppVersion, 'url': url,
         'installedAt': installedAt.toUtc().toIso8601String(), 'sourceUrl': sourceUrl,
@@ -92,6 +141,16 @@ class JsSourceRecord {
           'explorePages': [for (final p in explorePages!) p.toJson()],
         // 分类声明同理：`none` 也照写，才能区分「明确没有分类」与「老索引未知」。
         if (category != null) 'category': category!.toJson(),
+        // false 不写：绝大多数源都是 false，几十个源的索引里全是
+        // `"enableTagsTranslate": false` 只是噪声；读侧缺省就是 false。
+        if (enableTagsTranslate) 'enableTagsTranslate': true,
+        // 收藏能力：声明了才写（绝大多数源没有 favorites）。与 explorePages 的
+        // 「空数组照写」不同——这里没有「明确没有」与「未知」必须区分的场景，
+        // 写 null 就是未知，读侧缺省也是未知。
+        if (favorites != null) 'favorites': favorites!.toJson(),
+        // 空表照写（与 explorePages 同理）：`{}` 与「字段缺失（null）」在装载期
+        // 升级判定里语义不同——null 会触发读源文件补解析，`{}` 表示已确认没有。
+        if (translations != null) 'translations': translations!,
       };
   /// 解析索引里的一条：`key` 非法返回 null（调用方隔离该条），其余字段缺省成空值。
   static JsSourceRecord? tryParse(Object? raw) {
@@ -114,7 +173,14 @@ class JsSourceRecord {
         // 分类声明同理：字段存在（哪怕只有 `parts: []`）才是「明确结论」。
         category: raw.containsKey('category')
             ? JsCategoryDeclaration.tryParse(raw['category'])
-            : null);
+            : null,
+        // 缺省即 false：老索引没有这一位，源没声明也是 false，两者不需要区分。
+        enableTagsTranslate: raw['enableTagsTranslate'] == true,
+        // 字段缺失 → null（未知），由注册层按能力位给乐观声明。
+        favorites: JsFavoritesDeclaration.tryParse(raw['favorites']),
+        // 字段缺失 → null（老索引），装载期静态补解析；存在（哪怕空表）即已知。
+        translations: _translations(raw['translations']),
+      );
   }
 
   /// 复制并替换部分字段；只给「后补元信息」这类场景用（搜索选项 / 探索页结构）。
@@ -126,6 +192,13 @@ class JsSourceRecord {
     List<SearchOptionDeclaration>? searchOptions,
     List<JsExplorePageRecord>? explorePages,
     JsCategoryDeclaration? category,
+    bool? enableTagsTranslate,
+    JsFavoritesDeclaration? favorites,
+    /// 设置声明：老索引里可能是一份**空的 / 残缺的**声明（安装期没读全），
+    /// 拿到引擎或读源文件后可以补回来。补写时调用方负责保证非空。
+    Map<String, Map<String, dynamic>>? declaredSettings,
+    /// 翻译表：老索引里没有这一项（null），装载期静态补解析后写回。见字段注释。
+    Map<String, Map<String, String>>? translations,
   }) =>
       JsSourceRecord(
         key: key,
@@ -135,12 +208,15 @@ class JsSourceRecord {
         url: url,
         installedAt: installedAt,
         sourceUrl: sourceUrl,
-        declaredSettings: declaredSettings,
+        declaredSettings: declaredSettings ?? this.declaredSettings,
         declaredCapabilities: declaredCapabilities,
         account: account,
         declaredSearchOptions: searchOptions ?? declaredSearchOptions,
         explorePages: explorePages ?? this.explorePages,
         category: category ?? this.category,
+        enableTagsTranslate: enableTagsTranslate ?? this.enableTagsTranslate,
+        favorites: favorites ?? this.favorites,
+        translations: translations ?? this.translations,
       );
 
   /// 解析 `searchOptions` 数组；坏条目单独丢弃，不让一条声明毁掉整个索引。
@@ -150,6 +226,28 @@ class JsSourceRecord {
     for (final item in raw) {
       final parsed = SearchOptionDeclaration.tryParse(item);
       if (parsed != null) out.add(parsed);
+    }
+    return out;
+  }
+
+  /// 解析索引里的 `translations`：`locale → 原文 → 译文`。
+  ///
+  /// 字段缺失（null）返回 null = 老索引、结构未知；字段存在但内容不是对象也返回
+  /// null（损坏 → 交给装载期从 .js 重新补，而不是当成「明确没有」永久放弃）。
+  static Map<String, Map<String, String>>? _translations(Object? raw) {
+    if (raw is! Map) return null;
+    final out = <String, Map<String, String>>{};
+    for (final localeEntry in raw.entries) {
+      final locale = '${localeEntry.key}'.trim();
+      final table = localeEntry.value;
+      if (locale.isEmpty || table is! Map) continue;
+      final strings = <String, String>{};
+      for (final entry in table.entries) {
+        final key = '${entry.key}';
+        final value = entry.value;
+        if (key.isNotEmpty && value is String) strings[key] = value;
+      }
+      if (strings.isNotEmpty) out[locale] = strings;
     }
     return out;
   }

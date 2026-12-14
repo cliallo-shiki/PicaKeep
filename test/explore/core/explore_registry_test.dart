@@ -4,6 +4,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_provider.dart';
@@ -948,6 +949,194 @@ void main() {
       expect(overview.sections[0].error, isNull);
       expect(overview.sections[0].items, hasLength(1));
       expect(overview.sections[1].error?.code, ExploreErrorCode.network);
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  //  key 大小写归一化：探索页整页灰屏回归
+  //
+  //  真实源里 `komiic.js` 的 key 是 `Komiic`、`manhuagui.js` 的是 `ManHuaGui`
+  //  （venera 原样保留），注册进 `ComicSource` 后是 `custom_js_Komiic`。
+  //  修复前 `register` 存原始 key、`providerOf` 查归一化小写 key，两者永远对不上
+  //  → `explore_page.dart` 里 `registry.providerOf(key)!` 抛
+  //  `Null check operator used on a null value` → release 下整页灰屏。
+  // ───────────────────────────────────────────────────────────────────────────
+  group('key 大小写归一化（探索页灰屏回归）', () {
+    const upperKey = 'custom_js_Komiic';
+    const lowerKey = 'custom_js_komiic';
+
+    FakeExploreProvider makeUpper() => _makeProvider(
+          key: upperKey,
+          entries: const <ExploreEntry>[_listEntry, _rankEntry],
+        );
+
+    test('register / describe / providerOf / hasSource 大小写不敏感，描述符保留原始 key',
+        () {
+      final provider = makeUpper();
+      final registry = ExploreRegistry()..register(provider);
+
+      expect(identical(registry.providerOf(upperKey), provider), isTrue);
+      expect(identical(registry.providerOf(lowerKey), provider), isTrue,
+          reason: '修复前 providerOf 用归一化小写去查「按原始 key 存」的索引 → null');
+      expect(identical(registry.providerOf('  CUSTOM_JS_KOMIIC '), provider),
+          isTrue);
+      expect(registry.hasSource(lowerKey), isTrue);
+
+      // 对外一律保留原始大小写：页面、ComicSource.find、快照 ID 都按它精确匹配。
+      expect(registry.describe(lowerKey)!.sourceKey, upperKey);
+      expect(registry.listSources().single.sourceKey, upperKey);
+      // providerKeys 是内部索引键口径（归一化），与 syncJsSources 的 desired 对齐。
+      expect(registry.providerKeys, <String>[lowerKey]);
+      // contextFingerprints 对外用**原始** key：绑定层把它作为 refreshContext 的
+      // 返回值，页面（ExploreResultPage）用它与 widget.sourceKey 比较。
+      expect(registry.contextFingerprints().keys, <String>[upperKey]);
+    });
+
+    test('探索页 _buildPage 的同一段身份循环不再抛空（原灰屏的直接复现）', () {
+      final registry = ExploreRegistry()
+        ..register(makeUpper())
+        ..register(_makeProvider(key: 'jm'));
+
+      // 与 `lib/pages/explore/explore_page.dart` 的 `_buildPage` 逐行同构：
+      //   final sources = _orderedSources(registry);   // listSourceStates 投影
+      //   for (final source in sources) {
+      //     final key = source.descriptor.sourceKey;
+      //     final identity =
+      //         (registry.providerOf(key)!.contextFingerprint, source.loggedIn);
+      //   }
+      final sources = registry.listSourceStates();
+      expect(sources.map((s) => s.descriptor.sourceKey),
+          <String>[upperKey, 'jm']);
+      for (final source in sources) {
+        final key = source.descriptor.sourceKey;
+        final identity =
+            (registry.providerOf(key)!.contextFingerprint, source.loggedIn);
+        expect(identity.$1, isNotEmpty);
+      }
+      // 修复前 upperKey 这一轮 providerOf 返回 null → `!` 抛
+      // Null check operator used on a null value，即真机上的整页灰屏。
+    });
+
+    test('listSourceStates 对大写 key 源返回实时登录态（不抛异常）', () {
+      final provider = makeUpper();
+      final registry = ExploreRegistry()..register(provider);
+
+      expect(registry.listSourceStates().single.loggedIn, isTrue);
+      provider.loggedIn = false;
+      expect(registry.listSourceStates().single.loggedIn, isFalse);
+    });
+
+    test('sourceEnabled 回调只收到原始 key（传小写会被 ComicSource.find 判成不存在）',
+        () async {
+      final received = <String>[];
+      final registry = ExploreRegistry()..register(makeUpper());
+      // 生产回调同语义：`ComicSource.find(key)` 是**精确匹配**，只有原始 key 命中。
+      registry.sourceEnabled = (key) {
+        received.add(key);
+        return key == upperKey;
+      };
+
+      registry.listSources();
+      expect(registry.describe(lowerKey), isNotNull,
+          reason: 'describe 若把入参小写传给 sourceEnabled → 源被判不存在');
+      final session = registry.createSession();
+      final result = await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: lowerKey, // 请求侧大小写不保证，但回调仍必须拿到原始 key
+        entryId: 'latest',
+      ));
+
+      expect(result.errorOrNull, isNull,
+          reason: 'validate 若把归一化 key 传给 sourceEnabled → accessDenied');
+      expect(received, isNotEmpty);
+      expect(received.every((key) => key == upperKey), isTrue,
+          reason: '启用回调必须一律收到 provider.descriptor.sourceKey，实际：$received');
+    });
+
+    test('续页句柄跨大小写互通，旧小写令牌仍能重铸（快照兼容）', () async {
+      final provider = makeUpper()
+        ..comicsScript = <({int count, String? next})>[
+          (count: 1, next: 'cursor-2'),
+        ];
+      final registry = ExploreRegistry()..register(provider);
+      final session = registry.createSession();
+
+      final first = (await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: upperKey,
+        entryId: 'latest',
+      )))
+          .dataOrNull!;
+      expect(first.nextToken, isNotNull);
+
+      final second = await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: lowerKey, // 续页请求换了大小写，仍应认作同一源
+        entryId: 'latest',
+        continuation: first.nextToken,
+      ));
+      expect(second.errorOrNull, isNull, reason: '${second.errorOrNull}');
+      expect(provider.comicsRequests.last.continuation, 'cursor-2');
+
+      // 修复前 validate 把令牌 `k` 段写成小写；快照恢复侧（mintContinuationFromRaw）
+      // 传的是描述符原始 key。两者必须被视为同一上下文，否则快照恢复会被静默
+      // 判成「续页已失效」，用户看到「从头刷新」。
+      final oldVersionRaw = base64Url.encode(utf8.encode(jsonEncode(
+        <String, Object?>{
+          's': 'old-session',
+          'k': lowerKey,
+          'e': 'latest',
+          'o': '',
+          'c': '',
+          'u': 'cursor-3',
+        },
+      )));
+      final reminted = registry.mintContinuationFromRaw(
+        raw: oldVersionRaw,
+        sessionId: session,
+        sourceKey: upperKey,
+        entryId: 'latest',
+        optionId: null,
+        category: null,
+      );
+      expect(reminted, isNotNull);
+
+      final third = await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: upperKey,
+        entryId: 'latest',
+        continuation: reminted,
+      ));
+      expect(third.errorOrNull, isNull, reason: '${third.errorOrNull}');
+      expect(provider.comicsRequests.last.continuation, 'cursor-3');
+    });
+
+    test('全小写内置源行为不变：大小写查找、描述符、续页都与修复前一致', () async {
+      final provider = _makeProvider()
+        ..comicsScript = <({int count, String? next})>[
+          (count: 1, next: 'cursor-2'),
+        ];
+      final registry = ExploreRegistry()..register(provider);
+
+      expect(registry.describe('JM')?.sourceKey, 'jm');
+      expect(registry.providerKeys, <String>['jm']);
+      expect(registry.listSourceStates().single.descriptor.sourceKey, 'jm');
+
+      final session = registry.createSession();
+      final page = (await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: 'jm',
+        entryId: 'latest',
+      )))
+          .dataOrNull!;
+      expect(page.sourceKey, 'jm');
+      final continued = await registry.loadComics(ExploreRequest(
+        sessionId: session,
+        sourceKey: 'jm',
+        entryId: 'latest',
+        continuation: page.nextToken,
+      ));
+      expect(continued.errorOrNull, isNull);
     });
   });
 }

@@ -3,28 +3,33 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/settings_bridge.dart';
 import 'package:picakeep/components/source_actions.dart';
 import 'package:picakeep/components/source_entry.dart';
 import 'package:picakeep/components/source_settings_list.dart';
-import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/custom_source_order.dart';
 import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/source_repository.dart';
 import 'package:picakeep/foundation/source_settings_host.dart';
+import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
 import 'package:picakeep/network/nhentai_network/nhentai_main_network.dart';
-import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/js_source_login_page.dart';
-import 'package:picakeep/pages/settings/js_sources_page.dart';
+import 'package:picakeep/pages/settings/custom_source_order_page.dart';
 import 'package:picakeep/pages/settings/settings_common_widgets.dart';
+import 'package:picakeep/pages/settings/source_repository_page.dart';
 
 // ── 与账号管理页共用的实现：这里只做 re-export，不复制 ────────────────────────
 //
@@ -231,6 +236,18 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
     }));
   }
 
+  /// 每个源前缀行上的「URL」输入框。
+  ///
+  /// 必须由 State 持有并在 [dispose] 里释放：`TextField` 的 controller 生命周期
+  /// 归页面，放在 `build` 里新建会让每次重画都丢掉用户正在输入的内容。
+  final TextEditingController _urlController = TextEditingController();
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    super.dispose();
+  }
+
   /// 页面自己的忙碌门禁：所有会改源状态的操作用它包一层。
   ///
   /// 实现搬到了 [SourceActions.perform]（账号管理页共用同一份），这里只是一个
@@ -345,12 +362,15 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
     final host = nonBuiltInSettingsHostFor(source);
     if (host is JsSourceSettingsHost) {
       // JS 源列表尚未装载时索引是空的，`declaredSettings` 自然为空。这时渲染
-      // 面板会显示"没有设置"，同样是误导——把"没装载"单独说清楚。
+      // 面板会显示"没有设置"，同样是误导——把"到底为什么没有"单独说清楚。
+      // ⚠️ 文案不能写死「请重启应用」：索引跑完了但查不到这个源时，重启无用，
+      // 出路是重新安装（判断集中在 `JsSourceSettingsHost.unavailableDescription`）。
       if (!host.isAvailable) {
-        return const [
+        return [
           ListTile(
-            title: Text('设置项暂不可用'),
-            subtitle: Text('该源的安装信息还没装载完成，请重启应用后再试'),
+            title: const Text('设置项暂不可用'),
+            subtitle: Text(host.unavailableDescription ??
+                '该源的安装信息还没有就绪，请重新安装该源后再试'),
           ),
         ];
       }
@@ -536,12 +556,20 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
     // R18 关闭时隐藏源的整块都不渲染（计划 §5.4 #5）；不是内置源的声明式 / JS
     // 源不受影响，与改动前同一判据。
     final builtIn = ComicSource.builtIn.where((s) => s.isListed).toList();
-    final custom = ComicSource.sources
-        .where((s) => s.isListed && !ComicSource.builtIn.contains(s))
-        .toList();
+    // 自定源按用户保存的顺序显示（108 计划）。全局注册表在
+    // `refreshJsSourceRegistrations` 末尾已经排过一遍，这里再过一次是**防御**：
+    // 挡住「注册表之外的注册路径」（声明式源热注册、测试宿主直接塞源），保证本页
+    // 与账号管理页永远看到同一份顺序。`apply` 只重排 JS 自定源，内置源与声明式
+    // 源位置不动。
+    final custom = CustomSourceOrder.apply(
+      ComicSource.sources
+          .where((s) => s.isListed && !ComicSource.builtIn.contains(s))
+          .toList(),
+      (source) => jsKeyOfSourceKey(source.key),
+    );
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (_busy) const LinearProgressIndicator(),
-      _addSourceTile(),
+      _addSourceSection(),
       _select('默认搜索源', _config.defaultSearchSource, {
         // 40 号计划 §5.4 #5：只列可见源；隐藏源不应作为默认搜索源选项出现。
         for (final source in ComicSource.sources
@@ -587,34 +615,147 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
       ];
     }
     return [
-      SourceSectionHeader('自定源', count: custom.length),
+      SourceSectionHeader(
+        '自定源',
+        count: custom.length,
+        // 排序按钮只挂在自定源组的标题右侧（用户配图位置，108 计划）。
+        onSort: _openCustomSourceOrder,
+      ),
       for (final source in custom) ..._sourceBlock(source),
     ];
   }
 
-  /// 顶部「添加自定源」入口。
+  /// 打开「排序自定源」页（两页共用的同一个页面、同一份顺序）。
   ///
-  /// ## 为什么这里是"一条入口"，而不是 venera 那一整块添加区
+  /// 返回后重画：用户可能拖过顺序，而本页的 `build` 每次都会重新按保存的顺序
+  /// 排 `custom`（见 build 里的 `CustomSourceOrder.apply`）。
+  Future<void> _openCustomSourceOrder() async {
+    await _openPage(const CustomSourceOrderPage());
+    if (mounted) setState(() {});
+  }
+
+  /// 顶部「添加自定源」区：**venera `buildCard` 的完整形态**（2026-12-11 用户要求
+  /// 整块搬过来）。
   ///
-  /// venera 的添加区由四部分组成：URL 输入框 + 「漫画源列表」（`index.json` 源仓库）+
-  /// 「使用配置文件」（选本地 `.js`）+ 「帮助」（打开文档）+ 「检查更新」（批量比对
-  /// 源仓库版本）。这四样背后分别是 venera 自己的源仓库、文档站点与批量更新链路，
-  /// **本仓一个都没有**：
-  /// - 源仓库：`JsSourcesPage` 里「从仓库导入」仍是标注「P1 支持」的占位；
-  /// - 配置文件：本仓真实存在（`JsSourcesPage` 的「从文件导入」）；
-  /// - 帮助：本仓没有源开发文档；
-  /// - 检查更新：venera 的批量更新依赖源仓库的版本表；本仓只能逐个源用它自己声明
-  ///   的 `url` 检查（标题行上的「更新」按钮），没有可批量的来源。
+  /// ## 与改动前的差别（为什么改）
   ///
-  /// 所以这里只放**真实存在的那一条**：点进去是既有的 JS 源安装页。位置与 venera
-  /// 一致——整页最上面，紧贴标题栏下方（改动前它在页面最底部）。
-  Widget _addSourceTile() => ListTile(
-        leading: const Icon(Icons.dashboard_customize_outlined),
-        title: const Text('添加自定源'),
-        subtitle: const Text('安装 venera 格式的 .js 源；声明式源走下方分类'),
-        trailing: const Icon(Icons.add),
-        onTap: () => _openPage(const JsSourcesPage()),
-      );
+  /// 改动前这里只有一条「添加自定源 ›」，点进去是 `JsSourcesPage`。当时不做的理由
+  /// 是"本仓没有源仓库、没有源文档、没有批量更新来源"——这三样现在都补齐了：
+  /// - **源仓库**：`SourceRepositoryPage`（venera `_ComicSourceList` 的形态，仓库地址
+  ///   默认就是 venera 官方那份 `index.json`）；
+  /// - **使用配置文件**：`JsSourcesPage` 的「从文件导入」（选本地 `.js`）；
+  /// - **帮助**：venera 的 JS API 文档（本仓没有独立源文档，用户写的源就是 venera
+  ///   格式，指向官方文档才真正有用）；
+  /// - **检查更新**：`SourceActions.checkSourceUpdates`（批量比对仓库版本并逐条升级）。
+  ///
+  /// ## 形态来源（venera `comic_source_page.dart:210-269`）
+  ///
+  /// 标题行（`dashboard_customize` 图标 + 「添加自定源」）→ URL 输入框（右侧 ✓ 直接
+  /// 下载安装）→ 两行 `Wrap` 的四个 `FilledButton.tonalIcon`。
+  ///
+  /// ⚠️ 四个按钮都必须是**真能干活**的（99 号计划的定版要求）：仓库页里已装的源显示
+  /// 「已安装」、可升级的显示「更新」，检查更新能逐条装上新版本并刷新本页。
+  Widget _addSourceSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const ListTile(
+          leading: Icon(Icons.dashboard_customize),
+          title: Text('添加自定源'),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: TextField(
+            controller: _urlController,
+            // URL 输入框里没有「已填/没填」的视觉反馈，禁用（例如正在检查更新）
+            // 时由 `_actions.isBusy` 统一灰掉。
+            enabled: !_actions.isBusy!.call(),
+            decoration: InputDecoration(
+              hintText: 'URL',
+              border: const UnderlineInputBorder(),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+              suffix: IconButton(
+                tooltip: '从该地址安装源',
+                onPressed: () => _perform(
+                    () => _actions.installSourceFromUrl(context, _urlController)),
+                icon: const Icon(Icons.check),
+              ),
+            ),
+            onSubmitted: (_) => _perform(
+                () => _actions.installSourceFromUrl(context, _urlController)),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.article_outlined),
+                label: const Text('漫画源列表'),
+                onPressed: _busy ? null : _openSourceRepository,
+              ),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.file_open_outlined),
+                label: const Text('使用配置文件'),
+                onPressed: _busy ? null : _importSourceFromFile,
+              ),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.help_outline),
+                label: const Text('帮助'),
+                onPressed: _openSourceHelp,
+              ),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.refresh),
+                label: const Text('检查更新'),
+                onPressed: _busy ? null : _checkSourceUpdates,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  /// 「漫画源列表」→ 仓库选择页。回来时重画：用户可能在里面装了新源。
+  Future<void> _openSourceRepository() async {
+    await _openPage(const SourceRepositoryPage());
+    if (mounted) setState(() {});
+  }
+
+  /// 「使用配置文件」→ 既有的 JS 源管理页（「从文件导入」就在里面）。
+  ///
+  /// 为什么不直接弹文件选择器：那会让「导入」和「删除已装源」分处两套界面，而
+  /// `JsSourcesPage` 本来就是这两件事的归宿。仓库页也共用这一个入口。
+  Future<void> _importSourceFromFile() =>
+      _actions.importSourceFromFile(context, onChanged: () {
+        if (mounted) setState(() {});
+      });
+
+  /// 「帮助」→ venera 的 JS 源开发文档。
+  ///
+  /// 用 `LaunchMode.externalApplication` 交给系统浏览器（与本仓其它外部链接一致：
+  /// 关于页 / 更新日志 / 登录注册入口都用它）。打不开（桌面无浏览器 / 平台通道
+  /// 缺失）时如实提示，不静默吞掉——用户点了没反应比看到一条「打开失败」更难受。
+  Future<void> _openSourceHelp() async {
+    var opened = false;
+    try {
+      opened = await launchUrl(Uri.parse(kSourceRepositoryHelpUrl),
+          mode: LaunchMode.externalApplication);
+    } catch (error) {
+      Log.warning('漫画源', '打开源开发文档失败：$error');
+    }
+    if (!opened) _message('无法打开文档，请稍后重试');
+  }
+
+  /// 「检查更新」：批量比对仓库版本，列出可更新项，确认后逐条升级。
+  Future<void> _checkSourceUpdates() =>
+      _actions.checkSourceUpdates(context, onChanged: () {
+        if (mounted) setState(() {});
+      });
 
   /// 一个源的完整体：venera 式标题行 + （展开时）内容。
   ///
@@ -667,7 +808,7 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
   ///    （`data['token']`）与 `JsSources.dataOf(jsKey)['account']`——后者是
   ///    `_dataCache` 里的内存表，`putIfAbsent` 式懒创建，不碰磁盘也不建引擎。
   ///    **账号能力探测**（`ComicSource.accountCapabilityFor`，老源才会建引擎）只在
-  ///    点进 `JsSourceLoginPage` 时对**那一个**源调用，不在本页展开区里。
+  ///    点进登录页（`LoginPage`）时对**那一个**源调用，不在本页展开区里。
   /// 2. `_nonBuiltInSettings` → `JsSourceSettingsHost.declarations`：读
   ///    `JsSources.index[jsKey].declaredSettings`，即安装期登记进索引的声明；
   ///    `isAvailable` 同样只查索引。全部同步、无 IO。
@@ -692,7 +833,7 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
         ))
         ..addAll(_preferences(source));
     } else {
-      // 自定源：登录收敛成一行，点进去是独立登录页（venera 的「登录 >」）。
+      // 自定源：登录收敛成一行，点进去**直接**是登录表单页（`LoginPage`）。
       children
         ..add(_loginTile(source))
         ..addAll(_nonBuiltInSettings(source));
@@ -710,15 +851,16 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
   /// 自定源的「登录 >」一行（venera 的形态）。
   ///
   /// 改动前三行（网页 / Cookie / 账密）直接平铺在展开区里，每行两行副标题；现在
-  /// 收成一行，副标题只说明当前状态，具体方式点进去再选——
-  /// 见 `pages/accounts/js_source_login_page.dart`。
+  /// 收成一行，副标题只说明当前状态。**点进去直接是登录表单页**（`LoginPage`），
+  /// 与 venera `comic_source_page` 的 `Log in` 一行、以及内置源点「登录」的路径
+  /// 完全一致——不再是中间那层「登录方式选择页」（见 `js_source_login_page.dart`
+  /// 文件头）。
   ///
   /// 已登录判据包含**源侧** `account` 数据（`sourceAccountLoggedIn`），只看本地
   /// `token` 会把「源自己登着」的源显示成未登录。
   Widget _loginTile(ComicSource source) {
     final loggedIn = sourceAccountLoggedIn(source);
     final name = source.data['name']?.toString() ?? '';
-    final account = source.account;
     return ListTile(
       leading: Icon(loggedIn
           ? Icons.account_circle_outlined
@@ -726,19 +868,16 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
       title: const Text('登录'),
       subtitle: Text(loggedIn
           ? (name.isEmpty ? '已登录' : '已登录：$name')
-          : (account == null ? '该源没有账号入口' : '未登录')),
+          : (sourceHasLoginEntry(source) ? '未登录' : '该源没有账号入口')),
       trailing: const Icon(Icons.chevron_right),
       // 没有账号配置的源（源没有声明 `account`）不该给一个点进去也什么都没有的
       // 入口——如实说明，而不是让用户白跑一趟。
-      onTap: account == null
-          ? null
-          : () async {
-              await _openPage(
-                  JsSourceLoginPage(source: source));
-              await ComicSourceCheckIn.instance
-                  .synchronize(sourceKey: source.key);
+      onTap: sourceHasLoginEntry(source)
+          ? () async {
+              await openSourceLoginPage(context, source);
               if (mounted) setState(() {});
-            },
+            }
+          : null,
     );
   }
 
@@ -903,6 +1042,9 @@ class _ComicSourcePagesSettingsPageState
           if (_saving) const LinearProgressIndicator(),
           Expanded(
             child: ReorderableListView.builder(
+                // 关掉默认把手（桌面端会在行尾浮出一个拖拽图标、移动端没有可见
+                // 提示），改为在每行勾选框左边自己画一枚 `Icons.drag_handle`。
+                buildDefaultDragHandles: false,
                 itemCount: pages.length,
                 onReorder: (oldIndex, newIndex) async {
                   if (_saving) return;
@@ -913,20 +1055,74 @@ class _ComicSourcePagesSettingsPageState
                   config.pageOrder[_section] = pages.map((e) => e.$1).toList();
                   await _save(config);
                 },
-                itemBuilder: (_, index) => CheckboxListTile(
-                      key: ValueKey(pages[index].$1),
+                // 拖动中的浮层默认会被套一层带阴影的直角 Material，与列表里的
+                // 行不同色；换成跟随主题的 surface，避免拖起来像换了张卡片。
+                proxyDecorator: (child, index, animation) => AnimatedBuilder(
+                      animation: animation,
+                      builder: (context, _) => Material(
+                        color: Theme.of(context).colorScheme.surface,
+                        elevation: 2 * animation.value,
+                        child: child,
+                      ),
+                    ),
+                itemBuilder: (context, index) {
+                  final key = pages[index].$1;
+                  final visible = _config.isPageVisible(_section, key);
+                  final scheme = Theme.of(context).colorScheme;
+                  return ReorderableDelayedDragStartListener(
+                    // key 放在最外层（`ReorderableListView` 要求 item 有 key）。
+                    key: ValueKey(key),
+                    index: index,
+                    // ⚠️ 用 `enabled` 而不是「有条件地包一层」：保存中会 rebuild，
+                    // 如果外层 widget 类型或其 key 在两种形态间切换，列表会认为
+                    // item 被换掉、丢掉拖动身份。这里始终是同一个 listener，只
+                    // 翻转 enabled。
+                    //
+                    // 长按整行仍可拖（这条 listener），按住把手则可立即拖（见
+                    // 下面把手上的 `ReorderableDragStartListener`）—— 两种手感都
+                    // 保留：长按是既有习惯，把手是 venera 那种直接拖。
+                    //
+                    // 未勾选的行**也能拖**：顺序与勾选是两件独立的事，用户可能想
+                    // 先把位置排好再决定勾不勾。
+                    enabled: !_saving,
+                    child: ListTile(
                       title: Text(pages[index].$2),
-                      value: _config.isPageVisible(_section, pages[index].$1),
-                      onChanged: _saving
-                          ? null
-                          : (value) async {
-                              final config = _config;
-                              config.pageVisibility[
-                                      '$_section/${pages[index].$1}'] =
-                                  value == true;
-                              await _save(config);
-                            },
-                    )),
+                      // `CheckboxListTile` 的 `trailing` 会整个替换掉默认勾选框，
+                      // 没法在勾选框左边再放一个把手，所以这里用 `ListTile` 手写。
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ReorderableDragStartListener(
+                            index: index,
+                            enabled: !_saving,
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 8),
+                              child: Icon(
+                                Icons.drag_handle,
+                                color: _saving
+                                    ? scheme.outlineVariant
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                          Checkbox(
+                            value: visible,
+                            onChanged: _saving
+                                ? null
+                                : (value) async {
+                                    final config = _config;
+                                    config.pageVisibility[
+                                            '$_section/$key'] =
+                                        value == true;
+                                    await _save(config);
+                                  },
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }),
           ),
           const Padding(
               padding: EdgeInsets.all(16),

@@ -8,13 +8,24 @@
 // **收藏侧和历史侧的枚举值不同**（nhentai 收藏=6 历史=5，pixiv 收藏=9
 // 历史=8），所以本类按 [SourceTypeDomain] 区分，不能混用一张表。
 //
+// ## type 不可逆，所以有第四级兜底
+//
+// `type` 是 `key.hashCode`，**不可逆**：拿到一个 `823512256` 永远算不回它原来
+// 是 `wnacg`。前三级里「已装源反查」只遍历**已安装**的 JS 源，源一卸载就
+// 永久失效。为此 `SourceTypeIndex` 在导入时（那时还能拿到 key 与 name）把
+// 「type → 源标识」持久化成数据，作为本类的**第四级**兜底；卸载源时它也
+// 不删记录，所以卸载后显示名与降级目标都还在。
+//
 // 本文件只做**纯同步解析**：不碰磁盘、不建 JS 引擎、不发网络请求。唯一的外部
 // 输入是 `JsSources.installedSourceNames`（`JsSources.load()` 后由索引派生的
-// 扁平只读视图），因此任何调用点都可以在渲染帧里直接调。
+// 扁平只读视图）与 `SourceTypeIndex` 的内存表，因此任何调用点都可以在渲染帧里
+// 直接调。`SourceTypeIndex` 首次查询时的同步懒加载也只读一个小 JSON，见该文件的
+// 说明。
 
 // foundation → comic_source 的分层依赖：同层 `venera_import_service.dart` 已按同一
 // 方式引用 JS 源注册表。这里只用它取「已安装源的 key → 源声明名」。
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/foundation/source_type_index.dart';
 
 /// 落库 type 属于哪一侧的枚举空间。
 ///
@@ -39,18 +50,20 @@ enum SourceTypeDomain {
 ///
 /// ## 缓存与复杂度
 ///
-/// [displayNameOf] 会被收藏/历史列表滚动时每帧调用几百次，所以三层结果都进
+/// [displayNameOf] 会被收藏/历史列表滚动时每帧调用几百次，所以结果都进
 /// `Map`：type→key、type→显示名各一张**按 domain 分开**的表。命中 O(1)，
 /// 首次计算也只做 O(已安装源数) 的哈希比较（几十个源，可忽略）。
-/// 缓存只在 [invalidateCaches] 时整体清空。
+/// 缓存只在 [invalidateCaches] 时整体清空；持久化索引的版本号变化也会触发
+/// 清空（见 [_syncSourceTypeIndexRevision]）。
 ///
-/// ## `JsSources.load()` 之前
+/// ## `JsSources.load()` 之前 / 源已卸载
 ///
 /// `installedSourceNames` 在 `load()` 完成前是空 Map，此时反查不到 key（
 /// 无信息可用，[sourceKeyOf] 返回 `null`，调用方走别的分支）。但**显示名不会
-/// 退化成 `Other`**：拿不到源声明名时至少把 key 显示出来（如 `hitomi`）。
-/// `load()` 完成 / 装源 / 卸源后由 [invalidateCaches] 清空缓存，下一次渲染
-/// 就是正式名字。
+/// 退化成 `Other` 或裸数字**：拿不到源声明名时先查持久化索引里的显示名，再退化
+/// 到 key（如 `hitomi`），最后才是 `未知来源(#<type>)`。
+/// `load()` 完成 / 装源 / 卸源 / 索引变更后由 [invalidateCaches] 清空缓存，
+/// 下一次渲染就是正式名字。
 class ComicSourceTypeRegistry {
   ComicSourceTypeRegistry._();
 
@@ -166,6 +179,12 @@ class ComicSourceTypeRegistry {
     for (final domain in SourceTypeDomain.values) domain: <int, String?>{},
   };
 
+  /// 上一次见过的 [SourceTypeIndex.revision]。
+  ///
+  /// 索引加载 / 写入后 revision 会变；下一次解析入口先比对，变过就清空缓存 ——
+  /// 否则「索引加载前算出的数字名」会一直留在缓存里显示到进程重启。
+  static int _seenSourceTypeIndexRevision = -1;
+
   /// `type → 显示名` 缓存。**由 [invalidateCaches] 整体清空**。
   static final Map<SourceTypeDomain, Map<int, String>> _displayNameCache =
       <SourceTypeDomain, Map<int, String>>{
@@ -236,35 +255,42 @@ class ComicSourceTypeRegistry {
   /// 查找顺序：
   /// 1. 4 个历史别名的内建表（[SourceTypeDomain.favorite] 额外含 7/8 枚举值）：
   ///    O(1)，结果与「源当前是否安装」无关；
-  /// 2. 已安装 JS 源反查：把 `'custom_<jsKey>'.hashCode` 与
-  ///    `'custom_js_<jsKey>'.hashCode` 两种落库形态都试一遍。
+  /// 2. 已安装 JS 源反查：把 `'custom_<jsKey>'.hashCode` 等落库形态试一遍；
+  /// 3. **持久化索引**（`SourceTypeIndex`）：导入时登记的「type → 源 key」。
+  ///    这是源卸载后仍能反查回 key 的唯一一级 —— `type` 是哈希、不可逆，
+  ///    前两级一旦拿不到信息就永久拿不到。
   ///
   /// ⚠️ 这不只是「取显示名」用的：同源判定、去重身份、落库归一、下载 id 候选
-  /// 都走它，所以返回 key 的**集合**必须与改动前一致——第 1 步原样保留历史映射，
-  /// 第 2 步只在原先「返回 null」的那批 type 上补上结果。
+  /// 都走它，所以返回 key 的**集合**必须与改动前一致——第 1、2 步原样保留，
+  /// 第 3 步只在原先「返回 null」的那批 type 上补结果。
   ///
   /// `JsSources.load()` 之前索引为空，返回 null（无信息可用），调用方按老分支走。
   static String? sourceKeyOf(SourceTypeDomain domain, int type) {
+    _syncSourceTypeIndexRevision();
     final cache = _sourceKeyCache[domain]!;
     if (cache.containsKey(type)) return cache[type];
-    final key = _legacyTableOf(domain)[type] ?? _jsSourceKeyFromInstalledSources(type);
+    final key = _sourceKeyFromLegacyOrInstalled(domain, type) ??
+        _sourceKeyFromPersistedIndex(domain, type);
     cache[type] = key;
     return key;
   }
 
-  /// type → 显示名。**内置中文名 / 别名 / JS 源声明名 / 退化返回 sourceKey**。
+  /// type → 显示名。**内置中文名 / 别名 / JS 源声明名 / 持久化索引名 / 退化 key**。
   ///
   /// 分层顺序（越靠前越稳定、越便宜）：
   /// 1. 内置源名字表：固定字面量，与安装状态无关；
   /// 2. 4 个历史别名的固定名（源可能已卸载，名字不能跟着变）；
   /// 3. 已安装 JS 源的 `name`（如「禁漫天堂」）：O(1) 查
   ///    [JsSources.installedSourceNames]；
-  /// 4. 源已卸载 / `load()` 未完成 / 根本没这个 type：返回 key 或 type 文本，
-  ///    **绝不返回 `Other`**——至少让用户看出是哪条记录。
+  /// 4. **持久化索引里的显示名**（导入时从包内 `.js` 抄下来的）：源卸载后
+  ///    仍能显示真名，而不是退化成裸 key 或数字；
+  /// 5. 源已卸载 / `load()` 未完成 / 索引也没有：返回 key；连 key 都没有时
+  ///    返回 `未知来源(#<type>)`，**绝不返回 `Other`**，也尽量不给裸数字。
   ///
-  /// 结果进缓存；索引变化（装 / 卸 / `load()` 完成）后由 [invalidateCaches] 清空，
-  /// 否则装完新源仍会显示缓存里的旧名字。
+  /// 结果进缓存；索引变化（装 / 卸 / `load()` 完成 / 持久化索引变更）后由
+  /// [invalidateCaches] 清空，否则装完新源仍会显示缓存里的旧名字。
   static String displayNameOf(SourceTypeDomain domain, int type) {
+    _syncSourceTypeIndexRevision();
     final cache = _displayNameCache[domain]!;
     final cached = cache[type];
     if (cached != null) return cached;
@@ -287,12 +313,16 @@ class ComicSourceTypeRegistry {
       if (normalizedName != null && normalizedName.isNotEmpty) {
         return cache[type] = normalizedName;
       }
-      // 源已卸载 / 未装载：显示 key（'hitomi'），比 "Other" 有用得多。
+      // 源已卸载：用导入时抄下来的真名（索引里的 displayName）。
+      final indexedName = _indexedDisplayName(type);
+      if (indexedName != null) return cache[type] = indexedName;
+      // 索引里也没有名字：显示 key（'hitomi'），比 "Other" 有用得多。
       return cache[type] = normalized;
     }
 
-    // 完全没有来源信息（未知 type）：显示 type 文本，至少可与库里的其它记录区分。
-    return cache[type] = '$type';
+    // 连源 key 都认不出（未知旧枚举 / 包内没带该源的 .js）：
+    // 显示友好文案 + 原始 type，既不会让用户面对裸数字，又便于排查。
+    return cache[type] = '未知来源(#$type)';
   }
 
   /// 等价 type 集合（用于「同一来源」判定）。
@@ -347,8 +377,18 @@ class ComicSourceTypeRegistry {
   /// 落库时用的 type：自定义源一律写成 `归一后 key` 的 hashCode，内置源原样保留。
   ///
   /// 为什么必须归一：同一个源换一种形态落库，下次读出来就认不出是它。
+  ///
+  /// ## 为什么不查持久化索引（重要）
+  ///
+  /// 归一化**只走前两级**（历史别名表 → 已装源反查），不查 [SourceTypeIndex]：
+  /// - 索引是「历史上这个 type 属于哪个源」的**只读展示依据**，不是落库规则；
+  /// - 若让它参与改写，同一份数据的落库形态会随「索引有没有这条记录」而变，
+  ///   而「venera 原始 type」本身就是一种合法落库形态（来源识别失败的行）——
+  ///   改写它没有任何收益，却可能搅动去重、下载 id 候选与封面属主三条链路；
+  /// - 反过来的收益也不存在：索引里有记录的形态（`custom_<key>` / 裸 key /
+  ///   `custom_js_<key>`）都被四级反查认得出，不需要再归一到同一串。
   static int storageTypeOf(SourceTypeDomain domain, int type) {
-    final sourceKey = sourceKeyOf(domain, type);
+    final sourceKey = _sourceKeyFromLegacyOrInstalled(domain, type);
     return sourceKey?.hashCode ?? type;
   }
 
@@ -401,11 +441,66 @@ class ComicSourceTypeRegistry {
   /// 运行时算出来的 `'pixiv'.hashCode`；常量表里不能插值，所以用 static final。
   static final int _pixivSourceKeyHash = 'pixiv'.hashCode;
 
+  /// 把缓存与 [SourceTypeIndex] 的内容版本对齐；变过就清空缓存。
+  ///
+  /// 为什么用版本号而不是注册回调：`SourceTypeIndex` 的首次同步加载发生在
+  /// [sourceKeyOf] 内部，加载完成后「加载前算出的数字名」必须立刻作废，否则会
+  /// 一直显示到进程重启。版本号比对既没有 import 环，也不依赖调用方的通知时序。
+  static void _syncSourceTypeIndexRevision() {
+    final revision = SourceTypeIndex.revision;
+    if (revision == _seenSourceTypeIndexRevision) return;
+    _seenSourceTypeIndexRevision = revision;
+    invalidateCaches();
+  }
+
+  /// 前两级（历史别名表 → 已装源反查）的源 key；拿不到返回 null。
+  ///
+  /// [storageTypeOf] 只用这两级：归一化不能依赖会随导入变化的持久化索引，
+  /// 理由见 [storageTypeOf] 的说明。
+  static String? _sourceKeyFromLegacyOrInstalled(
+    SourceTypeDomain domain,
+    int type,
+  ) =>
+      _legacyTableOf(domain)[type] ?? _jsSourceKeyFromInstalledSources(type);
+
+  /// 第四级：持久化索引（`SourceTypeIndex`）里的源 key；拿不到返回 null。
+  ///
+  /// 内置枚举值**不走索引**：它们的语义由固定表定义（[sourceKeyOf] 的契约本来
+  /// 就「不含内置源」），索引里若混进同号记录会把内置源误判成自定义源。
+  static String? _sourceKeyFromPersistedIndex(
+    SourceTypeDomain domain,
+    int type,
+  ) {
+    if (builtinSourceKeyOf(domain, type) != null) return null;
+    final record = SourceTypeIndex.lookup(type);
+    if (record == null || record.isBuiltIn || record.sourceKey.isEmpty) {
+      return null;
+    }
+    // 防御性归一：索引文件由本仓写入（已是裸 key），但手改/旧文件多一层保险。
+    return normalizeSourceKey(record.sourceKey);
+  }
+
+  /// 索引里登记的显示名（导入时从包内 `.js` 抄下来的）；没有返回 null。
+  static String? _indexedDisplayName(int type) {
+    final record = SourceTypeIndex.lookup(type);
+    if (record == null) return null;
+    final name = record.displayName.trim();
+    if (name.isNotEmpty) return name;
+    final key = normalizeSourceKey(record.sourceKey);
+    return key.isEmpty ? null : key;
+  }
+
   /// 反查 type 对应的 JS 源 key（已安装源的**安装记录 key**）。
   ///
   /// 只查已装载的 [JsSources.installedSourceNames]：键与值各自在**拼好的完整
   /// 候选串**上做哈希比较（`custom_<key>` / `custom_js_<key>` 两种落库形态都试），
   /// 因此不依赖导入时用的是哪种写法。几十个源 × 两次哈希，代价可忽略。
+  ///
+  /// ⚠️ 两个前缀是**整体**关系，不是嵌套：`custom_` + 裸 key 与
+  /// `custom_js_` + 裸 key 是两条并列的候选串。曾经误写成
+  /// `'$_veneraCustomTypePrefix$_jsSourcePrefixedKeyPrefix$jsKey'`
+  /// （拼出 `custom_custom_js_<key>`），导致运行期 `ComicSource.key`
+  /// （`custom_js_<key>`）这一形态**永远匹配不上**，JS 源收藏只能靠导入形态认出。
   ///
   /// `JsSources.load()` 完成前索引为空 → 返回 null。名字层退化成「显示 key」，
   /// `load()` 完成后索引通知清缓存，下一次渲染就是正式名字。
@@ -413,8 +508,7 @@ class ComicSourceTypeRegistry {
     for (final jsKey in JsSources.installedSourceNames.keys) {
       if (jsKey.isEmpty) continue;
       if ('$_veneraCustomTypePrefix$jsKey'.hashCode == type ||
-          '$_veneraCustomTypePrefix$_jsSourcePrefixedKeyPrefix$jsKey'.hashCode ==
-              type) {
+          '$_jsSourcePrefixedKeyPrefix$jsKey'.hashCode == type) {
         return jsKey;
       }
     }
@@ -424,17 +518,17 @@ class ComicSourceTypeRegistry {
   /// 把某个源 key 可能落库的全部 hash 形态加进 [keys]。
   ///
   /// 形态来自两处：venera 导入的 `custom_<源key>`，以及 `ComicSource.key` 的
-  /// `custom_js_<源key>`；安装记录 key 本身若已带前缀，几种拼法会自然重合（Set 去重）。
+  /// `custom_js_<源key>`。两者是**并列**候选（不是 `custom_` 再套 `custom_js_`），
+  /// 见 [_jsSourceKeyFromInstalledSources] 的注释。
+  ///
+  /// 安装记录 key 本身若已带前缀，归一后的分支会把裸 key 形态补齐（Set 去重）。
   static void _addJsSourceTypeVariants(Set<int> keys, String sourceKey) {
     final normalized = normalizeSourceKey(sourceKey);
     keys.add('$_veneraCustomTypePrefix$sourceKey'.hashCode);
-    keys.add('$_veneraCustomTypePrefix$_jsSourcePrefixedKeyPrefix$sourceKey'
-        .hashCode);
+    keys.add('$_jsSourcePrefixedKeyPrefix$sourceKey'.hashCode);
     if (normalized != sourceKey) {
       keys.add('$_veneraCustomTypePrefix$normalized'.hashCode);
-      keys.add(
-          '$_veneraCustomTypePrefix$_jsSourcePrefixedKeyPrefix$normalized'
-              .hashCode);
+      keys.add('$_jsSourcePrefixedKeyPrefix$normalized'.hashCode);
     }
   }
 }

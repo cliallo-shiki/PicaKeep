@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
@@ -43,6 +44,7 @@ import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
 import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
+import 'package:picakeep/pages/settings/comic_sources_settings.dart' show ComicSourcePagesSettingsPage;
 
 enum ExploreTabKind { recommend, ranking, category }
 
@@ -527,11 +529,79 @@ class _ExplorePageState extends State<ExplorePage>
     );
   }
 
-  List<ExploreSourceState> _orderedSources(ExploreRegistry registry) =>
-      ComicSourceSettings.fromSettings(appdata.settings).orderPages(
-          _kind == ExploreTabKind.category ? 'category' : 'sources',
-          registry.listSourceStates(),
-          (source) => source.descriptor.sourceKey);
+  /// 有序来源。
+  ///
+  /// ⚠️ 分区名是 **`'explore'`**，不是 `'sources'`：写这份配置的是
+  /// `ComicSourcePagesSettingsPage`（设置 → 漫画源 → 关联页面可见性与顺序），
+  /// 它对「探索与排行榜」这一档写的是 `pageOrder['explore']` / 
+  /// `pageVisibility['explore/...']`，迁移逻辑（`comic_source_settings.dart`
+  /// 的 `orders['explore']`）也是这个名字。早先这里误写 `'sources'`，于是
+  /// **用户在设置页拖的排序永远不生效**（只是读不到，不报错，所以一直没被发现）。
+  ///
+  /// ## 为什么 `orderPages` 之后还要再排一次
+  ///
+  /// 设置页写进 `pageOrder['explore']` 的是**页面键** `${sourceKey}/${entryId}`
+  /// （一行 = 一个源的一个探索入口），不是源 key；`orderPages` 按源 key 查不到
+  /// 位置，只能退回注册顺序。所以这里再按「该源在配置顺序里**第一次**出现的
+  /// 位置」把页面键顺序投影成源顺序：把某个源的入口拖到最前，它的 tab 就排到
+  /// 最前。纯源 key 的写法（例如 `pageOrder['explore'] = ['jm', …]`）
+  /// `split('/')` 恒等，两种写法都兼容。
+  List<ExploreSourceState> _orderedSources(ExploreRegistry registry) {
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final sources = config.orderPages('explore', registry.listSourceStates(),
+        (source) => source.descriptor.sourceKey);
+    final configured = config.pageOrder['explore'] ?? const <String>[];
+    if (configured.isEmpty || sources.length < 2) return sources;
+    // 老用户没写过 JSON 时，`pageOrder['explore']` 来自旧布局 `settings[77]` 的
+    // 迁移值 —— 那不是"用户排过的顺序"，按它重排会让升级当天的页签突然变序。
+    final migrated =
+        ComicSourceSettings.fromSettings(appdata.settings, preferLegacy: true)
+                .pageOrder['explore'] ??
+            const <String>[];
+    if (listEquals(configured, migrated)) return sources;
+    final positions = <String, int>{};
+    for (var index = 0; index < configured.length; index++) {
+      final sourceKey = configured[index].split('/').first;
+      if (sourceKey.isNotEmpty) positions.putIfAbsent(sourceKey, () => index);
+    }
+    if (positions.isEmpty) return sources;
+    final originalIndex = <String, int>{
+      for (var index = 0; index < sources.length; index++)
+        sources[index].descriptor.sourceKey: index,
+    };
+    final ordered = List<ExploreSourceState>.of(sources);
+    ordered.sort((a, b) {
+      // 没出现在配置里的源排在已配置源之后，并保持注册顺序（而不是随机顺序）。
+      int rank(ExploreSourceState source) =>
+          positions[source.descriptor.sourceKey] ?? configured.length;
+      final byPosition = rank(a).compareTo(rank(b));
+      if (byPosition != 0) return byPosition;
+      return originalIndex[a.descriptor.sourceKey]! -
+          originalIndex[b.descriptor.sourceKey]!;
+    });
+    return ordered;
+  }
+
+  /// 页签条末尾「排序来源」入口：打开既有的「关联页面管理」。
+  ///
+  /// 为什么复用设置页而不是自建排序页：顺序与可见性只存
+  /// `ComicSourceSettings.pageOrder/pageVisibility` 一份，设置页已有
+  /// `ReorderableListView` + 落盘链路（`ComicSourcePreferences.saveConfig`）。
+  /// 再写一份排序页等于给同一份数据开第二个写入口。
+  ///
+  /// ## 返回后不必手动刷新
+  ///
+  /// 排序页每次改动都会 `saveConfig` → `ComicSource.notifyAvailabilityChanged`；
+  /// 本页在 `initState` 里注册的 `_verifyContext` 监听器正是既有收敛点，会把新的
+  /// 顺序/可见性投影成页签。保存是异步的：即使返回时回调还没到，它到达后也会
+  /// 补一帧，所以这里**不要**再手写一次 `_verifyContext` —— 默认的「关闭」档下
+  /// 它会再次清空 pane，用户返回后反而白等第二次加载。
+  void _openSourceManager() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const ComicSourcePagesSettingsPage()),
+    );
+  }
 
   Widget _buildPage(BuildContext context) {
     final registry = ExploreBindings.instance?.registry;
@@ -610,6 +680,7 @@ class _ExplorePageState extends State<ExplorePage>
       selectedKey: _sourceKey!,
       onSelected: _selectSource,
       onNeighborVisible: _markVisited,
+      onManageSources: _openSourceManager,
       topGap: topGap,
       itemBuilder: (_, sourceKey) => _paneFor(registry, byKey[sourceKey]!),
     );

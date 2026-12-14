@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/models.dart';
+import 'package:picakeep/comic_source/js_source/preview_adapter.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/components/bounded_comic_preview.dart';
 import 'package:picakeep/components/grouped_episode_list.dart';
 import 'package:picakeep/components/js_comic_detail_sections.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
+import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
@@ -196,21 +199,29 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   // 区块插槽
   // ==========================================================
 
-  /// 信息区的补充行：作者 / 更新时间。
+  /// 信息区的补充行：作者 / 上传时间 / 更新时间。
   ///
   /// 放在标题正下方（信息区内部），而不是标签区：这两项是「这作品是谁的、
   /// 什么时候更新」这类与标题同级的识别信息，用户扫一眼标题就应该看到。
   /// 点赞/评论/页数走统计行（[buildInfoStats]），带图标排在一行里，视觉上更轻。
+  ///
+  /// 上传时间做成第三行（`JsUploaderRow.uploadTime`）而不是一个统计项：统计行
+  /// 是「数字 + 图标」的口径（`OnlineComicStat` 的 `value` 是可搜索的原文值），
+  /// 时间串塞进去会让「12 页 / 3.4k / uploadTime」这种混排出现，也会和基类在
+  /// 同一行放两个时间串的宽度打架。与更新时间同处「元信息行」语义最贴近 venera
+  /// 信息区的排法（Upload Time / Update Time 各一行）。
   @override
   Widget? buildInfoDetails(BuildContext context, JsComicDetail data) {
     final row = JsUploaderRow(
       uploader: data.uploader,
       updateTime: data.updateTime,
+      uploadTime: data.uploadTime,
     );
-    // 两项都为空时组件自己也不画，但返回 null 能让基类连 SizedBox 都不占，
+    // 三项都为空时组件自己也不画，但返回 null 能让基类连 SizedBox 都不占，
     // 避免标题下多出一段空白间距。
     final hasAny = (data.uploader?.trim().isNotEmpty ?? false) ||
-        (data.updateTime?.trim().isNotEmpty ?? false);
+        (data.updateTime?.trim().isNotEmpty ?? false) ||
+        (data.uploadTime?.trim().isNotEmpty ?? false);
     return hasAny ? row : null;
   }
 
@@ -243,7 +254,132 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
     return stats;
   }
 
-  /// 标签区：分组标签 + 平铺兜底（详见 [extractTags]）。
+  /// 页面预览区（venera `ComicDetails.thumbnails` + `comic.loadThumbnails`）。
+  ///
+  /// ## 为什么要这一块
+  ///
+  /// venera 的详情页有「Preview」缩略图墙，点任意一页直接跳到阅读器对应页；
+  /// 本仓此前只有内置 eh / 声明式源有（`BoundedComicPreview`），JS 源完全没有。
+  ///
+  /// ## 数据来源
+  ///
+  /// `comic.loadInfo` 可以自带一批 `thumbnails`（通常只有首屏几张），其余靠
+  /// `comic.loadThumbnails(id, next)` 带游标续取。两边的数据形态不同（venera 是
+  /// 纯 URL 数组、本仓是带页码/裁切的 `ComicPreviewEntry`），转换在
+  /// `preview_adapter.dart` 的 `jsThumbnailsToPreviewDocument`，这里只负责接线。
+  ///
+  /// ## 什么时候渲染、什么时候不渲染
+  ///
+  /// 与 venera `buildThumbnails()` 同一条件：`thumbnails != null ||
+  /// 源实现了 comic.loadThumbnails`。**只实现 `loadThumbnails`、`loadInfo` 不给
+  /// thumbnails 的源也要渲染**（ehentai.js 就是这样：首批为空，翻到最后一页时
+  /// 由分页填充）。`loadInfo` 给了空数组也照常渲染，由组件显示「暂无」。
+  ///
+  /// ## 累计偏移放哪
+  ///
+  /// 续取时页码必须接着已取条数往下数，而本方法**每次父级 notify 都会重跑**
+  /// （基类 `_buildContent` 在 `StateController.update()` 后重新调用），闭包里的
+  /// 局部变量每批都会归零。所以「游标 + 已取条数」编码进
+  /// [ComicPreviewDocument.next]（[JsPreviewCursor]），由组件当作 opaque 游标
+  /// 携带：本页每次只做无状态解码，抗重建。
+  @override
+  Widget? buildSectionAfterDescription(
+      BuildContext context, JsComicDetail data) {
+    final canPage = _canLoadThumbnails();
+    // venera 的渲染条件：有首批，或源实现了分页加载。
+    if (data.thumbnails == null && !canPage) return null;
+    final first = data.thumbnails ?? const <String>[];
+    final scope = '${runtime.prefixedSourceKey}:$comicId';
+    // 首批的游标 = (源游标 null, 偏移 0)。**无条件**给：源只实现了
+    // loadThumbnails 时首批为空，组件必须有一个非 null 的 `next` 才会在最后一页
+    // 预取；`encode(allowEmptyNext: true)` 正是为这个情形准备的。
+    final firstCursor =
+        const JsPreviewCursor(offset: 0).encode(allowEmptyNext: true)!;
+    return BoundedComicPreview(
+      key: ValueKey('js-preview-$scope'),
+      document: ComicPreviewDocument(
+        jsThumbnailsToPreviewDocument(first, startIndex: 0).entries,
+        next: canPage ? firstCursor : null,
+      ),
+      scope: scope,
+      currentScope: () => '${runtime.prefixedSourceKey}:$comicId',
+      // 点击缩略图 → 阅读器跳到**该页**（首页章节）。
+      //
+      // ⚠️ 不能走 `onRead(context, data, ep: page)`：`ComicReadingPage(readingData,
+      // initialPage, initialEp)` 的第二参才是页码，把 page 当 `ep` 传会打开
+      // 「第 N 章第 1 页」。见 [readPreviewPage]。
+      onRead: (page) => readPreviewPage(context, data, page),
+      // 不给 `loadThumbnail`：让组件走默认的 `OnlineImageManager` 路径。
+      //
+      // ## 为什么不接 `comic.onImageLoad`
+      // 源可以给缩略图加防盗链头，但那条路径要把 `loadImageBytes` 的字节手工包成
+      // `StreamImageLoadResult.stream`，中间还要处理取消与解码上限——组件默认
+      // 路径已经做了这些。而声明了 `onImageLoad` 的源里，真正需要给**缩略图**
+      // 加头的极少（多数只在章节原图上要 Referer）。权衡下来先走默认路径；真机
+      // 遇到缩略图 403 再按那个源的实际情况补。
+      headers: (_) => const <String, String>{},
+      loadDocumentWithAbort: canPage
+          ? (cursor, abort) async {
+              final decoded = JsPreviewCursor.decode(cursor);
+              final page = await runtime.thumbnails(
+                comicId,
+                next: decoded.next,
+              );
+              // `hasPath` 已过滤「源没实现」，走到 null 只能是真实失败：抛错让
+              // 组件显示「重试」，而不是静默当成「到底了」停在一屏空白上。
+              if (page == null) throw StateError('预览分页不可用');
+              // 偏移按**源给的条数**推进（含不可用 URL）：页码锚在源的页序上。
+              final nextCursor = JsPreviewCursor(
+                next: page.next,
+                offset: decoded.offset + page.thumbnails.length,
+              ).encode();
+              final batch = jsThumbnailsToPreviewDocument(
+                page.thumbnails,
+                startIndex: decoded.offset,
+              );
+              return ComicPreviewDocument(batch.entries, next: nextCursor);
+            }
+          : null,
+    );
+  }
+
+  /// 源是否实现了 `comic.loadThumbnails`（venera 的预览渲染条件之一）。
+  bool _canLoadThumbnails() {
+    try {
+      return runtime.host.hasPath('__jsSource', 'comic.loadThumbnails');
+    } catch (_) {
+      // 引擎已释放等极端情况：当作没有分页能力，至少不把异常抛进 build。
+      return false;
+    }
+  }
+
+  /// 标签区：分组标签 + 平铺兜底（详见 [extractTags]），可选星级与中文翻译。
+  ///
+  /// ## 为什么星级挂在这里，而不是 [buildCustomSection]
+  ///
+  /// 基类两个钩子的落点（`base_online_comic_page.dart` 的 `_buildContent`）：
+  /// - `buildCustomSection`：在**标签区之后**（顺序是 信息 → 操作栏 → 标签区 →
+  ///   自定义区块 → 简介），内置 eh 用它挂 `_EhRatingSection`。放星级的话它会
+  ///   排在标签下面、简介上面，与它「作品整体评分」的语义不搭——用户扫完标签
+  ///   才看到星级，而这个数字应该和「这是哪部作品」一起被读到；
+  /// - `buildInfoDetails`：在**信息区标题下方**，但它是一行紧凑的元信息
+  ///   （作者 / 时间），塞 5 个星标 + 两位小数会把那一行撑高，且与内置源
+  ///   「星级自成一行、在信息区内」的观感不一致。
+  ///
+  /// 所以由标签区自己带一行评星（`JsTagsSection.stars`）：它落在基类的「信息」
+  /// 标题之下、标签 chips 之上，正是 venera 信息区里「标题 → 评分 → 标签」的
+  /// 顺序；也不需要动基类或 `online_comic_page_components.dart`（另一会话正在改）。
+  ///
+  /// ## 翻译开关
+  ///
+  /// `enableTagsTranslate` 走 [ComicSource.jsTagsTranslateEnabledFor]：纯内存读
+  /// 安装索引，不建引擎。只有 ehentai / hitomi / nhentai 这类源声明 true，
+  /// 其余源（含没声明与老索引）都是 false，显示原文，与 venera 缺省一致。
+  ///
+  /// 选了「给 [JsTagsSection] 加 `enableTranslation` 参数」而不是改用
+  /// `OnlineComicTagsSection`：后者会把 `pages/` 下的组件拽进本页（`pages/` →
+  /// `pages/` 依赖），还会丢掉 [JsTagsSection] 的空分类名不画 chip、
+  /// `categoryIsTag` 这两个 JS 源特性。
   @override
   Widget? buildTagsSectionOverride(
     BuildContext context,
@@ -255,6 +391,8 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
       // 源没实现 search.load 时不能给回调：给了就是一个点了没反应的标签，
       // 比不能点更糟（用户会以为搜索失败）。能力探测走运行时，不写源名分支。
       onTagTap: _canSearch() ? (tag, category) => onTagTap(context, tag, category) : null,
+      enableTranslation: ComicSource.jsTagsTranslateEnabledFor(sourceKey),
+      stars: data.stars,
     );
   }
 
@@ -416,6 +554,38 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
     if (!context.mounted) return;
     Navigator.of(context).push(AppPageRoute(
       builder: (_) => ComicReadingPage(readingData, 1, ep),
+    ));
+  }
+
+  /// 从预览区点某一页进入阅读器：**首页章节的第 [pageNumber] 页**。
+  ///
+  /// 参数顺序容易踩坑：`ComicReadingPage(readingData, initialPage, initialEp)`
+  /// 第二参是**页码**、第三参才是章节。走 [onRead] 的 `ep:` 入口会打开
+  /// 「第 N 章第 1 页」（点第 14 张结果进了第 14 话），所以预览点击必须单独一条
+  /// 路径——与 EH 的 `readPreviewPage` 同口径：首页章节、第 N 页。
+  ///
+  /// 历史落点也按「首页章节」记：预览点页不是「读到某章」，章节进度沿用主按钮
+  /// 的口径，页数由阅读器自己的进度上报覆盖。
+  Future<void> readPreviewPage(
+      BuildContext context, JsComicDetail data, int pageNumber) async {
+    if (pageNumber < 1) return;
+    final pages = data.maxPage;
+    if (pages != null && pageNumber > pages) return;
+    final readingData = JsReadingData(runtime, data);
+    await History.ensureForLocalRead(
+      target: readingData.id,
+      type: HistoryType(sourceKey.hashCode),
+      title: data.title,
+      subtitle: data.subTitle,
+      cover: data.cover,
+    );
+    if (!context.mounted) return;
+    Navigator.of(context).push(AppPageRoute(
+      builder: (_) => ComicReadingPage(
+        readingData,
+        pageNumber,
+        1, // 首页章节：预览点页只看页码。
+      ),
     ));
   }
 

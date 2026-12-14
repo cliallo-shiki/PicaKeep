@@ -227,3 +227,15 @@
 `DeferredReaderPageSource` 上**只有**一个与请求门相关的可选字段 `onEvicted`（可变，构造后可补设）。排队用的 `priority` / `distance` / `epochKey` **不落在页源对象上**：它们在 `networkPageSource` 的 opener 闭包里直接捕获并传给 `getImageFile`。
 
 > 曾经有一版加了 `ReaderPagePriorityAware` 接口 + 5 个 `reader*` 字段 + `withReaderPriority()` 复制构造，但那些字段**全库从未被读取**（页源不调用它，闭包已经带了参），属于死抽象，已删除。新增排队参数时请走闭包，不要再往页源上挂字段。
+
+## 十六、JM 在途背压契约（2026-12-10 补，97 计划）
+
+> 依据 [97 号计划](../计划/round-01/97-计划-阅读器图片加载优化.md)。只覆盖 JM 完整页链路（`JmPageLoader`），**不涉及** `OnlineImageManager` 的请求门（96 计划）与其它源。
+
+- **上限**：`JmPageLoader.maximumPending = 48`（原 32）。`_transfers` 同时计入「已准入未启动」与「在途」，真机滑到底实测 39 个唯一页号，48 覆盖该场景；它也是背压出问题时的零风险回退档位。
+- **准入是信号量，不是长度判断**：`load()` 在 `_transfers[key]` 未命中时先 `await _acquireSlot(abortSignal)`；有名额立即返回，无名额挂起。`whenComplete` 在 `_transfers.remove` 之后 `_releaseSlot()`，成功/失败两条路径共用。
+- **【红线】等待者绝不进入 `_transfers`、绝不递增名额计数**。等待者若在 `_acquireSlot` 里写 `_transfers` 或 `_slots`，`maximumPending` 个等待者会自己填满预算，彼此永锁。实现上 `_slotWaiters` 与 `_transfers`/`_slots` 完全分离；V2 用例在 5 个等待者期间断言 `debugPendingTransferCount` 恒为 1。
+- **等待后必须重查表**：`await _acquireSlot` 之后重新读 `_transfers[key]`；等待期间同 key 可能已被另一路建好，命中则复用并立即归还名额，绝不重复建 transfer。
+- **超时 60s**：`defaultSlotTimeout = 60s`，超时抛既有 `ImageWorkQueueExceeded` 并标 `ReaderImageReason.queueFull`。`_produce` 无内建超时，单页重组（isolate）叠加 dio 接收超时可能 >30s，30s 会产生假 queueFull。
+- **lane 字段**：`ImageWorkQueueExceeded(ImageWorkLane.execution, ...)` 在此处只是沿用既有异常契约，**不代表** `ImageWorkScheduler` 的 lane；JM 页准入有自己的名额计数（不要把 `reader_failure_diagnostics.dart` 的 `ImageEngineQueueExceeded` 分支混进来）。
+- **验证**：`test/jm_page_backpressure_test.dart` 的 V1–V6；V2 做过红-绿（故意让等待者写 `_transfers` 时 `Expected: <1>, Actual: <6>`，撤销后全绿）。

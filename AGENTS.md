@@ -34,6 +34,13 @@ docs/架构/：当前模块现状
 - 如果现有脚本、CI、README 或计划与以上限制冲突，先停止相关操作，并更新冲突说明或询问用户。
 - 安装 debug/profile 包必须保留用户数据。未经用户明确批准，不得运行 `adb uninstall`、APK 路径未经确认的 `flutter install`，或任何可能删除应用数据的命令。
 
+### 依赖缓存
+
+- `dart analyze` 报大片 `uri_does_not_exist` / `Undefined name`、`flutter test` 读不到包 → **不是代码坏了**，是本机 pub 缓存与 `package_config.json` 失配。先 `flutter pub get`，不要改源码或加 `dependency_overrides`。
+- 缓存不在默认位置时用 `$env:PUB_CACHE` 指定，再 `flutter pub get --offline`（缓存齐全时最快；失败再去掉 `--offline`）。
+- **`pubspec.yaml` / `pubspec.lock` 禁止提交本机绝对路径**（如 `C:/Users/<name>/AppData/...`）。git 依赖用 `git:` 声明；临时指向本地 checkout 的改动**提交前必须还原**。曾有遗留的绝对路径 `dependency_overrides` 在缓存迁移后直接导致全项目编译失败。
+- `.dart_tool/` 不入库（删掉后 `pub get` 重建）；`pubspec.lock` **要**入库且与 `pubspec.yaml` 一致。
+
 ## 工作树
 
 - 切换工作树前先运行 `git worktree list`。

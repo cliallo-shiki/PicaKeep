@@ -680,5 +680,255 @@ void main() {
       );
     });
   });
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // 收起态「只显示 3 行」（用户 2026-12-11）
+  //
+  // 用户原话："平时就显示前三行就行了，因为我们做了切换，等按切换就会全部都能
+  // 显示，所以说平时是折叠的状态"。
+  //
+  // ⚠️ 是 **3 行不是 3 个源**：手机两列 ⇒ 6 个，平板四列 ⇒ 12 个。
+  // 这一组既是"行为"用例也是"口径"用例：高度与 `itemCount` 一旦各算一份，
+  // 表现就是最后一行被裁掉一半 —— 只在某些屏宽下出现，最难靠肉眼发现。
+  // ══════════════════════════════════════════════════════════════════════════
+  group('收起态只显示 3 行', () {
+    /// 收起态高度公式（与实现同一套常量，写在用例里是为了"独立复算"）。
+    ///
+    /// 48 行高 / 6 行间距 / 8 底留白；行数按 `min(ceil(源数 / 列数), 3)`。
+    double expectedCollapsedHeight(int rows) =>
+        rows == 0 ? 8 : rows * 48 + (rows - 1) * 6 + 8;
+
+    /// 收起态区域高度。
+    double sectionHeight(WidgetTester tester) => tester
+        .getSize(find.byKey(const ValueKey('network-sources-section')))
+        .height;
+
+    /// 折叠态栅格的 `physics`（必须是 `NeverScrollableScrollPhysics`）。
+    ScrollPhysics gridPhysics(WidgetTester tester) {
+      final grid = tester.widget<GridView>(find.descendant(
+        of: find.byKey(const ValueKey('network-sources-collapsed')),
+        matching: find.byType(GridView),
+      ));
+      return grid.physics!;
+    }
+
+    /// 折叠态栅格实际渲染的条目数（= 实现里传的 `itemCount`）。
+    int renderedCount(WidgetTester tester) {
+      final grid = tester.widget<GridView>(find.descendant(
+        of: find.byKey(const ValueKey('network-sources-collapsed')),
+        matching: find.byType(GridView),
+      ));
+      return (grid.childrenDelegate as SliverChildBuilderDelegate)
+          .childCount!;
+    }
+
+    testWidgets('源数 4、两列（420 dp）：全部 4 个都显示，高度按 2 行算、无裁切',
+        (tester) async {
+      installSources(4);
+      await pumpPage(tester);
+
+      // 420 - 12×2 = 396 dp 可用；`maxCrossAxisExtent: 320` ⇒ 2 列。
+      // 4 个源 / 2 列 = 2 行，够 3 行的余量 ⇒ 不截断。
+      expect(renderedCount(tester), 4, reason: '源不足 3 行时必须全显示');
+      expect(sectionHeight(tester), expectedCollapsedHeight(2),
+          reason: '不足 3 行时高度按实际行数算，不能按 3 行留空');
+      for (var i = 0; i < 4; i++) {
+        expect(find.text('测试源$i'), findsOneWidget, reason: '第 $i 个源必须可见');
+      }
+      // 无裁切：最后一个源在区域矩形内完整可见。
+      final section = tester
+          .getRect(find.byKey(const ValueKey('network-sources-section')));
+      final last = tester.getRect(find.text('测试源3'));
+      expect(last.bottom, lessThanOrEqualTo(section.bottom),
+          reason: '最后一项必须完整落在网络区内（不被 ClipRect 切掉）');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('源数 18、两列：折叠只显示 6 个（3 行 × 2 列），高度 = 3×48+2×6+8',
+        (tester) async {
+      installSources(18);
+      await pumpPage(tester);
+
+      expect(renderedCount(tester), 6, reason: '18 个源两列时收起态只渲染前 6 个');
+      expect(sectionHeight(tester), expectedCollapsedHeight(3),
+          reason: '高度必须是 3 行 = 3×48 + 2×6 + 8 = 164');
+      expect(sectionHeight(tester), 164);
+
+      // 前 6 个在树里，后 12 个不在（不是被裁，是根本没构建）。
+      for (var i = 0; i < 6; i++) {
+        expect(find.text('测试源$i'), findsOneWidget, reason: '前 3 行内的第 $i 个必须可见');
+      }
+      for (var i = 6; i < 18; i++) {
+        expect(find.text('测试源$i'), findsNothing,
+            reason: '第 $i 个（第 4 行起）收起态不该出现，要等展开');
+      }
+
+      // 第 3 行的两项也完整在区域内 —— 这就是"高度与 itemCount 同口径"的验收。
+      final section = tester
+          .getRect(find.byKey(const ValueKey('network-sources-section')));
+      for (final title in ['测试源4', '测试源5']) {
+        final rect = tester.getRect(find.text(title));
+        expect(rect.bottom, lessThanOrEqualTo(section.bottom),
+            reason: '$title 在最后一行，底边必须不被裁切');
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('源数 18、两列：展开后显示全部 18 个', (tester) async {
+      installSources(18);
+      await pumpPage(tester);
+      expect(renderedCount(tester), 6, reason: '收起态先确认只有 6 个');
+
+      await toggle(tester);
+
+      // 展开态是 `NetworkSourcesReorderList`（自己可滚），全部源都在树里。
+      final list = tester.widget<NetworkSourcesReorderList>(expandedList);
+      expect(list.sources, hasLength(18), reason: '展开态必须拿到全部 18 个源');
+      for (var i = 0; i < 18; i++) {
+        expect(find.byKey(NetworkSourceRow.keyOf('custom_test_$i')),
+            findsOneWidget,
+            reason: '展开态第 $i 个源必须在树里（超出视口的靠列表自己滚）');
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('收起态栅格不可滚动（physics 为 NeverScrollableScrollPhysics）',
+        (tester) async {
+      installSources(18);
+      await pumpPage(tester);
+
+      // 用户 2026-12-11："折叠时的那三行不用滚动嗷"。
+      expect(gridPhysics(tester), isA<NeverScrollableScrollPhysics>(),
+          reason: '收起态三行不许滚（只有展开态才滚）');
+
+      // 滚动一下也不该有任何位移（不只是配置对，行为也得对）。
+      final before = tester.getRect(find.text('测试源0'));
+      await tester.drag(
+          find.byKey(const ValueKey('network-sources-collapsed')),
+          const Offset(0, -200));
+      await tester.pump();
+      expect(tester.getRect(find.text('测试源0')), before,
+          reason: '收起态拖动不得滚动内容');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('宽屏（1400 dp）五列：折叠显示 15 个（3 行 × 5 列）', (tester) async {
+      installSources(18);
+      await pumpPage(tester, size: const Size(1400, 900));
+
+      // 1400 - 12×2 = 1376 dp；`ceil(1376 / (320 + 12))` = ceil(4.14) = **5 列**。
+      // ⚠️ 这条钉住"不给列数设人为上限"：曾有 `clamp(1, 4)` 把这里算成 4 列，
+      // 而栅格真排 5 列 ⇒ 高度与排布又不同口径。
+      expect(renderedCount(tester), 15, reason: '5 列 × 3 行 = 15 个');
+      expect(sectionHeight(tester), expectedCollapsedHeight(3));
+
+      // 第 1..5 个同一行，第 6 个换行回到第 1 列。
+      final row1 = [
+        for (var i = 0; i < 5; i++) tester.getRect(find.text('测试源$i')),
+      ];
+      for (var i = 1; i < 5; i++) {
+        expect(row1[i].top, closeTo(row1[0].top, .5),
+            reason: '第 ${i + 1} 个应与第 1 个同一行');
+        expect(row1[i].left, greaterThan(row1[i - 1].left),
+            reason: '第 ${i + 1} 个应在第 $i 个右侧');
+      }
+      final r5 = tester.getRect(find.text('测试源5'));
+      expect(r5.top, greaterThan(row1[0].top), reason: '第 6 个应在下一行');
+      expect(r5.left, closeTo(row1[0].left, .5), reason: '第 6 个应回到第 1 列');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('宽屏（1000 dp）三列：折叠显示 9 个（3 行 × 3 列），第 10 个不出现',
+        (tester) async {
+      installSources(18);
+      await pumpPage(tester, size: const Size(1000, 900));
+
+      // ⚠️ 这条是上面那个口径 bug 的回归护栏：`ceil(976 / 332)` = 3 列
+      // （分母含 12 的列间距）。旧写法 `ceil(976 / 320)` = 4 列 ⇒ 会显示 12 个、
+      // 但栅格实际只排 3 列 ⇒ 高度少算一行、第 4 行被裁一半。
+      expect(renderedCount(tester), 9, reason: '3 列 × 3 行 = 9 个');
+      expect(sectionHeight(tester), expectedCollapsedHeight(3),
+          reason: '高度 3 行；若按 4 列算会错成"3 行 = 12 个但只排得下 9 个"');
+      expect(find.text('测试源8'), findsOneWidget, reason: '最后一个可见的是第 3 行第 3 列');
+      expect(find.text('测试源9'), findsNothing, reason: '第 10 个属于第 4 行，收起态不构建');
+
+      // 真机量出的列 x（58 / 387.3 / 716.7）证明是 3 列。
+      final r0 = tester.getRect(find.text('测试源0'));
+      final r3 = tester.getRect(find.text('测试源3'));
+      expect(r3.top, greaterThan(r0.top), reason: '第 4 个换行 ⇒ 不是 4 列');
+      expect(tester.takeException(), isNull);
+    });
+
+    // ── 口径用例：直接验算法，不依赖渲染 ────────────────────────────────────
+    //
+    // 上面几条靠 420/1000 两个宽度覆盖；列数在 320 边界附近还有一组"扣不扣
+    // 内边距会改变结果"的宽度（见下面第一条），那种宽度在整页 UI 用例里很难
+    // 造出来（还要避开顶栏/抽屉的约束），所以单独钉算法。
+    group('列数 / 行数口径', () {
+      final layout = MainFavoritesPage.debugNetworkSourcesCollapsedLayout;
+
+      test('3 行是行不是源：同一源数下，列数越多收起态显示的源越多', () {
+        // 18 个源：两列 6 个、三列 9 个、五列 15 个 —— 都是 3 行。
+        expect(layout.visibleCount(420, 18), 6, reason: '两列 × 3 行');
+        expect(layout.visibleCount(1000, 18), 9, reason: '三列 × 3 行');
+        expect(layout.visibleCount(1400, 18), 15, reason: '五列 × 3 行');
+        expect(layout.rows(420, 18), 3);
+        expect(layout.rows(1000, 18), 3);
+        expect(layout.rows(1400, 18), 3);
+        expect(MainFavoritesPage.debugNetworkSourcesCollapsedMaxRows, 3);
+      });
+
+      test('列数按**扣内边距后**的宽度算，且分母含列间距（与栅格逐字一致）', () {
+        // `SliverGridDelegateWithMaxCrossAxisExtent` 的真实公式是
+        //   ceil(crossAxisExtent / (maxCrossAxisExtent + crossAxisSpacing))
+        // 即分母 320 + 12 = 332，**不是** 320。
+        //
+        // 历史 bug（本轮实测抓到）：分母漏掉间距、且用未扣内边距的宽度，
+        // 在 1000 dp 宽屏上算出 4 列，栅格实际只排 3 列（真机量出 x =
+        // 58 / 387.3 / 716.7）⇒ 高度按 4 列算成 3 行、栅格要 4 行 ⇒ 第 4 行被裁。
+
+        // ① 扣内边距且分母含间距：356 - 24 = 332，整除 332 ⇒ 1 列；357 才 2 列。
+        expect(layout.columns(356), 1,
+            reason: '356 - 24 = 332，ceil(332/332) = 1');
+        expect(layout.columns(357), 2, reason: '333 / 332 向上取整 = 2 列');
+        // ② 连续区间：恰好整除时仍是较小列数，多 1 dp 才进下一档。
+        expect(layout.columns(687), 2, reason: '663 / 332 = 1.99 ⇒ 2 列');
+        expect(layout.columns(688), 2, reason: '664 / 332 = 2.0 整除 ⇒ 仍 2 列');
+        expect(layout.columns(689), 3, reason: '665 / 332 = 2.003 ⇒ 3 列');
+        // ③ 三个真实宽度的对账（与真机量出的条目 x 坐标一致）。
+        expect(layout.columns(420), 2, reason: '手机竖屏 396 / 332 = 2 列');
+        expect(layout.columns(1000), 3, reason: '1000 dp 宽屏 976 / 332 = 3 列');
+        expect(layout.columns(1400), 5, reason: '1376 / 332 = 4.14 ⇒ 5 列');
+
+        // 1 列时 5 个源 = 5 行，但收起态封顶 3 行 ⇒ 只显示 3 个。
+        expect(layout.visibleCount(356, 5), 3, reason: '1 列时"3 行"就是 3 个源');
+        // 反向对照：若误算成 2 列，会以为 5 个源只需 3 行、全部显示。
+        // 两个口径在 356 上给出不同答案，这正是要钉住的分歧点。
+        expect(layout.visibleCount(420, 5), 5,
+            reason: '2 列时 5 个源 = 3 行，封顶后仍全显示（总数 5 才是上限）');
+      });
+
+      test('源数不足 3 行时不补空：行数按实际算', () {
+        expect(layout.rows(420, 0), 0, reason: '无源不占行');
+        expect(layout.rows(420, 1), 1);
+        expect(layout.rows(420, 2), 1, reason: '两列时 2 个源正好 1 行');
+        expect(layout.rows(420, 3), 2);
+        expect(layout.rows(420, 4), 2, reason: '两列时 4 个源 = 2 行');
+        expect(layout.rows(420, 6), 3);
+        expect(layout.rows(420, 7), 3, reason: '7 个源也是 4 行，但封顶 3');
+        expect(layout.visibleCount(420, 7), 6, reason: '封顶后只显示 6 个');
+      });
+
+      test('极端宽度不会算出病态列数，也不会除零', () {
+        expect(layout.columns(0), 1, reason: '宽度为 0 时不能崩，回落到 1 列');
+        expect(layout.columns(10), 1, reason: '比内边距还窄时也回落到 1 列');
+        expect(layout.columns(-500), 1, reason: '负宽度（约束异常）也不能崩');
+        expect(layout.columns(double.infinity), 1, reason: '非有限宽度回落到 1 列');
+        // 超宽屏不设人为上限，只跟公式走：7976 / 332 = 24.02 ⇒ 25 列。
+        // （栅格自己就是这个列数，跟着它走才不会错位。）
+        expect(layout.columns(8000), 25);
+      });
+    });
+  });
 }
 

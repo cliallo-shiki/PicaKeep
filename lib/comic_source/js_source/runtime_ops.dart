@@ -132,6 +132,60 @@ extension JsSourceRuntimeOps on JsSourceRuntime {
     }
   }
 
+  /// 取一批页面预览缩略图（`comic.loadThumbnails(id, next)`）。
+  ///
+  /// 对应 venera `parser.dart:1096` 的：
+  /// ```js
+  /// ComicSource.sources[key].comic.loadThumbnails(id, next)
+  ///   → { thumbnails: string[], next?: string }
+  /// ```
+  ///
+  /// ## 与 `detail()` 里的 `thumbnails` 的关系
+  ///
+  /// `comic.loadInfo` 可能自带一批 `thumbnails`（见 [JsComicDetail.thumbnails]），
+  /// 通常只是首屏那几张；剩下的靠本方法带 `next` 游标续取，直到 `next == null`。
+  /// 源没实现本方法时返回 null（而不是空页）——调用方据此判断「源不支持分页」，
+  /// 与「这一页确实没有更多」（`next == null` 的空页）区分开。
+  ///
+  /// ## 返回 null 的两种含义（调用方要分清）
+  ///
+  /// 1. 源没实现 `comic.loadThumbnails` → **能力不存在**。调用方应先用
+  ///    `host.hasPath` 探测，根本不该走到这里；
+  /// 2. 实现了但调用/解析失败 → **真实失败**。
+  ///
+  /// 对第 2 种，调用方**不能**当成「到底了」：预览区会停在一屏空白上，用户既
+  /// 看不到错误也没有重试入口，只能看到一个「加载完成了但没内容」的假象。
+  /// 所以这里失败**抛错**（保留 warning 日志），由 `BoundedComicPreview` 显示
+  /// 错误 + 重试。
+  Future<JsThumbnailsPage?> thumbnails(
+    String comicId, {
+    String? next,
+  }) async {
+    beginOperation();
+    if (!host.hasPath('__jsSource', 'comic.loadThumbnails')) return null;
+    try {
+      final raw = await _call(() => host.callPath(
+          '__jsSource', 'comic.loadThumbnails', [comicId, next]));
+      // venera 侧必然返回 `{thumbnails: [...], next?}`。不是 Map、没有数组本体
+      // 都说明源返回值不符合 `loadThumbnails` 契约 → 真实失败，抛。
+      final map = _asMap(raw);
+      if (map == null || map['thumbnails'] is! List) {
+        Log.warning('JS源', '$jsKey 的 loadThumbnails 返回形态无效（next=$next）');
+        throw StateError('预览分页返回形态无效');
+      }
+      // venera 的 Res 形态：数组本体在 `thumbnails`，游标在 `next`。
+      final list = map['thumbnails'] as List;
+      return JsThumbnailsPage(
+        thumbnails: [for (final item in list) '$item'],
+        next: _nonEmptyString(map['next']),
+      );
+    } catch (error, stack) {
+      Log.warning('JS源', '$jsKey 取预览缩略图失败（next=$next）：$error\n$stack');
+      if (error is StateError) rethrow;
+      throw StateError('预览分页加载失败');
+    }
+  }
+
   /// 加载一张图片的原始字节。防盗链站点（实测 manhuagui 的 hamreus 图床）裸 URL
   /// 返回 403，必须带上源 `comic.onImageLoad` 声明的 headers（通常是 Referer）；
   /// 补头后实测 200 / 195210 字节 / 真实 WebP。走宿主 Network 而非图片库 HTTP：
@@ -316,6 +370,12 @@ Future<Object?> _call(Object? Function() invoke) =>
     Future<Object?>.sync(invoke);
 
 Map<dynamic, dynamic>? _asMap(Object? v) => v is Map ? v : null;
+
+/// 归一成「非空字符串或 null」：源把游标写成 `''` / `0` / `null` 都表示没有下一页。
+String? _nonEmptyString(Object? v) {
+  final text = v?.toString() ?? '';
+  return text.isEmpty ? null : text;
+}
 
 int? _asInt(Object? v) {
   if (v is int) return v;

@@ -22,6 +22,49 @@ const Set<String> builtInR18ComicSourceKeys = <String>{
   'nhentai',
 };
 
+/// 「打开收藏条目时的源优先度」设置槽（138，收藏与查询段，2026-12-11 登记）。
+///
+/// 存 [SourceOpenPriority.storageValue]：`'0'` = 内置源优先（默认），`'1'` = JS 源
+/// 优先。它只决定「同一站点同时有内置源与 JS 源时先试哪个」，不改变任何来源本身
+/// 是否可用，也不影响本地下载优先、Pixiv 详情路径与声明式源的安装身份校验。
+///
+/// 为什么放这里而不是另开业务文件：设置页是 `settings_page.dart` 的 part 文件
+/// （part 不能自带 import），该库已经 import 本文件；而候选链同样需要「内置源
+/// 清单 / R18 清单 / 优先度」这三份数据，来源侧设置集中在本文件最不容易漂移。
+const int sourceOpenPrioritySettingIndex = 138;
+
+/// 收藏条目打开时先试哪种源实现。
+///
+/// 只影响顺序，不影响「能不能用」：两个方向都会尝试，全部不可用时才提示。
+enum SourceOpenPriority {
+  /// 先试内置源（默认）。内置源被 R18 开关隐藏 / 手动停用 / 不存在实现时
+  /// 再试同站点的 JS 源。
+  builtInFirst,
+
+  /// 先试 JS 源（含声明式源），不可用时再试内置源。
+  jsFirst;
+
+  /// 从设置槽原值解析。
+  ///
+  /// 空串 / 未知值一律回落默认档：138 在旧盘里是空哨兵（预留位），升级后不能
+  /// 因为一个非法字符就把优先度判成 JS 优先。
+  static SourceOpenPriority fromStorage(String? raw) =>
+      raw == '1' ? SourceOpenPriority.jsFirst : SourceOpenPriority.builtInFirst;
+
+  /// 写回设置槽的稳定字符串。
+  ///
+  /// 不要直接存枚举名：将来改枚举名会让所有旧盘失效。
+  String get storageValue => this == SourceOpenPriority.jsFirst ? '1' : '0';
+}
+
+/// 读当前源优先度；`settings` 短于槽位（极端启动路径 / 旧盘）时按默认档。
+SourceOpenPriority sourceOpenPriorityFromSettings(List<String> settings) =>
+    SourceOpenPriority.fromStorage(
+      sourceOpenPrioritySettingIndex < settings.length
+          ? settings[sourceOpenPrioritySettingIndex]
+          : null,
+    );
+
 class ComicSourceSettings {
   ComicSourceSettings({
     Map<String, bool>? enabled,

@@ -29,8 +29,19 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(ComicSourcesSettings),findsOneWidget);
         expect(find.text('默认搜索源'),findsOneWidget);
+        // 101 计划起页面顶部是 venera 的完整添加区（标题 + URL 输入 + 四个按钮），
+        // 320dp × 1.8 倍字号下它自己就占掉大半屏，内置源自然落在首屏之外——
+        // 这是**预期**的版式，不是溢出：断言顶部块完整存在即可。
+        expect(find.text('添加自定源'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
         expect(tester.takeException(),isNull);
+        // 先滚到内置源再点。用 `ListView` 定位外层列表：页面上还有下拉框等其它
+        // 可滚动容器（`Scrollable` 计数 3），`tester.drag` 打在文字上时可能落到
+        // 不关心纵向位移的那个容器里，滚不动。
+        await tester.drag(find.byType(ListView), const Offset(0, -600));
+        await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('Picacg').last);
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Picacg').last);
         await tester.pumpAndSettle();
         expect(find.text('搜索及分类默认排序'),findsOneWidget);

@@ -8,8 +8,9 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 // type ↔ sourceKey 的统一解析（含 JS 源两种落库形态）；页面层不自己维护哈希表。
 import 'package:picakeep/foundation/comic_source_type_registry.dart';
-// JS 源 key 前缀（`custom_js_`）的唯一定义处。
-import 'package:picakeep/comic_source/js_source/lookup.dart';
+// 候选链（收藏 / 历史两条打开链路共用）：纯计算，不读设置——设置由调用方传入。
+// 内置源清单 / R18 清单 / 「源打开优先度」也都在它依赖的 `comic_source_settings.dart`。
+import 'package:picakeep/foundation/source_open_candidates.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/foundation/declarative_identity.dart';
@@ -101,8 +102,16 @@ class FavoriteOpenLocal extends FavoriteOpenTarget {
 
 /// 本地未命中：降级到在线详情页。
 class FavoriteOpenOnline extends FavoriteOpenTarget {
-  const FavoriteOpenOnline(this.page);
+  const FavoriteOpenOnline(this.page, {this.notice});
+
   final Widget page;
+
+  /// 打开成功但需要补一条轻提示的说明（如 R18 开关未打开、已改用 JS 源）。
+  ///
+  /// 只用于「内容相关」的降级提醒；普通降级（JS 未装 → 内置源兜底）不提示，
+  /// 用户不关心后台选了哪个源。文案由 [OpenFavoriteComicHelper] 生成，投递由
+  /// 打开方在新路由里完成（见 `_FavoriteOpenNoticeScope`）。
+  final String? notice;
 }
 
 /// 既没有本地资源、也无法确定在线来源（无网络层的源 / id 形态不可用）。
@@ -117,6 +126,17 @@ class OnlineTargetSpec {
   final FavoriteType kind;
   final String id;
 }
+
+/// 候选实现属于哪一类源；失败文案与「该去哪个设置开关」都按它区分。
+///
+/// 候选链的核心模型与构造逻辑在 `foundation/source_open_candidates.dart`：
+/// 收藏与历史两条打开链路的语义完全一致，各写一份必然分叉（历史侧曾经写死
+/// 「hitomi 本版本没有该来源」，而收藏侧能降级）。这里只保留别名，避免本文件
+/// 大面积重命名，也避免第二个真相。
+typedef FavoriteOpenCandidateKind = SourceOpenCandidateKind;
+
+/// 收藏条目打开时的一个候选实现（模型见 [SourceOpenCandidate]）。
+typedef FavoriteOpenCandidate = SourceOpenCandidate;
 
 /// 判断 [target]（`FavoriteItem.target`）能否请求对应源的详情。
 ///
@@ -463,8 +483,18 @@ class OpenFavoriteComicHelper {
     if (identical(feedbackContext, context)) feedbackContext = null;
   }
 
+  /// 测试接缝：替换本地下载查询结果（生产环境为 null，走真实本地库 / 下载库）。
+  ///
+  /// 只用于验证「本地命中时优先本地、候选链完全不参与」这条不可破坏的契约；
+  /// 真实路径的两次查询与异常吞掉逻辑保持不变。
+  @visibleForTesting
+  static Future<DownloadedItem?> Function(FavoriteItem comic)?
+      debugResolveDownloadedItemOverride;
+
   static Future<DownloadedItem?> _resolveDownloadedItem(
       FavoriteItem comic) async {
+    final override = debugResolveDownloadedItemOverride;
+    if (override != null) return override(comic);
     final candidates = comic.candidateDownloadIds();
     try {
       final localItem =
@@ -487,134 +517,191 @@ class OpenFavoriteComicHelper {
     return await dm.getComicOrNullFromCandidates(candidates);
   }
 
-  /// 把自定义/JS 源的 sourceKey 归一成「裸源 key」。
-  ///
-  /// 为什么不能直接比：
-  /// - venera 导入落库的收藏 type 是 `'custom_<源key>'.hashCode`（`custom_wnacg`），
-  ///   而运行期 `ComicSource.key` 是 `custom_js_<源key>`（`custom_js_wnacg`）——
-  ///   两者哈希必然不等，直接比 `key.hashCode == type` 会让「绅士漫画」这类
-  ///   JS 源收藏全部落进「暂不支持在线打开」；
-  /// - 声明式自定义源的 key 形如 `custom_xxx`，本来就相等，归一后同样能匹配。
-  ///
-  /// 这里用 [jsKeyOfSourceKey] 而不是自己写前缀判断：前缀字面量只在该文件定义，
-  /// 两处各写一份迟早分叉。
-  static String _normalizeCustomSourceKey(String sourceKey) {
-    final jsKey = jsKeyOfSourceKey(sourceKey) ?? sourceKey;
-    return ComicSourceTypeRegistry.normalizeSourceKey(jsKey);
-  }
+  /// 声明式/自定源的固定失败文案（与改造前逐字一致，别改字）。
+  static const String _declarativeDisabledReason = '收藏所属源已停用；本地资料仍可使用';
+  static const String _declarativeIdentityMismatchReason =
+      '原安装身份已不可用；同名新安装不能接管此收藏';
+  static const String _unsupportedOpenReason = '该条目没有本地下载，且其来源暂不支持在线打开';
 
-  /// 按「收藏条目的 type」找到它所属的自定义/JS 源并构造在线详情页。
+  /// 返回收藏条目的「打开候选链」（含不可用候选，带原因）。
   ///
-  /// 返回 null 表示这条收藏不属于任何自定义/JS 源（内置源），调用方继续走
-  /// 内置源的在线目标解析。返回 [FavoriteOpenUnavailable] 表示找到了源但当前
-  /// 不能用（停用 / 安装身份不匹配），原因直接给用户。
-  ///
-  /// **匹配一律按归一后的「裸源 key」**，不按 hashCode 相等：
-  /// - 落库形态是 `'custom_<源key>'.hashCode`（venera 导入），运行期
-  ///   `ComicSource.key` 是 `custom_js_<源key>`；两者 hashCode 必然不等，
-  ///   按 hashCode 比会让「绅士漫画」这类 JS 源收藏全部落进「暂不支持在线打开」；
-  /// - 4 个历史别名（copy_manga / Komiic / ikmmh / baozi）也是同一种情况。
-  ///
-  /// 归一后仍有歧义时**不猜**：两遍匹配，第二遍要求「hashCode 也对得上」。
-  /// 例如导入侧遇到 hashCode 撞上已占用枚举值时会写成 `custom_<key>_2`
-  /// （见 `user_data_transfer_venera.dart` 的 `_occupiedRepoTypeKeys`），
-  /// 归一后得到 `key_2`，与任何真实源都对不上——那种条目宁可给「未安装」提示，
-  /// 也不能打开**别的源**的作品。
-  static FavoriteOpenTarget? _resolveCustomSource(FavoriteItem comic) {
-    final declaredKey = ComicSourceTypeRegistry.sourceKeyOf(
-        SourceTypeDomain.favorite, comic.type.key);
-    if (declaredKey == null) return null;
-    final wanted = _normalizeCustomSourceKey(declaredKey);
-    // 两遍匹配：
-    // 1. 归一 key 命中 → 直接用。这是正常路径：声明式 `custom_xxx`、JS 源
-    //    `custom_js_xxx`、venera 落库的 `custom_xxx` 哈希归一后都相等。
-    // 2. 归一 key 命中但该 type **不是**这个源的落库形态 → 视为「同名的另一个源」，
-    //    不打开（导入侧在 hashCode 撞上已占用枚举值时会写成 `custom_<key>_2`，
-    //    归一后是 `key_2`，仍可能撞上一个真实源的归一 key）。
-    for (final source in ComicSource.sources) {
-      if (_normalizeCustomSourceKey(source.key) != wanted) continue;
-      if (!_sourceDeclaresType(source, comic.type.key)) continue;
-      return _buildCustomSourceTarget(comic, source);
+  /// 构造逻辑在 [buildSourceOpenCandidates]（收藏 / 历史共用），这里只负责把
+  /// **收藏域**与当前设置传进去：
+  /// - domain 必须是 [SourceTypeDomain.favorite]：收藏与历史枚举值编号不同
+  ///   （收藏 8 = komiic，历史 8 = pixiv），传错域会把条目送到别的源；
+  /// - 设置传 `appdata.settings`（读优先度与 R18 可见性），构造本身保持纯函数。
+  static List<FavoriteOpenCandidate> buildOpenCandidates(FavoriteItem comic) =>
+      buildSourceOpenCandidates(
+        domain: SourceTypeDomain.favorite,
+        typeValue: comic.type.key,
+        sources: ComicSource.sources,
+        settings: appdata.settings,
+      );
+
+  /// 尝试一个候选：成功返回 [FavoriteOpenOnline]，否则给出可直接展示的失败原因。
+  static FavoriteOpenTarget _tryOpenCandidate(
+      FavoriteOpenCandidate candidate, FavoriteItem comic) {
+    if (candidate.isBuiltIn) {
+      // 内置源仍走改造前的「target 校验 + 详情页构造」：ehentai 的完整画廊链接
+      // 校验、jm/nhentai 的纯数字校验都在里面，另开一条路会把校验丢掉。
+      //
+      // ⚠️ 用候选源反查出的内置枚举值，而不是 `comic.type`：自定义/JS 收藏的
+      // type 是 `key.hashCode`，直接喂给 [resolveOnlineTargetSpec] 会一律判
+      // 「标识不可用」，JS → 内置的降级方向就永远走不通。
+      final builtInTypeKey = ComicSourceTypeRegistry.builtinTypeOf(
+          SourceTypeDomain.favorite, candidate.sourceKey);
+      return _resolveBuiltInTarget(
+        comic,
+        builtInType:
+            builtInTypeKey == null ? null : FavoriteType(builtInTypeKey),
+      );
     }
-    // 反查到了来源却找不到已注册的源：说明这个源已被卸载。照实说明比落进
-    // 内置源的兜底文案（「其来源暂不支持在线打开」）更有用——后者会让用户
-    // 以为源不支持，而不是「源被卸掉了」。
-    final displayName = ComicSourceTypeRegistry.normalizeSourceKey(declaredKey);
-    return FavoriteOpenUnavailable('收藏所属来源「$displayName」未安装或已卸载；本地资料仍可使用');
+    final source = ComicSource.find(candidate.sourceKey);
+    if (source == null) {
+      return FavoriteOpenUnavailable('${candidate.label}未安装');
+    }
+    return _buildCustomSourceTarget(comic, source, candidate);
   }
 
-  /// [type] 是否属于 [source] 的落库形态（`custom_<key>` / `custom_js_<key>` / 裸 key）。
+  /// 由命中的自定源构造在线详情页（含停用 / 安装身份 / 无详情构造器三种失败）。
   ///
-  /// 只用于消歧，不做主判定：主判定是归一 key 相等。两种 `custom_*` 形态都要认，
-  /// 因为导入侧写 `custom_<key>`、运行期注册的是 `custom_js_<key>`。
-  static bool _sourceDeclaresType(ComicSource source, int type) {
-    const prefix = 'custom_';
-    const jsPrefix = 'custom_js_';
-    final bare = _normalizeCustomSourceKey(source.key);
-    return '$prefix$bare'.hashCode == type ||
-        '$jsPrefix$bare'.hashCode == type ||
-        source.key.hashCode == type;
-  }
-
-  /// 由命中的源构造在线详情页（含停用 / 安装身份 / 无详情构造器三种失败）。
+  /// **声明式源的安装身份校验必须保留**：`declarative:` 引用里带 installationId，
+  /// 同名重装后 installationId 已变，旧收藏不能被新安装接管（宁可不打开也不猜）。
   static FavoriteOpenTarget _buildCustomSourceTarget(
-      FavoriteItem comic, ComicSource source) {
+      FavoriteItem comic, ComicSource source, FavoriteOpenCandidate candidate) {
     if (!source.isEnabled) {
-      return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
+      return FavoriteOpenUnavailable(
+          candidate.kind == FavoriteOpenCandidateKind.js
+              ? 'JS 源「${source.name}」已停用'
+              : _declarativeDisabledReason);
     }
     final declared = parseDeclarativeReference(comic.target);
     if (declared != null &&
         DeclarativeSources.runtimes[source.key]?.installationId !=
             declared.installationId) {
-      return const FavoriteOpenUnavailable('原安装身份已不可用；同名新安装不能接管此收藏');
+      return const FavoriteOpenUnavailable(_declarativeIdentityMismatchReason);
     }
     final builder = source.comicPageBuilder;
     if (builder == null) {
-      return const FavoriteOpenUnavailable('该条目没有本地下载，且其来源暂不支持在线打开');
+      return const FavoriteOpenUnavailable(_unsupportedOpenReason);
     }
-    return FavoriteOpenOnline(builder(CustomComic(
-        comic.name,
-        comic.author,
-        comic.coverPath,
-        declared?.comicId ?? comic.target,
-        comic.tags,
-        '',
-        source.key)));
+    final id = declared?.comicId ??
+        (candidate.kind == FavoriteOpenCandidateKind.js
+            ? _jsComicIdOf(comic.target)
+            : comic.target);
+    return FavoriteOpenOnline(builder(CustomComic(comic.name, comic.author,
+        comic.coverPath, id, comic.tags, '', source.key)));
   }
 
-  /// 解析打开目标：本地优先，本地没有则降级到在线详情页。
+  /// 剥掉应用内 JS 收藏 target 的 `js:<带前缀 sourceKey>:` 包装，取裸作品 id。
   ///
-  /// **这是本计划的核心分支**：原实现"找不到本地就直接失败"，导致网络来源条目
-  /// 点击无反应；现在改为按源打开在线详情页。本地命中时的行为一字未改。
+  /// 应用内从 JS 详情页收藏时 target 写成 `js:custom_js_<key>:<作品id>`
+  /// （见 `pages/online_comic/js_comic_page.dart` 的 `_favoriteItem`）；
+  /// `JsComicPage` 最终调源的 `comic.loadInfo(comicId)`，只认裸作品 id。
+  /// 与 `foundation/local_favorites.dart` 的 `_normalizeJsFavoriteTarget` 同形态：
+  /// 那边拼下载 id 候选、这边造详情页，两处都依赖这层包装的存在，不能单方面改。
+  static String _jsComicIdOf(String target) {
+    final trimmed = target.trim();
+    if (!trimmed.startsWith('js:')) return trimmed;
+    final second = trimmed.indexOf(':', 3);
+    if (second < 0 || second == trimmed.length - 1) return trimmed;
+    return trimmed.substring(second + 1).trim();
+  }
+
+  /// 内置源在线目标解析（改造前的唯一路径，文案逐字保留）。
+  ///
+  /// [builtInType] 供「自定义/JS 收藏降级到内置源」时指定站点的内置枚举值：
+  /// 收藏 type 是 `key.hashCode`，只有换成内置枚举（如 2 = jm）才能通过
+  /// [resolveOnlineTargetSpec] 的标识校验。为 null 时按收藏自身 type（原行为）。
+  static FavoriteOpenTarget _resolveBuiltInTarget(FavoriteItem comic,
+      {FavoriteType? builtInType}) {
+    final type = builtInType ?? comic.type;
+    // JS 收藏的 target 可能带 `js:<带前缀 key>:` 包装；内置源只认裸作品 id。
+    // 非 JS target 原样返回，行为与改造前一致。
+    final target = _jsComicIdOf(comic.target);
+    final spec = resolveOnlineTargetSpec(target, type);
+    if (spec == null) {
+      return FavoriteOpenUnavailable(
+        type == FavoriteType.jm ||
+                type == FavoriteType.nhentai ||
+                type == FavoriteType.picacg ||
+                type == FavoriteType.ehentai ||
+                type == FavoriteType.pixiv ||
+                isSameFavoriteSource(type, FavoriteType.komiic)
+            ? '该条目没有本地下载，且在线标识不可用'
+            : _unsupportedOpenReason,
+      );
+    }
+    final page = buildOnlineComicPage(spec);
+    if (page == null) {
+      return const FavoriteOpenUnavailable(_unsupportedOpenReason);
+    }
+    return FavoriteOpenOnline(page);
+  }
+
+  /// R18 开关未打开、内置源被隐藏却由其它源打开成功时的提示文案。
+  ///
+  /// 必须写明「开关在哪」：用户看到的只是「内置源不可用」的表象，不给路径只能猜。
+  static String _r18FallbackNotice(
+          FavoriteOpenCandidate blocked, FavoriteOpenCandidate opened) =>
+      'R18 开关未打开，内置源「${blocked.displayName}」不可用，'
+      '已改用 ${opened.label} 打开；'
+      '到「设置 → 浏览」开启「R18（18+）内置源」';
+
+  /// 解析打开目标：本地优先；本地没有则按候选链依次尝试内置源 / JS 源。
+  ///
+  /// 顺序（**不可调整**）：
+  /// 1. 本地下载命中 → 直接开本地（本地优先是产品契约，候选链一行都不参与）；
+  /// 2. 候选链：按优先度设置排序逐个尝试，不可用的候选把原因攒起来；
+  /// 3. 全部失败 → 用 `；` 合并**所有**原因（用户一次就能看到为什么都不行）；
+  /// 4. 一个候选都没有（未知 type / 源卸载且反查不到 key）→ 退回改造前的内置源
+  ///    解析与原文案，保持既有行为。
+  ///
+  /// **双向降级**：内置源不可用（R18 隐藏 / 手动停用 / 无实现 / target 不可用）
+  /// 时试 JS 源；JS 源不可用（未安装 / 停用）时试内置源。两边都可用时按优先度。
   static Future<FavoriteOpenTarget> resolveOpenTarget(
       FavoriteItem comic) async {
     final local = await _resolveDownloadedItem(comic);
     if (local != null) {
       return FavoriteOpenLocal(local);
     }
-    // 自定义/JS 源优先按「归一源 key」匹配（落库的 `custom_<key>` 与运行期的
-    // `custom_js_<key>` 哈希不等，直接比 hashCode 会把 JS 源收藏判成「不支持」）。
-    // 返回 null 说明这条收藏不属于任何自定义/JS 源，继续按内置源解析。
-    final customSource = _resolveCustomSource(comic);
-    if (customSource != null) return customSource;
-    final spec = resolveOnlineTargetSpec(comic.target, comic.type);
-    if (spec == null) {
-      return FavoriteOpenUnavailable(
-        comic.type == FavoriteType.jm ||
-                comic.type == FavoriteType.nhentai ||
-                comic.type == FavoriteType.picacg ||
-                comic.type == FavoriteType.ehentai ||
-                comic.type == FavoriteType.pixiv ||
-                isSameFavoriteSource(comic.type, FavoriteType.komiic)
-            ? '该条目没有本地下载，且在线标识不可用'
-            : '该条目没有本地下载，且其来源暂不支持在线打开',
-      );
+
+    final candidates = buildOpenCandidates(comic);
+    if (candidates.isEmpty) return _resolveBuiltInTarget(comic);
+
+    final failures = <String>[];
+    FavoriteOpenCandidate? r18BlockedBuiltIn;
+    for (final candidate in candidates) {
+      final unavailableReason = candidate.unavailableReason;
+      if (unavailableReason != null) {
+        failures.add(unavailableReason);
+        if (candidate.r18Blocked) {
+          r18BlockedBuiltIn ??= candidate;
+        }
+        continue;
+      }
+      final result = _tryOpenCandidate(candidate, comic);
+      if (result is FavoriteOpenOnline) {
+        // R18 降级成功也要提示：用户明确要求「内置源被 R18 隐藏而改用 JS 源
+        // 打开时，仍要提示开关未打开」，因为这关系到内容是否处于完整状态。
+        if (!candidate.isBuiltIn && r18BlockedBuiltIn != null) {
+          return FavoriteOpenOnline(
+            result.page,
+            notice: _r18FallbackNotice(r18BlockedBuiltIn, candidate),
+          );
+        }
+        return result;
+      }
+      if (result is FavoriteOpenUnavailable) {
+        failures.add(result.reason);
+      }
     }
-    final page = buildOnlineComicPage(spec);
-    if (page == null) {
-      return const FavoriteOpenUnavailable('该条目没有本地下载，且其来源暂不支持在线打开');
+    if (failures.isNotEmpty) {
+      return FavoriteOpenUnavailable(failures.join('；'));
     }
-    return FavoriteOpenOnline(page);
+    // 候选全部「已尝试但没返回结果」属于异常态（当前实现不会发生）：
+    // 与其静默失败，退回改造前的解析给用户一条明确文案。
+    return _resolveBuiltInTarget(comic);
   }
 
   /// 显示失败/降级提示。
@@ -674,14 +761,28 @@ class OpenFavoriteComicHelper {
       switch (target) {
         case FavoriteOpenLocal(:final item):
           App.pushInner(() => LocalComicDetailPage(comic: item));
-        case FavoriteOpenOnline(:final page):
-          App.pushInner(() => page);
+        case FavoriteOpenOnline(:final page, :final notice):
+          _pushOnlinePage(page, notice);
         case FavoriteOpenUnavailable(:final reason):
           _notify(reason, status: OperationFeedbackStatus.failed);
       }
     } catch (e) {
       _notify('打开失败: $e', status: OperationFeedbackStatus.failed);
     }
+  }
+
+  /// 打开在线详情页；有 [notice] 时在新路由内补一条轻提示。
+  ///
+  /// 为什么不在 push 前调 `_notify`：收藏页反馈宿主绑定在收藏路由上，push 之后
+  /// 该路由不再 `isCurrent`（`operation_feedback` 的宿主会在 100ms 内 dispose），
+  /// 且 Overlay 条目会被新路由盖住。所以把提示交给新路由自身投递（见
+  /// `_FavoriteOpenNoticeScope`），既不阻塞打开，又保证提示真的看得见。
+  static void _pushOnlinePage(Widget page, String? notice) {
+    App.pushInner(
+        () => notice == null ? page : _FavoriteOpenNoticeScope(
+              page: page,
+              notice: notice,
+            ));
   }
 
   /// 阅读条目：本地命中则读本地（原行为）；本地未命中时**与点击一致**地进入
@@ -700,11 +801,11 @@ class OpenFavoriteComicHelper {
             legacyTargets: comic.candidateDownloadIds(),
           );
           await item.read();
-        case FavoriteOpenOnline(:final page):
+        case FavoriteOpenOnline(:final page, :final notice):
           if (comic.type == FavoriteType.pixiv) {
             await open(comic, entries: entries, folderName: folderName);
           } else {
-            App.pushInner(() => page);
+            _pushOnlinePage(page, notice);
           }
         case FavoriteOpenUnavailable(:final reason):
           _notify(reason, status: OperationFeedbackStatus.failed);
@@ -713,6 +814,47 @@ class OpenFavoriteComicHelper {
       _notify('打开失败: $e', status: OperationFeedbackStatus.failed);
     }
   }
+}
+
+/// 打开在线详情页后补一条轻提示（如 R18 开关未打开、已改用 JS 源打开）。
+///
+/// 只在**新路由内部**首帧后投递：`showOperationFeedback` 的宿主按 `ModalRoute`
+/// 归属，用收藏页的 context 在 push 之后发会被立即 dispose 且被新路由盖住；
+/// 这里用新路由自己的 context，宿主归属新路由，提示才能叠在新页面之上。
+///
+/// 不阻塞打开：投递放在 post-frame 回调里，`build` 仍只返回 [page]，布局零影响。
+/// 用户在首帧前退出（页面被销毁）时 `mounted == false`，直接跳过、不建任何
+/// Overlay 条目——不会留下泄漏的定时器或条目。
+class _FavoriteOpenNoticeScope extends StatefulWidget {
+  const _FavoriteOpenNoticeScope({required this.page, required this.notice});
+
+  final Widget page;
+  final String notice;
+
+  @override
+  State<_FavoriteOpenNoticeScope> createState() =>
+      _FavoriteOpenNoticeScopeState();
+}
+
+class _FavoriteOpenNoticeScopeState extends State<_FavoriteOpenNoticeScope> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showOperationFeedback(
+        context,
+        widget.notice,
+        kind: OperationFeedbackKind.localFavorite,
+        // partial = 警告样式（⚠）而不是成功图标：这是「降级成功但有提醒」，
+        // 不是纯成功；保留时长也比成功提示长（4s vs 2s）。
+        status: OperationFeedbackStatus.partial,
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.page;
 }
 
 class _FavoritePixivDetailEntry extends StatefulWidget {

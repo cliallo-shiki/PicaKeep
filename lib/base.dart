@@ -60,11 +60,11 @@ class Appdata {
 
   /// 本地标签点击后填入搜索框的内容：`'zh'` = 中文译文（默认），`'raw'` = 英文原文。
   ///
-  /// **不放进 `settings` 数组**：settings 是版本化布局（`kSettingsSlotCount = 231`），
+  /// **不放进 `settings` 数组**：settings 是版本化布局（`kSettingsSlotCount = 233`），
   /// 在尾部随意追加槽位会改变 live 长度、触发 `settings_layout_migration` 的永久
   /// 阻断（`liveSettings.length != kSettingsSlotCount`），并让导出/导入的布局判读
-  /// 失效。新增正式槽必须走一次布局版本变更（57 计划：227 → 231、版本章 `'2'`、
-  /// 扩展段 227..230 在 `settings_layout_map.dart` 登记），并同批更新本文件默认
+  /// 失效。新增正式槽必须走一次布局版本变更（108 计划：232 → 233、版本章 `'4'`、
+  /// 扩展段 227..232 在 `settings_layout_map.dart` 登记），并同批更新本文件默认
   /// 数组与三处归一化。这里沿用 [searchHistory] / [favoriteTags] 的「独立 prefs
   /// 字段」模式。
   String localTagClickMode = 'zh';
@@ -226,7 +226,7 @@ class Appdata {
     'local', //135 收藏页来源视图（原 112）
     'local', //136 图片收藏页来源视图（原 113）
     'type-content-source', //137 收藏查询显示字段顺序（favorite query display field order；原 173）
-    '', //138 预留：收藏与查询段（阶段二预留，owner 见 057 登记表）
+    '0', //138 sourceOpenPrioritySettingIndex 本地收藏打开时的源优先度：0=内置源优先（默认）/1=JS 源优先，见 foundation/comic_source_settings.dart（2026-12-11 从预留转正）
     '', //139 预留：收藏与查询段（阶段二预留，owner 见 057 登记表）
     '0', //140 historyOpenMode 历史记录点击打开方式：0=详情页优先（默认）/1=直接阅读/2=每次询问，见 foundation/history_open_mode.dart（原 178）
     '', //141 预留：历史与记录段（阶段二预留，owner 见 057 登记表）
@@ -314,11 +314,13 @@ class Appdata {
     '', //223 kSettingsGuideCompletionSlot 引导完成标记（18 计划 §6.5 约定落点，owner=引导实现计划；迁移时把 186 盘的 raw[185] 搬到这里，见 foundation/onboarding_settings.dart）（2026-12-09 按实际占用转正）
     '', //224 confirmPreference 漫画源管理「停用源/删源」的「不再提示」勾选（稳定 ASCII 键名，逗号分隔）；空串=全部照常提示，见 pages/settings/comic_sources_settings.dart（原「其他/系统」段预留，2026-12-09 按实际占用转正）
     '', //225 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
-    '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=旧 227 最终布局（必须升级），'2'=当前 231 布局
+    '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=旧 227 最终布局（必须升级），'2'=57 计划 231 布局（必须升级），'3'=101 计划 232 布局（必须升级），'4'=当前 233 布局
     '0', //227 operationQueueShowCounts 操作队列通知：计数行显示（默认关）
     '0', //228 operationQueueShowSingleText 操作队列通知：单条文案显示（默认关）
     '2000', //229 operationQueueCompletedRetentionMs 操作队列通知：完成停留毫秒（默认 2000）
     '0', //230 operationQueueBottomOffsetDp 操作队列通知：位置额外偏移 dp（默认 0）
+    '', //231 kSourceRepositoryUrlSettingIndex 源仓库地址（漫画源页「漫画源列表」/「检查更新」用的 index.json）；空串=venera 官方仓库，见 foundation/source_repository.dart（101 计划：布局 231→232、版本章 '2'→'3'）
+    '[]', //232 kCustomSourceOrderSettingIndex 自定源显示顺序（JS 源内部 key 的 JSON 数组，如 ["wnacg","jm"]）；空数组=按安装顺序，见 foundation/custom_source_order.dart（108 计划：布局 232→233、版本章 '3'→'4'）
   ];
 
   /// 当前设置数组的默认值（长度即“本版本完整数组”的长度）。
@@ -426,16 +428,16 @@ class Appdata {
     // ── 设置布局迁移必须是第一行（18 计划 §6.7 / §6.1 步骤 1.3 第 7 条）────
     //
     // 为什么必须早于下面一切步骤：
-    // * `_ensureCurrentSettingsLength()` 会把短盘补齐到 231 项，补齐后的盘面在
-    //   结构上「看起来就是 231 项」，**原始长度**这个唯一可靠判据被永久掩盖；
+    // * `_ensureCurrentSettingsLength()` 会把短盘补齐到 233 项，补齐后的盘面在
+    //   结构上「看起来就是 233 项」，**原始长度**这个唯一可靠判据被永久掩盖；
     // * `ensureSettingsReady()` 会恢复 pending 并可能写盘；
     // * 下面的读盘 / 归一化 / `updateSettings` 会把归一化结果写回。
     // 判读只允许看磁盘原始文件（依据见 `settings_layout_migration.dart` 顶部），
     // 所以布局准备必须早于读盘、补齐、归一化与任何写回。
     //
-    // 为什么必须采纳返回的 `settings`：返回值是迁移模块给出的 231 项最终数组，
+    // 为什么必须采纳返回的 `settings`：返回值是迁移模块给出的 233 项最终数组，
     // 全新安装时它的 226 已盖当前章。live 若不采纳，首次「缺盘」写盘会退回到
-    // live（226 = `''`）作为权威，落成「231 + 空章」——那正是下次启动会命中的
+    // live（226 = `''`）作为权威，落成「233 + 空章」——那正是下次启动会命中的
     // 阻断态（计划 §6.2 表第 7 行 / S6 / A2③）。这不是可选的优化，是把过渡章
     // 落到用户盘上的唯一路径。
     //
@@ -702,7 +704,7 @@ class Appdata {
     // 剩下 133–134 仍为预留。
     //
     // 这里从 `st`（**磁盘原值**）读、写进 `settings`：`st` 是布局迁移后的
-    // 231 项视图，`settings` 在赋值前是默认数组。所以在这条赋值**之前**，
+    // 233 项视图，`settings` 在赋值前是默认数组。所以在这条赋值**之前**，
     // `settings` 里还没有用户自己的策略，绝不能提前同步给调度器（见文件尾部
     // `_syncJmRecombineSchedule` 的调用位置）。
     settings[jmRecombineScheduleSettingIndex] =
@@ -1064,11 +1066,11 @@ class Appdata {
   bool readDataFromJson(Map<String, dynamic> json) {
     // ── 布局入口守卫（S6；计划 §6.1 步骤 1.3 第 6 条 / §6.3 步骤 2.4）─────
     //
-    // 为什么只接受「231 项 + 226 == 当前版本章」：
+    // 为什么只接受「233 项 + 226 == 当前版本章」：
     // * 该路径在生产链路没有调用方（机制 §8.8，仅测试保留旧契约），本计划
     //   **不为它接映射**。若放旧长度数组进来，下面的 `_ensureCurrentSettingsLength`
-    //   + 逐项覆盖会把旧 95..184 的值写进 231 数组的旧位置；一旦落盘就是
-    //   「231 + 空章」，下次冷启动直接命中阻断态（计划 §6.2 表第 7 行）。
+    //   + 逐项覆盖会把旧 95..184 的值写进 233 数组的旧位置；一旦落盘就是
+    //   「233 + 空章」，下次冷启动直接命中阻断态（计划 §6.2 表第 7 行）。
     // * 为什么不能在这里自动迁移：合法迁移只允许发生在 `readSettings` 第一行、
     //   对**磁盘原始数组**按「原始长度 + 226 章」判读（依据见
     //   `settings_layout_migration.dart` 顶部）。JSON 恢复路径的入参已经丢失
@@ -1086,7 +1088,7 @@ class Appdata {
       return false;
     }
     try {
-      // 守卫已保证是 231 项、全 String、226 为当前章；这里不再做 toString
+      // 守卫已保证是 233 项、全 String、226 为当前章；这里不再做 toString
       // 猜值（与迁移模块的磁盘判读口径一致）。
       final newSettings = List<String>.from(json["settings"] as List);
       final existingReaderPolicy =
@@ -1329,7 +1331,7 @@ class Appdata {
 /// `toString()` 猜值）→ 226 是 [kCurrentSettingsLayoutVersion]。
 ///
 /// **为什么不放宽旧长度 / 跨阶段章**：该路径不做映射（生产无调用方），放进来
-/// 就会把旧布局的值按旧位置写进 231 数组并落盘成「231 + 空章」；这正是计划
+/// 就会把旧布局的值按旧位置写进 233 数组并落盘成「233 + 空章」；这正是计划
 /// 要求守住的阻断态。若未来要启用该路径，必须复用迁移模块的同一张映射表与
 /// 同一套判读，不得在这里另写一份（计划 §6.3 步骤 2.4 末段）。
 String? _settingsLayoutInputRejection(Map<String, dynamic> json) {

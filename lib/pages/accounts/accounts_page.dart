@@ -14,9 +14,11 @@ import 'package:picakeep/components/source_entry.dart';
 import 'package:picakeep/components/source_settings_list.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/foundation/custom_source_order.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/network/eh_network/eh_site.dart';
 import 'package:picakeep/pages/settings/comic_sources_settings.dart';
+import 'package:picakeep/pages/settings/custom_source_order_page.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_mode_controller.dart';
@@ -91,10 +93,13 @@ final class _ModeRow extends _AccountRow {
 
 /// 分组标题（「内置源」/「自定源（N）」）。
 final class _GroupRow extends _AccountRow {
-  const _GroupRow({required this.label, this.count});
+  const _GroupRow({required this.label, this.count, this.onSort});
 
   final String label;
   final int? count;
+
+  /// 标题右侧排序按钮的回调；只有「自定源」组有（108 计划）。
+  final VoidCallback? onSort;
 }
 
 /// 一个内置源（[_AccountSourceTile]：账号块）。
@@ -168,7 +173,12 @@ const double _kModeRowExtent = 34 + 8;
 ///
 /// `SourceSectionHeader` 自带 `fromLTRB(16, 20, 16, 4)` 的留白，13 号正文行高约
 /// 18，合计约 42；取 44 留 2dp 余量（文字在行内贴顶放置，多出来的 2dp 落在下方）。
-const double _kGroupHeaderExtent = 44;
+///
+/// 自定源组的标题右侧多一个 40dp 排序按钮（108 计划），该形态是
+/// `fromLTRB(16, 8, 4, 4)` + 40dp 行高 = 52dp。两种形态都按这里**估算**：
+/// `_rowExtent` 只用于内容变化后的行锚定，差一行内的几 dp 不会影响阅读位置，
+/// 但改标题组件尺寸时仍必须同步这个数（否则锚点会偏）。
+const double _kGroupHeaderExtent = 52;
 
 /// 空态提示一行的高度（`top: 80` 留白 + 一行常规字高）。
 const double _kEmptyRowExtent = 80 + 20;
@@ -335,6 +345,13 @@ class _AccountsPageState extends State<AccountsPage> {
     for (final source in sources) {
       (_isBuiltInSource(source) ? builtIn : custom).add(source);
     }
+    // 自定源按用户保存的顺序显示（108 计划）。全局注册表已排过一遍，这里再过
+    // 一遍是**防御**（与漫画源页同一做法）：挡住注册表之外的注册路径，保证两页
+    // 的顺序不可能不一致。`apply` 只重排 `custom_js_*`，匿名/声明式源位置不动。
+    final orderedCustom = CustomSourceOrder.apply(
+      custom,
+      (source) => jsKeyOfSourceKey(source.key),
+    );
     final rows = <_AccountRow>[const _ModeRow()];
     if (sources.isEmpty) {
       rows.add(const _EmptyRow());
@@ -346,11 +363,28 @@ class _AccountsPageState extends State<AccountsPage> {
       rows.addAll(builtIn.map(_BuiltInRow.new));
     }
     // 自定源组：标题带数量（"我装了多少个源"本身就是用户要的信息）。
-    if (custom.isNotEmpty) {
-      rows.add(_GroupRow(label: '自定源', count: custom.length));
-      rows.addAll(custom.map(_CustomRow.new));
+    if (orderedCustom.isNotEmpty) {
+      rows.add(_GroupRow(
+        label: '自定源',
+        count: orderedCustom.length,
+        // 排序按钮只挂在「自定源」标题右侧（用户配图位置，108 计划）。
+        onSort: _openCustomSourceOrder,
+      ));
+      rows.addAll(orderedCustom.map(_CustomRow.new));
     }
     return rows;
+  }
+
+  /// 打开「排序自定源」页；返回后重画本页（顺序可能已变）。
+  ///
+  /// 与漫画源页打开的是**同一个页面**、读的是**同一份顺序**：两页任意一边排序，
+  /// 另一边返回时都会按新顺序重排。
+  Future<void> _openCustomSourceOrder() async {
+    await Navigator.push(
+      context,
+      AppPageRoute(builder: (_) => const CustomSourceOrderPage()),
+    );
+    if (mounted) setState(() {});
   }
 
   /// 第 [index] 行的**估算**高度（`didChangeScrollMetrics` 反查行位置时用）。
@@ -547,7 +581,8 @@ class _AccountsPageState extends State<AccountsPage> {
                 : AccountsPageKeys.customGroupHeader,
             child: Align(
               alignment: Alignment.topCenter,
-              child: SourceSectionHeader(row.label, count: row.count),
+              child: SourceSectionHeader(row.label,
+                  count: row.count, onSort: row.onSort),
             ),
           ),
         _BuiltInRow() => _AccountSourceTile(
@@ -749,18 +784,25 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     setState(() => _opening = true);
     try {
       final account = widget.source.account;
-      // 先问「这个源到底怎么登录」，再决定是开网页还是推账密表单。
+      // 先问「这个源到底怎么登录」，再决定是开网页还是进登录表单。
       //
       // 为什么要 await 一次：老版本装的 JS 源索引里没有安装期登记的账号能力，
       // 只能在这一刻（用户已经点进来）为**这一个**源建引擎现探。这一步不在启动
       // 路径上；新装的源走索引快路径，这里是纯内存判断，不建引擎。
-      // 探测失败时 resolveLoginCapability 内部回退成保守估计（保留账密表单），
-      // 不会抛错打断用户。
+      // 探测失败时 resolveLoginCapability 内部回退成保守估计（`observed == false`），
+      // 登录页据此只会说明「读不到」+ 给账号管理入口，不会按猜测画出账密表单。
       final capability = await account?.resolveLoginCapability();
       if (!mounted) return;
       // 若源提供了网页登录入口，优先走它。内置源的自定义登录页（ehentai /
       // nhentai / pixiv 的 Cookie 登录页）也由这里返回（account.onLogin）。
-      final openWebview = account?.webviewLoginActionFor(capability);
+      //
+      // ⚠️ JS 源不在这里分流：它们的网页登录只是登录页里的一行「通过网页登录」
+      // （与 venera `_LoginPage` 一致），点「登录」应当**直接**看到表单页，而不是
+      // 被一张网页先截住。判据是 `openWebviewLogin != null`——那正是 JS 源的登记
+      // 方式；内置源的 `onLogin` 仍按上面的优先级直接打开。
+      final openWebview = account != null && account.openWebviewLogin == null
+          ? account.webviewLoginActionFor(capability)
+          : null;
       if (openWebview != null) {
         // 返回 Future，await 它（登录页关闭）后再刷新账号信息区。
         await openWebview(context);
@@ -1331,10 +1373,12 @@ class _CustomSourceTileState extends State<_CustomSourceTile> {
     final host = nonBuiltInSettingsHostFor(_source);
     if (host is! JsSourceSettingsHost) return const [];
     if (!host.isAvailable) {
-      return const [
+      // 与漫画源页共用同一句准确说明（"为什么没有设置项"不该由两个页面各写一份）。
+      return [
         ListTile(
-          title: Text('设置项暂不可用'),
-          subtitle: Text('该源的安装信息还没装载完成，请重启应用后再试'),
+          title: const Text('设置项暂不可用'),
+          subtitle: Text(host.unavailableDescription ??
+              '该源的安装信息还没有就绪，请重新安装该源后再试'),
         ),
       ];
     }

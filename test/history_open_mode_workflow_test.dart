@@ -23,6 +23,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/history_open_mode.dart';
@@ -81,10 +82,15 @@ void main() {
     ComicSource.sources
       ..clear()
       ..addAll(ComicSource.builtIn);
+    // 本文件验证「怎么去」（详情页 / 直接阅读 / 每次询问），不是 R18 可见性。
+    // 默认设置里 R18 内置源隐藏，会让在线分支走到降级提示，与本文件目标无关。
+    appdata.settings[comicSourceSettingsIndex] =
+        ComicSourceSettings(r18SourcesVisible: true).encode();
   });
 
   tearDownAll(() {
     ComicSource.sources.clear();
+    appdata.settings[comicSourceSettingsIndex] = '';
   });
 
   late Database primary;
@@ -362,7 +368,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('取消'), findsNothing, reason: '失效条目不得弹菜单');
-    expect(find.text('本版本没有该来源，无法打开'), findsOneWidget);
+    // hitomi 没有内置实现，且测试环境未装同站点 JS 源 → 候选链给「JS 源未安装」。
+    // 改造前这里硬编码「本版本没有该来源」，会让装了 JS 源的用户也永远打不开。
+    expect(find.text('JS 源「hitomi」未安装'), findsOneWidget);
     expect(captured, isNull);
     expect(observed.last, isA<HistoryOpenTellUnavailable>());
   });

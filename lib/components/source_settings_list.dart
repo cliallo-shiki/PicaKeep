@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:picakeep/components/select.dart' show Select;
+import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/source_setting_declaration.dart';
 import 'package:picakeep/foundation/source_settings_host.dart';
@@ -87,6 +89,41 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
 
   SourceSettingsHost get _host => widget.host;
 
+  /// 把一段**源声明文案**翻成当前界面语言。
+  ///
+  /// 源可以在类里声明 `translation = {'zh_CN': {'Refresh Domain List': '刷新域名列表'}}`
+  /// （venera JS API），设置项的标题 / 按钮文字 / 选项文本写的是英文原文，展示时
+  /// 由宿主查表替换。翻译纯展示、不改落盘值：源的 `loadSetting` 只认键与值。
+  ///
+  /// 取不到源 key（声明式源未来接入、或测试夹具用了别的 label）时原样返回——
+  /// 翻译是增强，不该成为面板打不开的理由。
+  String _translated(String text) {
+    final jsKey = jsKeyOfSourceKey(_host.sourceLabel);
+    if (jsKey == null) return text;
+    return JsSources.translateSourceText(jsKey, text);
+  }
+
+  /// 生成一份标题已翻译的声明副本。
+  ///
+  /// 默认输入对话框（[defaultSourceSettingInputDialog]）只认 [SourceSettingDeclaration]，
+  /// 而它的标题来自声明本身；这里复制一份只替换标题，避免为了一个标题翻译去改
+  /// 对话框的公共签名（测试与其它调用方都在用）。
+  SourceSettingDeclaration _translatedDeclaration(
+      SourceSettingDeclaration declaration) {
+    final translated = _translated(declaration.title);
+    if (translated == declaration.title) return declaration;
+    return SourceSettingDeclaration(
+      key: declaration.key,
+      type: declaration.type,
+      title: translated,
+      defaultValue: declaration.defaultValue,
+      options: declaration.options,
+      validatorPattern: declaration.validatorPattern,
+      buttonText: declaration.buttonText,
+      hasCallback: declaration.hasCallback,
+    );
+  }
+
   Future<void> _save(String key, Object? value) async {
     if (_busyKeys.contains(key)) return;
     final previous = _host.savedSettings[key];
@@ -113,7 +150,7 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
 
   Future<void> _editInput(SourceSettingDeclaration declaration, String current) async {
     final editor = widget.onEditInput ?? defaultSourceSettingInputDialog;
-    final value = await editor(context, declaration, current);
+    final value = await editor(context, _translatedDeclaration(declaration), current);
     if (value == null || value == current) return;
     if (!mounted) return;
     setState(() => _pendingInput[declaration.key] = value);
@@ -142,9 +179,15 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
       if (mounted) setState(() => _busyKeys.remove(key));
     }
     if (!mounted) return;
+    final jsKey = jsKeyOfSourceKey(_host.sourceLabel);
     final message = result.success
-        ? '「${declaration.title}」已执行'
-        : result.errorMessageWithoutNull;
+        ? '「${_translated(declaration.title)}」已执行'
+        // 源抛出的错误原文里有它自己的英文提示（`Custom domain is not set` 等），
+        // 展示前过一遍该源的 translation 表；宿主包的外层中文原样保留。
+        : (jsKey == null
+            ? result.errorMessageWithoutNull
+            : JsSources.translateSourceMessage(
+                jsKey, result.errorMessageWithoutNull));
     ScaffoldMessenger.maybeOf(context)
         ?.showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 2)));
   }
@@ -197,7 +240,7 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
     if (declaration.options.isEmpty) {
       // 声明了 select 却没给 options：无法渲染下拉，给一行只读说明。
       return ListTile(
-        title: Text(declaration.title),
+        title: Text(_translated(declaration.title)),
         subtitle: const Text('源没有为该设置项提供选项'),
       );
     }
@@ -209,13 +252,15 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
     }
     final titles = <String>[
       for (final value in values)
-        declaration.options
+        // 选项文本同样是源声明文案（wnacg 的 `Custom Domain` / jm 的 `Refresh`），
+        // 必须过 translation 表；没有译文的（域名、数字）原样显示。
+        _translated(declaration.options
             .firstWhere((option) => option.value == value)
-            .label,
+            .label),
     ];
     final normalized = current == null ? '' : '$current';
     return ListTile(
-      title: Text(declaration.title),
+      title: Text(_translated(declaration.title)),
       trailing: Select(
         initialValue: values.contains(normalized) ? normalized : '',
         values: values,
@@ -238,7 +283,7 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
   Widget _buildSwitch(SourceSettingDeclaration declaration) {
     final enabled = !widget.busy && !_busyKeys.contains(declaration.key);
     return ListTile(
-      title: Text(declaration.title),
+      title: Text(_translated(declaration.title)),
       trailing: Switch(
         value: _host.valueOf(declaration) == true,
         onChanged: enabled ? (value) => _save(declaration.key, value) : null,
@@ -251,7 +296,7 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
     final raw = _pendingInput[declaration.key] ?? _host.valueOf(declaration);
     final current = raw == null ? '' : '$raw';
     return ListTile(
-      title: Text(declaration.title),
+      title: Text(_translated(declaration.title)),
       subtitle: Text(
         current.isEmpty ? '未设置' : current,
         maxLines: 1,
@@ -283,9 +328,11 @@ class _SourceSettingsListState extends State<SourceSettingsList> {
     final enabled = !widget.busy && !running;
     final buttonText = declaration.buttonText;
     // 源没写 buttonText，或写了个空串：用通用「执行」。
-    final label = buttonText == null || buttonText.trim().isEmpty ? '执行' : buttonText;
+    final label = buttonText == null || buttonText.trim().isEmpty
+        ? '执行'
+        : _translated(buttonText);
     return ListTile(
-      title: Text(declaration.title),
+      title: Text(_translated(declaration.title)),
       subtitle: running ? const Text('正在执行…') : null,
       trailing: running
           // 尺寸与按钮大致相当，避免执行中整行左右跳动。

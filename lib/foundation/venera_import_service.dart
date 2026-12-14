@@ -4,13 +4,16 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
 import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/image_favorites.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/source_type_index.dart';
 import 'package:picakeep/foundation/user_data_transfer_venera.dart';
 import 'package:picakeep/foundation/venera_download_list.dart';
 
@@ -592,6 +595,110 @@ class VeneraImportService {
         !json.containsKey('savedAt');
   }
 
+  // ── 来源类型索引（type → 源标识）──────────────────────────────────────────
+
+  /// 把一次成功映射登记进本次导入的索引写入批次。
+  ///
+  /// 为什么要登记**多个形态**：落库的 `type` 是哈希、不可逆，源卸载后只能靠
+  /// `SourceTypeIndex` 反查。同一个源在本仓会出现好几种落库形态，少登记一种，
+  /// 那种形态的数据在源卸载后就会又退化成数字：
+  /// - `mapping.type`：venera 映射形态（历史行直接写它；收藏在源未装时也写它）；
+  /// - 裸 key 的哈希：`storageTypeOf` 对「已装源」归一后的形态，也是下载侧
+  ///   `CustomDownloadedItem.sourceKey.hashCode` 的形态；
+  /// - `custom_js_<key>` 的哈希：本仓 JS 源页面写历史/收藏用的形态；
+  /// - 收藏落库经 `storageTypeOf` 归一后的形态（已装源时通常就是裸 key 哈希）。
+  ///
+  /// 用户实测到的 `823512256` 正是「装源状态下导入收藏 → 被归一成裸 key 哈希」
+  /// 的结果，不登记这个形态，验收要求「导入后收藏显示源名」就达不到。
+  ///
+  /// 撞内置枚举值（0~9 那批）的形态直接跳过：内置源的语义由固定表定义，
+  /// 索引里出现同号记录会把内置源误判成自定义源。碰撞概率极低，跳过也比
+  /// 静默改错源安全。
+  static void _collectSourceTypeRecords({
+    required Map<int, SourceTypeRecord> writes,
+    required VeneraPackage package,
+    required VeneraTypeMapping mapping,
+  }) {
+    final sourceKey = mapping.sourceKey;
+    final type = mapping.type;
+    if (sourceKey == null || type == null || mapping.isBuiltin) return;
+    final bareKey = ComicSourceTypeRegistry.normalizeSourceKey(sourceKey);
+    if (bareKey.isEmpty) return;
+    final record = SourceTypeRecord(
+      sourceKey: bareKey,
+      displayName: _sourceDisplayName(package, sourceKey),
+    );
+    void put(int candidate) {
+      if (_isReservedBuiltinType(candidate)) return;
+      writes[candidate] = record;
+    }
+
+    put(type);
+    put(bareKey.hashCode);
+    put('$jsSourceKeyPrefix$bareKey'.hashCode);
+    put(ComicSourceTypeRegistry.storageTypeOf(
+      SourceTypeDomain.favorite,
+      type,
+    ));
+  }
+
+  /// 取索引里要记的显示名：包内 `.js` 的 `name` → 源 key。
+  ///
+  /// [mappingSourceKey] 是映射层给的形态（`custom_<key>` / `custom_<key>_2`），
+  /// 名字表按裸 key 索引，所以先归一。撞枚举值的回退形态 `custom_<key>_2`
+  /// 再尝试去掉 `_2` 找名字 —— 它的显示名属于真实源，不该显示成 `wnacg_2`。
+  static String _sourceDisplayName(
+    VeneraPackage package,
+    String mappingSourceKey,
+  ) {
+    final bareKey =
+        ComicSourceTypeRegistry.normalizeSourceKey(mappingSourceKey);
+    final candidates = <String>[
+      mappingSourceKey,
+      bareKey,
+      if (bareKey.endsWith('_2')) bareKey.substring(0, bareKey.length - 2),
+    ];
+    for (final candidate in candidates) {
+      final name = package.sourceKeyNames[candidate]?.trim();
+      if (name != null && name.isNotEmpty) return name;
+    }
+    // 提不到名字（包里只有 .data、或源没写 name）：显示 key 也比显示哈希数字好。
+    return bareKey;
+  }
+
+  /// 该 type 是否是内置枚举值（收藏/历史任一侧）；索引不碰这些槽位。
+  static bool _isReservedBuiltinType(int type) =>
+      _isBuiltinEnumType(SourceTypeDomain.favorite, type) ||
+      _isBuiltinEnumType(SourceTypeDomain.history, type);
+
+  static bool _isBuiltinEnumType(SourceTypeDomain domain, int type) =>
+      ComicSourceTypeRegistry.builtinSourceKeyOf(domain, type) != null;
+
+  /// 把本次导入收集到的 type→源 记录批量写进持久化索引。
+  ///
+  /// 失败只记日志：索引是展示/降级的辅助信息，不能让「用户数据已经落库成功」
+  /// 的导入被标成失败。写完清一次解析缓存，本次导入的收藏/历史立刻能显示源名。
+  static Future<void> _persistSourceTypeIndex(
+    Map<int, SourceTypeRecord> writes,
+  ) async {
+    if (writes.isEmpty) return;
+    try {
+      await SourceTypeIndex.recordAll(writes);
+      ComicSourceTypeRegistry.invalidateCaches();
+      LogManager.addLog(
+        LogLevel.info,
+        'VeneraImport',
+        '来源类型索引：登记 ${writes.length} 个 type→源标识',
+      );
+    } catch (error) {
+      LogManager.addLog(
+        LogLevel.warning,
+        'VeneraImport',
+        '来源类型索引写入失败：$error',
+      );
+    }
+  }
+
   // ── 收藏 ──────────────────────────────────────────────────────────────────
 
   /// 导入收藏夹。
@@ -616,6 +723,12 @@ class VeneraImportService {
     const reserved = <String>{'folder_sync', 'folder_order', 'folder_meta'};
     final createdFolders = <String>[];
     var importedItems = 0;
+    // 本次导入收集到的 type→源 记录，最后统一落盘（见 _persistSourceTypeIndex）。
+    final indexWrites = <int, SourceTypeRecord>{};
+    // 来源无法识别的条目：**照常落库**，只汇总一条 warning（逐条报会把 warnings 刷爆）。
+    var unknownSourceItems = 0;
+    final unknownSourceReasons = <String>[];
+    const maxReportedReasons = 3;
 
     for (final folder in package.folders) {
       final name = folder.name.trim();
@@ -639,8 +752,27 @@ class VeneraImportService {
         final mapping = mapVeneraFavoriteType(it.type, package.sourceKeys);
         final type = mapping.type;
         if (type == null) {
-          warnings.add('收藏夹「$name」跳过一条：${mapping.skipReason ?? '未知来源'}');
+          // 不可达：mapVeneraFavoriteType 现在失败也保留 venera 原始 type。
+          // 留这个分支只为「万一将来又改回 null」时不静默丢行（宁可留 warning）。
+          warnings.add(
+            '收藏夹「$name」有一条无法确定类型被跳过：${mapping.skipReason ?? '未知来源'}',
+          );
           continue;
+        }
+        if (mapping.isUnknownSource) {
+          // 关键：**不 continue**。本机没装这个源不等于这条收藏该被丢掉 ——
+          // 保留 venera 原始 type 落库，显示成「未知来源」，装源/重导后可恢复。
+          unknownSourceItems++;
+          if (unknownSourceReasons.length < maxReportedReasons &&
+              mapping.skipReason != null) {
+            unknownSourceReasons.add(mapping.skipReason!);
+          }
+        } else {
+          _collectSourceTypeRecords(
+            writes: indexWrites,
+            package: package,
+            mapping: mapping,
+          );
         }
         items.add(
           FavoriteItem(
@@ -662,6 +794,17 @@ class VeneraImportService {
         warnings.add('收藏夹「$name」写入失败：$e');
       }
     }
+
+    if (unknownSourceItems > 0) {
+      final reasonSuffix = unknownSourceReasons.isEmpty
+          ? ''
+          : '：${unknownSourceReasons.join('；')}';
+      warnings.add(
+        '$unknownSourceItems 条收藏的来源无法识别，已全部保留并显示为「未知来源」'
+        '（装好对应源或导入带该源 .js 的包后可恢复）$reasonSuffix',
+      );
+    }
+    await _persistSourceTypeIndex(indexWrites);
 
     // 只给**新建**的夹写序。把复用的夹一起传会改掉用户既有的收藏夹排序。
     if (createdFolders.isNotEmpty) {
@@ -706,6 +849,12 @@ class VeneraImportService {
     var inserted = 0;
     var updated = 0;
     var skipped = 0;
+    // 本批要写进持久化索引的 type→源 记录（事务外统一落盘）。
+    final indexWrites = <int, SourceTypeRecord>{};
+    // 来源无法识别的行：照常落库，只汇总一条 warning。
+    var unknownSourceRows = 0;
+    final unknownSourceReasons = <String>[];
+    const maxReportedReasons = 3;
 
     db.execute('BEGIN IMMEDIATE');
     try {
@@ -713,9 +862,26 @@ class VeneraImportService {
         final mapping = mapVeneraHistoryType(row.type, package.sourceKeys);
         final type = mapping.type;
         if (type == null) {
-          warnings.add('历史「${row.title}」跳过：${mapping.skipReason ?? '未知来源'}');
+          // 不可达，理由同 _importFavorites：失败也保留原始 type，不丢行。
+          warnings.add('历史「${row.title}」有一条无法确定类型被跳过：'
+              '${mapping.skipReason ?? '未知来源'}');
           skipped++;
           continue;
+        }
+        if (mapping.isUnknownSource) {
+          // 关键：**不 continue**。来源不明也要落库，用户数据不能因为
+          // 「本机没装这个源」而永久丢失。
+          unknownSourceRows++;
+          if (unknownSourceReasons.length < maxReportedReasons &&
+              mapping.skipReason != null) {
+            unknownSourceReasons.add(mapping.skipReason!);
+          }
+        } else {
+          _collectSourceTypeRecords(
+            writes: indexWrites,
+            package: package,
+            mapping: mapping,
+          );
         }
 
         final readEpisode = _normalizeReadEpisode(row.readEpisode);
@@ -787,6 +953,16 @@ class VeneraImportService {
       rethrow;
     }
 
+    if (unknownSourceRows > 0) {
+      final reasonSuffix = unknownSourceReasons.isEmpty
+          ? ''
+          : '：${unknownSourceReasons.join('；')}';
+      warnings.add(
+        '$unknownSourceRows 条历史的来源无法识别，已全部保留并显示为「未知来源」'
+        '（装好对应源或导入带该源 .js 的包后可恢复）$reasonSuffix',
+      );
+    }
+    await _persistSourceTypeIndex(indexWrites);
     details.add('历史（新增 $inserted，更新 $updated，跳过 $skipped）');
   }
 

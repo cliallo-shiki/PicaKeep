@@ -140,3 +140,9 @@ design/*/dart-preview/
 
 # 一次性诊断探针测试（验证完即删，不入库）
 test/_probe*
+
+# Android CMake 构建产物（.o/.a 中间件，且内嵌本机绝对路径，不入库）
+/packages/flutter_qjs/android/.cxx/
+
+# 上游 vendored 包的示例工程（含视频等大体积资源，不参与本项目构建）
+/packages/_inappwebview_src/**/example/

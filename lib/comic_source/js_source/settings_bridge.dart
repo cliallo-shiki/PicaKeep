@@ -33,6 +33,7 @@ import 'package:picakeep/network/res.dart';
 
 import 'lookup.dart';
 import 'dispatch.dart';
+import 'load_outcome.dart';
 import 'sources.dart';
 import 'storage_handlers.dart';
 import 'store.dart';
@@ -200,6 +201,23 @@ class JsSourceSettingsHost extends SourceSettingsHost {
   ///
   /// 面板据此提示「源未装载」：JS 源列表为空时，用户不该以为"这个源没有设置项"。
   bool get isAvailable => _record != null;
+
+  /// 「为什么没有设置项」的**准确**说明；可用时返回 null。
+  ///
+  /// ## 为什么不能再统一说「安装信息还没装载完成，请重启应用」
+  ///
+  /// 这句话只在「启动装载还没跑完」时成立。可现实里 `_record == null` 更常见的原因是
+  /// **索引里真的没有这个源**（用户在别处删了它、导入失败留下空壳、或索引写盘失败），
+  /// 那种情况重启一百次也不会好——让用户去重启是把他引到死路上。
+  /// 这里按 [JsSources.isLoaded] 把两种真相分开：没跑完 → 等/重启；跑完了但没记录 →
+  /// 重新安装该源。
+  String? get unavailableDescription {
+    if (isAvailable) return null;
+    if (!JsSources.isLoaded) {
+      return 'JS 源列表还没装载完成（应用启动未完成，或本次装载失败），请重启应用后再试';
+    }
+    return '安装索引里没有这个源（可能已被删除或导入未完成），请重新安装该源';
+  }
 }
 
 /// 执行源声明的 `callback` 设置项（venera 的"按钮 + 源函数"）。
@@ -229,11 +247,22 @@ Future<Res<bool>> invokeSettingCallback(
   if (settingKey.isEmpty) {
     return const Res.error('设置键不能为空，无法执行源函数');
   }
-  // 已建引擎的源直接用；否则走 runtimeFor（它会建引擎并执行源文件）。两条
-  // 都拿不到时如实说「还没装载完成」，不要假装「源没有这个功能」。
-  final runtime = JsSources.runtimes[jsKey] ?? await JsSources.runtimeFor(jsKey);
+  // 已建引擎的源直接复用（`acquireJsRuntime` 内部第一步就是这个判断）；否则由它
+  // 建引擎并执行源文件。取不到时**如实说原因与出路**，不要假装「源没有这个功能」，
+  // 也不要只说「还没装载完成」——对一个根本没装、或写法超出引擎能力的源，
+  // 那句话是错的（且"重试"永远好不了）。
+  final outcome = await acquireJsRuntime(jsKey);
+  final runtime = outcome.runtimeOrNull;
   if (runtime == null) {
-    return const Res.error('该源的 JS 引擎还没装载完成（未安装或初始化失败），暂时无法执行回调');
+    final reason = jsRuntimeUnavailableReason(outcome) ?? 'JS 源引擎没能初始化';
+    final remedy = outcome is JsRuntimeUnavailable
+        ? outcome.remedy
+        : (outcome is JsRuntimeBuildFailed
+            ? buildFailureRemedy(outcome)
+            : '请稍后重试');
+    // 文案里不再写「未安装或初始化失败」这种把两种真相糊在一起的说法：原因与
+    // 出路都由归因层给出，用户能据此判断该重装还是该重启。
+    return Res.error('该源的 JS 引擎取不到，暂时无法执行回调：$reason。$remedy');
   }
   // 每次用户操作前重置预算：HostBudget 的 60s 计时从首次 tick 起算，不重置的话
   // 引擎建好 60 秒后第一次宿主调用就会误报「超预算」。

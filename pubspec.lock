@@ -149,10 +149,8 @@ packages:
     dependency: "direct main"
     description:
       path: "packages/desktop_webview_window"
-      ref: "7801fc5"
-      resolved-ref: "7801fc582ecf5a7351632887891ecf309a7b2583"
-      url: "https://github.com/wgh136/flutter_desktop_webview"
-    source: git
+      relative: true
+    source: path
     version: "0.2.4"
   dio:
     dependency: "direct main"
@@ -306,20 +304,16 @@ packages:
   flutter_inappwebview:
     dependency: "direct main"
     description:
-      path: flutter_inappwebview
-      ref: "3ef899b"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview"
+      relative: true
+    source: path
     version: "6.2.0-beta.3"
   flutter_inappwebview_android:
     dependency: transitive
     description:
-      path: flutter_inappwebview_android
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_android"
+      relative: true
+    source: path
     version: "1.2.0-beta.3"
   flutter_inappwebview_internal_annotations:
     dependency: transitive
@@ -332,47 +326,37 @@ packages:
   flutter_inappwebview_ios:
     dependency: transitive
     description:
-      path: flutter_inappwebview_ios
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_ios"
+      relative: true
+    source: path
     version: "1.2.0-beta.3"
   flutter_inappwebview_macos:
     dependency: transitive
     description:
-      path: flutter_inappwebview_macos
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_macos"
+      relative: true
+    source: path
     version: "1.2.0-beta.3"
   flutter_inappwebview_platform_interface:
     dependency: transitive
     description:
-      path: flutter_inappwebview_platform_interface
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_platform_interface"
+      relative: true
+    source: path
     version: "1.4.0-beta.3"
   flutter_inappwebview_web:
     dependency: transitive
     description:
-      path: flutter_inappwebview_web
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_web"
+      relative: true
+    source: path
     version: "1.2.0-beta.3"
   flutter_inappwebview_windows:
     dependency: transitive
     description:
-      path: flutter_inappwebview_windows
-      ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      resolved-ref: "3ef899b3db57c911b080979f1392253b835f98ab"
-      url: "https://github.com/venera-app/flutter_inappwebview"
-    source: git
+      path: "packages/_inappwebview_src/flutter_inappwebview_windows"
+      relative: true
+    source: path
     version: "0.7.0-beta.3"
   flutter_lints:
     dependency: "direct dev"
@@ -406,8 +390,8 @@ packages:
   flutter_qjs:
     dependency: "direct main"
     description:
-      path: "C:/Users/tanad/AppData/Local/Pub/Cache/git/flutter_qjs-8feae95df7fb00455df129ad7a0dfec1d0e8d8e4"
-      relative: false
+      path: "packages/flutter_qjs"
+      relative: true
     source: path
     version: "0.3.7"
   flutter_reorderable_grid_view:

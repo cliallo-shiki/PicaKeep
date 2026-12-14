@@ -493,6 +493,13 @@ void main() {
       containsAll(<String>['demo_script', 'tk', 'legacy-key']),
     );
     expect(package.sourceKeys.length, 3);
+
+    // 显示名按同一口径从源码 `name` 字段抄下来（导入时要写进持久化索引，
+    // 源卸载后收藏/历史才能继续显示真名）。没有 name 的源不登记名字，
+    // 由调用方退化成 key。
+    expect(package.sourceKeyNames['demo_script'], '演示源');
+    expect(package.sourceKeyNames.containsKey('tk'), isFalse);
+    expect(package.sourceKeyNames.containsKey('legacy-key'), isFalse);
   });
 
   test('D10 同名不同扩展名：.js 与 .data 各存各的，互不覆盖', () async {
@@ -517,5 +524,48 @@ void main() {
       isTrue,
       reason: '${package.warnings}',
     );
+  });
+
+  test('D11 .data 先出现、.js 后出现时，显示名取 .js 的 name', () async {
+    // zip 条目顺序不保证：`.data`（只有文件名、没有名字）可能先被遍历到，
+    // 后面同名 `.js` 必须能把显示名补上，否则索引里会记成源 key。
+    final package = await decodeVeneraPackage(
+      _buildVeneraZip(
+        comicSource: <String, Uint8List>{
+          'pair.data': Uint8List.fromList(utf8.encode('{"token":"t"}')),
+          'pair.js': Uint8List.fromList(utf8.encode(
+            'class Pair extends ComicSource { '
+            'name = "配对源"; key = "pair"; }',
+          )),
+        },
+      ),
+    );
+
+    expect(package.sourceKeys, <String>['pair']);
+    expect(package.sourceKeyNames['pair'], '配对源');
+  });
+
+  test('D12 extractVeneraJsSourceName：类字段 / static / 对象字面量 / 提不到', () {
+    // venera 真实源写法（类字段）。
+    expect(
+      extractVeneraJsSourceName(
+          'class W extends ComicSource { name = "紳士漫畫"; key = "wnacg"; }'),
+      '紳士漫畫',
+    );
+    // TypeScript 风格静态字段。
+    expect(
+      extractVeneraJsSourceName(
+          "class D extends ComicSource { static String name = 'Demo'; }"),
+      'Demo',
+    );
+    // 对象字面量 / JSON 形态。
+    expect(
+      extractVeneraJsSourceName('export default { name: "Legacy Name" };'),
+      'Legacy Name',
+    );
+    // 提不到 / 空名 → null；`filename` 这种词内片段不能被误匹配。
+    expect(extractVeneraJsSourceName('class X extends ComicSource {}'), isNull);
+    expect(extractVeneraJsSourceName('const filename = "abc";'), isNull);
+    expect(extractVeneraJsSourceName('class X { name = ""; }'), isNull);
   });
 }

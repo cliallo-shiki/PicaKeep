@@ -1,30 +1,24 @@
-// 自定源（JS 源）的**独立登录页**：venera 的源设置里「登录」只占一行，点进去才列出
-// 该源声明的登录方式。
+// 自定源（JS 源）的登录入口 —— 只是一层薄封装，真正的页面是 `LoginPage`。
 //
-// ## 为什么要有这一页（而不是沿用展开区里那一串入口）
+// ## 2026-12-11：中间那层「登录方式选择页」已删除
 //
-// 旧实现把「账号密码 / 网页登录 / 粘贴 Cookie」三种入口**直接平铺**在设置页该源的
-// 展开区里：每行带图标 + 标题 + 两行副标题（URL、要填的字段名）。30 个源的设置页
-// 里，光是登录方式就把每个展开区撑得很高，而用户真正要点的永远只有一条。
-// venera 的做法是「登录 >」一行、点进去再选，本页就是"点进去之后"的那个地方。
+// 旧实现：漫画源页 / 账号页点「登录」→ **本文件的 `JsSourceLoginPage`**（一行
+// 「网页登录」、一行「粘贴 Cookie 登录」）→ 再点其中一行才进 `LoginPage` 表单。
+// 用户反馈「我们的点进去就是右边那样，多一级界面」「而且我们的内置源也不是这样啊」
+// ——内置源（Picacg / JM）点「登录」是**直接**进表单；venera 也是：`comic_source_page`
+// 的 `Log in` 一行 `context.to(() => _LoginPage(...))`，一页里按源声明组合渲染
+// 账密 / Cookie / 网页链接（`_LoginPage` 的 `if (config.cookieFields == null)` 闸只
+// 在**没有** Cookie 字段时才画账密框）。
 //
-// ## 这一页只做两件事
-//
-// 1. **列方式**：只列源**真正声明**的方式，判定规则复用既有的纯函数
-//    `resolveSourceAccountEntries(capability)`（`source_account_entries.dart`），
-//    不另写一套判定。
-// 2. **转发动作**：三条提交路径全部复用既有实现，本页不重写其中任何一条——
-//    - 网页登录：`AccountConfig.openWebviewLogin`（内部推
-//      `JsSourceWebviewLoginPage`：WebView + 轮询 `checkStatus` + `onLoginSuccess`）；
-//    - 粘贴 Cookie：`showCookieLoginDialog`（`source_cookie_login_dialog.dart`）；
-//    - 账号密码：`LoginPage`（`pages/accounts/login_page.dart`）。
-//
-// ## 能力什么时候取
-//
-// 页面一进来就为**这一个源**取一次能力（`ComicSource.accountCapabilityFor`）：新装源
-// 走安装期元信息（纯内存），老源建一次引擎现探并缓存。**不做批量探测**——本页只
-// 服务当前打开的源，与旧实现「展开才探测」的懒加载语义一致，只是把触发时机从
-// 「展开」换成「点登录」。
+// 所以现在「登录」直接推到 [LoginPage]：能力解析、表单组合、三种提交路径（账密 /
+// Cookie / 网页）全部收敛在那一个页面里（规则是纯函数 `buildLoginFormPlan`，单测
+// 直接断言）。本文件只剩三件共用的事：
+//   1. [sourceAccountLoggedIn]：「这个源现在登没登」的统一判据；
+//   2. [sourceHasLoginEntry]：「该不该给一个登录入口」的统一判据；
+//   3. [openSourceLoginPage]：统一的跳转 + 收尾（设置页 / 账号页 / 其它入口都调它，
+//      避免三处各写一套导航与登录后同步）。
+// [JsSourceLoginPage] 保留为**兼容壳**（旧路由 / 旧测试仍引用它），内部就是
+// [LoginPage]，行为与新的直达路径完全一致。
 
 import 'dart:async';
 
@@ -32,25 +26,21 @@ import 'package:flutter/material.dart';
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/lookup.dart';
-import 'package:picakeep/comic_source/js_source/models.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
-import 'package:picakeep/pages/accounts/account_operation_scope.dart';
-import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
-import 'package:picakeep/pages/settings/source_account_entries.dart';
-import 'package:picakeep/pages/settings/source_cookie_login_dialog.dart';
 
-/// 这个源的账号区是否该按「已登录」显示（与 `accounts_page._accountLoggedIn` 同口径）。
+/// 这个源的账号区是否该按「已登录」显示。
 ///
-/// ## 为什么不去复用账号页的私有函数
+/// ## 为什么不复用账号页的私有判据
 ///
 /// 判据很短：本地镜像 `isLoggedIn`（只读 `data['token']`）**或** 源自己 `.data` 里的
 /// `account` 键存在（= 源侧 `isLogged()` 为真）。两处各留一份是因为 import 方向只能
-/// 是「设置页 / 登录页 → 账号页」这一条：把判据上提成账号页的公开函数会让账号页
-/// 反过来被这两页依赖，等于在 foundation 之外造第二套依赖方向。
+/// 是「设置页 → 账号页」这一条：把判据下放成账号页的公开函数会让账号页反过来被设置页
+/// 依赖，等于在 foundation 之外造第二套依赖方向。
 ///
-/// ⚠️ 只改**显示口径**，不动 `ComicSource.isLoggedIn` 的既有语义。
+/// ⚠️ 只影响**显示口径**，不动 `ComicSource.isLoggedIn` 的既有语义。
 bool sourceAccountLoggedIn(ComicSource source) {
   if (source.isLoggedIn) return true;
   final jsKey = jsKeyOfSourceKey(source.key);
@@ -59,355 +49,71 @@ bool sourceAccountLoggedIn(ComicSource source) {
   return JsSources.dataOf(jsKey)['account'] != null;
 }
 
-/// 一条登录入口在界面上要画的那一行（纯数据，便于单测，不必起 Widget 树）。
-class JsSourceLoginEntryView {
-  const JsSourceLoginEntryView({
-    required this.kind,
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-  });
+/// 该不该给这个源一个「登录」入口。
+///
+/// 判据是 `account == null`：没有账号配置的源点进去什么都没有，给入口只会让用户
+/// 白跑一趟。设置页与账号页都用这一个判据，避免一边给入口、一边当它不存在。
+bool sourceHasLoginEntry(ComicSource source) => source.account != null;
 
-  final SourceLoginEntryKind kind;
-  final IconData icon;
-  final String title;
-  final String subtitle;
+/// 打开某个源的登录页（**直接就是表单页**，没有中间选择页）。
+///
+/// [onChanged] 在登录页关闭后回调，调用方据此重画标题行 / 资料区（不必依赖返回值：
+/// 直接重读 [sourceAccountLoggedIn] 更可靠，Cookie 登录成功后源侧也会自己写 `account`）。
+///
+/// ## 为什么这里要做登录后的收尾
+///
+/// 登录成功意味着**身份变了**：磁盘上该源的探索快照不再可信（同一个源换个账号，
+/// 快照里是上一个人的内容），按账号身份发起的「立即尝试签到」也要重新同步。
+/// 放在这个共用入口里做，设置页、账号页、详情页「去登录」走的是同一条收尾，不会
+/// 有哪一处漏掉。能力解析交给 [LoginPage] 自己（新装源是纯内存快路径，老源在里面
+/// 才建一次引擎），这里先 await 只会让「点登录」多转一圈加载。
+Future<bool> openSourceLoginPage(
+  BuildContext context,
+  ComicSource source, {
+  VoidCallback? onChanged,
+}) async {
+  final ok = await Navigator.push<bool>(
+    context,
+    MaterialPageRoute(builder: (_) => LoginPage(source: source)),
+  );
+  ComicSource.notifyAvailabilityChanged(source.key);
+  // 清探索快照：那是**磁盘清扫**，失败没有业务后果（快照读取侧另有 contextDigest
+  // 判废兜底），所以不 await——它只是顺手的磁盘卫生，不该拖住「登录页关掉后立刻
+  // 刷新标题行」。⚠️ `ExploreSnapshotStore.instance` 首次访问会去问应用数据目录，
+  // 没有路径提供者时会抛；异步化后这个异常不会传染给页面（之前同步 await 时，
+  // 它会让后续的签到同步与 onChanged 全部跳过）。
+  unawaited(_clearExploreSnapshots(source.key));
+  await ComicSourceCheckIn.instance.synchronize(sourceKey: source.key);
+  onChanged?.call();
+  return ok == true;
 }
 
-/// 把一条 [SourceLoginEntry] 转成一行要显示的内容。
+/// 清掉某个源的探索快照（身份变了，磁盘上那份属于上一个身份）。
 ///
-/// [capability] 只用来补副标题（网页登录的地址、Cookie 要填的字段名）：
-/// [SourceLoginEntry] 自带 webview 地址，但不带 cookie 字段。
-JsSourceLoginEntryView buildLoginEntryView(
-  SourceLoginEntry entry,
-  JsAccountCapability capability,
-) =>
-    switch (entry.kind) {
-      SourceLoginEntryKind.password => const JsSourceLoginEntryView(
-          kind: SourceLoginEntryKind.password,
-          icon: Icons.password,
-          title: '账号密码登录',
-          subtitle: '源声明了 account.login',
-        ),
-      SourceLoginEntryKind.webview => JsSourceLoginEntryView(
-          kind: SourceLoginEntryKind.webview,
-          icon: Icons.public,
-          title: '网页登录',
-          // 地址是用户判断「去的是不是对的站点」的唯一依据，原样给出。
-          subtitle: entry.webviewUrl ?? '源声明了 loginWithWebview',
-        ),
-      SourceLoginEntryKind.cookies => JsSourceLoginEntryView(
-          kind: SourceLoginEntryKind.cookies,
-          icon: Icons.cookie_outlined,
-          title: '粘贴 Cookie 登录',
-          subtitle: capability.cookieFields.isEmpty
-              ? '源声明了 loginWithCookies'
-              : '需要填写：${capability.cookieFields.join('、')}',
-        ),
-      SourceLoginEntryKind.legacyAccountsPage => const JsSourceLoginEntryView(
-          kind: SourceLoginEntryKind.legacyAccountsPage,
-          icon: Icons.manage_accounts_outlined,
-          title: '账号管理',
-          subtitle: '在账号管理页查看登录状态与可用登录方式',
-        ),
-    };
+/// 吞掉异常并只写 debugPrint：快照是缓存，删不掉既不影响登录结果，也不影响后续
+/// 读取（`load` 校验 `contextDigest`，身份不符的快照会自己失效）。
+Future<void> _clearExploreSnapshots(String sourceKey) async {
+  try {
+    await ExploreSnapshotStore.instance.clearForSource(sourceKey);
+  } catch (error) {
+    debugPrint('清理探索快照失败（$sourceKey）：$error');
+  }
+}
 
-/// 自定源的独立登录页。
+/// 兼容壳：旧引用点进来就是**同一页表单**（不再是登录方式选择页）。
 ///
-/// [onChanged] 在登录态可能发生变化时回调（登录成功 / 退出 / 网页登录返回），
-/// 由设置页据此刷新标题行的「已登录 / 未登录」。
-class JsSourceLoginPage extends StatefulWidget {  const JsSourceLoginPage({super.key, required this.source, this.onChanged});
+/// 为什么保留而不是直接删：设置页与账号页已改为调用 [openSourceLoginPage]，但历史
+/// 路由、深层链接与既有测试仍可能引用本类型；做成 [LoginPage] 的薄壳既保住编译，
+/// 也保住行为（不会再出现任何一级中间页面）。
+class JsSourceLoginPage extends StatelessWidget {
+  const JsSourceLoginPage({super.key, required this.source, this.onChanged});
 
   final ComicSource source;
+
+  /// 兼容参数：本壳不自己导航，登录页关闭后由调用方（外层路由）刷新；保留它只为
+  /// 旧调用点不必改签名。
   final VoidCallback? onChanged;
 
   @override
-  State<JsSourceLoginPage> createState() => _JsSourceLoginPageState();
-}
-
-class _JsSourceLoginPageState extends State<JsSourceLoginPage> {
-  /// 已拿到的能力；null = 还没问过 / 正在问。
-  ///
-  /// 与旧组件同一套语义：`observed == true` 且全空的能力对象**也是有效结论**
-  /// （源明确什么都没声明），所以不能拿它当「还没问」。
-  JsAccountCapability? _capability;
-
-  /// 是否正在申请能力（挡住重复发起；能力探测只做一次）。
-  bool _resolving = false;
-
-  /// 该源是否已登录（源侧 `account` 数据或本地镜像任一为真）。
-  late bool _loggedIn = sourceAccountLoggedIn(widget.source);
-
-  /// 提交 / 退出期间为真：本页所有入口禁用，避免并发提交同一账号。
-  bool _busy = false;
-
-  final _operations = AccountOperationController();
-
-  @override
-  void initState() {
-    super.initState();
-    // 首帧之后再取：能力可能建引擎（老源），先给一个「读取中」的界面更诚实。
-    Future.microtask(_resolve);
-  }
-
-  @override
-  void didUpdateWidget(covariant JsSourceLoginPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // 设置页按源复用 State（同一位置换 source 时 Flutter 会保留 State）。沿用上一份
-    // 能力会把 A 源的登录方式画到 B 源上。
-    if (!identical(oldWidget.source, widget.source)) {
-      _capability = null;
-      _resolving = false;
-      _loggedIn = sourceAccountLoggedIn(widget.source);
-      Future.microtask(_resolve);
-    }
-  }
-
-  @override
-  void dispose() {
-    _operations.dispose();
-    super.dispose();
-  }
-
-  /// 一次性取该源的账号能力（只探**当前这一个**源）。
-  Future<void> _resolve() async {
-    if (_resolving || _capability != null) return;
-    setState(() => _resolving = true);
-    final source = widget.source;
-    final jsKey = jsKeyOfSourceKey(source.key);
-    JsAccountCapability? capability;
-    if (jsKey != null) {
-      try {
-        // 老安装的源会在这里建一次引擎（只有这一个源）；新装源走安装期元信息，
-        // 纯内存读取。探测失败时该方法自己回退成保守估计，不抛错。
-        capability = await ComicSource.accountCapabilityFor(jsKey);
-      } catch (error) {
-        // 兜一层：拿不到能力就按「未探测」渲染（降级成账号管理入口），不白屏。
-        debugPrint('自定源登录能力探测失败（${source.key}）：$error');
-        capability = null;
-      }
-    }
-    if (!mounted || !identical(widget.source, source)) return;
-    setState(() {
-      _resolving = false;
-      _capability = capability;
-      _loggedIn = sourceAccountLoggedIn(source);
-    });
-  }
-
-  void _message(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
-  }
-
-  void _setBusy(bool busy) {
-    if (!mounted) return;
-    setState(() => _busy = busy);
-  }
-
-  /// 身份变了：磁盘上该源的探索快照不再可信（与账号页退出时同一处理），并通知
-  /// 来源可用性变化，让依赖列表在回到主页时重新取。
-  void _afterIdentityChanged() {
-    ComicSource.notifyAvailabilityChanged(widget.source.key);
-    unawaited(ExploreSnapshotStore.instance.clearForSource(widget.source.key));
-  }
-
-  void _syncLoggedIn() {
-    if (!mounted) return;
-    setState(() => _loggedIn = sourceAccountLoggedIn(widget.source));
-    widget.onChanged?.call();
-  }
-
-  /// 打开账号管理页（降级入口，以及已登录时查看资料）。
-  Future<void> _openAccountsPage() async {
-    await Navigator.push(
-        context, MaterialPageRoute(builder: (_) => const AccountsPage()));
-    _syncLoggedIn();
-  }
-
-  /// 账号密码登录。
-  ///
-  /// 复用整页 [LoginPage]，而不是本页再画一遍两个输入框：它带注册入口、错误提示
-  /// 与「在途操作」门禁（同源并发提交会被它挡住），维护两份表单只会让两边走样。
-  Future<void> _loginWithPassword() async {
-    final capability = _capability;
-    final ok = await Navigator.push<bool>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => LoginPage(
-          source: widget.source,
-          operations: _operations,
-          // 把本次探测到的能力传进去：`LoginPage` 靠它决定渲染账密表单还是
-          // 「该源只支持网页登录」的说明，避免用户填完才被告知不支持。
-          loginCapability: capability == null
-              ? null
-              : AccountLoginCapability.fromJs(capability),
-        ),
-      ),
-    );
-    if (ok == true) _afterIdentityChanged();
-    _syncLoggedIn();
-    if (ok == true) _message('登录成功');
-  }
-
-  Future<void> _loginWithWebview(JsAccountCapability capability) async {
-    final account = widget.source.account;
-    final open = account
-        ?.webviewLoginActionFor(AccountLoginCapability.fromJs(capability));
-    if (open == null) {
-      // 源声明了网页登录但没写 URL（只有 checkStatus 之类）：拿空地址开网页只会
-      // 白屏，所以退回账号管理页，由那边给出同样的判断。
-      await _openAccountsPage();
-      return;
-    }
-    // `openWebviewLogin` 自己负责建引擎、轮询 checkStatus、写本地登录镜像，并在
-    // 登录成功后关闭页面；它不抛错（失败只写日志），所以这里只看返回后的状态。
-    _setBusy(true);
-    try {
-      await open(context);
-    } finally {
-      _setBusy(false);
-      _afterIdentityChanged();
-      _syncLoggedIn();
-    }
-  }
-
-  Future<void> _loginWithCookies(JsAccountCapability capability) async {
-    _setBusy(true);
-    final ok = await showCookieLoginDialog(context, widget.source, capability);
-    _setBusy(false);
-    if (ok != true) return;
-    _afterIdentityChanged();
-    _syncLoggedIn();
-    _message('登录成功');
-  }
-
-  Future<void> _logout() async {
-    final logout = widget.source.account?.logout;
-    if (logout == null) return;
-    _setBusy(true);
-    try {
-      await logout();
-      _afterIdentityChanged();
-    } catch (error) {
-      _message('退出失败：$error');
-    } finally {
-      _setBusy(false);
-      _syncLoggedIn();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final source = widget.source;
-    return Scaffold(
-      appBar: AppBar(title: Text('登录 ${source.name}')),
-      body: ListView(
-        children: [
-          if (_busy) const LinearProgressIndicator(),
-          ..._buildBody(source),
-          const SizedBox(height: 16),
-        ],
-      ),
-    );
-  }
-
-  List<Widget> _buildBody(ComicSource source) {
-    final capability = _capability;
-    if (capability == null) {
-      return const [
-        ListTile(
-          leading: SizedBox.square(
-              dimension: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-          title: Text('正在读取该源的登录方式…'),
-        ),
-      ];
-    }
-    // 已登录时不再列登录方式：那会造出「登录」与「退出登录」并存这种自相矛盾的
-    // 界面。此时只显示账号资料与退出入口。
-    if (_loggedIn) return _buildLoggedIn(source);
-    final entries = resolveSourceAccountEntries(capability);
-    if (entries.isEmpty) {
-      // 源明确声明了什么登录方式都没有。如实说明，不给假入口。
-      return const [
-        ListTile(
-          leading: Icon(Icons.info_outline),
-          title: Text('该源没有声明登录方式'),
-          subtitle: Text('源里的 account 对象是空的'),
-        ),
-      ];
-    }
-    return [
-      for (final entry in entries) _buildEntry(entry, capability),
-      // 探测失败（`observed == false`）时画的是降级入口，用户应当知道「不是这个源
-      // 没有登录方式，而是这次读不到」。
-      if (!capability.observed)
-        const ListTile(
-          leading: Icon(Icons.help_outline),
-          title: Text('暂时读不到该源的登录方式'),
-          subtitle: Text('可能是源还没装载完成；可进入账号管理页再试一次'),
-        ),
-    ];
-  }
-
-  Widget _buildEntry(SourceLoginEntry entry, JsAccountCapability capability) {
-    final view = buildLoginEntryView(entry, capability);
-    return ListTile(
-      leading: Icon(view.icon),
-      title: Text(view.title),
-      subtitle:
-          Text(view.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: const Icon(Icons.chevron_right),
-      enabled: !_busy,
-      onTap: _busy
-          ? null
-          : switch (entry.kind) {
-              SourceLoginEntryKind.password => _loginWithPassword,
-              SourceLoginEntryKind.webview => () =>
-                  _loginWithWebview(capability),
-              SourceLoginEntryKind.cookies => () =>
-                  _loginWithCookies(capability),
-              SourceLoginEntryKind.legacyAccountsPage => _openAccountsPage,
-            },
-    );
-  }
-
-  /// 已登录形态：资料 + 退出登录。
-  ///
-  /// 资料从源数据里的 `name` 取；Cookie 登录没有名字可写（见 `submitCookieLogin`
-  /// 的说明），这时说「已登录」而不是编一个名字出来。
-  List<Widget> _buildLoggedIn(ComicSource source) {
-    final name = source.data['name']?.toString() ?? '';
-    return [
-      // 与设置页的分组标题同一形态（见 `comic_sources_settings.dart` 的
-      // `SourceSectionHeader`）：这里只借它的排版，文字换成「已登录」。
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
-        child: Text(
-          '已登录',
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ),
-      ListTile(
-        leading: const Icon(Icons.account_circle_outlined),
-        title: Text(name.isEmpty ? '已登录' : name),
-        subtitle: const Text('查看账号资料与签到状态'),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: _openAccountsPage,
-      ),
-      ListTile(
-        leading: const Icon(Icons.logout),
-        title: const Text('退出登录'),
-        // 说清楚退出只删凭据：用户最担心的是「退出会不会把下载/收藏一起清掉」。
-        subtitle: const Text('只清除该源的登录凭据，下载、收藏与历史都保留'),
-        enabled: !_busy && source.account?.logout != null,
-        onTap: _busy || source.account?.logout == null ? null : _logout,
-      ),
-    ];
-  }
+  Widget build(BuildContext context) => LoginPage(source: source);
 }

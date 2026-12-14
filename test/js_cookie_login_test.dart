@@ -1,4 +1,4 @@
-// `loginWithCookies` 粘贴表单：字段顺序、必填拦截、以及「值交给源自己的 validate」。
+// `loginWithCookies` 提交协议：字段顺序、必填拦截、以及「值交给源自己的 validate」。
 //
 // ## 为什么「写 Cookie」这一半没有测试
 //
@@ -6,10 +6,16 @@
 // 真实源（`ehentai.js`）的 `validate` 自己构造 `Cookie`、自己指定域、自己刷新旧值。
 // 宿主能测、也该测的是协议的那一半——**按 `fields` 顺序**把 `values` 传进去，
 // 以及成功/失败/超时分别如何收尾。
+//
+// ## 为什么这里没有「表单界面」用例
+//
+// Cookie 表单不再是弹窗：它内联在 `pages/accounts/login_page.dart` 的登录表单里
+// （一页搞定账密 / Cookie / 网页登录，对齐 venera）。字段渲染与必填拦截的界面断言
+// 因此搬到 `test/comic_source_settings_capability_test.dart` 的登录页用例；本文件
+// 只验协议，不起 Widget 树的部分尽量保持纯数据。
 
 import 'dart:io';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/engine.dart';
@@ -185,70 +191,6 @@ void main() {
     });
   });
 
-  group('Cookie 表单界面', () {
-    testWidgets('按 fields 顺序渲染输入框，后两个标「可选」', (tester) async {
-      tester.view.physicalSize = const Size(500, 1200);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(MaterialApp(
-        home: CookieLoginDialog(
-          source: jsSource(),
-          jsKey: 'cookietest',
-          fields: fields,
-          hasValidate: true,
-        ),
-      ));
-      await tester.pumpAndSettle();
-
-      for (final field in fields) {
-        expect(find.text(field), findsOneWidget, reason: '缺字段 $field');
-      }
-      // 每项的 helperText 标出必填 / 可选。
-      expect(find.text('必填'), findsNWidgets(2));
-      expect(find.text('可选'), findsNWidgets(2));
-
-      // 顺序按 fields：y 坐标递增。
-      double y(String label) => tester.getTopLeft(find.text(label)).dy;
-      expect(y('ipb_member_id'), lessThan(y('ipb_pass_hash')));
-      expect(y('ipb_pass_hash'), lessThan(y('igneous')));
-      expect(y('igneous'), lessThan(y('star')));
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('必填项没填时点登录：就地提示，不发请求', (tester) async {
-      await tester.pumpWidget(MaterialApp(
-        home: CookieLoginDialog(
-          source: jsSource(),
-          jsKey: 'cookietest',
-          fields: fields,
-          hasValidate: true,
-        ),
-      ));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, '登录'));
-      await tester.pumpAndSettle();
-      expect(find.text('请填写 ipb_member_id'), findsOneWidget);
-      // 弹窗仍在（没有因为失败被关掉）。
-      expect(find.byType(CookieLoginDialog), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('源没有 validate 时第一屏就说明「无法确认是否成功」', (tester) async {
-      await tester.pumpWidget(MaterialApp(
-        home: CookieLoginDialog(
-          source: jsSource(),
-          jsKey: 'cookietest',
-          fields: fields,
-          hasValidate: false,
-        ),
-      ));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('无法确认是否登录成功'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    });
-  });
-
   group('能力对象 → Cookie 入口的条件', () {
     test('只有 validate、没有 fields → 不算可粘贴（没有字段可填）', () {
       const capability = JsAccountCapability(
@@ -256,7 +198,7 @@ void main() {
         hasCookieValidate: true,
       );
       expect(capability.hasCookies, isTrue);
-      // 入口判定看 fields：没有字段时粘贴表单无从渲染（见 source_account_entries）。
+      // 入口判定看 fields：没有字段时粘贴表单无从渲染（见 `buildLoginFormPlan`）。
       expect(capability.cookieFields, isEmpty);
     });
   });

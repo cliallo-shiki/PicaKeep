@@ -144,6 +144,22 @@ class VeneraPackage {
   /// venera 的 `type` 就是 `key.hashCode`，导入层用它在运行时还原来源。
   final List<String> sourceKeys;
 
+  /// 源 key → 显示名（`wnacg` → `紳士漫畫`），与 [sourceKeys] 的键集合一致。
+  ///
+  /// 显示名来自 `.js` 源码里的 `name` 字段（venera 源普遍写成类字段
+  /// `name = "..."`，见 [extractVeneraJsSourceName]）；解析不到时该 key 退化成
+  /// 它自己的 key（`.data` 只有文件名、没有名字）。
+  ///
+  /// 为什么单独一张表而不是把 [sourceKeys] 改成 `Map`：`sourceKeys` 是
+  /// `mapVeneraFavoriteType` / `mapVeneraHistoryType` 的入参（按 hashCode 反查
+  /// 源 key），把可空的显示名混进映射层没有意义；并列结构让「映射」与
+  /// 「展示」各自只拿需要的部分。键集合由解码层同一入口维护，不会漂移。
+  ///
+  /// 导入落库后的 `type` 是**不可逆哈希**，源卸载后无法再拿到 key；这份
+  /// 「type → key/显示名」记录由导入层写进 `SourceTypeIndex` 持久化，
+  /// 见 `comic_source_type_registry.dart` 的四级反查。
+  final Map<String, String> sourceKeyNames;
+
   /// 解析过程中可降级的问题（缺失表/设置文件跳过/路径异常等），不阻断解码。
   final List<String> warnings;
   const VeneraPackage({
@@ -154,6 +170,7 @@ class VeneraPackage {
     required this.sourceData,
     this.sourceScripts = const <String, String>{},
     required this.sourceKeys,
+    this.sourceKeyNames = const <String, String>{},
     required this.warnings,
   });
 
@@ -231,6 +248,20 @@ final RegExp _jsSourceKeyPattern = RegExp(
   r'''\bkey["']?\s*[:=]\s*["']([^"']+)["']''',
 );
 
+/// 自定义源 `.js` 里的显示名声明，形状与 [_jsSourceKeyPattern] 相同：
+/// venera 源普遍写成**类字段** `name = "紳士漫畫"`；也兼容
+/// `static String name = "..."` 与对象字面量 `{"name": "..."}`（`name` 后面
+/// 的 `=` / `:` 都接受）。
+///
+/// 与 key 一样是「先到先得」：类字段一般在源码顶部，正常源不会误取。取错最多
+/// 让持久化索引里的显示名不理想（退化显示 key），不影响任何落库数据。
+///
+/// 反斜杠与引号：只认单引号 / 双引号包裹的字面量，不处理模板串（源名是字面量，
+/// 没有理由用模板串）。
+final RegExp _jsSourceNamePattern = RegExp(
+  r'''\bname["']?\s*[:=]\s*["']([^"']+)["']''',
+);
+
 /// 解码 `.venera` 包。纯解码，不写任何业务数据库。
 ///
 /// 抛错只发生在 zip 本身无法解码（包括空数据）时；单库/单表失败只记
@@ -305,6 +336,7 @@ Future<VeneraPackage> decodeVeneraPackage(Uint8List bytes) async {
     sourceData: Map<String, Uint8List>.unmodifiable(raw.sourceFiles),
     sourceScripts: Map<String, String>.unmodifiable(raw.sourceScripts),
     sourceKeys: List<String>.unmodifiable(raw.sourceKeys),
+    sourceKeyNames: Map<String, String>.unmodifiable(raw.sourceKeyNames),
     warnings: List<String>.unmodifiable(warnings),
   );
 }
@@ -733,6 +765,7 @@ class _RawVeneraArchive {
   final Map<String, Uint8List> sourceFiles;
   final Map<String, String> sourceScripts;
   final List<String> sourceKeys;
+  final Map<String, String> sourceKeyNames;
   final List<String> warnings;
 
   const _RawVeneraArchive({
@@ -742,6 +775,7 @@ class _RawVeneraArchive {
     required this.sourceFiles,
     required this.sourceScripts,
     required this.sourceKeys,
+    required this.sourceKeyNames,
     required this.warnings,
   });
 }
@@ -797,6 +831,8 @@ _RawVeneraArchive _extractVeneraArchive(Uint8List bytes) {
   final sourceFiles = <String, Uint8List>{};
   final sourceScripts = <String, String>{};
   final sourceKeys = <String>[];
+  // key → 显示名；与 `sourceKeys` 同步维护（见 `VeneraPackage.sourceKeys` 的说明）。
+  final sourceKeyNames = <String, String>{};
   final settingsFiles = <String>[];
   final unknownEntries = <String>[];
   final warnings = <String>[];
@@ -823,6 +859,7 @@ _RawVeneraArchive _extractVeneraArchive(Uint8List bytes) {
         sourceFiles,
         sourceScripts,
         sourceKeys,
+        sourceKeyNames,
         warnings,
       );
     } else {
@@ -852,6 +889,7 @@ _RawVeneraArchive _extractVeneraArchive(Uint8List bytes) {
     sourceFiles: sourceFiles,
     sourceScripts: sourceScripts,
     sourceKeys: List<String>.unmodifiable(sourceKeys),
+    sourceKeyNames: Map<String, String>.unmodifiable(sourceKeyNames),
     warnings: List<String>.unmodifiable(warnings),
   );
 }
@@ -877,6 +915,7 @@ void _collectComicSourceEntry(
   Map<String, Uint8List> sourceFiles,
   Map<String, String> sourceScripts,
   List<String> sourceKeys,
+  Map<String, String> sourceKeyNames,
   List<String> warnings,
 ) {
   final fileName = entryName.substring(_comicSourcePrefix.length);
@@ -910,7 +949,8 @@ void _collectComicSourceEntry(
       warnings.add('自定义源文件名缺少 key，已保留文件但未计入 sourceKeys：$entryName');
       return;
     }
-    _addSourceKey(key, entryName, sourceKeys, warnings);
+    // `.data` 只有文件名、没有显示名；同名 `.js` 若在后面出现会把名字补上。
+    _addSourceKey(key, null, entryName, sourceKeys, sourceKeyNames, warnings);
     return;
   }
 
@@ -928,7 +968,16 @@ void _collectComicSourceEntry(
     warnings.add('无法从自定义源 $entryName 中解析 key，未计入 sourceKeys');
     return;
   }
-  _addSourceKey(key, entryName, sourceKeys, warnings);
+  // 显示名同样从源码提取（venera 源写成 `name = "..."` 类字段）；
+  // 提不到就让调用方退回 key —— 显示 `wnacg` 也比显示哈希数字有用。
+  _addSourceKey(
+    key,
+    _extractJsSourceName(text),
+    entryName,
+    sourceKeys,
+    sourceKeyNames,
+    warnings,
+  );
 }
 
 /// zip-slip 防护：拒绝空名、`..`、路径分隔符、绝对路径（含 Windows 盘符）。
@@ -965,17 +1014,54 @@ String? _extractJsSourceKey(String sourceText) {
 String? extractVeneraJsSourceKey(String sourceText) =>
     _extractJsSourceKey(sourceText);
 
+/// 从自定义源 `.js` 源码里解析它声明的显示名（`name` 字段）；解析不到返回 null。
+///
+/// 与 [extractVeneraJsSourceKey] 并列且同一口径（先到先得、只认字面量）。
+/// 为什么公开：解码层用它填 `VeneraPackage.sourceKeyNames`；导入层再把这份
+/// 名字写进 `SourceTypeIndex`，让源卸载后收藏/历史仍能显示源名。
+String? extractVeneraJsSourceName(String sourceText) =>
+    _extractJsSourceName(sourceText);
+
+String? _extractJsSourceName(String sourceText) {
+  for (final match in _jsSourceNamePattern.allMatches(sourceText)) {
+    final name = (match.group(1) ?? '').trim();
+    if (name.isNotEmpty) return name;
+  }
+  return null;
+}
+
+/// 登记一个自定义源 key（并可选地登记显示名）。
+///
+/// `.js` 与 `.data` 常常声明同一个 key（成对出现的源与账号数据），这里按
+/// 「保留先到者、名字取更具体的那份」处理：
+/// - 第一次见到某个 key 时连名字一起记；`.data` 没有名字，先记为 null；
+/// - 之后同名 `.js` 带来名字时，把 null / 空名字补上（反过来 `.js` 先到、
+///   `.data` 后到时，已有的名字不会被空值覆盖）。
+///
+/// 同名重复仍记 warning（保持既有提示；用户要知道包里带了重复 key）。
 void _addSourceKey(
   String key,
+  String? name,
   String entryName,
   List<String> sourceKeys,
+  Map<String, String> sourceKeyNames,
   List<String> warnings,
 ) {
+  final trimmedName = name?.trim();
   if (sourceKeys.contains(key)) {
     warnings.add('自定义源 key 重复，已去重：$key（$entryName）');
+    final existingName = sourceKeyNames[key];
+    if ((existingName == null || existingName.isEmpty) &&
+        trimmedName != null &&
+        trimmedName.isNotEmpty) {
+      sourceKeyNames[key] = trimmedName;
+    }
     return;
   }
   sourceKeys.add(key);
+  if (trimmedName != null && trimmedName.isNotEmpty) {
+    sourceKeyNames[key] = trimmedName;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -989,29 +1075,56 @@ void _addSourceKey(
 
 /// venera 的 `type` int → 本仓 `type` int 的映射结果。
 ///
-/// 跳过（[type] 为 null）不是异常：调用方应把 [skipReason] 汇总进导入
-/// warnings 并跳过该行，不要猜测来源。
+/// ## 识别失败不再丢数据
+///
+/// 早先识别失败返回 `type == null`，导入层据此 `continue` 丢掉整行 —— 用户
+/// 因为「本机没装这个源」永久失去收藏/历史。现在失败也返回**可落库**的结果：
+/// [type] 原样保留 venera 的原始值（旧枚举的一格，或 `key.hashCode` 大数），
+/// [isUnknownSource] 为 true、[sourceKey] 为 null。调用方必须照常落库，只把
+/// [skipReason] 汇总进 warnings。
+///
+/// 为什么保留原始值是安全的：它只影响「显示名」与「能不能打开」两条展示链路
+/// （注册表认不出时显示 `未知来源(#...)`、打开时明确说来源不可用），不参与
+/// 去重身份（`canonicalIdentityOf` 退化成 `type:<n>` 稳定值），拿不到源 key
+/// 时下载 id 候选也不会拼出一个猜测的前缀。落库形态见
+/// `comic_source_type_registry.dart` 的 `storageTypeOf`：它只对「旧三级能认出
+/// 的 type」做归一，认不出的原样保留。
 class VeneraTypeMapping {
-  /// 映射后的本仓 type 值；null 表示该行应跳过（无法识别）。
+  /// 映射后的本仓 type 值。**识别失败时也非 null**：[isUnknownSource] 为 true
+  /// 时它就是 venera 的原始 type。
+  ///
+  /// 类型保持可空是为了兼容既有调用点：导入匹配层
+  /// （`venera_import_matcher.dart`）等仍按 `type == null` 过滤「来源不可识别」
+  /// 的条目（该过滤语义仍然正确：没有 key 就不给下载目录猜来源）。映射函数
+  /// 现已保证非 null，判断来源是否可识别应优先看 [isUnknownSource] / [sourceKey]。
   final int? type;
 
   /// 是否为内置源（true 时 [type] 就是本仓枚举值）。
   final bool isBuiltin;
 
-  /// 命中的源 key（'jm' / 'picacg' / 'custom_xxx' 等）；跳过时为 null。
+  /// 命中的源 key（'jm' / 'picacg' / 'custom_xxx' 等）；来源未知时为 null。
   ///
   /// 非内置源返回实际参与 hashCode 计算的 `custom_<key>`；发生 collision
   /// 回退时是 `custom_<key>_2`。原始 venera key 即去掉 `custom_` 前缀后的
   /// 部分（回退时还需要再剥掉末尾的 `_2`）。
   final String? sourceKey;
 
-  /// 跳过原因（供 warnings 汇总）；成功时为 null。
+  /// 是否为「无法识别来源」：此时 [type] 是 venera 原始值、[sourceKey] 为 null。
+  ///
+  /// 记录仍要落库（不丢用户数据），但无法写进 `SourceTypeIndex`（没有 key），
+  /// 显示名会退化成 `未知来源(#<type>)`。
+  final bool isUnknownSource;
+
+  /// 来源无法识别的原因（供 warnings 汇总）；识别成功时为 null。
+  ///
+  /// **不再是「该行应跳过」的信号**：行仍要落库，见类注释。
   final String? skipReason;
 
   const VeneraTypeMapping._({
     this.type,
     required this.isBuiltin,
     this.sourceKey,
+    this.isUnknownSource = false,
     this.skipReason,
   });
 }
@@ -1024,9 +1137,9 @@ class VeneraTypeMapping {
 /// 识别顺序：
 /// 1. `type ∈ {0,1,2,3,4,5,6}` 视为旧版 Pica 枚举，收藏表为
 ///    `0→picacg, 1→ehentai, 2→jm, 3→hitomi, 4→wnacg, 6→nhentai`；
-///    **没有 5**，命中 5 时跳过（不猜、不静默落 custom）。
+///    **没有 5**，命中 5 时按「来源未知」保留原值（不猜、不静默落 custom）。
 /// 2. 否则把 `type` 当 `sourceKey.hashCode`，在 [sourceKeys] 里反查 key；
-///    找不到则跳过。
+///    反查不到时按「来源未知」保留原始大数。
 /// 3. 反查到的 key（含旧映射得到的 key）再查内置源表：
 ///    `picacg→0, ehentai→1, jm→2, komiic→8, nhentai→6, pixiv→9`。
 /// 4. 未命中内置源 → `custom_<key>`，type 取该字符串的运行时 hashCode；
@@ -1055,7 +1168,7 @@ VeneraTypeMapping mapVeneraFavoriteType(
 ///
 /// 与收藏侧的差异：
 /// - 旧版枚举表为 `0→picacg, 1→ehentai, 2→jm, 3→hitomi, 4→wnacg,
-///   5→nhentai`，**没有 6**，命中 6 时跳过；
+///   5→nhentai`，**没有 6**，命中 6 时按「来源未知」保留原值；
 /// - 内置源表为 `picacg→0, ehentai→1, jm→2, nhentai→5, pixiv→8,
 ///   komiic→'Komiic'.hashCode`。
 ///
@@ -1091,8 +1204,11 @@ VeneraTypeMapping _mapVeneraType({
   if (veneraType >= 0 && veneraType <= 6) {
     sourceKey = legacySourceKey(veneraType);
     if (sourceKey == null) {
+      // 旧枚举里该侧没有这一格（收藏侧 5 / 历史侧 6）：不猜来源，但保留原值。
       return VeneraTypeMapping._(
+        type: veneraType,
         isBuiltin: false,
+        isUnknownSource: true,
         skipReason: '未知旧 type=$veneraType（表=$tableLabel）',
       );
     }
@@ -1104,8 +1220,12 @@ VeneraTypeMapping _mapVeneraType({
       }
     }
     if (sourceKey == null) {
+      // 包内没有这个 key（没带该源的 .js / .data，或没装该源）：哈希不可逆，
+      // 只能保留 venera 原始大数，让这行数据不丢。
       return VeneraTypeMapping._(
+        type: veneraType,
         isBuiltin: false,
+        isUnknownSource: true,
         skipReason: 'type=$veneraType 无法匹配任何已知源 key',
       );
     }

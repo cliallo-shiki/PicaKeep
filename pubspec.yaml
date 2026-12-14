@@ -80,21 +80,17 @@ dependencies:
   cookie_jar: any
   dio_cookie_manager: any
   flutter_qjs:
-    git:
-      url: https://github.com/wgh136/flutter_qjs
-      ref: 8feae95df7fb00455df129ad7a0dfec1d0e8d8e4
+    # vendor 到 packages/（原 git: https://github.com/wgh136/flutter_qjs, ref 8feae95）。
+    # 目的：构建不再依赖 GitHub / 代理 / 外部缓存目录。
+    path: packages/flutter_qjs
   uuid: any
   html: ^0.15.4
   flutter_inappwebview:
-    git:
-      url: https://github.com/venera-app/flutter_inappwebview
-      path: flutter_inappwebview
-      ref: 3ef899b
+    # vendor 到 packages/（原 git: https://github.com/venera-app/flutter_inappwebview, ref 3ef899b）。
+    path: packages/_inappwebview_src/flutter_inappwebview
   desktop_webview_window:
-    git:
-      url: https://github.com/wgh136/flutter_desktop_webview
-      path: packages/desktop_webview_window
-      ref: 7801fc5
+    # vendor 到 packages/（原 git: https://github.com/wgh136/flutter_desktop_webview, ref 7801fc5）。
+    path: packages/desktop_webview_window
   flutter_markdown: ^0.7.7
   package_info_plus: ^8.3.1
 
@@ -103,11 +99,6 @@ dependency_overrides:
     path: packages/photo_view
   local_auth_windows:
     path: packages/local_auth_windows_stub
-
-  # ⚠️ 临时：本机访问不了 github，用 pub 缓存里同 commit 的 checkout 验证。
-  # 验证通过后应删除这两行，让上方 git 依赖生效。
-  flutter_qjs:
-    path: C:/Users/tanad/AppData/Local/Pub/Cache/git/flutter_qjs-8feae95df7fb00455df129ad7a0dfec1d0e8d8e4
 dev_dependencies:
   flutter_test:
     sdk: flutter

@@ -53,6 +53,21 @@ class _JmPageRecord {
   final String extension, mime;
 }
 
+/// One admitted page-work slot. A lease is created only when the caller is
+/// about to create a real transfer, so a backpressure waiter can never occupy
+/// a slot (or a [_transfers] entry) while it waits for one.
+class _JmPageSlotLease {
+  _JmPageSlotLease._(this._loader);
+  final JmPageLoader _loader;
+  bool _released = false;
+
+  void release() {
+    if (_released) return;
+    _released = true;
+    _loader._releaseSlot();
+  }
+}
+
 class _JmPageTransfer {
   final abort = StreamImageAbortSignal();
   final consumers = <Object>{};
@@ -79,25 +94,62 @@ class _JmPageTransfer {
 /// admission precedes raw collection, not merely the recombination isolate:
 /// queued pages cannot accumulate decoded RGBA or completed output in memory.
 class JmPageLoader {
-  JmPageLoader._() : _images = OnlineImageManager.instance;
+  JmPageLoader._()
+      : _images = OnlineImageManager.instance,
+        _maximumPending = maximumPending,
+        _slotTimeout = defaultSlotTimeout;
 
   @visibleForTesting
   JmPageLoader.forTesting(
-      {required OnlineImageManager images, JmPageRecombiner? recombine})
+      {required OnlineImageManager images,
+      JmPageRecombiner? recombine,
+      int maximumPending = JmPageLoader.maximumPending,
+      Duration slotTimeout = defaultSlotTimeout})
       : _images = images,
-        _recombine = recombine;
+        _recombine = recombine,
+        _maximumPending = maximumPending,
+        _slotTimeout = slotTimeout;
 
   static final instance = JmPageLoader._();
   static const maximumRawBytes = 64 << 20;
   static const maximumOutputBytes = 128 << 20;
-  static const maximumPending = 32;
+
+  /// [_transfers] counts both admitted-but-not-started pages and in-flight
+  /// ones. A real-device bottom scroll reached 39 distinct page numbers at once,
+  /// so 32 was tight; 48 covers that with headroom. It is also the zero-risk
+  /// fallback if the admission backpressure below ever misbehaves.
+  static const maximumPending = 48;
+
+  /// `_produce` has no deadline of its own: a slow isolate recombine on top of
+  /// the dio receive timeout can exceed 30s, so 30s would report false
+  /// queue-full errors and eat the backpressure win.
+  static const defaultSlotTimeout = Duration(seconds: 60);
+
   static const algorithmVersion = 'jm-lossless-whole-v1';
   static Future<void> _workTail = Future<void>.value();
   final OnlineImageManager _images;
   JmPageRecombiner? _recombine;
+  final int _maximumPending;
+  final Duration _slotTimeout;
   final _transfers = <String, _JmPageTransfer>{};
   final _revisions = <String, int>{};
+
+  /// Waiters are deliberately kept out of [_transfers] and [_slots]: if a
+  /// waiter filled either, `maximumPending` waiters would block every one of
+  /// them forever. Only an actually admitted transfer holds a slot.
+  final _slotWaiters = <Completer<void>>[];
+  int _slots = 0;
   int _nextRevision = 0;
+  int _createdTransfers = 0;
+
+  @visibleForTesting
+  int get debugPendingTransferCount => _transfers.length;
+
+  @visibleForTesting
+  int get debugAdmissionSlotCount => _slots;
+
+  @visibleForTesting
+  int get debugCreatedTransferCount => _createdTransfers;
 
   String _baseKey(String url, String cacheIdentity, Map<String, String> headers,
       String episodeId, String scrambleId, String pictureName) {
@@ -160,6 +212,57 @@ class JmPageLoader {
     if (abort.isAborted) throw const ImageWorkCancelled();
   }
 
+  /// Waits for one admission slot. This waiting path must never touch
+  /// [_transfers] or increment [_slots]: otherwise `maximumPending` waiters
+  /// would fill the budget they are waiting for and deadlock each other.
+  Future<_JmPageSlotLease> _acquireSlot(
+      StreamImageAbortSignal? abortSignal) async {
+    if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
+    if (_slots < _maximumPending) {
+      _slots++;
+      return _JmPageSlotLease._(this);
+    }
+    final waiter = Completer<void>();
+    _slotWaiters.add(waiter);
+    var admitted = false;
+    try {
+      await Future.any<void>([
+        waiter.future,
+        if (abortSignal != null)
+          abortSignal.aborted
+              .then<void>((_) => throw const ImageWorkCancelled()),
+      ]).timeout(_slotTimeout, onTimeout: () {
+        // `execution` is the established `ImageWorkQueueExceeded` contract, NOT
+        // a claim that this admission belongs to an `ImageWorkScheduler` lane:
+        // JM page admission has its own slot counter. Keeping the type lets
+        // upper layers still classify this as "queue full", and the reason hint
+        // is attached at this real refusal boundary.
+        throw observeReaderImageReason(
+            ImageWorkQueueExceeded(ImageWorkLane.execution, _maximumPending),
+            ReaderImageReason.queueFull);
+      });
+      admitted = true;
+    } finally {
+      if (!admitted) {
+        // `remove` returning false means [_releaseSlot] already handed this
+        // waiter a slot; return that slot instead of leaking it.
+        if (!_slotWaiters.remove(waiter)) _releaseSlot();
+      }
+    }
+    return _JmPageSlotLease._(this);
+  }
+
+  void _releaseSlot() {
+    if (_slots <= 0) return;
+    final waiter = _slotWaiters.isEmpty ? null : _slotWaiters.removeAt(0);
+    if (waiter == null) {
+      _slots--;
+      return;
+    }
+    // The slot moves to the waiter unchanged: `_slots` stays the same.
+    waiter.complete();
+  }
+
   Future<JmLoadedPage> load({
     required String url,
     required String cacheIdentity,
@@ -175,32 +278,47 @@ class JmPageLoader {
         url, cacheIdentity, headers, episodeId, scrambleId, pictureName));
     var transfer = _transfers[key];
     if (transfer == null || transfer.abort.isAborted) {
-      if (_transfers.length >= maximumPending) {
-        throw const ImageWorkQueueExceeded(
-            ImageWorkLane.execution, maximumPending);
-      }
-      transfer = _JmPageTransfer();
-      final active = transfer;
-      _transfers[key] = active;
-      active.future = _produce(key, active,
-              url: url,
-              rawIdentity: cacheIdentity,
-              headers: headers,
-              episodeId: episodeId,
-              scrambleId: scrambleId,
-              pictureName: pictureName,
-              maximumWorkingBytes: maximumWorkingBytes)
-          .whenComplete(() {
-        active.finished = true;
-        if (identical(_transfers[key], active)) _transfers.remove(key);
-        if (active.consumers.isEmpty) {
-          active.releaseFile?.call();
-          active.releaseFile = null;
+      final slot = await _acquireSlot(abortSignal);
+      var created = false;
+      try {
+        // A transfer for the same key may have been admitted while this caller
+        // waited for a slot; re-read the table so the page is never produced
+        // twice. Only the path that actually creates a transfer keeps the slot.
+        final existing = _transfers[key];
+        if (abortSignal?.isAborted == true) {
+          throw const ImageWorkCancelled();
+        } else if (existing != null && !existing.abort.isAborted) {
+          transfer = existing;
+        } else {
+          final active = _JmPageTransfer();
+          transfer = active;
+          _transfers[key] = active;
+          _createdTransfers++;
+          active.future = _produce(key, active,
+                  url: url,
+                  rawIdentity: cacheIdentity,
+                  headers: headers,
+                  episodeId: episodeId,
+                  scrambleId: scrambleId,
+                  pictureName: pictureName,
+                  maximumWorkingBytes: maximumWorkingBytes)
+              .whenComplete(() {
+            active.finished = true;
+            if (identical(_transfers[key], active)) _transfers.remove(key);
+            if (active.consumers.isEmpty) {
+              active.releaseFile?.call();
+              active.releaseFile = null;
+            }
+            slot.release();
+          });
+          // Cancellation can remove every listener before queued work unwinds.
+          unawaited(active.future
+              .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+          created = true;
         }
-      });
-      // Cancellation can remove every listener before queued work unwinds.
-      unawaited(active.future
-          .then<void>((_) {}, onError: (Object _, StackTrace __) {}));
+      } finally {
+        if (!created) slot.release();
+      }
     }
     final active = transfer;
     final consumer = Object();
