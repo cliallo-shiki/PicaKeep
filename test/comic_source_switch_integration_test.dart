@@ -7,8 +7,11 @@
 //   1. 点一下能切换（回调真的走到 `ComicSourcePreferences.setEnabled`）；
 //   2. 启用直接生效、停用要先确认（取消则状态不变）；
 //   3. 正在执行操作（`busy`）时开关不可点，且视觉上真的被压暗；
-//   4. 窄屏（< 420dp）时整组控件降到 subtitle 工具栏，标题行 trailing 为空；
-//   5. 开关尺寸是 44 档，但热区仍是 48dp（无障碍下限）；整行高度没有被撑高。
+//   4. 塞不下时降级：`trailing` 为空，开关跟名字在第一行、徽章 + 三按钮在第二行；
+//   5. 开关视觉是 36 档（2026-12-09 再缩一档），热区仍是 48dp 无障碍下限。
+//
+// ⚠️ 「已启用 / 已停用」文字已于 2026-12-09 按用户要求删除，所以这份测试不再断言
+// 那段文字，状态改从组件的受控 `value` 与 `Semantics(toggled)` 读。
 //
 // 这些点里前三条与 `venera` 那份有重叠，但重叠的是**用户可见行为**，而"换组件
 // 有没有把这些行为原样带过来"正是本次改动的验收对象，宁可多跑一遍。
@@ -33,18 +36,25 @@ const String _jsKey = 'switchintegration';
 const String _prefixedKey = 'custom_js_$_jsKey';
 const String _jsName = '自定-开关接入测试源';
 
-/// 取某个源的标题行：同时带 `trailing` 的 `ListTile`。
+/// 取某个源的标题行。
 ///
-/// 与 `comic_source_settings_venera_test.dart` 里 `headerRowOf` 同一套判据：同一个
-/// 源名也会出现在「默认搜索源」那个下拉框里，而它也包着 `ListTile`，区别在标题行
-/// 有 `trailing`、下拉选项没有。
-Finder _headerRowOf(String name) => find
-    .ancestor(
-      of: find.text(name),
-      matching: find
-          .byWidgetPredicate((w) => w is ListTile && w.trailing != null),
-    )
-    .first;
+/// 判据是「子树里有启用开关」的那个 `ListTile`，**不是**「有 trailing」：2026-12-09
+/// 起标题行有两种形态——单行时开关在 `trailing`，塞不下而降级成双行时 `trailing`
+/// 为 null、开关搬进了 `title`。用开关本身定位，两种形态都能命中；同一个源名还会
+/// 出现在「默认搜索源」下拉框里，而那一行没有开关，于是不会误命中。
+Finder _headerRowOf(String name) {
+  final tiles = find.ancestor(of: find.text(name), matching: find.byType(ListTile));
+  for (final element in tiles.evaluate()) {
+    final rowFinder = find.byElementPredicate((candidate) => candidate == element);
+    if (find
+        .descendant(of: rowFinder, matching: find.byType(CircularIotToggle))
+        .evaluate()
+        .isNotEmpty) {
+      return rowFinder;
+    }
+  }
+  throw StateError('找不到「$name」的标题行（子树里没有启用开关）');
+}
 
 /// 从渲染树里读出组件当前交给画笔的**视觉尺寸**（不是热区尺寸）。
 ///
@@ -116,8 +126,9 @@ void main() {
 
   /// 以指定逻辑宽度打开设置页。
   ///
-  /// 宽度直接决定 `_SourceHeaderRow` 内部 `LayoutBuilder` 的阈值判断（420dp），
-  /// 所以宽屏 / 窄屏两组用例必须用不同的 `physicalSize`，不能共用默认的 800dp。
+  /// 宽度决定 `_SourceHeaderRow` 内部「一行塞不塞得下」的**实测判据**（名字宽 +
+  /// 徽章宽 + 固定开销 vs 可用宽度），所以宽屏 / 降级两组用例必须用不同的
+  /// `physicalSize`，不能共用默认的 800dp。
   Future<void> pumpPage(WidgetTester tester, {double width = 1000}) async {
     tester.view.physicalSize = Size(width, 4000);
     tester.view.devicePixelRatio = 1;
@@ -126,6 +137,10 @@ void main() {
     await tester.pumpWidget(const MaterialApp(
         home: Scaffold(
             body: SingleChildScrollView(child: ComicSourcesSettings()))));
+    await tester.pumpAndSettle();
+    // 自定源在页面底部：滚到最后，确保它们都在布局窗口里。
+    await tester.scrollUntilVisible(find.text(_jsName), 300,
+        scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
   }
 
@@ -144,24 +159,22 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('视觉 44 档、热区 ≥ 48：没有为了小而牺牲可点性', (tester) async {
+    testWidgets('视觉 36 档、热区 ≥ 48：没有为了小而牺牲可点性', (tester) async {
       await pumpPage(tester);
       final row = _headerRowOf(_jsName);
       final toggle = tester.widget<CircularIotToggle>(switchIn(row));
-      expect(toggle.size, CircularIotToggleSize.compact,
-          reason: '标题行用的是紧凑档，否则右侧塞不下文字与三个按钮');
+      expect(toggle.size, CircularIotToggleSize.compactSmall,
+          reason: '标题行用最小档（36 视觉）：一行还要塞下徽章与三个按钮');
       // 组件自己的外层盒子尺寸 = max(hitTarget, size, 44)，所以这里量到的就是热区。
       final box = tester.getRect(switchIn(row));
       expect(box.width, greaterThanOrEqualTo(48));
       expect(box.height, greaterThanOrEqualTo(48));
       expect(box.width, box.height, reason: '圆形控件的热区必须是正方形');
-      // 自绘画布必须还是 44，没有被热区撑大——否则"看起来不比 Switch 大"就失效了。
-      // 直接读 `CustomPaint.size`：组件在 build 里显式给了 `Size(target, target)`，
-      // 但那个 target 是热区尺寸；真正的视觉尺寸是画笔收到的 `visualSize`，这里
-      // 用渲染树里 CustomPaint 的 size 作交叉验证会更绕，不如直接断言画笔字段。
+      // 视觉尺寸不能被 48 的热区隐式放大——否则"看起来更小一档"就失效了。
+      // 直接读画笔收到的 `visualSize`。
       final visual = _painterVisualSize(switchIn(row));
-      expect(visual, CircularIotToggleSize.compact,
-          reason: '视觉层必须停在 44，不能被 48 的热区隐式放大');
+      expect(visual, CircularIotToggleSize.compactSmall,
+          reason: '视觉层必须停在 36，不能被 48 的热区隐式放大');
     });
 
     testWidgets('开关没有把标题行撑高（仍是 ListTile 的常规一行）', (tester) async {
@@ -180,8 +193,9 @@ void main() {
         (tester) async {
       await pumpPage(tester);
       final row = _headerRowOf(_jsName);
-      expect(find.descendant(of: row, matching: find.text('已启用')),
-          findsOneWidget);
+      // 2026-12-09 用户要求去掉「已启用 / 已停用」文字（见页面 `switchCluster`），
+      // 所以这里不再断言文字，改为断言开关自身的受控状态：value == true。
+      expect(tester.widget<CircularIotToggle>(switchIn(row)).value, isTrue);
 
       await tester.tap(switchIn(row));
       await tester.pumpAndSettle();
@@ -200,7 +214,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('取消停用：状态不变，仍显示「已启用」', (tester) async {
+    testWidgets('取消停用：状态不变，开关仍是开', (tester) async {
       await pumpPage(tester);
       final row = _headerRowOf(_jsName);
       await tester.tap(switchIn(row));
@@ -209,8 +223,8 @@ void main() {
       await tester.pumpAndSettle();
 
       final after = _headerRowOf(_jsName);
-      expect(find.descendant(of: after, matching: find.text('已启用')),
-          findsOneWidget);
+      // 不再有「已启用」文字（用户已要求去掉），状态从组件的受控 value 读。
+      expect(tester.widget<CircularIotToggle>(switchIn(after)).value, isTrue);
       // 组件没有"自己先乐观地翻过去又翻回来"：受控的 value 仍是 true。
       expect(tester.widget<CircularIotToggle>(switchIn(after)).value, isTrue);
     });
@@ -251,12 +265,13 @@ void main() {
     });
   });
 
-  group('接入：窄屏降级没有被破坏', () {
-    testWidgets('宽屏（≥420dp）：控件在 trailing，subtitle 为空', (tester) async {
+  group('接入：单行 / 双行两种形态', () {
+    testWidgets('宽屏：单行，开关在 trailing', (tester) async {
       await pumpPage(tester, width: 1000);
       final tile = tester.widget<ListTile>(_headerRowOf(_jsName));
       expect(tile.trailing, isNotNull);
-      expect(tile.subtitle, isNull, reason: '宽屏不该多出一行工具栏');
+      expect(tile.subtitle, isNull, reason: '单行不该多出一行工具栏');
+      expect(tile.isThreeLine, isFalse);
       expect(
         find.descendant(
           of: find.byWidget(tile.trailing!),
@@ -264,35 +279,79 @@ void main() {
         ),
         findsOneWidget,
       );
+      // 三个图标按钮也在 trailing（自定源才有）。
+      for (final icon in [
+        Icons.edit_note,
+        Icons.update,
+        Icons.delete_outline,
+      ]) {
+        expect(
+          find.descendant(of: find.byWidget(tile.trailing!), matching: find.byIcon(icon)),
+          findsOneWidget,
+          reason: '单行时 $icon 应在 trailing',
+        );
+      }
     });
 
-    testWidgets('窄屏（<420dp）：整组控件降到 subtitle，trailing 显式为 null',
-        (tester) async {
+    testWidgets('塞不下时降级双行：开关在第一行，徽章 + 三按钮在第二行', (tester) async {
+      // 这个源名（「自定-开关接入测试源」）在 360dp 下塞不进单行，必然降级。
       await pumpPage(tester, width: 360);
-      final row = find
-          .ancestor(
-            of: find.text(_jsName),
-            matching: find.byWidgetPredicate((w) => w is ListTile),
-          )
-          .first;
-      final tile = tester.widget<ListTile>(row);
-      expect(tile.trailing, isNull, reason: '窄屏必须显式 null，交给 subtitle');
+      final tile = tester.widget<ListTile>(_headerRowOf(_jsName));
+      expect(tile.trailing, isNull, reason: '降级时交给 title/subtitle');
       expect(tile.subtitle, isNotNull);
       expect(tile.isThreeLine, isTrue);
 
-      // 开关仍然在 subtitle 里，而且功能没少：照样能点开停用确认。
-      final inSubtitle = find.descendant(
-        of: find.byWidget(tile.subtitle!),
+      // 开关在**第一行**（title），不在 subtitle 里——这是本次布局的关键：
+      // 第一行 = 名字 + 开关，第二行 = 徽章 + 三按钮。
+      final inTitle = find.descendant(
+        of: find.byWidget(tile.title!),
         matching: find.byType(CircularIotToggle),
       );
-      expect(inSubtitle, findsOneWidget);
+      expect(inTitle, findsOneWidget, reason: '开关要跟名字在第一行');
       expect(
         find.descendant(
-            of: find.byWidget(tile.subtitle!),
-            matching: find.byIcon(Icons.delete_outline)),
-        findsOneWidget,
+          of: find.byWidget(tile.subtitle!),
+          matching: find.byType(CircularIotToggle),
+        ),
+        findsNothing,
+        reason: '开关不该在第二行',
       );
-      await tester.tap(inSubtitle);
+
+      // 第二行：版本徽章与三个按钮**同一行**。
+      final sub = find.byWidget(tile.subtitle!);
+      final badge = find.descendant(of: sub, matching: find.text('1.2.0'));
+      expect(badge, findsOneWidget, reason: '第二行要有版本徽章');
+      for (final icon in [
+        Icons.edit_note,
+        Icons.update,
+        Icons.delete_outline,
+      ]) {
+        expect(
+          find.descendant(of: sub, matching: find.byIcon(icon)),
+          findsOneWidget,
+          reason: '第二行要有 $icon',
+        );
+      }
+      // 徽章与删除按钮的竖直中心重合 = 确实在同一行（不是各占一行）。
+      final badgeRect = tester.getRect(badge);
+      final delRect = tester.getRect(
+          find.descendant(of: sub, matching: find.byIcon(Icons.delete_outline)));
+      expect((badgeRect.center.dy - delRect.center.dy).abs(), lessThan(8),
+          reason: '徽章与三按钮必须在同一行');
+      // 徽章靠左、按钮靠右。
+      expect(badgeRect.left, lessThan(delRect.left));
+
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('降级双行时开关仍能点开停用确认', (tester) async {
+      await pumpPage(tester, width: 360);
+      final tile = tester.widget<ListTile>(_headerRowOf(_jsName));
+      final inTitle = find.descendant(
+        of: find.byWidget(tile.title!),
+        matching: find.byType(CircularIotToggle),
+      );
+      await tester.tap(inTitle);
       await tester.pumpAndSettle();
       expect(find.text('停用「$_jsName」？'), findsOneWidget);
       await tester.tap(find.text('取消'));
@@ -301,24 +360,20 @@ void main() {
     });
 
     testWidgets('窄屏 + 大字号（2.0 倍）不溢出', (tester) async {
-      // 改动前的注释里记着：320dp + 2× 字号时 trailing 会被挤到标题下面并报
-      // `RenderFlex overflowed`。降到 subtitle 就是为了这条，换组件不能把它弄坏。
+      // 320dp + 2× 字号是历史最强压力点：trailing 会被挤到标题下面并报
+      // `RenderFlex overflowed`。现在靠「实测塞不下就降级」兜住，不能弄坏。
       tester.platformDispatcher.textScaleFactorTestValue = 2.0;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       await pumpPage(tester, width: 320);
       expect(tester.takeException(), isNull);
-      final row = find
-          .ancestor(
-            of: find.text(_jsName),
-            matching: find.byWidgetPredicate((w) => w is ListTile),
-          )
-          .first;
-      final tile = tester.widget<ListTile>(row);
+      final tile = tester.widget<ListTile>(_headerRowOf(_jsName));
       expect(tile.trailing, isNull);
+      // 开关一定还在（可能在 title 里），功能不丢。
       expect(
         find.descendant(
-            of: find.byWidget(tile.subtitle!),
-            matching: find.byType(CircularIotToggle)),
+          of: find.byWidget(tile),
+          matching: find.byType(CircularIotToggle),
+        ),
         findsOneWidget,
       );
     });

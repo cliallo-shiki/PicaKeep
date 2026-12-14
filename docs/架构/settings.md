@@ -119,9 +119,12 @@
 |---|---|---|
 | 页面结构 | `添加自定源`（顶部）→ `默认搜索源` → `关联页面可见性与顺序` → `内置源`分组 → `自定源（N）`分组 | `comic_sources_settings.dart` 的 `build` |
 | 添加入口内容 | **只有一条**「添加自定源 ›」→ 既有 `JsSourcesPage`。venera 那排按钮（URL 输入 / 漫画源列表 / 使用配置文件 / 帮助 / 检查更新）**一个都没做**：源仓库导入在本仓仍是 P1 占位、没有源开发文档、批量更新没有可批量的版本表 | 同左 `_addSourceTile` |
-| 源标题行 | 名字 + **版本徽章** + **圆形启用开关** + **编辑/更新/删除**三个图标按钮；点名字展开内容 | `_SourceHeaderRow` |
-| 折叠策略 | **内容默认折叠**（自定源可达 30 个），标题行仍是 venera 形态。不用 `ExpansionTile`（trailing 只有一个位置，塞不下开关 + 三个按钮），手写标题行 + 条件渲染 | 同左，`_expanded` 持有展开状态 |
-| 窄屏（< 420dp） | 开关与三个按钮从 trailing 降到 `subtitle` 工具栏，徽章换到第二行；360dp × 2× 字号实测不溢出 | 同左 `LayoutBuilder` |
+| 源标题行 | 名字 + **版本徽章** + **圆形启用开关** + **编辑/更新/删除**三个图标按钮（**三按钮只属于自定源**）；点名字展开内容。开关**不配**「已启用 / 已停用」文字（2026-12-09 用户要求去掉，状态由 `Semantics(toggled)` + `Tooltip` 承担） | `_SourceHeaderRow` |
+| 折叠策略 | **内容默认折叠**（自定源可达 30 个），标题行仍是 venera 形态。不用 `ExpansionTile`（trailing 只有一个位置），手写标题行 + 条件渲染 | 同左，`_expanded` 持有展开状态 |
+| 单行 / 双行（2026-12-09 改为**按源实测**） | 用 `TextPainter`（带当前 `textScaler`）量名字与徽章宽度，加固定开销（左 16 + 名字徽章间 8 + 徽章与 trailing 间 16 + 开关 48 + 间距 6 + 三按钮 120 + 余量 4）与 `constraints.maxWidth` 比，塞得下就单行。**没有固定屏宽阈值**：短名（カドコミ）360dp 即单行，长名（12 字）411dp 仍降级——同一列表行高不一致是**有意**的，用户已明确接受 | 同左 `build` 的 `LayoutBuilder` |
+| 降级双行结构 | 第一行：名字 + 开关；第二行：**版本徽章（左）+ 三个按钮（右）**，同一 `Row`。内置源没有三按钮，不会出现"只剩徽章的空第二行"（徽章收回第一行，`subtitle` 保持 null） | 同左 `stackedTitle` / `stackedBottomRow` |
+| 紧凑尺寸 | 三按钮 **40×40**（`tapTargetSize: shrinkWrap` + `padding: zero` + `constraints(min 40)` + 图标 20 + `visualDensity: standard`）；版本徽章字号 **11**（下限）、内边距 6/1、圆角 6；开关视觉 **36**（`compactSmall`）而热区仍 48 | `_SourceActionButton`、`switchCluster`、`CircularIotToggleSize.compactSmall` |
+| ~~窄屏（< 420dp）固定阈值~~ | **已废弃**（2026-12-09）：原「开关与三按钮从 trailing 降到 subtitle、徽章换第二行」的固定阈值判据被按源实测取代 | — |
 | 内置源版本徽章 | 内置源没有"源版本"，显示**应用自身版本**（`package_info_plus`，读不到时留空，绝不写 `0.0.0`） | `packageVersion` / `primePackageVersion` |
 | 登录入口 | 自定源展开区里**只有一行「登录 ›」**，点进去是独立页 `pages/accounts/js_source_login_page.dart`；三种登录方式在该页按 `resolveSourceAccountEntries` 列出 | 同左 `_loginTile`、`JsSourceLoginPage` |
 | 能力探测时机 | 进独立登录页时探**这一个**源（新装源纯内存、老源建一次引擎并缓存）；设置页 build 不探测 | `JsSourceLoginPage._resolve` |
@@ -148,9 +151,14 @@
   已装源"入口，写完会立刻产生"文件与索引不一致"，所以只给查看。
 - **源「更新」依赖源作者在文件里写 `url`**：没有 `url` 的源无法在线更新（如实提示）。
   批量检查更新未做（没有版本表来源）。
-- **内置源的编辑/更新/删除按钮**：`编辑` 给说明弹框；`更新` 提示"没有声明更新地址"；
-  `删除` 提示"安装信息缺失，无法删除"（内置源本来就不在 JS 索引里）。这三个按钮对
-  内置源**保留位置但都没有实际动作**——固定按钮位置是为了不让某个源少按钮导致误点。
+- **内置源没有编辑/更新/删除按钮**（2026-12-09 用户要求，推翻旧的"保留位置"决策）：
+  内置源的代码在应用内，没有可操作的安装文件，三个按钮对它只有噪声。因此
+  `_editSource` / `_updateSource` / `_removeSource` 的内置源分支**已无调用入口**
+  （方法内的内置源分支暂留作防御，不是活路径）。开关仍保留，内置源可以启用/停用。
+- **单行 / 双行的判据依赖 `ListTile` 的默认内边距**：估算公式里的 16 / 8 / 16 / 24
+  等常数是按 M3 `_LisTileDefaultsM3` 实测反推的。**如果将来给这一行自定义
+  `contentPadding` 或改主题的 `listTileTheme`，必须同步改公式**，否则判据会偏保守或偏激进
+  （表现为"明明放得下却降级"或"降级了没生效、名字被截断"）。
 
 ## 测试
 
@@ -164,6 +172,7 @@
 | 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
 | 漫画源分区与能力入口 | `test/source_account_entries_test.dart`（判定规则）、`test/comic_source_settings_capability_test.dart`（分区标题 / 独立登录页的能力组合与降级 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
+| 标题行紧凑化（2026-12-09） | `test/comic_source_settings_header_compact_test.dart`（内置源无三按钮 / 三按钮 40dp / 徽章字号 11 / 开关视觉 36 热区 48 / 无「已启用」文字但 Semantics+Tooltip 仍在 / 单行双行按源名实测分流 / 降级形态徽章与三按钮同行 / 320dp×2× 不溢出） |
 | 生产级停用→持久化→重启 | `test/round19_source_management_ui_workflow_test.dart`（真实 `App.init`；标题行开关 + 确认框） |
 
 ## 已知边界

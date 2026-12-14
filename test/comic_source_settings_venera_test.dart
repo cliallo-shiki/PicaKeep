@@ -40,18 +40,25 @@ class TestSource extends ComicSource {
 }
 ''';
 
-/// 取某个源的**标题行**（那个同时带 `trailing` 的 `ListTile`）。
+/// 取某个源的**标题行**：子树里有启用开关的那个 `ListTile`。
 ///
-/// 为什么不直接 `find.ancestor(of: find.text(name), ...)` 取 `.first`：同一个源名
-/// 在页面上可能出现两次——「默认搜索源」那个下拉框里也有一份，而它也会被
-/// `ListTile` 包住。标题行的特征是有 `trailing`（开关 + 三个按钮），下拉选项没有。
-/// 注意 Dart 的局部函数不能前向引用，所以 `headerOf` 写在它后面也没有用到——
-/// 需要"标题行里的某个东西"时直接对 `headerRowOf` 的结果再套一层 descendant。
-Finder headerRowOf(String name) => find.ancestor(
-      of: find.text(name),
-      matching: find
-          .byWidgetPredicate((widget) => widget is ListTile && widget.trailing != null),
-    ).first;
+/// 为什么不用「有 trailing 的 `ListTile`」：2026-12-09 起标题行有两种形态——单行时
+/// 开关在 `trailing`，塞不下而降级成双行时 `trailing` 为 null、开关搬进了 `title`。
+/// 用开关定位两种形态都能命中；同一个源名还会出现在「默认搜索源」下拉框里，那一行
+/// 没有开关，所以不会误命中。
+Finder headerRowOf(String name) {
+  final tiles = find.ancestor(of: find.text(name), matching: find.byType(ListTile));
+  for (final element in tiles.evaluate()) {
+    final rowFinder = find.byElementPredicate((candidate) => candidate == element);
+    if (find
+        .descendant(of: rowFinder, matching: find.byType(CircularIotToggle))
+        .evaluate()
+        .isNotEmpty) {
+      return rowFinder;
+    }
+  }
+  throw StateError('找不到「$name」的标题行（子树里没有启用开关）');
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -140,27 +147,33 @@ void main() {
       // 「编辑」：JS 源用 edit_note（venera 同款图标）。
       expect(find.descendant(of: row, matching: find.byIcon(Icons.edit_note)),
           findsOneWidget);
-      // 开/关的文字标签跟着状态走（不依赖颜色也能读出状态）。
+      // 2026-12-09 用户要求去掉「已启用 / 已停用」文字（理由见页面 `switchCluster`），
+      // 状态改由组件的 Semantics + Tooltip 承担，所以这里断言它确实不在了。
       expect(find.descendant(of: row, matching: find.text('已启用')),
-          findsOneWidget);
+          findsNothing);
+      expect(find.descendant(of: row, matching: find.text('已停用')),
+          findsNothing);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('内置源标题行同样有一行形态，版本徽章显示应用版本', (tester) async {
+    testWidgets('内置源标题行：有开关与版本徽章，但**没有**三个图标按钮', (tester) async {
       setPackageVersionForTesting('9.9.9');
       await pumpPage(tester);
       // 内置源没有"源版本"，徽章显示应用自身版本（6 个内置源各一个）。
       expect(find.text('9.9.9'), findsNWidgets(6));
       final row = headerRowOf('Picacg');
       expect(
-          find.descendant(of: row, matching: find.byType(CircularIotToggle)), findsOneWidget);
+          find.descendant(of: row, matching: find.byType(CircularIotToggle)), findsOneWidget,
+          reason: '内置源保留开关（仍要能启用 / 停用）');
+      // 2026-12-09 用户明确说「内置源就不必这些了」：三个按钮只属于自定源。
+      // 内置源没有可操作的安装文件，画出来只是噪声。
       expect(find.descendant(of: row, matching: find.byIcon(Icons.edit_note)),
-          findsOneWidget);
+          findsNothing, reason: '内置源不该有「编辑」');
       expect(find.descendant(of: row, matching: find.byIcon(Icons.update)),
-          findsOneWidget);
+          findsNothing, reason: '内置源不该有「更新」');
       expect(
           find.descendant(of: row, matching: find.byIcon(Icons.delete_outline)),
-          findsOneWidget);
+          findsNothing, reason: '内置源不该有「删除」');
 
       // 应用版本读不到时徽章留空，绝不显示 0.0.0（那会让用户以为源出错了）。
       setPackageVersionForTesting('');
@@ -170,29 +183,76 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('内置源的「编辑」如实说明它是内置源，不打开任何网页', (tester) async {
+    testWidgets('内置源在三按钮上的旧路径已无入口（编辑/更新/删除只属于自定源）',
+        (tester) async {
       await pumpPage(tester);
       final row = headerRowOf('Picacg');
-      await tester
-          .tap(find.descendant(of: row, matching: find.byIcon(Icons.edit_note)));
-      await tester.pumpAndSettle();
-      expect(find.text('Picacg 是内置源'), findsOneWidget);
-      expect(find.textContaining('没有可编辑的源文件'), findsOneWidget);
-      await tester.tap(find.text('关闭'));
-      await tester.pumpAndSettle();
+      // 三个动作对内置源**没有任何渲染入口**，所以整页不会出现三个图标的任何一份
+      // 来自内置源（自定源的还在，这里只断言内置源标题行内为空）。
+      expect(
+          find.descendant(of: row, matching: find.byWidgetPredicate(
+              (w) => w is IconButton && w.tooltip != null)),
+          findsNothing,
+          reason: '内置源标题行里一个带 tooltip 的按钮都不该有');
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('点名字展开内容；展开后才有源自己的设置项', (tester) async {
+    testWidgets('自定源恒展开：进页就有源自己的设置项，点名字不收起', (tester) async {
+      // 2026-12-09 用户要求「干脆全展开吧，只有内置源是不展开的」：自定源不再
+      // 需要点开，进页即展开，再点标题行也不会折回去。
       await pumpPage(tester);
-      expect(find.text('登录'), findsNothing);
+      expect(find.text('登录'), findsOneWidget);
       await tester.tap(find.text(_jsName));
       await tester.pumpAndSettle();
       expect(find.text('登录'), findsOneWidget);
-      // 再点一次收起。
-      await tester.tap(find.text(_jsName));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('内置源仍然折叠：默认没有内容，点名字才展开、再点收起', (tester) async {
+      await pumpPage(tester);
+      await tester.ensureVisible(find.text('Picacg').last);
       await tester.pumpAndSettle();
-      expect(find.text('登录'), findsNothing);
+      final header = headerRowOf('Picacg');
+      // 内置源仍是可折叠的：整行挂 onTap，且前面有展开箭头。
+      expect(tester.widget<ListTile>(header).onTap, isNotNull);
+      // Picacg 的展开区内容（账号入口 + 定制设置项）默认一个都不画。
+      expect(find.text('账号管理'), findsNothing);
+      expect(find.text('搜索及分类默认排序'), findsNothing);
+      await tester.tap(find.text('Picacg').last);
+      await tester.pumpAndSettle();
+      expect(find.text('账号管理'), findsOneWidget);
+      expect(find.text('搜索及分类默认排序'), findsOneWidget);
+      await tester.ensureVisible(find.text('Picacg').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Picacg').last);
+      await tester.pumpAndSettle();
+      expect(find.text('账号管理'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('自定源标题行没有展开箭头，内置源有', (tester) async {
+      await pumpPage(tester);
+      await tester.ensureVisible(find.text('Picacg').last);
+      await tester.pumpAndSettle();
+      // 内置源：每个源的标题行都有展开箭头（6 个内置源各一个；整页的 chevron
+      // 总数还会多一些，因为「关联页面」「登录」等处也有 chevron，所以这里按
+      // 标题行内逐个数）。
+      for (final name in ['Picacg', 'E-Hentai', '禁漫', 'Nhentai', 'Pixiv', 'Komiic']) {
+        expect(
+            find.descendant(
+                of: headerRowOf(name), matching: find.byIcon(Icons.chevron_right)),
+            findsOneWidget,
+            reason: '内置源 $name 应保留展开箭头');
+      }
+      // 自定源：整行里一个展开箭头都没有（「登录」那一行的 chevron 不算，它带
+      // 自己的 trailing，且不是 leading）。
+      final row = headerRowOf(_jsName);
+      expect(find.descendant(of: row, matching: find.byIcon(Icons.chevron_right)),
+          findsNothing);
+      // 也不留空位：`leading` 整体为 null，标题左对齐到 ListTile 的默认起点。
+      expect(tester.widget<ListTile>(row).leading, isNull);
+      // 不可折叠 → 点整行不挂 onTap。
+      expect(tester.widget<ListTile>(row).onTap, isNull);
       expect(tester.takeException(), isNull);
     });
 

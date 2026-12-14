@@ -39,7 +39,7 @@
 
 **P0（必须完成）**
 
-1. 组件 `CircularIotToggle`：自绘圆形开关；关闭态大圆环 + 同心小圆环；开启态大圆环 + 中央粗竖条（两端全圆角）；主题色落在线条与光晕，盘面保持灰；`accentColor` 可传、默认 `ColorScheme.primary`；`size` 任意 double，视觉档 44/56/72/96；点击切换 / 上拖开下拖关 / 键盘空格与回车；触控区 ≥48；`Semantics(toggled/enabled/label/onTap)`；降动效双判据；禁用态 38% **真实生效**；关态可辨识。
+1. 组件 `CircularIotToggle`：自绘圆形开关；关闭态大圆环 + 同心小圆环；开启态大圆环 + 中央粗竖条（两端全圆角）；主题色落在线条与光晕，盘面保持灰；`accentColor` 可传、默认 `ColorScheme.primary`；`size` 任意 double，视觉档 **36/44/56/72/96**（36 为 2026-12-09 追加的 `compactSmall`，见 `94-计划-源标题行紧凑化.md`；`presets` 同步改为这五档）；点击切换 / 上拖开下拖关 / 键盘空格与回车；触控区 ≥48；`Semantics(toggled/enabled/label/onTap)`；降动效双判据；禁用态 38% **真实生效**；关态可辨识。
 2. 交互预览入口 `preview.dart`：含 `main()` 的可运行入口（不以 `_test.dart` 结尾），自建 `MaterialApp`（seed `Colors.blue`），390×844 适配与安全区，色卡 / 尺寸 / 深浅色 / 禁用 / 操作反馈 / 连点演示真实生效，入口注释路径正确。
 3. 测试：覆盖几何 Rect、点击回调、中间态与收敛、降动效双判据、禁用视觉、自定义尺寸视觉、拖拽 120° 上限、阈值中间地带与方向反弹。
 

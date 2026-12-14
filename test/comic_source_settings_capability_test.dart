@@ -210,8 +210,22 @@ void main() {
       await expand(tester, 'Picacg');
 
       expect(find.text('账号管理'), findsOneWidget);
-      // 自定源那套「登录」入口没有串到内置源这边。
-      expect(find.text('登录'), findsNothing);
+      // 自定源那套「登录」入口没有串到内置源这边：内置源的展开区里没有「登录」
+      // 这一行。⚠️ 页面上仍会有一个「登录」——那是自定源自己的（自定源 2026-12-09
+      // 起恒展开，见 `_sourceIsCollapsible`），所以这里按标题行范围断言，而不是
+      // 断言整页找不到。
+      final picacgRow = find
+          .ancestor(
+            of: find.text('Picacg').last,
+            matching: find.byWidgetPredicate(
+                (w) => w is ListTile && w.trailing != null),
+          )
+          .first;
+      final picacgTop = tester.getBottomLeft(picacgRow).dy;
+      final loginY = tester.getTopLeft(find.text('登录')).dy;
+      expect(loginY, greaterThan(picacgTop),
+          reason: '「登录」不属于内置源的展开区');
+      expect(find.text('账号密码登录'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

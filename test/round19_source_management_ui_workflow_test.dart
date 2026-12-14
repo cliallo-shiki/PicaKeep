@@ -7,8 +7,10 @@
 // 「名字 + 版本徽章 + 圆形开关 + 编辑/更新/删除」的一行，点名字才展开内容。
 // 因此本文件里：
 //
-// - 「启用此源」开关 → 标题行上的 `Switch`（用 `headerRowOf` 定位，避免和
-//   「默认搜索源」下拉框里的同名项混淆）；
+// - 「启用此源」开关 → 标题行上的 `CircularIotToggle`（iOS 圆形开关；用
+//   `_headerRowElement` 定位，避免和「默认搜索源」下拉框里的同名项混淆）；
+//   原先这里找的是 Material `Switch`，2026-12-09 换成圆形开关后一直找不到，
+//   本文件随之对齐（只改测试侧的定位方式，不改断言意图）；
 // - 停用确认框的标题从 `停用 Picacg` 变成 `停用「Picacg」？`，确认按钮从「确认」
 //   变成「确定」，并多了一个「不再提示停用确认」勾选框；
 // - 内置源的「账号管理」等设置项仍在展开区里，所以其它断言不变。
@@ -23,6 +25,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/circular_iot_toggle.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/pages/settings/comic_sources_settings.dart';
@@ -54,11 +57,12 @@ Future<void> _saved(WidgetTester tester) async {
 }
 
 /// 某个源**标题行**的 element：从所有"含该名字的 `ListTile`"里挑出**子树中含
-/// Switch** 的那个。
+/// `CircularIotToggle`** 的那个。
 ///
 /// 为什么不能只按"名字"定位：同一个源名还会出现在「默认搜索源」下拉框里，而那一行
-/// 也是 `ListTile`。标题行的可靠特征是**它里面有一个 `Switch`**（启用开关）——
-/// 这个特征在宽屏（开关在 trailing）与窄屏（开关被降到 subtitle 工具栏）下都成立。
+/// 也是 `ListTile`。标题行的可靠特征是**它里面有一个启用开关**
+/// （`CircularIotToggle`）——这个特征在宽屏（开关在 trailing）与窄屏（开关被降到
+/// subtitle 工具栏）下都成立。
 Element _headerRowElement(WidgetTester tester, String name) {
   final tiles =
       find.ancestor(of: find.text(name), matching: find.byType(ListTile));
@@ -66,7 +70,7 @@ Element _headerRowElement(WidgetTester tester, String name) {
     final rowFinder =
         find.byElementPredicate((candidate) => candidate == element);
     if (find
-        .descendant(of: rowFinder, matching: find.byType(Switch))
+        .descendant(of: rowFinder, matching: find.byType(CircularIotToggle))
         .evaluate()
         .isNotEmpty) {
       return element;
@@ -79,7 +83,7 @@ Element _headerRowElement(WidgetTester tester, String name) {
 Finder _headerSwitch(WidgetTester tester, String name) => find.descendant(
     of: find.byElementPredicate(
         (candidate) => candidate == _headerRowElement(tester, name)),
-    matching: find.byType(Switch));
+    matching: find.byType(CircularIotToggle));
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -214,7 +218,7 @@ void main() {
           await tester.ensureVisible(restored);
           await tester.pumpAndSettle();
           expect(restored.hitTestable(), findsOneWidget);
-          expect(tester.widget<Switch>(restored).value, isFalse);
+          expect(tester.widget<CircularIotToggle>(restored).value, isFalse);
           // 启用不需要确认，直接生效。
           await tester.runAsync(() async {
             await tester.tap(restored);

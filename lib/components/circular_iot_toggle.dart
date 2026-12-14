@@ -34,7 +34,7 @@
 //
 // 无障碍：外层语义 box 自报 toggled / enabled / label，并带 onTap；
 // 触控热区不小于 hitTarget（默认 48dp，硬下限 44dp），视觉尺寸与热区解耦，
-// 所以 44 档位不会被撑胖。
+// 所以 36 / 44 档位不会被撑胖，也不会因为视觉变小而丢掉可点性。
 //
 // 禁用态：用 Layer 上的同色遮罩压到 38% 不透明度，而不是把内部颜色逐个算一遍，
 // 这样描边、光晕、阴影会一起变暗，保持一致。
@@ -48,8 +48,24 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 
 /// 开关尺寸档位。
+///
+/// 这里存的只是**视觉外径**（dp），热区不在档位里：热区由 [CircularIotToggle.hitTarget]
+/// 单独给（默认 48），build 时取 `max(hitTarget, size, 44)`。所以任何档位都不会让
+/// 可点区域低于 44，视觉想多小都可以——两者解耦正是为了让「列表行里挤得下」与
+/// 「手指点得中」不必互相让步（见文件头「无障碍」一段）。
 class CircularIotToggleSize {
   const CircularIotToggleSize._();
+
+  /// 极小档：给**宽度最吃紧**的并排场景用（漫画源标题行里开关与图标按钮同排）。
+  ///
+  /// 视觉 36dp，比 [compact] 再小一档。⚠️ 这不是一个「新的最小可点尺寸」：36dp 的
+  /// 视觉圆本身低于触控下限，真正兜底的是热区——组件内部取
+  /// `max(hitTarget, size, 44)`，默认 `hitTarget = 48`，所以可点区域仍是 48dp。
+  /// 调用方**不要**为了配合它去调小 `hitTarget`，那会真的把无障碍兜底压掉。
+  ///
+  /// 图形比例与其它档位共用同一支画笔，小到 36 时线宽仍按 `radius * 0.115` 有下限
+  /// （`max(2.2, …)`），不会糊成一根粗线。
+  static const double compactSmall = 36;
 
   /// 紧凑档：列表行内开关。
   static const double compact = 44;
@@ -63,8 +79,14 @@ class CircularIotToggleSize {
   /// 展示档：预览页大演示。
   static const double display = 96;
 
-  /// 预览页按顺序展示的档位。
-  static const List<double> presets = <double>[compact, regular, large, display];
+  /// 预览页按顺序展示的档位（从小到大）。
+  static const List<double> presets = <double>[
+    compactSmall,
+    compact,
+    regular,
+    large,
+    display,
+  ];
 }
 
 /// 无限定的「I/O 圆形开关」。

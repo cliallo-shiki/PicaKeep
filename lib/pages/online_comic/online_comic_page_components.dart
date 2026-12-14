@@ -464,6 +464,7 @@ class OnlineComicIconAction extends StatelessWidget {
     this.onLongPressAt,
     this.onLongPressMove,
     this.onLongPressUp,
+    this.onLongPressCancel,
     this.busy = false,
     this.active = false,
     this.iconWidget,
@@ -495,6 +496,18 @@ class OnlineComicIconAction extends StatelessWidget {
 
   /// 长按抬手回调（见 [onLongPressMove]）。
   final VoidCallback? onLongPressUp;
+
+  /// 长按被系统打断（例如父级滚动抢走手势）时回调。
+  ///
+  /// ⚠️ **不能把它接到 [onLongPressUp] 上**。Flutter 的
+  /// `LongPressGestureRecognizer` 在**长按没有成立**（普通快速点击等）时，
+  /// pointer up 也会回调 `onLongPressCancel` —— 如果照抄成 `onLongPressUp`，
+  /// 那么轮盘打开后**每一次点击都会触发一次 release**，从而按残留的高亮项
+  /// 执行动作（2026-12-09 真机事故："手指离开了，点空白还是有选择操作"）。
+  ///
+  /// 正确接线：`up → session.release()`、`cancel → session.cancel()`，
+  /// 且调用方要用"本次长按是否真的开始过"把快速点击的 cancel 过滤掉。
+  final VoidCallback? onLongPressCancel;
 
   final bool busy;
   final bool active;
@@ -559,7 +572,7 @@ class OnlineComicIconAction extends StatelessWidget {
       onLongPressMoveUpdate: (details) =>
           onLongPressMove?.call(details.globalPosition),
       onLongPressUp: onLongPressUp,
-      onLongPressCancel: onLongPressUp,
+      onLongPressCancel: onLongPressCancel,
       child: content,
     );
   }

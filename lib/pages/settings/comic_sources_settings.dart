@@ -333,23 +333,48 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
   /// 开关都要读它，放进 build 里逐项解析会比「一次读一个字符串」贵得多。
   ConfirmSkipped _skipped = const ConfirmSkipped();
 
-  /// 各源标题行展开状态。
+  /// **可折叠**源（= 内置源）的标题行展开状态。
   ///
-  /// **为什么自定源要「折叠但标题行学 venera」，而不是像 venera 一样全部平铺**：
-  /// 用户装了 30 个 JS 源，全部展开时每个源的「登录 + N 个设置项」都摊开，一屏
-  /// 放不下两个源，滚动几万像素才能看到某一个源。折叠的是**内容**，标题行仍然
-  /// 是 venera 的形态（名字 + 版本徽章 + 开关 + 编辑/更新/删除）。内置源只有 6 个，
-  /// 同样折叠以保持两块一致，展开后的内容是 `_preferences()`，与改动前逐字相同。
+  /// ## 为什么只有内置源折叠（2026-12-09 用户明确要求后改）
   ///
-  /// key 用 `source.key`（含 `custom_js_` 前缀），内置源与自定源不会撞。
+  /// - **内置源折叠**：它们的设置项多（Picacg 有 API 分流 / 图片品质 / 两处排序 /
+  ///   头像框 / 签到，E-Hentai 有站点 / 原图 / 内容警告 / 副标题 / 站点过滤器 /
+  ///   Profile），一个源展开就占掉大半屏；6 个内置源如果全展开，会把下面的自定源
+  ///   挤到很远。
+  /// - **自定源恒展开**：每源内容通常只有「登录」一行 + 少量源自己声明的设置项，
+  ///   全部平铺反而更好扫；用户也明确说过「不想每个源都折一次、不要那个箭头」
+  ///   （原话：「干脆全展开吧，只有内置源是不展开的，然后这个展开的图标就不用显示了」）。
+  ///
+  /// 也就是说：折叠这件事**不再由用户逐个决定**，而是由源的类型决定。这个集合因此
+  /// 只存内置源的 key（自定源永远不会进来，见 [_isExpanded]）。
+  ///
+  /// 性能前提见 `_sourceContent` 的文档（「31 个自定源全展开不会建 31 个引擎」）：
+  /// 展开只是多画 `ListTile` 与内存查表，不会让进页时批量建 JS 引擎。
   final Set<String> _expanded = <String>{};
+
+  /// 这个源的展开内容是不是「可折叠」的。
+  ///
+  /// 判据是**源的身份**（是不是内置源），不是 `source.key` 的字符串比较——key 的
+  /// 命名规则将来会变，而「内置 / 自定」是产品语义。`ComicSource.builtIn` 是内置
+  /// 源的权威清单，页面里已有多处（`_sourceContent` / `_sourceVersion` /
+  /// `_editSource`）用同一判据，这里不另造一把尺子。
+  bool _sourceIsCollapsible(ComicSource source) =>
+      ComicSource.builtIn.contains(source);
 
   /// 每个源的折叠展开状态由这片页面自己持有，**不用 `ExpansionTile`**：
   /// 标题行要放开关 + 三个图标按钮，`ExpansionTile` 的 trailing 只有一个位置，
   /// 靠自定义 `controlAffinity` 再塞一排按钮会把「点标题行展开」的手势和按钮
   /// 抢来抢去。手写标题行 + 条件渲染 children，行为最直白。
-  bool _isExpanded(ComicSource source) => _expanded.contains(source.key);
+  ///
+  /// 不可折叠的源（自定源）恒返回 true，且**完全不读 [_expanded]**：
+  /// 这样即使某次折叠留下的 key 还在集合里（例如把内置源当成自定源判定的历史
+  /// 状态），也影响不到自定源。
+  bool _isExpanded(ComicSource source) {
+    if (!_sourceIsCollapsible(source)) return true;
+    return _expanded.contains(source.key);
+  }
 
+  /// 只对可折叠源生效；自定源调用它是无操作（`onTap` 已是 null，见 `_sourceBlock`）。
   void _toggleExpanded(ComicSource source) => setState(() {
         if (!_expanded.remove(source.key)) _expanded.add(source.key);
       });
@@ -975,7 +1000,7 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
     ]);
   }
 
-  /// 自定源那一块：分组标题（带数量）+ 每源一行标题 + 折叠内容。
+  /// 自定源那一块：分组标题（带数量）+ 每源一行标题 + **恒展开**的内容。
   ///
   /// 「还没有自定源」时只留一句引导而不是画一个空标题：空标题会让用户以为这里
   /// 本该有内容却没加载出来。
@@ -1022,15 +1047,23 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
 
   /// 一个源的完整体：venera 式标题行 + （展开时）内容。
   ///
-  /// ⚠️ 内置源与自定源共用同一套标题行与折叠逻辑，**内容部分分别由
-  /// `_preferences()` / `_nonBuiltInSettings()` 产出，两者内部一个字没改**。
+  /// ⚠️ 内置源与自定源共用同一套标题行，**内容部分分别由 `_preferences()` /
+  /// `_nonBuiltInSettings()` 产出，两者内部一个字没改**。
+  ///
+  /// ## 折叠只属于内置源
+  ///
+  /// [collapsible] 决定标题行画不画展开箭头、点标题行是否切换；[expanded] 决定
+  /// 内容画不画。两者都由源的类型推出来（见 [_sourceIsCollapsible] / [_isExpanded]），
+  /// 不再由用户逐个决定——自定源恒为「无箭头 + 恒展开」。
   List<Widget> _sourceBlock(ComicSource source) {
+    final collapsible = _sourceIsCollapsible(source);
     final expanded = _isExpanded(source);
     return [
       _SourceHeaderRow(
         source: source,
         version: _sourceVersion(source),
         enabled: source.isEnabled,
+        collapsible: collapsible,
         expanded: expanded,
         busy: _busy,
         onToggleExpanded: () => _toggleExpanded(source),
@@ -1039,15 +1072,37 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
         onUpdate: () => _updateSource(source),
         onDelete: () => _removeSource(source),
       ),
+      // 内容只画一次：`expanded` 已经把「不可折叠 → true」算进去了，这里不再重复
+      // 判类型。
       if (expanded) ..._sourceContent(source),
       const Divider(height: 1),
     ];
   }
 
   /// 展开后的内容。内置源走 `_preferences()`，自定源走登录一行 + 声明式设置。
+  ///
+  /// ## 为什么「31 个自定源全展开」不会建 31 个 JS 引擎
+  ///
+  /// 展开区里的每一块都只读**内存**，一条路上都没有 `JsSources.runtimeFor`：
+  ///
+  /// 1. `_loginTile` → `sourceAccountLoggedIn`：读 `ComicSource.isLoggedIn`
+  ///    （`data['token']`）与 `JsSources.dataOf(jsKey)['account']`——后者是
+  ///    `_dataCache` 里的内存表，`putIfAbsent` 式懒创建，不碰磁盘也不建引擎。
+  ///    **账号能力探测**（`ComicSource.accountCapabilityFor`，老源才会建引擎）只在
+  ///    点进 `JsSourceLoginPage` 时对**那一个**源调用，不在本页展开区里。
+  /// 2. `_nonBuiltInSettings` → `JsSourceSettingsHost.declarations`：读
+  ///    `JsSources.index[jsKey].declaredSettings`，即安装期登记进索引的声明；
+  ///    `isAvailable` 同样只查索引。全部同步、无 IO。
+  /// 3. `_sourceVersion` → `jsSourceRecordFor`：只查 `JsSources.index`，不建引擎。
+  ///
+  /// 所以「展开」的成本就是多构造几十个 `ListTile`，与折叠时构造标题行同一量级。
+  /// ⚠️ 以后若在展开区里加了任何 `runtimeFor` / `accountCapabilityFor` 的调用，
+  /// 就会退化成「进页批量建引擎」——那正是 77 号 §10 懒探测设计要避免的，别加。
   List<Widget> _sourceContent(ComicSource source) {
     final children = <Widget>[];
-    if (ComicSource.builtIn.contains(source)) {
+    // 判据与 [_sourceIsCollapsible] 必须是同一个：两处一旦分叉，就会出现「按内置源
+    // 画内容、却按自定源判折叠」这种两边都半对的组合。
+    if (_sourceIsCollapsible(source)) {
       // 内置源：账号入口 + 原有的定制设置项。**这一段的设置项逐字未改**。
       children
         ..add(ListTile(
@@ -1165,6 +1220,72 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
 /// 用浅色小字 + 上方留白，**不是** `ListTile`：它与源标题行里的「名字 + 版本徽章」
 /// 必须一眼可分，否则用户会以为分组标题也是一个源。分组之间的主分割线由页面自己
 /// 画（`SettingsSectionDivider`），这里不重复。
+/// 源标题行右侧的一个图标按钮（查看源文件 / 检查更新 / 删除源）。
+///
+/// ## 为什么不用裸 `IconButton`
+///
+/// 裸 `IconButton` 默认是 `padding(8)` + `constraints(minWidth/minHeight: 48)` +
+/// `MaterialTapTargetSize.padded`（再往 48 撑一层），**每个按钮实际占 48dp**，
+/// 三个就是 144dp——在手机的宽度预算里这是最大的一块，直接导致这一行装不下、
+/// 被 `LayoutBuilder` 降级成两行（实测见 `_SourceHeaderRow` 类注释）。
+///
+/// ## 三件一起压，只压到 40 而不是更小
+///
+/// 1. `tapTargetSize: shrinkWrap`：不让 `padded` 再补一层到 48；
+/// 2. `padding: EdgeInsets.zero` + `constraints(min 40)`：盒子就是 40dp；
+/// 3. 图标 20dp：视觉大小跟着盒子走，否则图标仍占 24、盒子被顶回 40 以上。
+/// 4. ⚠️ `visualDensity` 必须显式给 `standard` ——**踩过一次坑**：先前写成
+///    `VisualDensity.compact`，它会把 `minWidth` 再缩 8dp（`IconButton` 内部对
+///    constraints 调 `effectiveConstraints`），实际量到的按钮只有 32dp，既让间距
+///    显得诡异，也让"一行需要多宽"的估算与渲染对不上。
+///
+/// 于是每个按钮 **40×40**，三个共 120dp（原 144dp，省下 24dp）。
+///
+/// ⚠️ 取舍：40 < Material 规范的 48。这里有意接受它——
+/// - 这是列表行里的**次级操作**，主操作（展开/开关）不在这里；
+/// - 「删除」有二次确认，误触不会立刻造成损失；
+/// - 三个按钮相邻且图标语义差异大（编辑 / 刷新 / 垃圾桶），误点概率低；
+/// - 如果按 48 保留，用户「争取一行显示完」的诉求在常见手机宽度上做不到。
+///
+/// 反过来，**不要学着把它压到 36 以下**：40 已经是"能一行放下"与"点得中"的交点，
+/// 再小就真的会误点。
+class _SourceActionButton extends StatelessWidget {
+  const _SourceActionButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  /// 动作名。图标没有文字说明时是猜谜，桌面悬停 / 语音助手都靠它读出含义。
+  final String tooltip;
+
+  /// 图标。
+  final IconData icon;
+
+  /// 为 null 时禁用（`busy` 正在执行操作）。
+  final VoidCallback? onPressed;
+
+  /// 按钮盒子边长（dp）。见类注释的三件套推导。
+  static const double _side = 40;
+
+  /// 图标边长（dp）。比 Material 默认的 24 小一档，盒子才能真的停在 40。
+  static const double _iconSize = 20;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: tooltip,
+        icon: Icon(icon, size: _iconSize),
+        onPressed: onPressed,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(minWidth: _side, minHeight: _side),
+        // ⚠️ 必须是 standard：compact 会把上面的 minWidth 再缩 8dp（实测只有 32dp）。
+        visualDensity: VisualDensity.standard,
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+      );
+}
+
 class SourceSectionHeader extends StatelessWidget {
   const SourceSectionHeader(this.label, {super.key, this.count});
 
@@ -1192,40 +1313,64 @@ class SourceSectionHeader extends StatelessWidget {
 
 /// 一个源的标题行（venera `comic_source_page.dart` 的 `_SliverComicSource` 同形）。
 ///
-/// ## 一行里放了什么
+/// ## 两种形态：**先尝试一行，实测塞不下才降级双行**
 ///
-/// ```
-/// [名字] [版本徽章]                    [开关] [编辑] [更新] [删除]
+/// 单行（目标形态，绝大多数源）：
+///
+/// ```text
+/// 内置源   [▶] [名字] [版本徽章]                    [开关]
+/// 自定源       [名字] [版本徽章]              [开关]  [✎][↻][🗑]
+///    ↑ 只有内置源有箭头，自定源没有这一格、内容也恒展开
 /// ```
 ///
-/// - **名字点一下 = 展开/折叠内容**：内容（设置项）默认收起，因为自定源可能装到
-///   30 个，全部平铺时一屏连两个源都放不下；折叠的只是内容，这一行本身就是
-///   venera 的形态。
-/// - **版本徽章**：浅色圆角小标签，字号比名字小一号。不是 `Chip`——`Chip` 自带
-///   高度与内边距，在 48dp 的 `ListTile` 里会把行撑高、并把名字挤到换行。
+/// 降级双行（用户指定的兜底形态：「只是在我们刚刚那个调整后还塞不下的情况才这样
+/// 以窄屏显示」）：
+///
+/// ```text
+/// 自定源       [名字]                              [开关]
+///              [版本徽章]                      [✎][↻][🗑]
+/// ```
+///
+/// 判据不是固定屏宽阈值，而是**按每个源实测**：用 `TextPainter` 按当前
+/// `TextStyle` + `textScaler` 量出名字与徽章的宽度，加上固定开销，与
+/// `constraints.maxWidth` 比较（详见 `build` 里的推导与 `_requiredSingleLineWidth`）。
+/// 短名字（「カドコミ」）在 360dp 就能单行，长名字（「一个名字比较长的自定源哦」）
+/// 到 411dp 仍会降级——**同一个列表里行高不一致是有意的**，用户已明确接受。
+///
+/// - **只有内置源可折叠**：名字点一下 = 展开/折叠内容，箭头跟着转。自定源的内容
+///   恒定展开、**没有箭头**，点名字没有任何反应（理由见页面 `_sourceIsCollapsible`）。
+/// - **版本徽章**：浅色圆角小标签，字号 11（下限，再小在高密度屏发虚）。不是
+///   `Chip`——`Chip` 自带高度与内边距，在 `ListTile` 里会把行撑高、并把名字挤到换行。
 /// - **开关**：`CircularIotToggle`（iOS 视觉的圆形开关，见
 ///   `components/circular_iot_toggle.dart`）。它用「外环 + 内环 / 竖条」的形态直接
-///   表达 I/O 语义，比横向胶囊的 `Switch` 更像一个圆形的"电源键"，也正好是用户当初
-///   想要的形态。选 `compact`（44dp 视觉）档：这一行里开关旁边还有「已启用」文字
-///   和三个图标按钮，56 档会把行挤满、窄屏更容易溢出；44 档的外接方框也正好是
-///   `ListTile` trailing 惯用的 48dp 按钮位。热区与视觉尺寸由组件自己解耦（内部取
-///   `max(hitTarget, size, 44)`，默认热区 48），所以 44 档的可点区域仍然是 48dp，
-///   满足无障碍下限，不需要调用方再包一层 `SizedBox`。
-///   禁用（两个状态：`busy` 正在执行操作 / 该行不允许切换）时沿用 `Switch` 的老写法
-///   传 `onChanged: null`，组件会自己压到 38% 不透明度。
-/// - **三个图标按钮**带 `Tooltip`：图标在没有文字说明时是猜谜，桌面悬停 / 语音助手
-///   都靠它读出动作名。
+///   表达 I/O 语义，比横向胶囊的 `Switch` 更像一个圆形的"电源键"。尺寸取
+///   `compactSmall`（36dp 视觉），热区仍由组件兜到 48dp。**不再配「已启用」文字**
+///   （2026-12-09 用户定，理由见 `switchCluster` 的文档）。
+///   禁用（`busy` 正在执行操作）时传 `onChanged: null`，组件自己压到 38% 不透明度。
+/// - **三个图标按钮只属于自定源**，带 `Tooltip`：图标在没有文字说明时是猜谜，桌面
+///   悬停 / 语音助手都靠它读出动作名。尺寸 40×40（见 `_SourceActionButton`）。
+///
+/// ## 为什么内置源不画三个按钮（2026-12-09 用户要求）
+///
+/// 内置源的代码在应用内，没有"安装文件"可操作：编辑只会弹一段说明、更新提示没有
+/// 更新地址、删除提示安装信息缺失。三个按钮对内置源**只有噪声**——用户对比 venera
+/// 后明确说「内置源就不必这些了」。开关继续保留：内置源仍要能启用 / 停用。
+///
+/// ⚠️ 旧决策曾是「三个按钮对内置源保留位置但都没有实际动作，固定按钮位置是为了不让
+/// 某个源少按钮导致误点」。本次按用户要求推翻它：三按钮本来就只出现在自定源上，
+/// 行与行之间不会出现"同一位置的按钮含义不同"，误点风险反而更低。
 ///
 /// ## 整行可点，但按钮不被"展开"抢走
 ///
 /// `ListTile.onTap` 覆盖整行，图标按钮在 `trailing` 里各自吃掉自己的点击——
 /// 手写标题行（而不是 `ExpansionTile`）就是为了这一点：`ExpansionTile` 的点击区域
-/// 与 trailing 的关系是它自己定的，塞四个可交互控件进去必然有一个抢不到。
+/// 与 trailing 的关系是它自己定的，塞多个可交互控件进去必然有一个抢不到。
 class _SourceHeaderRow extends StatelessWidget {
   const _SourceHeaderRow({
     required this.source,
     required this.version,
     required this.enabled,
+    required this.collapsible,
     required this.expanded,
     required this.busy,
     required this.onToggleExpanded,
@@ -1238,6 +1383,20 @@ class _SourceHeaderRow extends StatelessWidget {
   final ComicSource source;
   final String version;
   final bool enabled;
+
+  /// 这个源的展开内容是不是可折叠的（= 是不是内置源，判据见页面
+  /// `_sourceIsCollapsible`）。
+  ///
+  /// false 时（自定源）：
+  /// - **不画展开箭头**，`leading` 留空——用户要的就是"没有那个图标"；
+  /// - **点标题行不折叠**，`onTap` 传 null。
+  ///
+  /// ⚠️ `onTap: null` 的代价是 `ListTile` 把这一行渲染成「无点击反馈」的形态
+  /// （无水波纹；与 disabled 共用同一条内部路径）。这里接受它，理由是：这一行上
+  /// 本来就没有可点的东西——开关与三个图标按钮是各自独立的热区，不依赖整行；而
+  /// "点名字没反应"恰恰是自定源该有的行为（内容已经全展开了，再点也没有可切换的
+  /// 状态）。**不要**改成"传一个 no-op 回调"：那会画出"点了有用"的水波纹。
+  final bool collapsible;
   final bool expanded;
   final bool busy;
   final VoidCallback onToggleExpanded;
@@ -1258,143 +1417,294 @@ class _SourceHeaderRow extends StatelessWidget {
     // 也能让用户在长列表里一眼扫出哪几个没在用。
     final dimmed = !enabled;
 
-    /// 名字 + 版本徽章。窄屏时徽章换到第二行（名字独占一行），仍是同一个视觉单元。
-    Widget titleRow({required bool badgeOnSecondLine}) {
-      final badge = Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        decoration: BoxDecoration(
-          color: _badgeColor(colorScheme),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Text(
-          version,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 12, color: colorScheme.onSurface),
-        ),
-      );
-      final name = Text(
-        source.name,
+    /// 版本徽章（自带内边距与圆角）。单行形态排在名字右侧；降级双行时排在第二行左侧。
+    final badge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: _badgeColor(colorScheme),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        version,
+        maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          fontWeight: FontWeight.w600,
-          color: dimmed ? colorScheme.outline : null,
-        ),
-      );
-      if (badgeOnSecondLine) {
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        // 字号 11 是**下限**：再小在 2×/3× 高密度屏上会发虚。用户要的是"小一点"，
+        // 11 号 + 6/1 内边距 + 6 圆角已经把徽章从 62dp 收到约 50dp。
+        style: TextStyle(fontSize: 11, color: colorScheme.onSurface),
+      ),
+    );
+
+    final nameText = Text(
+      source.name,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontWeight: FontWeight.w600,
+        color: dimmed ? colorScheme.outline : null,
+      ),
+    );
+
+    /// 名字 + 版本徽章挤在同一行（**宽屏**的 title 形态）。
+    Widget nameAndBadgeRow() => Row(
+          children: [
+            Flexible(child: nameText),
+            const SizedBox(width: 8),
+            // 徽章本身也 Flexible：版本号特别长（`1.0.0-beta.12+build`）时不挤爆行。
+            Flexible(child: badge),
+          ],
+        );
+
+    /// 启用开关（宽屏在 trailing 行尾，降级形态在名字右侧）。
+    ///
+    /// ## 为什么不再显示「已启用 / 已停用」文字（2026-12-09 用户定）
+    ///
+    /// 用户原话：「其实吧，那个按钮的 已启用 我也不想显示，但不放感觉又差点感觉」
+    /// → 「保留又太挤了，还是很想去掉的」。权衡的结论是**去掉**：这段文字约占
+    /// 42dp，而本次任务的核心目标就是「一行显示完」；留着它等于用整个布局形态去
+    /// 换三个字。
+    ///
+    /// ⚠️ 去掉的是**文字**，不是**状态语义**。状态现在由两条路表达：
+    /// 1. `CircularIotToggle` 自己的 `Semantics(toggled: …)`——组件内部已经报
+    ///    `toggled / enabled / label / onTap`，屏幕阅读器读的是这个，不依赖视觉；
+    /// 2. 外层 `Tooltip`（「已启用，点击停用」/「已停用，点击启用」）——长按 / 悬停
+    ///    时给出可读的动作说明，桌面端尤其依赖它。
+    ///
+    /// 所以**不要**再加回文字，也**不要**加任何"占位"的点 / 图标去找补观感：用户
+    /// 明确要的是省下这块宽度。开关与按钮之间只留 6dp 纯间距（`wideControls` 里），
+    /// 那是视觉呼吸，不是语义占位。
+    Widget switchCluster() => Tooltip(
+          message: enabled ? '已启用，点击停用' : '已停用，点击启用',
+          child: CircularIotToggle(
+            value: enabled,
+            // 尺寸取 `compactSmall`（36 视觉）：44 档在手机宽度下依然挤成两行
+            // （实测见类注释的横向预算）。视觉变小**不影响可点性**：组件内部取
+            // `max(hitTarget, size, 44)`，默认热区 48，量到的外层盒子仍是 48×48。
+            size: CircularIotToggleSize.compactSmall,
+            // 状态容器自己报 toggled / enabled，语义交给组件自身；不再额外朗读
+            // 源名——整行的语义节点已经把名字读出来了。
+            onChanged: busy ? null : onToggleEnabled,
+          ),
+        );
+
+    /// 三个图标按钮（**只属于自定源**）。
+    ///
+    /// 内置源没有可操作的安装文件（编辑只会弹说明、更新提示没有地址、删除提示信息
+    /// 缺失），画出来只是噪声——用户明确说「内置源就不必这些了」。判据复用
+    /// `collapsible`（= 是不是内置源，见页面 `_sourceIsCollapsible`），**不另造一把
+    /// 尺子**。内置源调用方得到的是空 `Row`（尺寸 0），排布不受影响。
+    Widget actionButtons() => Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            name,
-            const SizedBox(height: 2),
-            Align(alignment: Alignment.centerLeft, child: badge),
+            if (!collapsible) ...[
+              _SourceActionButton(
+                tooltip: '查看源文件',
+                icon: Icons.edit_note,
+                onPressed: busy ? null : onEdit,
+              ),
+              _SourceActionButton(
+                tooltip: '检查更新',
+                icon: Icons.update,
+                onPressed: busy ? null : onUpdate,
+              ),
+              _SourceActionButton(
+                tooltip: '删除源',
+                icon: Icons.delete_outline,
+                onPressed: busy ? null : onDelete,
+              ),
+            ],
+          ],
+        );
+
+    /// 单行时跟在名字后面的一整组：开关 +（自定源的）三按钮。
+    ///
+    /// 中间那 6dp 是**纯视觉间距**，不是给已删掉的「已启用」文字占的位：
+    /// 开关的热区盒子 48 本身是方的，紧贴 40 的按钮盒子会显得两边挤在一起，
+    /// 留一点呼吸让"开关"与"操作按钮"在视觉上分成两组。
+    Widget wideControls() => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [switchCluster(), const SizedBox(width: 6), actionButtons()],
+        );
+
+    /// 降级形态的第一行（`ListTile.title` 位置）。
+    ///
+    /// - **自定源**（`collapsible == false`）：名字 … 开关。徽章与三按钮去第二行。
+    /// - **内置源**（`collapsible == true`）：名字 + 徽章 … 开关。内置源没有三个
+    ///   按钮，第二行只剩一个徽章会很怪；它又比自定源少 120dp 的按钮开销，基本上
+    ///   只有极端情况（320dp + 2× 字号）才走到这里，那时把徽章收进第一行更紧凑。
+    ///
+    /// ⚠️ `collapsible` 的正负语义与直觉相反：它表示「**可折叠** = **内置源**」
+    /// （见 [_sourceIsCollapsible]）。这里的分支按「内置源 / 自定源」写，不要只凭
+    /// 变量名判断。
+    Widget stackedTitle() {
+      if (collapsible) {
+        // 内置源：名字 + 徽章，开关在右端。
+        return Row(
+          children: [
+            Flexible(child: nameText),
+            const SizedBox(width: 6),
+            Flexible(child: badge),
+            const SizedBox(width: 8),
+            switchCluster(),
           ],
         );
       }
+      // 自定源：名字 + 开关（徽章与三按钮去第二行）。
       return Row(
         children: [
-          Flexible(child: name),
+          Flexible(child: nameText),
           const SizedBox(width: 8),
-          // 徽章本身也 Flexible：版本号特别长（`1.0.0-beta.12+build`）时不挤爆行。
-          Flexible(child: badge),
+          Flexible(child: switchCluster()),
         ],
       );
     }
 
-    /// 开关 + 三个图标按钮。
+    /// 降级形态的第二行（`ListTile.subtitle` 位置）：徽章在左，三个按钮在右。
     ///
-    /// 窄屏（320dp + 2× 字号实测）放不下"名字 + 徽章 + 开关 + 三个按钮"一整行：
-    /// trailing 会被挤到标题下面，Flutter 报 `RenderFlex overflowed`。这时把开关
-    /// 与三个按钮整体降到标题下方单独一排——**功能一个不少**，只是换行。
-    ///
-    /// ⚠️ 开关右侧那个「已启用 / 已停用」文字属于**细节**：一行放不下时它会被
-    /// 挤掉（`Flexible` + 省略号），而不是把三个按钮挤出屏幕。状态本身由滑块位置
-    /// 与 Tooltip 表达，屏幕阅读器读的也是 Tooltip 的文字。
-    Widget controls() => Row(
-          mainAxisSize: MainAxisSize.min,
+    /// 用的就是用户配图里的排布：`[版本徽章] ────── [✎][↻][🗑]`。
+    /// ⚠️ 内置源没有三按钮，不会走到这里（见 [stackedTitle]）。
+    Widget stackedBottomRow() => Row(
           children: [
-            // 启用开关：用 `CircularIotToggle` 而不是 `SwitchListTile`（后者会把整行
-            // 变成开关，与"点名字展开"冲突），也不用横向胶囊的 `Switch`——见类注释。
-            //
-            // 尺寸取 `compact`（44 视觉）：这一行右侧还要放「已启用」文字与三个图标
-            // 按钮，56 档会把宽度推向溢出阈值；44 是"看起来不比 Material `Switch`
-            // 大"的那一档，同时热区仍由组件兜到 48dp。
-            //
-            // ⚠️ 拖拽切换默认是开的（纵向拖动 = 切换）。这里**故意保留**：
-            // 一行里的开关跟手拖动，是 iOS 开关该有的手感；纵向拖拽与整页滚动
-            // 不冲突（组件自带 4dp 起步阈值，短按仍判点击）。
-            Tooltip(
-              message: enabled ? '已启用，点击停用' : '已停用，点击启用',
-              child: CircularIotToggle(
-                value: enabled,
-                size: CircularIotToggleSize.compact,
-                // 状态容器自己报 toggled / enabled，label 交给旁边的「已启用 /
-                // 已停用」文字与 Tooltip，不再重复朗读一遍源名——整行的语义节点
-                // 已经把名字读出来了。
-                onChanged: busy ? null : onToggleEnabled,
-              ),
-            ),
-            // 开/关的文字标签：不依赖颜色与滑块位置也能读出状态（屏幕阅读器优先
-            // 读它）。
-            Flexible(
-              child: Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: Text(
-                  enabled ? '已启用' : '已停用',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: dimmed ? colorScheme.outline : colorScheme.onSurface,
-                  ),
-                ),
-              ),
-            ),
-            IconButton(
-              tooltip: '查看源文件',
-              icon: const Icon(Icons.edit_note),
-              onPressed: busy ? null : onEdit,
-            ),
-            IconButton(
-              tooltip: '检查更新',
-              icon: const Icon(Icons.update),
-              onPressed: busy ? null : onUpdate,
-            ),
-            IconButton(
-              tooltip: '删除源',
-              icon: const Icon(Icons.delete_outline),
-              onPressed: busy ? null : onDelete,
-            ),
+            // 徽章可以被压缩（版本号特别长时省略），但 `Flexible` 只包它一个，
+            // 保证按钮永远排在可见的右端。
+            Flexible(child: Align(alignment: Alignment.centerLeft, child: badge)),
+            const Spacer(),
+            actionButtons(),
           ],
         );
 
     return LayoutBuilder(builder: (context, constraints) {
-      // 420dp 是实测阈值：320dp 窄屏与大字号必须降到工具栏，宽屏保持 venera 的一行
-      // 形态。用逻辑宽度而不是屏宽判断，桌面窄窗口里同样成立。
-      final narrow = constraints.maxWidth < 420;
+      // ── 单行还是双行：按**实测宽度**判断，不用固定阈值 ──────────────────
+      //
+      // 为什么不设死阈值（`width < 420` 之类）：一行的实际需求跟**源名的长度**
+      // 强相关——「包子漫画」比「カドコミ」宽一倍多，同一个屏宽下前者可能已经放
+      // 不下、后者还有富余。任何固定阈值都必然在某些源上判错：宽了该降级的没降
+      //（名字被截成省略号），松了不该降级的降了（多出一行）。
+      //
+      // 所以这里当场把「一行形态需要多宽」量出来，和可用宽度比：
+      //   required = 内容区左内边距 + [箭头 + minLeadingWidth + gap] + 名字
+      //              + 8 + 徽章 + 16(gap) + 开关 + 6 +（自定源的）三按钮 + 余量
+      // 塞得下就单行（这次紧凑化的目标），塞不下才降级双行（用户的兜底要求：
+      // 「只是在我们刚刚那个调整后还塞不下的情况才这样以窄屏显示」）。
+      //
+      // 名字与徽章用 `TextPainter` 按**当前真实 TextStyle 与 textScaler** 量：
+      // 大字号下文字会跟着放大，量出来的宽度也一起变，判据不会失准。31 个源各量
+      // 两次是纯计算（没有 IO、不建引擎），成本可以忽略。
+      final textScaler = MediaQuery.textScalerOf(context);
+      final titleStyle = DefaultTextStyle.of(context).style.merge(
+            TextTheme.of(context).bodyLarge?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: dimmed ? colorScheme.outline : null,
+                ),
+          );
+      final textDirection = Directionality.of(context);
+
+      double measure(String text, TextStyle style) => (TextPainter(
+            text: TextSpan(text: text, style: style),
+            textDirection: textDirection,
+            textScaler: textScaler,
+            maxLines: 1,
+          )..layout()).width;
+
+      // 版本徽章：文本宽 + 左右 6 内边距（见上面 `badge` 的 padding）。
+      final badgeWidth = measure(
+            version,
+            TextTheme.of(context).bodyLarge!
+                .copyWith(fontSize: 11, color: colorScheme.onSurface),
+          ) +
+          12;
+      final nameWidth = measure(source.name, titleStyle);
+
+      // ── 两侧固定开销 ────────────────────────────────────────────────────
+      //
+      // 这些常数是**按实际渲染反推**的，不是照 `_LisTileDefaultsM3` 抄的：
+      // 宽 520dp 的单行渲染里量到
+      //   名字.left=16 / 徽章.left=90（名字宽 66 → 间隔 8）/ 徽章.right=159.5
+      //   开关.left=310.5（徽章与 trailing 之间 16 由 `horizontalTitleGap` 给出）
+      //   三个按钮.left=400/440/480、right=520（按钮各 40，恰好顶到行右缘，
+      //   M3 的 contentPadding 右内边距 24 在 trailing 非空时并不额外生效）
+      // 逐一相减后确定下面这几项。
+      const double leftPadding = 16;
+      const double rightPadding = 0;
+      // 有 leading（只有内置源有箭头）时：箭头 24 + minLeadingWidth 40 + gap 16。
+      const double leadingCost = 24 + 40 + 16;
+      // 名字与徽章之间的间隔（`nameAndBadgeRow` 的 SizedBox），以及徽章与 trailing
+      // 之间的 `horizontalTitleGap`（默认 16）。
+      const double nameBadgeGap = 8;
+      const double titleTrailingGap = 16;
+      // 开关 = 组件的方盒子，取 `max(hitTarget, size, 44)` = max(48, 36, 44) = 48。
+      // 「已启用 / 已停用」文字已经按用户要求删掉，这里不再算它的宽度。
+      const double switchWidth = 48;
+      // 开关与按钮之间的纯视觉间距（`wideControls` 的 SizedBox）。
+      const double switchActionsGap = 6;
+      // 三按钮每个 40 宽（`_SourceActionButton._side`，固定 constraints），只有
+      // 自定源才有。
+      final actionsWidth = collapsible ? 0.0 : 40.0 * 3;
+
+      // 余量：中文与日文在判据边界上容易差几个像素（字形宽度取整、`Flexible` 的
+      // 分配略有出入）。留 4dp，避免"量出来刚好相等、实际溢出 1px"的临界抖动。
+      const double safetyMargin = 4;
+
+      final requiredWidth = leftPadding +
+          (collapsible ? leadingCost : 0) +
+          nameWidth +
+          nameBadgeGap +
+          badgeWidth +
+          titleTrailingGap +
+          switchWidth +
+          switchActionsGap +
+          actionsWidth +
+          rightPadding +
+          safetyMargin;
+
+      final stacked = requiredWidth > constraints.maxWidth;
       return ListTile(
-        onTap: onToggleExpanded,
-        leading: AnimatedRotation(
-          // 展开指示：不用 ExpansionTile 自带的小箭头，统一用 chevron 跟着状态转。
-          turns: expanded ? 0.25 : 0,
-          duration: const Duration(milliseconds: 150),
-          child: Icon(
-            Icons.chevron_right,
-            color: dimmed ? colorScheme.outline : null,
-          ),
-        ),
-        title: titleRow(badgeOnSecondLine: narrow),
-        // 宽屏：开关与按钮在行尾；窄屏：不放进 trailing（会被挤爆），换成下面的
-        // `subtitle` 工具栏。
+        // 可折叠 = 点整行切换；不可折叠（自定源）不挂 onTap，点标题行没有反应。
+        // onTap 为 null 时 ListTile 会把整行画成 disabled 态，这在这里是**期望**
+        // 的：它准确表达了"这一行不再是一个可展开的开关"。开关与三个图标按钮是
+        // 各自的 `InkWell` / `IconButton`，不受整行 disabled 影响，仍可正常点。
+        onTap: collapsible ? onToggleExpanded : null,
+        // 箭头只在可折叠时画。自定源连缩进一起不要（`leading: null` 而不是留一个
+        // `SizedBox`）：留着空位会让没有箭头的行看起来"缺了一块"，而且用户要的
+        // 就是这一块不再出现；两组的名字左边缘相差一个图标位，反而让"内置源可折叠、
+        // 自定源是平铺列表"这件事在视觉上一眼可分。
+        leading: collapsible
+            ? AnimatedRotation(
+                // 展开指示：不用 ExpansionTile 自带的小箭头，统一用 chevron 跟着
+                // 状态转。
+                turns: expanded ? 0.25 : 0,
+                duration: const Duration(milliseconds: 150),
+                child: Icon(
+                  Icons.chevron_right,
+                  color: dimmed ? colorScheme.outline : null,
+                ),
+              )
+            : null,
+        // ── 两种形态 ────────────────────────────────────────────────────────
         //
-        // ⚠️ 窄屏**必须传 null 而不是不传**：`ListTile` 内部用 `trailing == null`
+        // **单行**（塞得下时，紧凑化的目标）：
+        //   自定源：名字 徽章 ────── 开关 [✎][↻][🗑]
+        //   内置源：▶ 名字 徽章 ────────────── 开关
+        // **双行**（兜底，用户指定的降级形态；只有自定源会真的双行）：
+        //   第一行：名字 ───────────── 开关
+        //   第二行：徽章 ──────────── [✎][↻][🗑]
+        //
+        // 双行的第一行把开关放到名字右侧（而不是整行尾部），是为了让「名字 + 状态」
+        // 仍是一个视觉单元；第二行左端是徽章、右端是三个按钮——正好是用户配图里的
+        // 那种排布。
+        //
+        // ⚠️ 内置源没有三个按钮（见 `actionButtons`），第二行只剩一个徽章会很怪；
+        // 而且它比自定源少 120dp 的按钮开销，所以塞不下时走 `stackedTitle()` 的内置源
+        // 分支：名字 + 徽章 + 开关全在第一行，`subtitle` 保持 null。
+        title: stacked ? stackedTitle() : nameAndBadgeRow(),
+        // 单行：开关 + 三按钮都在 trailing 行尾；降级：开关跟着名字在第一行，
+        // 第二行由 `stackedBottomRow` 画在 subtitle 里。
+        //
+        // ⚠️ 降级时**必须传 null 而不是不传**：`ListTile` 内部用 `trailing == null`
         // 决定是否给尾部留出 `horizontalTitleGap`，一个 `null` 表达式与"没传"等价，
         // 但写成显式三元让"这里确实没有 trailing"成为可读的意图。
-        trailing: narrow ? null : controls(),
-        subtitle: narrow ? controls() : null,
-        // 窄屏工具栏靠左，与标题左边缘对齐。
-        isThreeLine: narrow,
+        trailing: stacked ? null : wideControls(),
+        subtitle: stacked && !collapsible ? stackedBottomRow() : null,
+        // 只有真的双行（自定源降级）才需要 `isThreeLine` 的更高行高。
+        isThreeLine: stacked && !collapsible,
       );
     });
   }
@@ -1577,3 +1887,4 @@ class _ComicSourcePagesSettingsPageState
         ]));
   }
 }
+

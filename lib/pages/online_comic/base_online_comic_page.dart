@@ -434,11 +434,24 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     // 当前打开的轮盘会话；move/up 都喂给它。1 项直执行分支不需要会话。
     RadialActionMenuSession? session;
 
+    /// 本次长按是否**真的开始过**（`onLongPressStart` 被回调）。
+    ///
+    /// 为什么需要它：Flutter 的 `LongPressGestureRecognizer` 在**长按没有成立**
+    /// 时（例如普通快速点击），pointer up 也会回调 `onLongPressCancel`。
+    /// 如果把这个 cancel 无条件当成"长按被系统打断"，那么**用户在轮盘打开后
+    /// 每一次点击**（包括点空白、点选项）都会先触发一次 cancel，抢在真正的
+    /// 点击生效之前把轮盘收掉 —— 实测表现就是"点选项没反应"或"点空白却执行了
+    /// 上一轮的高亮项"（2026-12-09 真机日志）。
+    ///
+    /// 只在 `start` 真正跑过之后才认 cancel，快速点击的 cancel 一律忽略。
+    var longPressStarted = false;
+
     return _FavoriteLongPressHandlers(
       start: (globalPosition) {
         // P1：收藏请求进行中不弹轮盘（图标此时也是 busy 态），避免与进行中的
         // 收藏竞争同一份状态；写库重入另由 [OnlineComicPageLogic.localFavoriteBusy] 挡。
         if (logic.favoriteBusy) return;
+        longPressStarted = true;
         if (actions.length == 1) {
           unawaited(_runFavoriteWheelAction(
               actions.single.id, context, logic, data, localItem));
@@ -462,10 +475,21 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
       },
       move: (globalPosition) => session?.updatePointer(globalPosition),
       up: () {
+        longPressStarted = false;
         final current = session;
         if (current == null) return;
         session = null;
         current.release();
+      },
+      cancel: () {
+        // 快速点击（长按从未开始）的 cancel：不是手势被打断，什么都不做
+        // —— 这次点击交给轮盘自己的点击层去判定（点选项选中 / 点空白收回）。
+        if (!longPressStarted) return;
+        longPressStarted = false;
+        final current = session;
+        if (current == null) return;
+        session = null;
+        current.cancel();
       },
     );
   }
@@ -1005,6 +1029,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
         onLongPressAt: favoriteLongPress?.start,
         onLongPressMove: favoriteLongPress?.move,
         onLongPressUp: favoriteLongPress?.up,
+        onLongPressCancel: favoriteLongPress?.cancel,
       ),
       if (onLike != null)
         OnlineComicIconAction(
@@ -1268,6 +1293,7 @@ class _FavoriteLongPressHandlers {
     required this.start,
     required this.move,
     required this.up,
+    required this.cancel,
   });
 
   /// 长按触发（`onLongPressStart`）：拿触点坐标，2 项时弹轮盘。
@@ -1276,6 +1302,13 @@ class _FavoriteLongPressHandlers {
   /// 按住移动（`onLongPressMoveUpdate`）：喂给轮盘算高亮项。
   final void Function(Offset globalPosition) move;
 
-  /// 抬手 / 手势取消（`onLongPressUp` / `onLongPressCancel`）：让轮盘提交。
+  /// 长按抬手（`onLongPressUp`）：让轮盘提交。
   final VoidCallback up;
+
+  /// 长按被系统打断（`onLongPressCancel`）：收起轮盘、**不提交**。
+  ///
+  /// ⚠️ 与 [up] 必须分开：`LongPressGestureRecognizer` 在长按**没成立**时
+  /// （普通点击）也会回调 cancel，调用方要按"本次长按是否真的开始过"过滤，
+  /// 否则轮盘打开后的每次点击都会先被 cancel 掉。
+  final VoidCallback cancel;
 }

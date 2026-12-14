@@ -160,7 +160,17 @@ class RadialActionMenuSession {
 /// 直接在 [globalPosition]（全局坐标，通常是长按落点）弹出轮盘。
 ///
 /// 返回选中项 id；点空白 / 滑回中心松手 / 系统返回时返回 null。
-/// 需要自己驱动"按住滑动"时用 [startRadialActionMenu] 拿到会话。
+///
+/// ⚠️ **它只是个"壳"，不驱动指针**。轮盘的全部交互都依赖会话的指针状态：
+/// 「按住滑动切高亮」要 `session.updatePointer(position)`、「抬手提交」要
+/// `session.release()`、「手势被打断」要 `session.cancel()`。这些**必须由
+/// 调用方的长按手势自己转发**（`onLongPressMoveUpdate` / `onLongPressUp` /
+/// `onLongPressCancel`）—— 长按识别器赢下手势竞技场后，后续 move/up 只发给
+/// 它，Overlay 里再挂 `Listener` 也收不到（这一点踩过坑，见 `startRadialActionMenu`
+/// 里 OverlayEntry 处的注释）。
+///
+/// 因此**需要滑动选择的场景请直接用 [startRadialActionMenu]**，然后用返回的
+/// 会话自己驱动；只想要"弹出 + 点击选择"时才用这个便捷函数。
 Future<RadialActionId?> showRadialActionMenu({
   required BuildContext context,
   required Offset globalPosition,
@@ -230,49 +240,31 @@ RadialActionMenuSession startRadialActionMenu({
     session._finish(value);
   }
 
-  /// 轮盘打开期间的指针驱动。
-  ///
-  /// ## 为什么必须在这里挂，而不是指望调用方
-  ///
-  /// 轮盘的全部交互都依赖 [RadialActionMenuSession._pointer]：
-  /// 「滑动切换高亮」靠 `updatePointer`，「抬手提交」靠 `release`。而
-  /// [showRadialActionMenu] 拿不到长按手势的 move/up 事件 —— 长按识别器的
-  /// `onLongPressUp` 只在**手势结束那一帧**触发一次，中间的 `onLongPressMoveUpdate`
-  /// 属于调用方的按钮；一旦调用方只写 `showRadialActionMenu(...)` 而不转发指针
-  /// （详情页就是这么用的），轮盘就会「弹得出来、滑不动、也松不了手」。
-  ///
-  /// 这段 `Listener` 用 `HitTestBehavior.translucent` 覆盖全屏，**不吞**点击
-  /// （遮罩的 `onTap`、圆环按钮的点击照常走），只旁路观察指针移动与抬起：
-  /// - 收到 move ⇒ 喂 `updatePointer`（高亮实时跟随）；
-  /// - 收到 up ⇒ `release()`（有高亮则提交，没滑动过的长按转为点击选择）。
-  ///
-  /// 用 `Listener` 而不是 `GestureDetector`：后者会进手势竞技场、和遮罩/按钮
-  /// 抢事件；`Listener` 是纯粹的指针事件旁路，不参与仲裁。
-  Widget wrapWithPointerDriver(Widget child) {
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerMove: (event) => session.updatePointer(event.position),
-      onPointerUp: (_) => session.release(),
-      onPointerCancel: (_) => session.cancel(),
-      child: child,
-    );
-  }
-
+  // 轮盘的指针驱动**全部由调用方转发**（`onLongPressMoveUpdate` →
+  // `session.updatePointer`、`onLongPressUp` → `session.release()`），
+  // 这里**不能**再挂一层全屏 `Listener` 去旁路监听指针。
+  //
+  // 曾经的失败尝试（已删除，留作教训）：这里用 `Listener(translucent)` 包住
+  // OverlayEntry，指望"调用方不转发也能滑动"。它有两个致命问题：
+  // 1. 长按识别器赢下手势竞技场后，后续 move/up **不会**再 hit-test 到这里，
+  //    所以对"按住滑动"根本无效（当初就是为此改成调用方转发的）；
+  // 2. 进入"点选一项"阶段后，用户**新的一次点击**却能命中这一层，于是
+  //    `onPointerUp` 抢在选项 InkWell / 遮罩 onTap 之前调了 `release()` ——
+  //    表现就是"点选项没反应"和"点空白却执行了上一轮的高亮项"
+  //    （2026-12-09 真机事故的最终根因）。
   entry = OverlayEntry(
-    builder: (overlayContext) => wrapWithPointerDriver(
-      _RadialActionMenuScreen(
-        session: session,
-        actions: List<RadialAction>.unmodifiable(actions),
-        radius: radius,
-        itemSize: itemSize,
-        enterDuration: enterDuration,
-        exitDuration: exitDuration,
-        blurBackground: blurBackground,
-        hapticFeedback: hapticFeedback,
-        showItemLabels: showItemLabels,
-        centerSize: centerSize,
-        onClosed: finish,
-      ),
+    builder: (overlayContext) => _RadialActionMenuScreen(
+      session: session,
+      actions: List<RadialAction>.unmodifiable(actions),
+      radius: radius,
+      itemSize: itemSize,
+      enterDuration: enterDuration,
+      exitDuration: exitDuration,
+      blurBackground: blurBackground,
+      hapticFeedback: hapticFeedback,
+      showItemLabels: showItemLabels,
+      centerSize: centerSize,
+      onClosed: finish,
     ),
   );
 
@@ -608,6 +600,10 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
 
   void _handlePointerChanged() {
     if (_closing || !mounted) return;
+    // 已经进入"点选一项"阶段（手指离开过屏幕）：此后指针位置不再影响高亮，
+    // 选项只能靠**点击**决定。否则宿主的残留手势数据会把高亮重新点亮，
+    // 用户看到的就不是"什么都没选"的中性态了。
+    if (_awaitingTap) return;
     final pointer = widget.session._pointer.value;
     if (pointer != null &&
         (pointer - widget.session.openPosition).distance >= _minDragDistance) {
@@ -622,16 +618,44 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
   }
 
   void _releaseByPointer() {
+
+    // ⚠️ 已经进入"点选一项"阶段（手指曾经离开过屏幕）时，后续再收到 release
+    // **一律按取消处理**，绝不再执行任何动作。
+    //
+    // 真实事故（2026-12-09 真机日志）：
+    // ```
+    // releaseByPointer highlighted=1 engaged=true awaitingTap=true
+    // dismiss result=cancel-platform       ← 用户只想点空白，却取消了网络收藏
+    // tap SCRIM                            ← 轮盘已经关了
+    // ```
+    // 根因：第一次抬手进入 `_awaitingTap` 之后，宿主的长按手势仍可能再送一次
+    // release（`onLongPressCancel` 也接到 `release()`），而 `_highlighted` /
+    // `_engaged` 是**上一轮按住时留下的状态**，于是那次 release 按残留高亮项
+    // 执行了动作。用户看到的就是"手指离开了，点空白还是有选择操作"。
+    if (_awaitingTap) {
+
+      _dismiss(null);
+      return;
+    }
     final index = _highlighted;
     if (index == null && !_engaged) {
       // 长按后没滑动就抬手：不关闭，转成"点击某项"，鼠标/触屏都顺手。
-      setState(() => _awaitingTap = true);
+      //
+      // 同时**清空残留的指针与高亮**：进入点选阶段后，视觉上必须是"没有任何
+      // 一项被选中"的中性态（中心盘显示"点选一项"），否则用户会以为某一项
+      // 已经被选中、松手就会执行。
+      setState(() {
+        _awaitingTap = true;
+        _highlighted = null;
+      });
+      widget.session._pointer.value = null;
       return;
     }
     _dismiss(index == null ? null : widget.actions[index].id);
   }
 
   void _dismiss(RadialActionId? result) {
+
     if (_closing || !mounted) return;
     _closing = true;
     if (widget.hapticFeedback && result != null) {
@@ -752,6 +776,26 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
         widget.showItemLabels ? math.max(itemSize, 88.0) : itemSize;
     final ringRadius = widget.radius;
     final children = <Widget>[
+      // ── 轮盘内的「空白 = 收回」兜底层 ────────────────────────────────────
+      //
+      // 用户 2026-12-08：「除了滑动和点击这两个操作以外，点击其他空白的地方就
+      // 自己收回来呗，别直接算作点击了。」
+      //
+      // 为什么不能只靠外层的 scrim：轮盘本身是一个 `extent × extent` 的方块，
+      // 里面的空白（选项之间、环内、环外四角）虽然**测试环境**能穿透到 scrim，
+      // 但那依赖 `Stack` 逐层 hit-test 的细节与 `Opacity`/`Transform` 的命中
+      // 语义，真机上曾出现"点了没反应"。这里在轮盘 `Stack` 的**最底层**显式放
+      // 一层 `opaque` 点击层，保证"轮盘范围内的非选项区域"一定走收回，不再
+      // 依赖穿透。`opaque` 也顺带挡住下层页面被误点。
+      //
+      // 放最底层（数组第一个）⇒ 先画的在下、后画的在上；选项与中心盘都排在它
+      // 之后，所以选项照常可点，只有它们之外的区域落到这一层。
+      Positioned.fill(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _dismiss(null),
+        ),
+      ),
       // 极淡的定位圆环，让"环形"结构一眼可见。
       Positioned.fill(
         child: IgnorePointer(
