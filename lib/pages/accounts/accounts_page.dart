@@ -3,15 +3,43 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:picakeep/base.dart';
 import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
+import 'package:picakeep/network/eh_network/eh_site.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_mode_controller.dart';
 import 'account_operation_scope.dart';
 import 'login_page.dart';
+
+/// 这个源的账号区是否该按「已登录」显示。
+///
+/// ## 为什么不能只看 `ComicSource.isLoggedIn`
+///
+/// `isLoggedIn` 只读 `data['token']`（`comic_source.dart:631`），而 JS 源有两份
+/// 存储：源的登录态在 `js_sources/<key>.data` 的 `account` 键里（源自己的
+/// `isLogged()` 也是看它），`token` 只是本仓镜像的登录标记。
+///
+/// 源自己登上一次（或从 venera 导入时带着已登录的 `.data`）之后，`token` 镜像
+/// 可能并不存在。此时只看 `token` 会得到「未登录 + 退出登录」并存——用户看到
+/// 一条"登录"、一条"退出登录"，既不知道点了会怎样，也没法解释。这里把 JS 源
+/// 的源侧登录态也算进来，只改**显示口径**，不动 `isLoggedIn` 本身（它还被
+/// 下载、收藏、探索等十几处当作"账号身份"判据，改它会波及那些链路）。
+bool _accountLoggedIn(ComicSource source) {
+  if (source.isLoggedIn) return true;
+  final jsKey = jsKeyOfSourceKey(source.key);
+  if (jsKey == null) return false;
+  // 源的实例数据里 `account` 有值 = 源自己认为登着（`isLogged()` 同一判据）。
+  // 网页登录（`loginWithWebview`）的凭据在 CookieJar 里，源的实例数据里没有
+  // `account` 键，这种情况本仓会镜像写入 `token`，已被上面的分支覆盖——所以
+  // 这里不再额外放宽，避免在没把握时宣称"已登录"。
+  return JsSources.dataOf(jsKey)['account'] != null;
+}
 
 class AccountsPage extends StatefulWidget {
   const AccountsPage({super.key, this.onClose});
@@ -148,6 +176,7 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
   bool _refreshRequested = false;
   bool _reloadScheduled = false;
   bool _opening = false;
+  bool _savingSite = false;
 
   @override
   void didChangeDependencies() {
@@ -200,7 +229,9 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
 
   void _reloadInfo() {
     final loader = widget.source.account?.infoItems;
-    if (!widget.source.isLoggedIn || loader == null) {
+    // 判据与 [build] 里的 `loggedIn` 同一口径（[_accountLoggedIn]）：只按
+    // `token` 判会让 JS 源资料区永远为空，而它其实是已登录的。
+    if (!_accountLoggedIn(widget.source) || loader == null) {
       setState(() {
         _infoFuture = Future.value(const <AccountInfoItem>[]);
       });
@@ -229,22 +260,57 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     );
   }
 
+  Future<void> _changeSite(String value) async {
+    final normalized = value == '0' ? '0' : '1';
+    // 与登录页同源归一：settings 越界按 '0'（表站）读，再交给 ehPublicSiteSelected。
+    final settingsValue =
+        appdata.settings.length > 20 ? appdata.settings[20] : '0';
+    final current = ehPublicSiteSelected(settingsValue) ? '0' : '1';
+    if (normalized == current || _savingSite) return;
+    setState(() => _savingSite = true);
+    try {
+      await ComicSourcePreferences.save({20: normalized},
+          sourceKey: 'ehentai');
+      if (!mounted) return;
+      setState(() {}); // 重画选中档 + 控件禁用状态
+      _requestInfo(); // 重建 EhCookieManagementView（_values 是 late 字段）
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {});
+      _showMessage('站点设置保存失败，请重试'.tl);
+    } finally {
+      if (mounted) setState(() => _savingSite = false);
+    }
+  }
+
   Future<void> _openLogin() async {
     if (_opening || _operations!.isBusy(widget.source.key)) return;
     final revision = _revision;
     setState(() => _opening = true);
-    // 若源提供了自定义登录入口（如 ehentai 的 Cookie 登录），优先走它。
-    // onLogin 返回 Future，await 它（登录页关闭）后再刷新账号信息区。
-    final customLogin = widget.source.account?.onLogin;
     try {
-      if (customLogin != null) {
-        await customLogin(context);
+      final account = widget.source.account;
+      // 先问「这个源到底怎么登录」，再决定是开网页还是推账密表单。
+      //
+      // 为什么要 await 一次：老版本装的 JS 源索引里没有安装期登记的账号能力，
+      // 只能在这一刻（用户已经点进来）为**这一个**源建引擎现探。这一步不在启动
+      // 路径上；新装的源走索引快路径，这里是纯内存判断，不建引擎。
+      // 探测失败时 resolveLoginCapability 内部回退成保守估计（保留账密表单），
+      // 不会抛错打断用户。
+      final capability = await account?.resolveLoginCapability();
+      if (!mounted) return;
+      // 若源提供了网页登录入口，优先走它。内置源的自定义登录页（ehentai /
+      // nhentai / pixiv 的 Cookie 登录页）也由这里返回（account.onLogin）。
+      final openWebview = account?.webviewLoginActionFor(capability);
+      if (openWebview != null) {
+        // 返回 Future，await 它（登录页关闭）后再刷新账号信息区。
+        await openWebview(context);
       } else {
         await Navigator.of(context).push<bool>(
           AppPageRoute(
             builder: (_) => LoginPage(
               source: widget.source,
               operations: _operations,
+              loginCapability: capability,
             ),
           ),
         );
@@ -301,10 +367,33 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     }
   }
 
+  /// 「登录」行的说明文字：只在使用方式与默认（账密表单）不同时才给。
+  ///
+  /// 返回 null 时 ListTile 不占副标题高度，内置源观感保持原样。
+  ///
+  /// ⚠️ 这里**不能**靠 `account.onLogin != null` 判断有没有网页登录：那个字段只有
+  /// 内置源自带登录页时才挂，JS 源走的是 `openWebviewLogin`（要等能力解析出来）。
+  ///
+  /// 先看静态字段（安装期登记过的源有值，准确）；静态字段没给出信息时，JS 源要
+  /// 现探才知道登录方式，此刻说不出准确话，宁可不给副标题——说错了比不说更糟。
+  String? _loginHint(ComicSource source) {
+    final account = source.account;
+    if (account == null) return null;
+    final webview = (account.webviewLoginUrl ?? '').isNotEmpty;
+    if (webview && !account.supportsPasswordLogin) return '需要网页登录'.tl;
+    if (webview) return '也可用网页登录'.tl;
+    // 到这里静态字段没给出信息：JS 源（有解析器）要现探，内置源则确实只有账密。
+    if (account.resolveAccountCapability != null) return null;
+    if (!account.supportsPasswordLogin) {
+      return '该源不支持账号密码登录'.tl;
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final source = widget.source;
-    final loggedIn = source.isLoggedIn;
+    final loggedIn = _accountLoggedIn(source);
     // 依赖 Scope：协调器的忙碌状态变化会重建该分组。
     final busy = _operations?.isBusy(source.key) ?? false;
     final error = _operations?.errorOf(source.key);
@@ -346,6 +435,29 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
                   );
                 }),
               ],
+              if (loggedIn && source.key == 'ehentai') ...[
+                const SizedBox(width: 8),
+                SizedBox(
+                  width: 96,
+                  child: AnimatedSegmentedControl<String>(
+                    height: 32,
+                    fontSize: 11,
+                    segments: [
+                      AnimatedSegment<String>(value: '0', label: '表站'.tl),
+                      AnimatedSegment<String>(value: '1', label: '里站'.tl),
+                    ],
+                    selected: ehPublicSiteSelected(
+                            appdata.settings.length > 20
+                                ? appdata.settings[20]
+                                : '0')
+                        ? '0'
+                        : '1',
+                    onChanged: (busy || _opening || _savingSite)
+                        ? null
+                        : _changeSite,
+                  ),
+                ),
+              ],
               if (!loggedIn) ...[
                 const SizedBox(width: 8),
                 Text(
@@ -369,6 +481,13 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
         if (!loggedIn && !retryLogout)
           ListTile(
             title: Text('登录'.tl),
+            // 登录方式说明：JS 源里有只声明网页登录的（venera 的
+            // `loginWithWebview`，如 nhentai），点「登录」会直接开网页，
+            // 不出现账密表单。先说清楚，用户不会以为自己点错了。
+            subtitle: switch (_loginHint(source)) {
+              final hint? => Text(hint),
+              null => null,
+            },
             onTap: busy || _opening ? null : _openLogin,
           )
         else if (loggedIn) ...[

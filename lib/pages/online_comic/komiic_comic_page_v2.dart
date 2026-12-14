@@ -291,19 +291,22 @@ class KomiicComicPageV2 extends BaseOnlineComicPage<KomiicComicInfo> {
   /// - Komiic 没有默认夹，`folderId` 为空即视为用户没选夹 → 直接判失败，
   ///   不能像 JM 那样用空串表达默认夹（否则会发一个 folderId="" 的坏请求）。
   @override
+  FavoriteItem? buildLocalFavoriteItem(KomiicComicInfo data) => FavoriteItem(
+        target: data.id,
+        name: data.title,
+        coverPath: data.coverUrl,
+        author: data.authors.join(', '),
+        type: FavoriteType.komiic,
+        tags: data.tags,
+      );
+
+  @override
   Future<void> onFavorite(
     BuildContext context,
     KomiicComicInfo data,
   ) async {
     final network = KomiicNetwork();
-    final localItem = FavoriteItem(
-      target: data.id,
-      name: data.title,
-      coverPath: data.coverUrl,
-      author: data.authors.join(', '),
-      type: FavoriteType.komiic,
-      tags: data.tags,
-    );
+    final localItem = buildLocalFavoriteItem(data)!;
     final wasFavorite = currentFavorite;
 
     if (!network.isLoggedIn) {

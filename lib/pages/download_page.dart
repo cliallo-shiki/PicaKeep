@@ -32,6 +32,7 @@ import 'package:picakeep/foundation/remote_library_data_source.dart';
 import 'package:picakeep/foundation/service_data_source.dart';
 import 'package:picakeep/foundation/trash.dart';
 import 'package:picakeep/foundation/ui_mode.dart';
+import 'package:picakeep/foundation/venera_import_marker.dart';
 import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'downloading/downloading_page.dart';
@@ -287,7 +288,54 @@ List<String> _downloadedItemDisplayTags(DownloadedItem item) {
   return values;
 }
 
-String _downloadedItemSource(DownloadedItem item) {
+/// 用 venera 标记表的键口径取 id。
+///
+/// 标记表主键是 venera `download` 表的 `id` 列（`venera_<sha1 前 16>`，
+/// 见 `VeneraImportStaging._workId`），而新本地库条目的 `item.id` 是复合形态
+/// （`local_download::<source>::venera_xxx`）—— 直接拿 `item.id` 查永远命中不了。
+/// 扫描期把 db 的 `id` 列原样存进了 `originalId`（`local_library_scan.dart` 的
+/// `originalId: rawId`），这里就以它为准。
+///
+/// 其余条目（老库 / 远程项）没有本地 venera 记录，退回 `id` 不会命中，行为不变。
+String _veneraMarkLookupId(DownloadedItem item) {
+  if (item is LocalLibraryComicItem) {
+    final originalId = item.originalId.trim();
+    if (originalId.isNotEmpty) {
+      return originalId;
+    }
+  }
+  return item.id;
+}
+
+/// 已下载页展示的来源文案。
+///
+/// [veneraMarks] 是本页从 venera 暂存库读到的覆盖标记（见
+/// [loadVeneraMarks]）。为 null、或其中没有该条目时，输出与改造前完全一致。
+///
+/// 为什么不在这里直接返回类型名兜底：三类来源判据（字段 / json 白名单 /
+/// 下载类型）的既有顺序原样保留在 [_downloadedItemSourceLabel] 里，本函数只负
+/// 责在结果上挂「覆盖但缺标签」这一个后缀 —— 后缀和来源解析分开，才不会为了
+/// 加后缀在三个 return 前各写一遍。
+///
+/// ⚠️ `-缺` 只允许在本页的展示层产生，**不要**下沉到
+/// `DownloadedItem.sourceDisplayName` getter：那个 getter 被已丢失 / 回收站 /
+/// 服务端 / 搜索 / AI 六处消费，把导入状态写进去会污染全应用。
+String _downloadedItemSource(
+  DownloadedItem item, [
+  Map<String, VeneraMark>? veneraMarks,
+]) {
+  final source = _downloadedItemSourceLabel(item);
+  final mark = veneraMarks?[_veneraMarkLookupId(item)];
+  // 「覆盖」= 导入时能匹配到源、但拿不到标签：来源可信、元数据不全。
+  // 加后缀是为了让用户在已下载页一眼看出该去补标签，而不是去工具页逐条核对。
+  if (mark == null || !mark.covered) {
+    return source;
+  }
+  return '$source-缺';
+}
+
+/// 既有的来源解析顺序：字段 → json 白名单三键 → 下载类型名。
+String _downloadedItemSourceLabel(DownloadedItem item) {
   final direct = item.sourceDisplayName.trim();
   if (direct.isNotEmpty) {
     return direct;
@@ -475,6 +523,18 @@ class DownloadPageLogic extends StateController {
       const RemoteLibraryDataSource();
   final Map<String, ImageProvider<Object>> _coverImageProviders = {};
   final Map<String, _DownloadedTileViewModel> _tileViewModels = {};
+
+  /// venera 导入覆盖标记（下载记录 id → 标记），每次 [reload] 在构建列表前读一次。
+  ///
+  /// 为什么缓存在逻辑对象上、而不是随每条列表数据下发：
+  /// `DownloadedItem` 是 foundation 层的公共类型，给它加 marks 字段会牵动全应用，
+  /// 而 marks 只是**本页的展示状态** —— 由本页的卡片与详情头消费，随 reload
+  /// 整体替换即可。同 library 的 part 文件（`download_page_logic_cover.dart`）
+  /// 直接读这个字段来补 `-缺` 后缀，不必把 Map 一路穿进每个 tile 的构造参数。
+  ///
+  /// 默认空 Map：未配置暂存根、库/表不存在或读取失败时，来源文案与
+  /// 「未覆盖」过滤都按「无标记」降级，页面照常展示。
+  Map<String, VeneraMark> _veneraMarks = const <String, VeneraMark>{};
   final Set<String> _queuedCoverIds = <String>{};
   // 解析结果为「无封面」的 managed 下载项 id：其源目录没有任何可用封面
   // （cover.* 全部命中失败、剧集图片枚举也为空），resolveCoverPathForItem 每次都
@@ -2890,7 +2950,9 @@ class _DownloadedComicInfoViewState extends State<DownloadedComicInfoView> {
   void _syncInfo() {
     name = _comic.name;
     author = _downloadedItemAuthor(_comic);
-    source = _downloadedItemSource(_comic);
+    // 详情头与列表卡片必须同一口径：带上本页缓存的 venera 标记，
+    // 否则同一本「覆盖但缺标签」的漫画在列表里写 `-缺`、点进去却没有。
+    source = _downloadedItemSource(_comic, widget.logic?._veneraMarks);
     tags = _downloadedItemTags(_comic);
     eps = _comic.eps;
     downloadedEps = _comic.downloadedEps;

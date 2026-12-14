@@ -661,6 +661,29 @@ void main() {
       final error = _fromExplore(ExploreErrorCode.network);
       expect(error.kind, OnlineSourceErrorKind.network);
       expect(error.title, '网络连接失败');
+      // §7.1 #8 + G4 复审裁定：list network 应能打开站点首页做诊断。
+      expect(
+        error.actions,
+        contains(OnlineSourceErrorAction.openWebDiagnostics),
+      );
+      expect(error.diagnosticUrl, isNotNull);
+    });
+
+    test('G4 裁定：list network 有网页排查、detail network 没有', () {
+      final list = _fromExplore(ExploreErrorCode.network);
+      final detail = _describe(
+        errorCode: ResErrorCode.network,
+        rawMessage: 'The connection errored',
+        itemId: null,
+      );
+      expect(
+        list.actions,
+        contains(OnlineSourceErrorAction.openWebDiagnostics),
+      );
+      expect(
+        detail.actions.contains(OnlineSourceErrorAction.openWebDiagnostics),
+        isFalse,
+      );
     });
 
     test('parse → pageMismatch/none', () {

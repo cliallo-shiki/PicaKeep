@@ -76,10 +76,17 @@ Future<void> openOnlineSourceWebDiagnostics(
 
 /// 打开当前源的登录入口；源没有登录入口时只提示，不强行跳转。
 ///
-/// 两种登录形态都要覆盖（P0-9 全源 401 提示）：
-/// - `account.onLogin`：源自带网页/WebView 登录页（ehentai / nhentai / pixiv 等）；
-/// - 只有账密表单的源（jm / picacg / komiic）：`onLogin` 为空，账号管理容器
-///   里就是它们的登录表单，打开容器让用户登录。
+/// 三种登录形态都要覆盖（P0-9 全源 401 提示）：
+/// - 源声明了网页登录（内置 ehentai / nhentai / pixiv，或 JS 源的
+///   `loginWithWebview`）：直接开网页登录；
+/// - 只有账密表单的源（jm / picacg / komiic）：没有网页登录，账号管理容器
+///   里就是它们的登录表单，打开容器让用户登录；
+/// - 什么都没声明：只提示。
+///
+/// ⚠️ 必须先 `await account.resolveLoginCapability()` 再判断，不能只看
+/// `account.onLogin`：JS 源为了兼容这条入口一律挂着 onLogin（内部现探），据此
+/// 判断会把「只有账密」的源也当成有网页登录；而老版本装的 JS 源真实能力只能
+/// 在这一刻现探出来（只建那一个源的引擎，不影响启动）。
 ///
 /// 调用方（详情页）在登录返回后会自行重试，因此这里只负责把登录页打开。
 Future<void> openOnlineSourceLogin(
@@ -87,17 +94,21 @@ Future<void> openOnlineSourceLogin(
   String sourceKey,
 ) async {
   final account = ComicSource.find(sourceKey)?.account;
-  final handler = account?.onLogin;
-  if (handler == null) {
-    if (account != null) {
-      await showAccountsPage(context);
-      return;
-    }
+  if (account == null) {
     showOperationFeedback(context, '该源没有网页登录入口，请在设置中检查登录状态');
     return;
   }
+  // 解析失败时 resolveLoginCapability 内部已回退成保守估计，不会抛错。
+  final capability = await account.resolveLoginCapability();
+  if (!context.mounted) return;
+  final openWebview = account.webviewLoginActionFor(capability);
+  if (openWebview == null) {
+    // 没有网页登录：退回账号容器（账密表单在那里）。
+    await showAccountsPage(context);
+    return;
+  }
   try {
-    await handler(context);
+    await openWebview(context);
   } catch (error) {
     LogManager.addLog(
       LogLevel.warning,

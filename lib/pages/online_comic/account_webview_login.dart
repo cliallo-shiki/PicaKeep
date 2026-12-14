@@ -6,6 +6,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/network/cookie_jar.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_operation_scope.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -379,12 +380,20 @@ abstract class AccountCookieLoginState<T extends StatefulWidget>
     await task;
   }
 
+  /// 抓取并提交 Webview 登录拿到的凭据。
+  ///
+  /// [igneousFetcher]（签名见 `network/res.dart` 的 `IgneousFetcher`）为该源登录
+  /// 成功后的附带凭据获取（EH 的 `igneous`）：必须在 `return true` 之前 await
+  /// 完——调用方 `runLogin` 会在拿到 true 后立刻 pop 页面，晚于此点触发则 State
+  /// 已 dispose，抓取结果无人消费也无人提示。它是 best-effort：失败既不改变登录
+  /// 结果，也不让异常外泄。
   Future<bool> collectAndSubmit({
     required AccountLoginSite site,
     required String url,
     required AccountLoginWebviewFactory factory,
     required AccountLoginSubmit submit,
     Future<void> Function()? prepare,
+    IgneousFetcher? igneousFetcher,
   }) async {
     final route = ModalRoute.of(context);
     if (prepare != null) await prepare();
@@ -404,6 +413,13 @@ abstract class AccountCookieLoginState<T extends StatefulWidget>
         throw StateError('未检测到本次登录会话，请重试'.tl);
       }
       await submit(candidate);
+      if (igneousFetcher != null) {
+        try {
+          await igneousFetcher();
+        } catch (_) {
+          // best-effort：凭据已落库，附带凭据获取失败不改变登录结果。
+        }
+      }
       return true;
     } finally {
       if (mounted) setState(() => webSession = null);

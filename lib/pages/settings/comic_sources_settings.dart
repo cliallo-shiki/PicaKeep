@@ -2,17 +2,36 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/comic_source/js_source/settings_bridge.dart';
+import 'package:picakeep/components/source_settings_list.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
+import 'package:picakeep/foundation/source_settings_host.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
 import 'package:picakeep/network/nhentai_network/nhentai_main_network.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/settings/declarative_sources_page.dart';
+import 'package:picakeep/pages/settings/js_sources_page.dart';
+
+/// 非内置源的设置存取入口（JS 源 → 源的 `.data`）。
+///
+/// ## 为什么按前缀硬判，而不是"试着问一问"
+///
+/// `custom_` 前缀被两类非内置源共用：JS 源是 `custom_js_<key>`，声明式源是
+/// `custom_<key>`（`definition.dart:56` 用 `^custom_[a-z]...` 校验）。只按
+/// `custom_` 匹配会把声明式源误认成 JS 源，反过来读 `JsSources.index` 里一个
+/// 不存在的 key —— 症状是「设置页显示该源没有设置」，不报错、极难发现。
+/// 所以这里**先判完整前缀 `custom_js_`**（[jsSourceSettingsHost] 内部就是这么判的）。
+///
+/// 声明式源当前没有设置数据模型（`definition.dart` 的字段白名单里没有
+/// `settings`），返回 null，由调用方渲染成"协议还不支持"的说明。
+SourceSettingsHost? nonBuiltInSettingsHostFor(ComicSource source) =>
+    jsSourceSettingsHost(source.key);
 
 /// Embedded in the settings shell, so narrow back and wide split navigation
 /// share the same title and route lifecycle as every other settings category.
@@ -126,6 +145,38 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
                   }),
         ),
       ]);
+
+  /// 非内置源的设置区：venera 风格的朴素 ListTile 列表。
+  ///
+  /// 分两种情形，都是**如实说明**而不是统一显示"没有设置"：
+  /// - JS 源：交给 [SourceSettingsList] 渲染源声明的 select / switch / input；
+  /// - 声明式源：`definition.dart` 的字段白名单里**没有** `settings`，协议层面
+  ///   还不存在声明式设置。若也套面板，会显示"该源没有提供可调整的设置"——
+  ///   那是把"协议还没支持"说成"这个源没有设置"，误导用户。
+  List<Widget> _nonBuiltInSettings(ComicSource source) {
+    final host = nonBuiltInSettingsHostFor(source);
+    if (host is JsSourceSettingsHost) {
+      // JS 源列表尚未装载时索引是空的，`declaredSettings` 自然为空。这时渲染
+      // 面板会显示"没有设置"，同样是误导——把"没装载"单独说清楚。
+      if (!host.isAvailable) {
+        return const [
+          ListTile(
+            title: Text('设置项暂不可用'),
+            subtitle: Text('该源的安装信息还没装载完成，请重启应用后再试'),
+          ),
+        ];
+      }
+      return [
+        SourceSettingsList(
+          host: host,
+          busy: _busy,
+          emptyHint: '该源没有提供可调整的设置',
+          onSaveError: (error) => _message('设置保存失败：$error'),
+        ),
+      ];
+    }
+    return const [];
+  }
 
   List<Widget> _preferences(ComicSource source) => switch (source.key) {
         'picacg' => [
@@ -312,6 +363,8 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
                     builder: (_) => const ComicSourcePagesSettingsPage()))),
         // R18 关闭时隐藏源的整块（含启用、账号管理、签到、JM 域名等）都不渲染；
         // 声明式自定义源走下方独立入口，不受影响（计划 §5.4 #5）。
+        // 内置源：定制面板，**逐字保持原样**。下面这一段的任何改动都会直接
+        // 影响 Picacg / EH / JM / NH 的既有设置项（用户明确要求"零变化"）。
         for (final source in ComicSource.builtIn.where((s) => s.isListed))
           ExpansionTile(
             title: Text(source.name),
@@ -347,6 +400,50 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
               ..._preferences(source),
             ],
           ),
+        // 非内置源（声明式 / JS）：venera 风格的朴素 ListTile 设置。
+        //
+        // 为什么和内置源分两块列：内置源的展开区是"本仓自定义的槽位设置"
+        // （API 分流 / 图片品质 / 签到…），形态由本仓决定；非内置源的设置是
+        // **源自己声明的**（select / switch / input），直接照 venera 的朴素
+        // 列表渲染最贴近源作者的预期。合成一块会让两种语义混在同一个展开区里，
+        // 用户分不清哪一行是"这个 App 的开关"、哪一行是"源自己的开关"。
+        for (final source in ComicSource.sources
+            .where((s) => s.isListed && !ComicSource.builtIn.contains(s)))
+          ExpansionTile(
+            title: Text(source.name),
+            subtitle: Text(source.isEnabled ? '已启用' : '已停用'),
+            children: [
+              SwitchListTile(
+                  title: const Text('启用此源'),
+                  value: source.isEnabled,
+                  onChanged: _busy
+                      ? null
+                      : (enabled) => _perform(() async {
+                            if (!enabled &&
+                                !await _confirm('停用 ${source.name}',
+                                    '暂停该源未完成的联网任务，保留账号与本地资料。')) {
+                              return;
+                            }
+                            await ComicSourcePreferences.setEnabled(
+                                source, enabled);
+                          })),
+              if (source.account != null)
+                ListTile(
+                    title: const Text('账号管理'),
+                    subtitle: Text(source.isLoggedIn ? '已登录' : '未登录'),
+                    trailing: const Icon(Icons.manage_accounts_outlined),
+                    onTap: () async {
+                      await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const AccountsPage()));
+                      await ComicSourceCheckIn.instance
+                          .synchronize(sourceKey: source.key);
+                      if (mounted) setState(() {});
+                    }),
+              ..._nonBuiltInSettings(source),
+            ],
+          ),
         ListTile(
             title: const Text('声明式自定义源'),
             subtitle: const Text('导入声明式定义，旧JS源不执行'),
@@ -355,6 +452,14 @@ class _ComicSourcesSettingsState extends State<ComicSourcesSettings> {
                 context,
                 MaterialPageRoute(
                     builder: (_) => const DeclarativeSourcesPage()))),
+        ListTile(
+            title: const Text('JS 自定义源'),
+            subtitle: const Text('导入 venera 格式的 .js 源'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const JsSourcesPage()))),
       ]);
 }
 

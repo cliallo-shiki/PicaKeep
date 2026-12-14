@@ -1,5 +1,29 @@
 part of 'download_page.dart';
 
+/// venera 导入的「未覆盖」条目：导入包里找不到对应源，因此既没有来源、也没有标签。
+///
+/// 这类记录只应出现在工具页的「venera 导入管理」里；留在已下载页用户既看不出
+/// 它是什么，也无从修复。判据只能取标记表 —— `DownloadedItem` 的 json 白名单
+/// 不含暂存标记（`CustomDownloadedItem.fromJson` 只保留少数键），
+/// 不能指望条目自带这项信息。
+bool _isVeneraUncovered(String id, Map<String, VeneraMark> marks) {
+  final mark = marks[id];
+  return mark != null && !mark.covered;
+}
+
+/// 读取 venera 覆盖标记，并吞掉一切异常。
+///
+/// [loadVeneraMarks] 自身已把「根未配置 / 库不存在 / 表不存在 / 打开失败」归一
+/// 成空 Map；这里再包一层是保底：标记只影响来源后缀与一条过滤，不值得让它把
+/// 整页加载拖进错误态。
+Future<Map<String, VeneraMark>> _loadVeneraMarksForDownloadPage() async {
+  try {
+    return await loadVeneraMarks();
+  } catch (_) {
+    return const <String, VeneraMark>{};
+  }
+}
+
 extension DownloadPageLogicLoading on DownloadPageLogic {
   Future<void> _refreshFromNotifier() async {
     if (_isRefreshingFromLocalData || _isDeletingItems) {
@@ -64,6 +88,16 @@ extension DownloadPageLogicLoading on DownloadPageLogic {
     }
     if (appdata.settings[26][1] == "1") {
       direction = 'asc';
+    }
+    // venera 覆盖标记：本页只读一次，且必须在构建列表**之前**完成 ——
+    // ① 本地分支的出口谓词要拿它剔掉「未覆盖」条目；
+    // ② 卡片与详情头的来源文案要拿它给「覆盖但缺标签」的条目补 `-缺`。
+    // 远程档的 item id 是服务端派生值，永远匹配不到本机标记表：跳过读取，
+    // 并清空旧值，避免页内切档时残留上一次的判定。聚合档含本地部分，仍需读取。
+    if (_view == _DownloadedLibraryView.remote) {
+      _veneraMarks = const <String, VeneraMark>{};
+    } else {
+      _veneraMarks = await _loadVeneraMarksForDownloadPage();
     }
     _loadIssue = null;
     final reloadSw = Stopwatch()..start();
@@ -310,6 +344,15 @@ extension DownloadPageLogicLoading on DownloadPageLogic {
     final byId = <String, DownloadedItem>{};
     for (final item in items) {
       if (isPixivLocalLibraryItem(item)) {
+        continue;
+      }
+      // venera 导入的「未覆盖」条目只在工具页的「venera 导入管理」里露出：
+      // 它们没有源、没有标签，混进已下载页只会让用户困惑。过滤放在本地分支
+      // 出口（而不是三个档位的公共出口）：标记来自本机暂存库，只可能命中本地
+      // 下载记录，远程/聚合里的远程项根本无从命中。
+      // 查表键用 `_veneraMarkLookupId`：本地条目的 `id` 是复合形态，而标记表的
+      // 主键是裸的 `venera_<sha1>`（对应 `originalId`），直接用 `item.id` 会永不命中。
+      if (_isVeneraUncovered(_veneraMarkLookupId(item), _veneraMarks)) {
         continue;
       }
       final existing = byId[item.id];

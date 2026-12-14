@@ -1,4 +1,5 @@
 import 'package:picakeep/foundation/comic_source_settings.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -39,9 +40,36 @@ import 'favorite_group_tab_strip.dart';
 import 'local_folder_copy_sheet.dart';
 import 'local_favorites.dart';
 import 'network_favorites_page.dart';
+import 'network_sources_reorder_list.dart';
+import 'network_sources_toggle_fab.dart';
 
 const _kSecondaryTopBarHeight = 48.0;
 const _kDrawerAnimationDuration = Duration(milliseconds: 220);
+
+/// 抽屉滚动流最顶上的留白（第一个 `SliverToBoxAdapter`）。
+const _kFoldersDrawerTopGap = 8.0;
+
+/// 「网络」标题行的**固定**高度。
+///
+/// 为什么必须是固定值而不是让 `Text` 自然撑开：展开态要把网络区撑到
+/// 「抽屉可用高度 − 下方各段之和」，那个减法需要每一段高度可预测。
+/// 若这里随字号缩放变高，网络区就会多占，把分组 chip 行挤出视口
+/// （用户就点不到分组了）。
+const _kNetworkSourcesHeaderHeight = 24.0;
+
+/// 网络区下沿的 `Divider`（1）+ 其后留白（8）。
+const _kNetworkSourcesDividerAndGap = 9.0;
+
+/// 展开态网络区必须为下方这几段预留的高度。
+///
+/// 顺序与 `_buildFoldersDrawer` 的 sliver 序列一致：
+/// `顶部留白 → 标题 → [网络区] → Divider+留白 → 操作区 → 分组 chip 行`
+/// （收藏夹网格在 chip 行之后，会被推到视口外 —— 用户要的"不给滚到下面去"）。
+const _kNetworkSourcesExpandedReserved = _kFoldersDrawerTopGap +
+    _kNetworkSourcesHeaderHeight +
+    _kNetworkSourcesDividerAndGap +
+    FavoritesActionRow.itemHeight +
+    FavoriteGroupTabStrip.tabHeight;
 
 /// 抽屉流里"组数据还没到"那一块的占位高度：够放一个转圈，又不至于把
 /// 上方的网络源区与操作区顶出屏幕。
@@ -197,6 +225,16 @@ class MainFavoritesPage extends StatefulWidget {
     _FavoritesPageSession.foldersExpanded = true;
   }
 
+  /// 网络源排序的**保存入口**，仅供测试替换。
+  ///
+  /// 生产为 null ⇒ 走 [ComicSourcePreferences.saveConfig]（唯一写入口）。
+  /// 测试环境没有 `path_provider` 插件，`saveConfig` 必抛
+  /// `MissingPluginException`；但要验的正是"拖动 → 把新顺序交给保存入口"这条
+  /// 接线，所以给一个记录用的替身，**不改变生产路径的任何行为**。
+  @visibleForTesting
+  static Future<void> Function(ComicSourceSettings config)?
+      debugNetworkSourceOrderSaver;
+
   @override
   State<MainFavoritesPage> createState() => _MainFavoritesPageState();
 }
@@ -269,6 +307,91 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
 
   /// 量"分组段顶部在屏幕上的 y"用的锚点（见 [_availableFlowHeight]）。
   final GlobalKey _groupFlowAnchorKey = GlobalKey();
+
+  // ── 网络源区展开/折叠（81 号计划）────────────────────────────────────────
+
+  /// 「网络」源区此刻是否**展开铺满**中间区域。
+  ///
+  /// 展开态（用户原话"其实是算作展开"）下：网络源区吃掉中间整段高度、自己滚，
+  /// 操作区 / 分组 chip 行 / 夹网格**整段不构建**（不是"滚下去看不到"，
+  /// 见 [_buildFoldersDrawer] 里的条件 sliver）。
+  ///
+  /// 只对本地视图有意义：远程视图没有分组与夹网格，`_drawerVisible` 走另一套
+  /// 语义，[_toggleNetworkSources] 与构建处都只在本地视图读取它。
+  bool _networkSourcesExpanded = false;
+
+  /// 「排序」按钮触发的整列闪烁轮次：每点一次 +1，交给
+  /// [NetworkSourcesReorderList] 让所有源同时闪一轮（2400 ms / 两个波峰）。
+  ///
+  /// 它**不改变任何状态**：不进入排序模式、不跳页、不弹提示（用户原话
+  /// "点击也只是让这些网络源闪烁一下，表示可以直接长按拖拽排序而已"）。
+  int _networkSourcesFlashToken = 0;
+
+  /// 切换展开态（悬浮按钮）。
+  void _toggleNetworkSources() {
+    if (_isRemoteView) return;
+    setState(() {
+      _networkSourcesExpanded = !_networkSourcesExpanded;
+    });
+  }
+
+  /// 「排序」按钮在**展开态**的语义：让整列网络源闪几下。
+  void _flashNetworkSourcesOrderHint() {
+    setState(() {
+      _networkSourcesFlashToken++;
+    });
+  }
+
+  /// 拖动排序松手后写回 `pageOrder['favorites']`。
+  ///
+  /// ## 复用既有存储，不新建
+  ///
+  /// 顺序 = `ComicSourceSettings.pageOrder['favorites']`（键为源的 `key`），
+  /// 与「设置 → 关联页面管理 → 网络收藏」**同一份数据**：那边是
+  /// `comic_sources_settings.dart` 的 `config.pageOrder[_section] = ...` +
+  /// `ComicSourcePreferences.saveConfig(config)`，这里是同一对调用。所以任一侧
+  /// 改完，另一侧读 `orderPages('favorites', ...)` 就看到新顺序。
+  ///
+  /// ## 失败要回滚界面
+  ///
+  /// 先在本地列表上排好序（拖动时视觉已经是新顺序），保存失败时把配置里的
+  /// 旧顺序写回去——否则界面显示一个"其实没存上"的顺序，重启就跳回去。
+  Future<void> _saveNetworkSourceOrder(List<String> orderedKeys) async {
+    final saver =
+        MainFavoritesPage.debugNetworkSourceOrderSaver ??
+            _defaultNetworkSourceOrderSaver;
+    final config = ComicSourceSettings.fromSettings(appdata.settings);
+    final previous = List<String>.of(config.pageOrder['favorites'] ?? const []);
+    config.pageOrder['favorites'] = List<String>.of(orderedKeys);
+    try {
+      await saver(config);
+    } catch (error) {
+      if (!mounted) return;
+      // 只回滚**这一槽**：落盘用的是配置快照 + 协调器合并，失败时其它字段不受
+      // 影响；这里把界面上那份顺序退回去，让用户看到的和盘上的一致。
+      final rolledBack = ComicSourceSettings.fromSettings(appdata.settings);
+      rolledBack.pageOrder['favorites'] = previous;
+      try {
+        await saver(rolledBack);
+      } catch (_) {
+        // 回滚本身也失败：盘上仍是旧顺序，界面在下一次读配置时自然对齐，
+        // 这里不再叠加第二条提示（用户已经看到失败原因）。
+      }
+      if (!mounted) return;
+      showFavoriteGroupMessage(
+        context,
+        '网络源排序保存失败：$error',
+        status: OperationFeedbackStatus.failed,
+      );
+    }
+  }
+
+  /// 生产保存路径：`ComicSourcePreferences.saveConfig`（全项目唯一写入口，
+  /// 与设置页「关联页面管理」同一个函数）。
+  static Future<void> _defaultNetworkSourceOrderSaver(
+    ComicSourceSettings config,
+  ) =>
+      ComicSourcePreferences.saveConfig(config);
 
   /// 多选栏的**真实高度**（由 `FavoriteGroupPager` 内部 `AnimatedSize` 量得，
   /// 经 `onSelectionBarHeightChanged` 上报）。
@@ -709,8 +832,20 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
   }
 
   void _selectGroup(String groupId) {
-    if (_selectedGroupId == groupId) return;
+    // 网络源展开态下点分组 chip 行：**先恢复收起态，再切组**（81 号计划）。
+    //
+    // 用户原话："点击下面的本地收藏夹分组也可以恢复相当于点击按钮"。两个动作
+    // 必须**同时**生效：用户点的是「分类-作者」，收起后停在该组才符合直觉；
+    // 只收起不切组会让人以为"点了没反应"（计划 §4 P1 的明确取舍）。
+    //
+    // 这里放在同值早退**之前**：chip 的 `onSelected` 在点当前组时不下发
+    // （`favorite_group_tab_strip.dart` 的 no-op 分支），所以能进到本方法的
+    // 一定是"换了组"或横滑换组 —— 早退不会吞掉"只收起"这个需求，因为那种
+    // 情况本来就不该有回调。
+    final collapsingNetworkSources = _networkSourcesExpanded;
+    if (_selectedGroupId == groupId && !collapsingNetworkSources) return;
     setState(() {
+      _networkSourcesExpanded = false;
       _selectedGroupId = groupId;
       _FavoritesPageSession.currentGroupId = groupId;
       // 夹内容页是否退出由用户决定：不因为切组就把正在看的夹关掉。
@@ -1959,6 +2094,30 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
             ComicSource.listedSources.where((s) => s.favoriteData != null),
             (source) => source.key);
 
+    // ── 展开态（81 号计划）────────────────────────────────────────────────
+    //
+    // 用户原话："选项一，然后点击下面的本地收藏夹分组也可以恢复相当于点击按钮。
+    // 也就说就是展开与折叠咯"；2026-12-08 追加更正："我说的是**展开后这块挪到下面**"
+    // —— 展开 = 网络源区**变高**，把它**下面的内容整块往下推**，不是把下面删掉。
+    //
+    // ## 第一版做错的地方（留作教训）
+    //
+    // 第一版用三元表达式让展开态只保留「网络标题 + 源列表」，操作区 / chip 行 /
+    // 夹网格整段不构建 —— 于是点一下"下面全没了"，用户评价「点了直接就没了」。
+    // 那既不是"挪到下面"，也滑不回去。
+    //
+    // ## 正确形态
+    //
+    // **sliver 序列始终完整**（网络区 → 操作区 → chip 行 → 夹网格），只在展开态
+    // 把网络区的高度从"内容高度"撑到"可用高度 `height`"，下面三段自然被推下去。
+    // 用户要的"不给滚到下面去"靠**外层不滚**实现（`NeverScrollableScrollPhysics`
+    // + 网络区自己 `Expanded` 内滚），而不是靠删内容。
+    //
+    // 高度**不另造一套**：撑满用的是抽屉自己的可用高度 `height`，它由外层
+    // `LayoutBuilder` 按 `_kSecondaryTopBarHeight` 从整页高度扣出来（与收藏夹
+    // 网格段争的是同一段高度）。
+    final expanded = _networkSourcesExpanded && !_isRemoteView;
+
     return Material(
       elevation: 1,
       child: SizedBox(
@@ -1970,53 +2129,68 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
             interactive: true,
             child: CustomScrollView(
               controller: _foldersScrollController,
+              // 展开态用 `NeverScrollable`：网络区已经撑满 `height`，下面三段在
+              // 视口外；此时外层再可滚，用户就能把下面拉上来（用户明确不要），
+              // 而且会和长按拖动争同一根手指。
+              physics:
+                  expanded ? const NeverScrollableScrollPhysics() : null,
               slivers: [
-                const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                      const SliverToBoxAdapter(child: SizedBox(height: 8)),
 
-                // ── 网络收藏区 ──────────────────────────────────────────────
-                if (networkSources.isNotEmpty) ...[
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
-                      child: Text('网络'.tl,
-                          style: Theme.of(context).textTheme.labelMedium),
-                    ),
-                  ),
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    sliver: SliverGrid(
-                      gridDelegate:
-                          const SliverGridDelegateWithMaxCrossAxisExtent(
-                        maxCrossAxisExtent: 320,
-                        mainAxisExtent: 48,
-                        mainAxisSpacing: 6,
-                        crossAxisSpacing: 12,
-                      ),
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          final src = networkSources[index];
-                          final selected =
-                              _selectedNetworkSource?.key == src.key;
-                          return _NetworkSourceTile(
-                            source: src,
-                            selected: selected,
-                            onTap: () {
+                      // ── 网络收藏区 ────────────────────────────────────────────
+                      if (networkSources.isNotEmpty) ...[
+                        SliverToBoxAdapter(
+                          // 高度**固定**是必需的：展开态要把网络区撑到
+                          // 「可用高度 − 操作区 − 分组 chip 行」，那个减法依赖
+                          // 这一行的高度可预测。不固定的话，字号缩放会让它变高，
+                          // 把 chip 行挤出视口（用户就点不到分组了）。
+                          child: SizedBox(
+                            height: _kNetworkSourcesHeaderHeight,
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(20, 0, 20, 0),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text('网络'.tl,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelMedium),
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 网络区高度在**两态之间动画**（非线性缓动），其余 sliver
+                        // 始终保留 —— 展开是"这块长高、下面被推下去"，不是删内容。
+                        SliverToBoxAdapter(
+                          child: _NetworkSourcesSection(
+                            expanded: expanded,
+                            sources: networkSources,
+                            selectedKey: _selectedNetworkSource?.key,
+                            flashToken: _networkSourcesFlashToken,
+                            // 展开态高度 = 抽屉可用高度 **减去操作区与分组 chip 行**
+                            // 及它们上方的固定段（用户 2026-12-08 定："除排序和
+                            // 下面的分组不会置灰"，说明这两块展开后必须仍然留在
+                            // 屏幕里可见可点；收藏夹网格则被推到视口外）。
+                            expandedHeight:
+                                height - _kNetworkSourcesExpandedReserved,
+                            onReorder: (keys) {
+                              unawaited(_saveNetworkSourceOrder(keys));
+                            },
+                            onTapSource: (src) {
                               setState(() {
+                                // 进入某个网络源 ⇒ 自动收起展开态（计划 §4 P0）。
+                                _networkSourcesExpanded = false;
                                 _selectedNetworkSource = src;
                                 _currentFolder = null;
                                 _foldersExpanded = false;
                                 _FavoritesPageSession.foldersExpanded = false;
                               });
                             },
-                          );
-                        },
-                        childCount: networkSources.length,
-                      ),
-                    ),
-                  ),
-                  const SliverToBoxAdapter(child: Divider(height: 1)),
-                  const SliverToBoxAdapter(child: SizedBox(height: 8)),
-                ],
+                          ),
+                        ),
+                        const SliverToBoxAdapter(child: Divider(height: 1)),
+                        const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                      ],
 
                 // ── 本地/远程工具栏：档位紧跟更新信息 ─────────────────────
                 SliverToBoxAdapter(
@@ -2025,24 +2199,35 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                     child: FavoritesActionRow(
                       actions: [
                         if (!_isRemoteView) ...[
+                          // 展开网络源时这四个按钮**置灰不可点**（81 号计划）：
+                          // 它们操作的是收藏夹（新建/搜索/更新信息）或收藏夹档位，
+                          // 而展开态下夹网格整段不在树里 —— 留着能点就是死入口。
                           FavoritesActionItem(
                             icon: Icons.create_new_folder_outlined,
                             label: '新建'.tl,
+                            enabled: !expanded,
                             onTap: _createFolder,
                           ),
                           FavoritesActionItem(
                             icon: Icons.search,
                             label: '搜索'.tl,
+                            enabled: !expanded,
                             onTap: _openFavoritesSearch,
                           ),
-                          FavoritesActionItem(
+                          // 「排序」在两态下语义不同（**唯一的语义切换项**）：
+                          // - 收起态：排**当前分组**的收藏夹（78 号二十九章口径）；
+                          // - 展开态：不跳页、不切模式，只让网络源整列**缓慢闪几下**
+                          //   （2400 ms / 两个波峰），表达"这些可以直接长按拖动排序"。
+                          //   用 `flash-only` 子类型，是为了让测试与读代码的人一眼
+                          //   看出"这个入口此刻不是排序页入口"。
+                          FavoritesActionItem.flashOnly(
                             icon: Icons.reorder,
                             label: '排序'.tl,
-                            // 分组排序已移到分组页签的长按菜单
-                            // （`_GroupManageAction.reorderGroups`）；操作区这个
-                            // 入口专门用于排**当前分组**的收藏夹。
-                            tooltip: '收藏夹排序'.tl,
-                            onTap: _reorderFoldersInSelectedGroup,
+                            tooltip:
+                                expanded ? '网络源排序'.tl : '收藏夹排序'.tl,
+                            onTap: expanded
+                                ? _flashNetworkSourcesOrderHint
+                                : _reorderFoldersInSelectedGroup,
                           ),
                           FavoritesActionItem(
                             icon: Icons.cloud_sync_outlined,
@@ -2052,6 +2237,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                             // 完整语义由 tooltip 兜底。
                             label: '更新信息'.tl,
                             tooltip: '更新卡片信息'.tl,
+                            enabled: !expanded,
                             onTap: _updateCardInfo,
                           ),
                         ] else ...[
@@ -2071,6 +2257,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                           icon: _favoritesViewIcon(_view),
                           label: '档位'.tl,
                           tooltip: '收藏 · 档位：${_favoritesViewLabel(_view)}',
+                          enabled: !expanded,
                           onTap: _selectLibraryView,
                         ),
                       ],
@@ -2176,7 +2363,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                       ),
                     ),
                   ),
-              ],
+                      ],
             ),
           ),
         ),
@@ -2949,9 +3136,66 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> {
                 right: 0,
                 child: _buildTopBar(context),
               ),
+              // ── 网络源区展开/折叠悬浮按钮（81 号计划）────────────────────
+              //
+              // ## 为什么是 Stack 里的 Positioned，不是 `Scaffold.floatingActionButton`
+              //
+              // 本页根不是 `Scaffold`（`PopScope → LayoutBuilder → Stack`），没有
+              // FAB 槽位；也不便新套一层 `Scaffold`——那会多出一层
+              // `Material`/`MediaQuery` 并把已有抽屉的几何重新算一遍。所以按计划
+              // §4「若页面结构不便挂 FAB，用 `Stack + Positioned` 叠在右下」。
+              //
+              // ## 为什么不能塞进抽屉子树
+              //
+              // 抽屉用 `ClipRect + IgnorePointer + AnimatedOpacity + AnimatedSlide`
+              // 隐藏（进夹/进源时它会整体滑走并变透明）。塞进去等于"进夹后按钮也
+              // 消失"，而按钮本该在夹内容页里仍然可用（那是用户最想快速跳到源列表
+              // 的地方之一）。放在 Stack 最上层、顶栏之下，两层都覆盖。
+              //
+              // ## 落点
+              //
+              // 数值依据见 `network_sources_toggle_fab.dart` 文件头：按钮底边距
+              // 安全区下沿 [networkSourcesToggleFabBottomInset] = 20 dp，右侧
+              // [networkSourcesToggleFabEdgeInset] = 16 dp；由控件自己的
+              // `SafeArea + Padding` 实现，这里只负责"靠右下角"。
+              //
+              // ## 什么时候不挂
+              //
+              // - 远程视图：那边没有分组/夹网格这套布局，展开态没有意义；
+              // - 进入某个源 / 进入某个夹：内容区是另一片界面，按钮点了只会把
+              //   网络源区（已经被 `_drawerVisible` 收起）铺开，用户看到的仍是
+              //   当前内容 —— 不如不出现，避免"按了没反应"。
+              if (!_isRemoteView &&
+                  _selectedNetworkSource == null &&
+                  _currentFolder == null)
+                _buildNetworkSourcesToggle(context),
             ],
           );
         },
+      ),
+    );
+  }
+
+  /// 右下角的网络源展开/折叠按钮。
+  ///
+  /// ## 手势冲突怎么处理（展开态）
+  ///
+  /// 展开态时网络源栅格铺满抽屉区域，本按钮叠在右下角，与"滚到底时的最后一行
+  /// 右格"几何重叠。两条要求同时成立：① 长按任一源就能拖动（主路径）；
+  /// ② 按钮仍要能点（那是"折叠回去看操作区"最直观的入口）。
+  ///
+  /// 取舍：**按钮保持可点**，冲突用布局余量消掉而不是用 `IgnorePointer` 硬切。
+  /// 列表底部留了 [kNetworkSourcesListBottomPadding]（80 = 按钮 56 + 24），
+  /// 所以最后一行可以滚到按钮上方；源多时可滚、源少时最后一行的下沿离屏底
+  /// 仍有 80 dp，按钮只压住"那一行下方的空白"。按钮与条目的水平间距由
+  /// 栅格的 12 dp 右边距 + 按钮自带 16 dp 右边距共同保证（不在条目上）。
+  Widget _buildNetworkSourcesToggle(BuildContext context) {
+    return Positioned(
+      right: 0,
+      bottom: 0,
+      child: NetworkSourcesToggleFab(
+        expanded: _networkSourcesExpanded,
+        onToggle: _toggleNetworkSources,
       ),
     );
   }
@@ -3287,7 +3531,22 @@ class FavoritesActionItem extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.tooltip,
-  });
+    this.enabled = true,
+  }) : flashOnly = false;
+
+  /// 「只闪烁指引」档：图标不变，但**语义只是闪一下**（81 号计划展开态下的
+  /// 「排序」）。它只影响 [enabled] 之外的**可读性标记**，不改布局也不改尺寸。
+  ///
+  /// 为什么不另立一个枚举字段而要拆构造器：调用点读起来就是"这一项此刻是
+  /// flash-only"，测试与后续维护不必去拼布尔组合。
+  const FavoritesActionItem.flashOnly({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.tooltip,
+  })  : enabled = true,
+        flashOnly = true;
 
   final IconData icon;
   final String label;
@@ -3296,23 +3555,48 @@ class FavoritesActionItem extends StatelessWidget {
   /// 文案为放下一行而被缩短时，用完整语义兜底（长按/悬停可见）。
   final String? tooltip;
 
+  /// 是否可点。`false` = **置灰且不可点**（81 号计划：展开网络源时除「排序」
+  /// 外的按钮都置灰）。
+  ///
+  /// 置灰视觉全部从 `colorScheme` 派生：图标/文字用
+  /// `onSurface.withValues(alpha: 0.38)`（Material 3 禁用态的口径），
+  /// **不写死色值**。尺寸/布局一个像素都不变（否则操作区会随状态跳高。
+  /// 高度算式 [FavoritesActionRow.itemHeightFor] 不读这个字段）。
+  final bool enabled;
+
+  /// 这一项此刻是否只是"闪烁指引"入口（见 [FavoritesActionItem.flashOnly]）。
+  final bool flashOnly;
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    // 禁用色从主题派生（M3 规范：`onSurface` @ 38%）。不用
+    // `Theme.of(context).disabledColor`：那是 M2 遗留槽，取值随主题实现变化。
+    final disabledColor = scheme.onSurface.withValues(alpha: 0.38);
     final item = InkWell(
       borderRadius: BorderRadius.circular(12),
-      onTap: onTap,
+      // 置灰时把回调置 null：`InkWell` 自己就不响应点击，也不会画涟漪。
+      onTap: enabled ? onTap : null,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Icon(
             icon,
             size: FavoritesActionRow.iconSize,
-            color: Theme.of(context).colorScheme.primary,
+            color: enabled ? scheme.primary : disabledColor,
           ),
           const SizedBox(height: FavoritesActionRow.iconLabelGap),
-          Text(label,
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12)),
+          Text(
+            label,
+            textAlign: TextAlign.center,
+            // 从主题派生：裸 `TextStyle(fontSize: 12)` 会丢掉 `fontFamily`，
+            // 中文在某些机型上会渲染成豆腐块（81 号计划执行约束）。
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontSize: 12,
+              color: enabled ? null : disabledColor,
+            ),
+          ),
         ],
       ),
     );
@@ -3471,8 +3755,13 @@ class _FoldersReorderPageState extends State<_FoldersReorderPage> {
             return GridView(
               controller: _scrollController,
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+              // 2026-12-08 用户反馈「排序页收藏夹变成单列了，恢复一下」：
+              // 原来是 `maxCrossAxisExtent: 360`，而手机竖屏可用宽只有
+              // `390 - 16*2 = 358 < 360` ⇒ **必然只有一列**（每个夹占满整行）。
+              // 改成 200：手机竖屏 `358 / 200 = 1.79` ⇒ 两列；平板/横屏更宽
+              // 时自动变 3~4 列，与收藏夹网格的多列观感一致。
               gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 360,
+                maxCrossAxisExtent: 200,
                 mainAxisExtent: 64,
                 mainAxisSpacing: 8,
                 crossAxisSpacing: 16,
@@ -3616,6 +3905,123 @@ class _FavoriteGroupsReorderPageState
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 网络源区：**收起态静态两列栅格 ↔ 展开态可拖列表**之间的高度动画外壳。
+///
+/// ## 为什么需要这一层（用户 2026-12-08 更正）
+///
+/// 第一版让展开态把下面的 sliver 整段不构建，用户看到"点了下面直接没了"。
+/// 正确形态是：**下面三段始终在**，展开只让这一块**长高**，把它们推到视口外。
+/// 高度变化必须有**非线性动效**（用户原话："也就是要做动效，非线性动效"）。
+///
+/// ## 实现要点
+///
+/// - `AnimatedContainer` **始终是同一 widget 类型**，只切内部子级：隐式动画靠
+///   同类型比较新旧值，换类型会让 Flutter 销毁子树、没有旧值可比 ⇒ 直接跳变。
+/// - 曲线 `Curves.easeOutBack`（末端轻微过冲，读起来是"弹开/收起"而不是匀速拉长），
+///   时长 320ms；系统「减弱动画」时退化为瞬时。
+/// - 收起态高度按栅格内容**算出来**（标题行 + 行数×48 + 行间距），
+///   展开态高度 = 父级给的抽屉可用高度。
+class _NetworkSourcesSection extends StatelessWidget {
+  const _NetworkSourcesSection({
+    required this.expanded,
+    required this.sources,
+    required this.selectedKey,
+    required this.flashToken,
+    required this.expandedHeight,
+    required this.onReorder,
+    required this.onTapSource,
+  });
+
+  final bool expanded;
+  final List<ComicSource> sources;
+  final String? selectedKey;
+  final int flashToken;
+
+  /// 展开态目标高度（抽屉可用高度）。收起态不用它。
+  final double expandedHeight;
+  final void Function(List<String>) onReorder;
+  final void Function(ComicSource) onTapSource;
+
+  /// 展开/折叠的高度动画时长与曲线。
+  static const Duration _duration = Duration(milliseconds: 320);
+  static const Curve _curve = Curves.easeOutBack;
+
+  /// 收起态内容高度：标题行 + 若干行栅格 + 底部留白。
+  ///
+  /// 与收起态栅格同一套参数：`maxCrossAxisExtent: 320` ⇒ 手机上两列，
+  /// 行高 48、行间距 6。这里**手算**是为了给 `AnimatedContainer` 一个明确的
+  /// 起止高度（它需要数值，不能是"内容撑开"）。
+  static double _collapsedHeight(double maxWidth, int sourceCount) {
+    final columns = (maxWidth / 320).ceil().clamp(1, 4);
+    final rows = (sourceCount / columns).ceil();
+    const rowHeight = 48.0;
+    const rowSpacing = 6.0;
+    const bottomPadding = 8.0;
+    // 标题「网络」由外层抽屉的 sliver 渲染，**不在本区域内**，所以这里只算
+    // 栅格本身的高度。
+    if (rows == 0) return bottomPadding;
+    return rows * rowHeight + (rows - 1) * rowSpacing + bottomPadding;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width =
+            constraints.maxWidth.isFinite ? constraints.maxWidth : 390.0;
+        final collapsed = _collapsedHeight(width, sources.length);
+        final target = expanded ? expandedHeight : collapsed;
+        return ClipRect(
+          // 裁剪放外层：`AnimatedContainer` 的 `clipBehavior` 要求同时给
+          // `decoration`（框架断言 `decoration != null || clipBehavior == Clip.none`），
+          // 而这里不需要底色，所以用 `ClipRect` 包一层，容器本身保持无装饰。
+          child: AnimatedContainer(
+            key: const ValueKey('network-sources-section'),
+            duration: reduceMotion ? Duration.zero : _duration,
+            curve: _curve,
+            height: target,
+            alignment: Alignment.topCenter,
+            child: expanded
+                ? NetworkSourcesReorderList(
+                    key: const ValueKey('network-sources-expanded'),
+                    sources: sources,
+                    flashToken: flashToken,
+                    onReorder: onReorder,
+                    onOpenSource: onTapSource,
+                  )
+                : Padding(
+                    key: const ValueKey('network-sources-collapsed'),
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                    child: GridView.builder(
+                      // 高度由外层 `AnimatedContainer` 给定；这里只排布，不滚。
+                      physics: const NeverScrollableScrollPhysics(),
+                      padding: EdgeInsets.zero,
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 320,
+                        mainAxisExtent: 48,
+                        mainAxisSpacing: 6,
+                        crossAxisSpacing: 12,
+                      ),
+                      itemCount: sources.length,
+                      itemBuilder: (context, index) {
+                        final src = sources[index];
+                        return _NetworkSourceTile(
+                          source: src,
+                          selected: selectedKey == src.key,
+                          onTap: () => onTapSource(src),
+                        );
+                      },
+                    ),
+                  ),
+          ),
+        );
+      },
     );
   }
 }

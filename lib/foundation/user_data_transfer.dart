@@ -107,6 +107,8 @@ import 'package:picakeep/foundation/settings_layout_map.dart'
         settingsPackageCoversNewSlot;
 import 'package:picakeep/foundation/settings_layout_migration.dart';
 import 'package:picakeep/foundation/user_data_transfer_sqlite.dart';
+import 'package:picakeep/foundation/venera_download_list.dart';
+import 'package:picakeep/foundation/venera_import_service.dart';
 
 /// 原项目 settings 数组里与 PicaKeep **含义一致**的前缀长度（冻结区 0..94）。
 ///
@@ -195,6 +197,12 @@ class UserDataTransferResult {
     required this.message,
     this.details = const <String>[],
     this.warnings = const <String>[],
+    this.veneraDownloadListOutcome = VeneraDownloadListOutcome.skipped,
+    this.veneraDownloadListEntryCount = 0,
+    this.jsSourcesInstalled = 0,
+    this.jsSourcesSkipped = const <String>[],
+    this.jsSourcesFailed = const <String>[],
+    this.jsSourcesConflicted = const <String>[],
   });
 
   final bool ok;
@@ -206,15 +214,62 @@ class UserDataTransferResult {
   /// 需要用户注意但不构成失败的情况（例如分组元数据缺失已降级、组名冲突已改名）。
   final List<String> warnings;
 
+  /// venera「已下载清单」的认领结果；非 venera 导入恒为
+  /// [VeneraDownloadListOutcome.skipped]。
+  ///
+  /// 单列一个枚举而不是只塞一条 warning 字符串：调用方（引导页）要据此决定
+  /// 「提示哪种话、能不能一键回退到第 3 步」，字符串没法可靠判断。枚举定义在
+  /// `venera_download_list.dart`（导入执行层也依赖它），这里只是持有。
+  final VeneraDownloadListOutcome veneraDownloadListOutcome;
+
+  /// 认领到的已下载清单条目数；只有 matched 时可能非 0（夹为空时是 0）。
+  final int veneraDownloadListEntryCount;
+
+  /// 本次真正装进本仓 JS 源注册表（`JsSources`）的自定义源数量。
+  ///
+  /// 为什么单独一个计数而不是只塞 answer 字符串：调用方要能一眼区分
+  /// 「一个源都没装」（多半是包装错了/全被占用）和「装了一部分」（个别源
+  /// 自身有问题），字符串没法可靠判断。非 venera 导入恒为 0。
+  final int jsSourcesInstalled;
+
+  /// 无法安装而被跳过的源脚本，形如 `文件名：原因`
+  /// （空文件、脚本里找不到 `extends ComicSource` 的类、源 key 为空等）。
+  ///
+  /// 这些不是「安装器出错」，而是文件本身不构成一个源；和 [jsSourcesFailed]
+  /// 分开列，用户才能区分「包里带了个坏文件」与「源装到一半炸了」。
+  final List<String> jsSourcesSkipped;
+
+  /// 安装失败的自定义源，形如 `文件名：错误摘要`（引擎报错、语法错误等）。
+  ///
+  /// 单个源失败不中断整体导入：失败项只进这里，其余生态照常落库。
+  final List<String> jsSourcesFailed;
+
+  /// 因 key 已被占用而**保留原有源**的脚本，形如
+  /// `文件名：key 已被占用，保留原有源`。
+  ///
+  /// 导入绝不覆盖用户已装好的同 key 源（重装是手工安装的语义，备份导入不该
+  /// 悄悄替换用户的源），冲突项在这里单独列出，方便用户决定要不要手动处理。
+  final List<String> jsSourcesConflicted;
+
   UserDataTransferResult copyWith({
     List<String>? details,
     List<String>? warnings,
+    int? jsSourcesInstalled,
+    List<String>? jsSourcesSkipped,
+    List<String>? jsSourcesFailed,
+    List<String>? jsSourcesConflicted,
   }) =>
       UserDataTransferResult(
         ok: ok,
         message: message,
         details: details ?? this.details,
         warnings: warnings ?? this.warnings,
+        veneraDownloadListOutcome: veneraDownloadListOutcome,
+        veneraDownloadListEntryCount: veneraDownloadListEntryCount,
+        jsSourcesInstalled: jsSourcesInstalled ?? this.jsSourcesInstalled,
+        jsSourcesSkipped: jsSourcesSkipped ?? this.jsSourcesSkipped,
+        jsSourcesFailed: jsSourcesFailed ?? this.jsSourcesFailed,
+        jsSourcesConflicted: jsSourcesConflicted ?? this.jsSourcesConflicted,
       );
 }
 
@@ -564,6 +619,44 @@ class UserDataTransfer {
   /// [recoverOwnedSqliteTempInputs] / merge / writeVerified 的调用可重入，不会自死锁。
   static Future<UserDataTransferResult> import(String picadataPath) {
     return runWithOwnedSqliteInputLock(() => _importLocked(picadataPath));
+  }
+
+  /// 从 venera 的 `.venera` 导出包导入。
+  ///
+  /// 与 [import] 分开的原因：venera 包里的 `history.db` / `local_favorite.db`
+  /// 是它**自己的表结构**（列名、主键、图片收藏行粒度都与原项目不同），
+  /// 不能走 [_importDatabase] 直接合库。具体落库见 [VeneraImportService]。
+  ///
+  /// 与 [import] 共用同一把进程级锁，保证两种包不会并发写同几张表。
+  ///
+  /// [guideSaidHasDownloadList] / [modeProcessesDownloads] 是引导页「有没有下载」
+  /// 与「只导入数据 / 连下载目录一起」两步的选择，原样透传给导入执行层做
+  /// 「已下载清单」认领判定（判定表见 [VeneraImportService.import]）。
+  /// 不传时两者都按 false，即不检查——保持与既有调用点兼容。
+  static Future<UserDataTransferResult> importVenera(
+    String veneraPath, {
+    bool guideSaidHasDownloadList = false,
+    bool modeProcessesDownloads = false,
+  }) {
+    return runWithOwnedSqliteInputLock(() async {
+      final outcome = await VeneraImportService.import(
+        veneraPath,
+        guideSaidHasDownloadList: guideSaidHasDownloadList,
+        modeProcessesDownloads: modeProcessesDownloads,
+      );
+      return UserDataTransferResult(
+        ok: outcome.ok,
+        message: outcome.message,
+        details: outcome.details,
+        warnings: outcome.warnings,
+        veneraDownloadListOutcome: outcome.downloadListOutcome,
+        veneraDownloadListEntryCount: outcome.downloadListEntryCount,
+        jsSourcesInstalled: outcome.jsSourcesInstalled,
+        jsSourcesSkipped: outcome.jsSourcesSkipped,
+        jsSourcesFailed: outcome.jsSourcesFailed,
+        jsSourcesConflicted: outcome.jsSourcesConflicted,
+      );
+    });
   }
 
   static Future<UserDataTransferResult> _importLocked(

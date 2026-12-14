@@ -171,6 +171,8 @@ Future<RadialActionId?> showRadialActionMenu({
   Duration exitDuration = const Duration(milliseconds: 160),
   bool blurBackground = true,
   bool hapticFeedback = true,
+  bool showItemLabels = false,
+  double centerSize = 68,
 }) {
   return startRadialActionMenu(
     context: context,
@@ -182,6 +184,8 @@ Future<RadialActionId?> showRadialActionMenu({
     exitDuration: exitDuration,
     blurBackground: blurBackground,
     hapticFeedback: hapticFeedback,
+    showItemLabels: showItemLabels,
+    centerSize: centerSize,
   ).completed;
 }
 
@@ -196,6 +200,8 @@ RadialActionMenuSession startRadialActionMenu({
   Duration exitDuration = const Duration(milliseconds: 160),
   bool blurBackground = true,
   bool hapticFeedback = true,
+  bool showItemLabels = false,
+  double centerSize = 68,
 }) {
   assert(actions.isNotEmpty, '轮盘至少需要一个操作项');
   final overlay = Overlay.of(context, rootOverlay: true);
@@ -224,17 +230,49 @@ RadialActionMenuSession startRadialActionMenu({
     session._finish(value);
   }
 
+  /// 轮盘打开期间的指针驱动。
+  ///
+  /// ## 为什么必须在这里挂，而不是指望调用方
+  ///
+  /// 轮盘的全部交互都依赖 [RadialActionMenuSession._pointer]：
+  /// 「滑动切换高亮」靠 `updatePointer`，「抬手提交」靠 `release`。而
+  /// [showRadialActionMenu] 拿不到长按手势的 move/up 事件 —— 长按识别器的
+  /// `onLongPressUp` 只在**手势结束那一帧**触发一次，中间的 `onLongPressMoveUpdate`
+  /// 属于调用方的按钮；一旦调用方只写 `showRadialActionMenu(...)` 而不转发指针
+  /// （详情页就是这么用的），轮盘就会「弹得出来、滑不动、也松不了手」。
+  ///
+  /// 这段 `Listener` 用 `HitTestBehavior.translucent` 覆盖全屏，**不吞**点击
+  /// （遮罩的 `onTap`、圆环按钮的点击照常走），只旁路观察指针移动与抬起：
+  /// - 收到 move ⇒ 喂 `updatePointer`（高亮实时跟随）；
+  /// - 收到 up ⇒ `release()`（有高亮则提交，没滑动过的长按转为点击选择）。
+  ///
+  /// 用 `Listener` 而不是 `GestureDetector`：后者会进手势竞技场、和遮罩/按钮
+  /// 抢事件；`Listener` 是纯粹的指针事件旁路，不参与仲裁。
+  Widget wrapWithPointerDriver(Widget child) {
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerMove: (event) => session.updatePointer(event.position),
+      onPointerUp: (_) => session.release(),
+      onPointerCancel: (_) => session.cancel(),
+      child: child,
+    );
+  }
+
   entry = OverlayEntry(
-    builder: (overlayContext) => _RadialActionMenuScreen(
-      session: session,
-      actions: List<RadialAction>.unmodifiable(actions),
-      radius: radius,
-      itemSize: itemSize,
-      enterDuration: enterDuration,
-      exitDuration: exitDuration,
-      blurBackground: blurBackground,
-      hapticFeedback: hapticFeedback,
-      onClosed: finish,
+    builder: (overlayContext) => wrapWithPointerDriver(
+      _RadialActionMenuScreen(
+        session: session,
+        actions: List<RadialAction>.unmodifiable(actions),
+        radius: radius,
+        itemSize: itemSize,
+        enterDuration: enterDuration,
+        exitDuration: exitDuration,
+        blurBackground: blurBackground,
+        hapticFeedback: hapticFeedback,
+        showItemLabels: showItemLabels,
+        centerSize: centerSize,
+        onClosed: finish,
+      ),
     ),
   );
 
@@ -321,6 +359,8 @@ class RadialActionMenuHost extends StatefulWidget {
     this.exitDuration = const Duration(milliseconds: 160),
     this.blurBackground = true,
     this.hapticFeedback = true,
+    this.showItemLabels = false,
+    this.centerSize = 68,
   });
 
   final List<RadialAction> actions;
@@ -353,6 +393,12 @@ class RadialActionMenuHost extends StatefulWidget {
   /// 高亮切换 / 触发时的触感反馈（桌面无副作用）。
   final bool hapticFeedback;
 
+  /// 是否在圆环图标下方显示各项标签（默认 false：文字只在中心盘显示）。
+  final bool showItemLabels;
+
+  /// 中心圆盘直径。当前高亮项的标题显示在这里，比图标按钮稍大更好读。
+  final double centerSize;
+
   @override
   State<RadialActionMenuHost> createState() => _RadialActionMenuHostState();
 }
@@ -383,6 +429,8 @@ class _RadialActionMenuHostState extends State<RadialActionMenuHost> {
       exitDuration: widget.exitDuration,
       blurBackground: widget.blurBackground,
       hapticFeedback: widget.hapticFeedback,
+      showItemLabels: widget.showItemLabels,
+      centerSize: widget.centerSize,
     );
     _session = session;
     unawaited(session.completed.then<void>((id) {
@@ -441,6 +489,8 @@ class _RadialActionMenuScreen extends StatefulWidget {
     required this.exitDuration,
     required this.blurBackground,
     required this.hapticFeedback,
+    required this.showItemLabels,
+    required this.centerSize,
     required this.onClosed,
   });
 
@@ -452,6 +502,8 @@ class _RadialActionMenuScreen extends StatefulWidget {
   final Duration exitDuration;
   final bool blurBackground;
   final bool hapticFeedback;
+  final bool showItemLabels;
+  final double centerSize;
 
   /// 退出动画播完后由页面回调；调用方负责移除 OverlayEntry 并完成会话。
   final ValueChanged<RadialActionId?> onClosed;
@@ -605,7 +657,10 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
     final screenSize = media.size;
     final safePadding = media.padding;
 
-    final extent = 2 * widget.radius + widget.itemSize + 28;
+    final extent = 2 * widget.radius +
+        widget.itemSize +
+        // 显示标签时给圆环下方留出文字高度，避免底部项的文字被裁。
+        (widget.showItemLabels ? 56 : 8);
     _extent = extent;
     final half = extent / 2;
     final anchor = widget.session.openPosition;
@@ -693,7 +748,8 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
     final extent = _extent;
     final center = Offset(extent / 2, extent / 2);
     final itemSize = widget.itemSize;
-    final cellWidth = math.max(itemSize, 88.0);
+    final cellWidth =
+        widget.showItemLabels ? math.max(itemSize, 88.0) : itemSize;
     final ringRadius = widget.radius;
     final children = <Widget>[
       // 极淡的定位圆环，让"环形"结构一眼可见。
@@ -821,20 +877,22 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
           ),
           const SizedBox(height: 6),
           // 标签本身也可点击：手指落在文字上一样能选中（圆形按钮之外的第二热区）。
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: action.enabled ? () => _dismiss(action.id) : null,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-              child: Text(
-                action.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: labelStyle,
+          // 默认不显示，文字只在中心盘出现；需要时可开 showItemLabels。
+          if (widget.showItemLabels)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: action.enabled ? () => _dismiss(action.id) : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: Text(
+                  action.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: labelStyle,
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -849,7 +907,7 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
     final cs = theme.colorScheme;
     final highlighted =
         _highlighted == null ? null : widget.actions[_highlighted!];
-    final discSize = widget.itemSize - 6;
+    final discSize = widget.centerSize;
     // 没高亮时给当前状态一个可读提示：还在按住 → 滑动选择；已抬手 → 点选。
     final label = highlighted?.label ?? (_awaitingTap ? '点选一项' : '滑动选择');
     final discT = ((enter - 0.35) / 0.65).clamp(0.0, 1.0).toDouble();
@@ -890,7 +948,7 @@ class _RadialActionMenuScreenState extends State<_RadialActionMenuScreen>
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
-                    style: theme.textTheme.labelSmall?.copyWith(
+                    style: theme.textTheme.labelMedium?.copyWith(
                       color: highlighted == null
                           ? cs.onSurfaceVariant
                           : highlighted.danger

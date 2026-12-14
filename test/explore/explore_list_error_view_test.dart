@@ -5,12 +5,13 @@
 /// `controller.load` 真的失败，再拿 `state.error` 驱动生产 helper 渲染。
 ///
 /// 覆盖：
-/// - NH 列表网络失败 → 中文标题/正文（原文英文栈不出现）+「重试」；行动集合不含
-///   `openWebDiagnostics`，故不出现「网页排查」；
+/// - NH 列表网络失败 → 中文标题/正文（原文英文栈不出现）+「重试」+「网页排查」
+///   （§7.1 #8 口径：list network 可打开站点首页/API 文档做诊断）；
 /// - `expiredContinuation` → 「续页已过期」、可点「重试」，不渲染结构错误文案，
 ///   也不出现「网页排查」；
 /// - pageMismatch（行动集合含 openWebDiagnostics）→ 仍出现「网页排查」；
-/// - 未登记诊断能力的源 → 原样文案、不出现「网页排查」（防回归契约）。
+/// - 未登记诊断能力的源 → 原样文案、不出现「网页排查」（防回归契约）；
+/// - `exploreErrorHasWebDiagnostics` 的三入口统一判断直接单测锁住（防漂移）。
 library;
 
 import 'package:flutter/material.dart';
@@ -18,6 +19,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
 import 'package:picakeep/foundation/explore/explore_provider.dart';
 import 'package:picakeep/foundation/explore/explore_registry.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
@@ -116,7 +118,56 @@ Future<void> _pumpView(
 }
 
 void main() {
-  testWidgets('NH 列表网络失败：中文标题/正文 + 重试，无网页排查，英文栈不进主文案',
+  group('exploreErrorHasWebDiagnostics（结果列表/分区/页脚统一判断）', () {
+    OnlineSourceError mapped(ExploreErrorCode code) =>
+        onlineSourceErrorFromExplore(
+          sourceKey: 'nhentai',
+          context: OnlineSourceErrorContext.list,
+          error: ExploreError(code, 'x'),
+        );
+
+    test('network（§7.1 #8 口径）→ 有网页排查', () {
+      final error = mapped(ExploreErrorCode.network);
+      expect(
+        error.actions,
+        contains(OnlineSourceErrorAction.openWebDiagnostics),
+      );
+      expect(error.diagnosticUrl, isNotNull);
+      expect(exploreErrorHasWebDiagnostics(error), isTrue);
+    });
+
+    test('continuationExpired / rateLimited → 无网页排查', () {
+      expect(
+        exploreErrorHasWebDiagnostics(
+            mapped(ExploreErrorCode.expiredContinuation)),
+        isFalse,
+      );
+      final rateLimited = onlineSourceErrorFromExplore(
+        sourceKey: 'nhentai',
+        context: OnlineSourceErrorContext.list,
+        error: const ExploreError(
+          ExploreErrorCode.network,
+          '限流',
+          statusCode: 429,
+        ),
+      );
+      expect(
+        rateLimited.actions
+            .contains(OnlineSourceErrorAction.openWebDiagnostics),
+        isFalse,
+      );
+      expect(exploreErrorHasWebDiagnostics(rateLimited), isFalse);
+    });
+
+    test('pageMismatch（能力表登记）→ 有网页排查', () {
+      expect(
+        exploreErrorHasWebDiagnostics(mapped(ExploreErrorCode.parse)),
+        isTrue,
+      );
+    });
+  });
+
+  testWidgets('NH 列表网络失败：中文标题/正文 + 重试 + 网页排查，英文栈不进主文案',
       (tester) async {
     final error = await _loadFailure(
       _nhentaiDescriptor,
@@ -141,8 +192,8 @@ void main() {
     expect(find.textContaining('The connection errored'), findsNothing);
     expect(find.textContaining('Connection reset'), findsNothing);
     expect(find.text('重试'), findsOneWidget);
-    // S1 口径：按钮由 `mapped.actions` 决定；network 的行动集合不含网页排查。
-    expect(find.text('网页排查'), findsNothing);
+    // §7.1 #8 口径（G4 复审裁定）：list network 给了 openWebDiagnostics 行动。
+    expect(find.text('网页排查'), findsOneWidget);
 
     await tester.tap(find.text('重试'));
     await tester.pump();

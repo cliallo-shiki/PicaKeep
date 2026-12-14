@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -35,6 +36,9 @@ import 'package:picakeep/network/managed_image_retry.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/magnet_download/magnet_engine.dart';
+import 'package:picakeep/foundation/magnet_download/magnet_engine_factory.dart';
+import 'package:picakeep/foundation/magnet_download/magnet_import.dart';
 import 'package:picakeep/foundation/pixiv_artifact.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/foundation/pixiv_download_root.dart';
@@ -47,6 +51,8 @@ import 'package:picakeep/network/http_image_body.dart';
 import 'package:picakeep/network/online_image/online_image_manager.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
+import 'package:picakeep/network/eh_network/eh_torrent_models.dart';
+import 'package:picakeep/network/eh_network/eh_torrent_network.dart';
 import 'package:picakeep/network/eh_network/get_gallery_id.dart';
 import 'package:picakeep/network/jm_network/jm_network.dart';
 // 第十八轮新增源的下载载体与网络层。
@@ -61,6 +67,10 @@ import 'package:picakeep/tools/download_notification_controller.dart';
 import 'package:uuid/uuid.dart';
 import 'package:picakeep/comic_source/declarative/runtime.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/models.dart';
+import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
+import 'package:picakeep/comic_source/js_source/sources.dart';
 
 export 'chapter_download_state.dart';
 
@@ -98,9 +108,68 @@ class OnlineDownloadTask {
   String? _definitionRevision;
   bool get isDeclarative => _declarativeDetail != null;
 
+  /// JS 源（`custom_js_<key>`）任务：有章节，形态与声明式源一致。
+  ///
+  /// 为什么不复用 `_declarativeDetail`：两者是**不同的数据模型**
+  /// （`DeclarativeDetail extends CustomComic`，[JsComicDetail] 是 venera 式独立
+  /// 模型），且声明式任务还要按 `installationId` / `revision` 校验「同一安装实例」，
+  /// 而 JS 源一个 key 只有一份安装（同 key 重装＝升级）。硬合并会让分派链里每个
+  /// `isDeclarative` 判断都变成两种来源的联合判断。
+  ///
+  /// [detail] 是**入队时**的作品快照：重启后源可能已升级，队列仍按入队时的章节
+  /// 顺序续传（与声明式把 `DeclarativeDetail` 存进队列同一思路）。
+  OnlineDownloadTask.jsSource({
+    required JsComicDetail detail,
+    required this.sourceKey,
+    required String sourceName,
+  })  : _comic = null,
+        _jmInfo = null,
+        _gallery = null,
+        _nhentaiComic = null,
+        _pixivInfo = null,
+        _komiicInfo = null,
+        _declarativeDetail = null,
+        _jsDetail = detail,
+        _jsSourceName = sourceName;
+
+  /// JS 源作品快照（仅 JS 任务有效）；队列恢复时由反序列化结果填充。
+  JsComicDetail? _jsDetail;
+
+  /// JS 源显示名（安装索引里登记的 `name`），写进已下载记录的 `sourceName`。
+  String? _jsSourceName;
+
+  /// 本次运行缓存的源运行时（**不落盘**）。
+  ///
+  /// 为什么要缓存：`JsSources.runtimeFor` 首次调用会建引擎且没有并发保护；同一
+  /// 任务的多页并发取图若各自调用，可能同时建出两个引擎实例（泄漏一个）。缓存
+  /// 后「建引擎」只发生在串行的封面/首章解析阶段，页级并发只做 Map 命中。
+  JsSourceRuntime? _jsRuntime;
+
+  /// JS 源封面的请求头（入队时向源的 `comic.onImageLoad` 取一次）。
+  ///
+  /// 为什么要提前取：`taskCoverHeaders` 是**同步 getter**，下载列表/队列页在
+  /// build 里直接读它渲染网络封面；而 `onImageLoad` 是异步 JS 调用，build 里
+  /// 取不了。不预取的话，防盗链源的队列封面会一直 403 破图 —— 已下载列表的
+  /// 封面走本地 `cover.*` 所以看起来正常，只有「下载中」那一屏会坏。
+  Map<String, String> _jsCoverHeaders = const {};
+
+  bool get isJsSource => _jsDetail != null;
+
+  JsComicDetail get jsDetail => _jsDetail!;
+
   /// 展示与队列保留共用明确作品身份，不把任务 UUID 当作品 ID。
+  ///
+  /// JS 源必须用**真实作品 id**（`comicId`）而不是任务 id：已下载记录的封面身份
+  /// 是 `CoverIdentity.fromSource(sourceKey, comicId)`（见 `CustomDownloadedItem`
+  /// 的消费侧），这里若用 `js_<哈希>` 当 workId，队列封面归属与已下载条目会分成
+  /// 两个身份，表现为「下载完成后封面仍从网络拉、删掉队列条目后封面丢失」。
   CoverIdentity? get coverIdentity => CoverIdentity.fromSource(
-      sourceKey, isDeclarative ? _declarativeDetail!.id : taskId,
+      sourceKey,
+      isDeclarative
+          ? _declarativeDetail!.id
+          : isJsSource
+              ? _jsDetail!.id
+              : taskId,
       installationId: _installationId);
   OnlineDownloadTask.jm({required JmComicInfo jmInfo})
       : _comic = null,
@@ -152,9 +221,8 @@ class OnlineDownloadTask {
   ///
   /// sourceKey 用**大写 `'Komiic'`**：这是本项目下载/历史/收藏侧对该源的既有
   /// 约定（见 `download_model.dart` 的 `DownloadType.komiic → 'Komiic'`、
-  /// `history.dart` 的 `_legacyCustomHistorySourceKeys`、`local_favorites.dart` 的
-  /// `_preferredCustomFavoriteSourceKey`）。用错大小写会让已下载条目与本地收藏
-  /// 静默命不中（表现为"下载完仍是未下载"）。
+  /// `comic_source_type_registry.dart` 的 4 个历史自定义源 key）。用错大小写会让
+  /// 已下载条目与本地收藏静默命不中（表现为"下载完仍是未下载"）。
   OnlineDownloadTask.komiic({required KomiicComicInfo komiicInfo})
       : _comic = null,
         _jmInfo = null,
@@ -199,6 +267,11 @@ class OnlineDownloadTask {
     if (isDeclarative) {
       return declarativeDownloadId(_installationId!, _declarativeDetail!.id);
     }
+    if (isJsSource) {
+      // 必须与 `loadCompletedDownloads` 落库的 id、`JsReadingData.downloadId`
+      // **完全同形**：三者任一处不一致都会让「已下载」判定与本地阅读失效。
+      return OnlineDownloadManager.jsDownloadId(sourceKey, _jsDetail!.id);
+    }
     switch (sourceKey) {
       case 'jm':
         return 'jm${_jmInfo!.id}';
@@ -222,6 +295,7 @@ class OnlineDownloadTask {
 
   String get taskTitle {
     if (isDeclarative) return _declarativeDetail!.title;
+    if (isJsSource) return _jsTaskTitle;
     switch (sourceKey) {
       case 'jm':
         return _jmInfo!.title;
@@ -240,6 +314,7 @@ class OnlineDownloadTask {
 
   String get taskCover {
     if (isDeclarative) return _declarativeDetail!.cover;
+    if (isJsSource) return _jsDetail!.cover;
     switch (sourceKey) {
       case 'jm':
         return _jmInfo!.coverUrl;
@@ -262,6 +337,7 @@ class OnlineDownloadTask {
   /// 与 Komiic 的 `/api/image/` 都校验 Referer：缺了直接 403，界面上只剩破图。
   /// 没有防盗链的源看起来一切正常 —— 这正是"只有某些源的封面不显示"的原因。
   Map<String, String> get taskCoverHeaders {
+    if (isJsSource) return _jsCoverHeaders;
     switch (sourceKey) {
       case 'jm':
         return getJmImgHeaders();
@@ -288,9 +364,22 @@ class OnlineDownloadTask {
     }
   }
 
+  /// JS 源作品的展示名；空标题时用作品 id 兜底。
+  ///
+  /// 为什么不能留空：`taskTitle` 同时是**下载目录名**（`_safeName(taskTitle)`）。
+  /// 空串经 `_safeName` 仍是空串，章节目录会退化成下载根本身，随后被
+  /// 「章节下载目录超出下载根」的守卫拒绝 —— 一个没填标题的源会让下载直接失败。
+  String get _jsTaskTitle {
+    final title = _jsDetail!.title.trim();
+    return title.isEmpty ? 'JS作品 ${_jsDetail!.id}' : _jsDetail!.title;
+  }
+
   // 并发下载时每张图各自的 token
   final _cancelTokens = <CancelToken>{};
   final _imageAborts = <StreamImageAbortSignal>{};
+
+  /// JS 图片请求的「立即放手」信号（见 [_interruptJsLoads]）。
+  final _jsLoadInterrupts = <Completer<void>>[];
   CancelToken? cancelToken;
   int currentEp = 0;
   int totalEps = 0;
@@ -302,6 +391,44 @@ class OnlineDownloadTask {
   bool paused = false;
   bool waitingForNetwork = false;
   String? error;
+
+  /// 磁力任务专用：magnet URI / infohash / 种子显示名（后者仅展示版本）。
+  String? magnetUri;
+  String? torrentInfoHash;
+  String? torrentName;
+
+  /// 磁力任务字节进度（downloadType == 3）；其他下载类型不使用。
+  ///
+  /// UI 用它把「0/100 虚拟页」翻译成「百分比 + 已下/总量」，避免和逐页下载
+  /// 的「第 x/y 页」混淆。
+  int magnetReceivedBytes = 0;
+  int magnetTotalBytes = 0;
+
+  /// 磁力运行注册：暂停/等网络传 `cancelled=false`，取消/移除传 `true`。
+  ///
+  /// 只在 `_runEhentaiMagnet` 的 await-for 期间非 null，运行收尾立即置空。置空
+  /// 之后就再也不能靠它把 cancel 送到引擎 —— 只有运行中的取消才有这条路径；
+  /// 收尾后的取消清理见 [magnetEngineAttached] 与 `_cancelMagnetTask`。
+  void Function({required bool cancelled})? onStopRequested;
+
+  /// 本趟磁力运行**当前持有**的引擎实例（与 [onStopRequested] 同生命周期）。
+  ///
+  /// 取消清理（`_cancelMagnetTask`）靠它决定「要不要自己调一次 `engine.cancel`
+  /// 并 await」：非 null 说明这趟运行还没收尾、引擎可能仍在写 `downloadDirectory`，
+  /// 必须先让引擎释放再删盘；为 null 说明执行体已收尾（或任务从未运行），
+  /// 直接删盘即可，不会与引擎的 `cancel` 并发操作同一会话。
+  MagnetEngine? magnetEngineAttached;
+
+  /// 取消尚未走完「收尾 → 清 cancelled」的时间窗标记（仅 `downloadType==3`）。
+  ///
+  /// `cancel()` 是同步方法，它既清不掉 `cancelled`（清早了任务会被当成未取消），
+  /// 又要立刻 `_scheduleNext()`：此时执行体还没收尾，`_running` 已复位，调度器会
+  /// **马上**把这条刚被取消的任务再拉起来跑一轮 —— 白做一次 `resume`+`start`，
+  /// 把刚被取消的引擎会话重新接回，紧接着又要再取消一次。旧实现里这几乎不显现
+  /// （任务在 `start` 后立刻抛中断），但慢异步的“第一轮还没收尾就取消”就会撞上。
+  ///
+  /// 置位后由 `_finishActiveTask` 统一收口（见 [acceptForMagnetResume]）。
+  bool pendingMagnetCancel = false;
 
   /// 003：暂停计数（每次由「未暂停」进入「已暂停」时 +1，只在 `_pauseOneInner`
   /// 的自增点写入）。
@@ -339,13 +466,14 @@ class OnlineDownloadTask {
   int _chapterCoverBytes = 0;
   bool get isChapterTask =>
       isDeclarative ||
+      isJsSource ||
       sourceKey == 'jm' ||
       sourceKey == 'picacg' ||
       sourceKey == 'Komiic';
   List<int> get requestedChapters =>
       chapterIndexes ?? List<int>.generate(totalEps, (index) => index);
 
-  // ehentai 专用：0=逐页，1=归档Original，2=归档Resample
+  // ehentai 专用：0=逐页，1=归档Original，2=归档Resample，3=磁力
   int downloadType = 0;
 
   void addToken(CancelToken token) => _cancelTokens.add(token);
@@ -361,7 +489,27 @@ class OnlineDownloadTask {
     }
     _cancelTokens.clear();
     cancelToken?.cancel('task cancelled');
+    _interruptJsLoads();
   }
+
+  /// 让进行中的 JS 取图立即放弃等待。
+  ///
+  /// 为什么需要它：`runtime.loadImageBytes` 内部是宿主 Dio 请求，**没有**可传的
+  /// CancelToken（JS 侧接口只给 URL 与 headers），接收超时 30s；不打断的话
+  /// 「取消 / 暂停 / 断网」最多要等一个请求自然结束才生效。这里只让 Dart 侧不再
+  /// 等：网络请求会在后台自然结束、结果被丢弃，不会留下写了一半的图片文件。
+  void _interruptJsLoads() {
+    for (final completer in List<Completer<void>>.of(_jsLoadInterrupts)) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    _jsLoadInterrupts.clear();
+  }
+
+  void _registerJsLoadInterrupt(Completer<void> completer) =>
+      _jsLoadInterrupts.add(completer);
+
+  void _unregisterJsLoadInterrupt(Completer<void> completer) =>
+      _jsLoadInterrupts.remove(completer);
 
   // 测速
   int currentSpeed = 0;
@@ -370,6 +518,16 @@ class OnlineDownloadTask {
 
   void onData(int length) {
     _bytesSinceLastSecond += length;
+  }
+
+  /// 丢弃当前速度窗口里还没被计时器消费的字节（慢速任务 / 暂停期间
+  /// `_stopSpeedTimer` 会保留 `currentSpeed`，复位后不要让旧值继续显示）。
+  ///
+  /// 磁力执行体在新一轮开始时调用：那一轮的首帧只建立字节基线、不产生差量，
+  /// 若不清空，上一轮（或暂停前）的残留字节会被算进本轮第一秒。
+  void resetSpeedWindow() {
+    _bytesSinceLastSecond = 0;
+    currentSpeed = 0;
   }
 
   void startSpeedTimer(void Function() notify) {
@@ -428,6 +586,28 @@ class OnlineDownloadTask {
     if (completedChapters.isNotEmpty) return true;
     if (currentPage > 0) return true;
     return _chapterResumeInitialized;
+  }
+
+  /// 磁力任务「收尾之后取消」的收口：进入已取消终态。
+  ///
+  /// 为什么不在 `cancel()` 里直接做两件事：
+  /// 1. `cancel()` 同步置 `cancelled = true` 后立刻 `_scheduleNext()`，此时执行体
+  ///    还在异步收尾（`_running` 已复位），调度器会把这条刚取消的磁力任务再拉起
+  ///    一轮（白做 `resume`+`start`，把已取消的引擎会话重新接回）。本方法置
+  ///    [pendingMagnetCancel] 让调度器在这段窗口里跳过它。
+  /// 2. 执行体收尾后 `_runEhentaiMagnet` 的 `finally` 已把 `onStopRequested` 与
+  ///    `magnetEngineAttached` 清空，中断异常走的是 `_settleTaskInterruption`，它
+  ///    看到 `cancelled` 为真就不写终态 —— 那这里必须把 `cancelled` 补上，否则
+  ///    任务会以「暂停且没被取消」的状态回到列表，用户再点继续只会重下。
+  ///
+  /// 只在任务本身已是取消态（`cancel()` / `removeAll()` 都先置位）时生效，
+  /// 因此 `retry()`（它显式清掉 `cancelled`）不会被残留标记复活。
+  void acceptForMagnetResume() {
+    if (downloadType != 3 || !pendingMagnetCancel) return;
+    pendingMagnetCancel = false;
+    cancelled = true;
+    paused = false;
+    waitingForNetwork = false;
   }
 }
 
@@ -494,6 +674,20 @@ class _ChapterFailures implements Exception {
 /// Leave at least one slot free so a `settings[79] = 16` burst cannot make the
 /// ninth page receive `ImageWorkQueueExceeded` and fail the whole chapter.
 const int _jmMaximumConcurrentDownloadPages = 7;
+
+/// JS 源单章并发取图上限（见 `_runChapterTask` 里 pageConcurrency 的注释）。
+///
+/// 为什么不跟随 `settings[79]`（1..16）：JS 源的每张图都要在 UI isolate 上执行
+/// 源的 `comic.onImageLoad`，并把整张图字节一次性读进内存；把上限压到 3 是
+/// 「UI 不卡」与「宿主网络吞吐」之间的折中。内置源没有这个约束，不要照抄到别处。
+const int _jsMaximumConcurrentDownloadPages = 3;
+
+/// `downloadType==3` 任务缺少 `torrentInfoHash` / `magnetUri` 时的统一文案。
+///
+/// 两处共用：队列守卫（`loadQueue` 恢复旧队列时置 `error`）与执行体
+/// （`_runEhentaiMagnet` 入口判空抛 `StateError`）。守卫只写 `error` 不阻止
+/// `resumeOne`，所以执行体这一层必须自己兜住，且文案要与用户已看到的完全一致。
+const String _magnetMissingSeedMessage = '磁力任务缺少种子信息';
 
 class OnlineDownloadManager {
   OnlineDownloadManager._() : _jmFileRecombiner = null {
@@ -564,6 +758,22 @@ class OnlineDownloadManager {
   bool _networkAvailable = true;
   bool _queueLoaded = false;
 
+  /// 磁力引擎实例（懒建，跨任务复用）。
+  ///
+  /// 生产侧**不调 `dispose()`**：79 §4.4 的兜底是 Android 前台服务/进程退出与
+  /// Windows aria2 `--stop-with-process=<dart pid>`；`cancel(taskId)` 只释放
+  /// 单任务会话。引擎没有 manager 级 dispose，实例缓存在这里即可。
+  MagnetEngine? _magnetEngine;
+  MagnetEngine get _engine => _magnetEngine ??= createMagnetEngine();
+  Future<bool>? _magnetAvailable;
+
+  /// 磁力下载能力查询：首次调用 `isAvailable()` 探活一次并缓存结果。
+  ///
+  /// 84 的入口只消费这个 Future（不可用/未就绪时禁用磁力项），不要直接
+  /// `createMagnetEngine()`——否则每次 UI 重建都会重复探活。
+  Future<bool> magnetDownloadSupported() =>
+      _magnetAvailable ??= _engine.isAvailable();
+
   /// Network loss is distinct from a user's pause. Only network waiters resume
   /// automatically; folder/operation identity stays attached to the same task.
   void handleDownloadNetworkChanged(bool online) {
@@ -598,6 +808,9 @@ class OnlineDownloadManager {
       task.cancelToken = null;
       if (!task.completed) task.error = null;
     }
+    // 磁力「取消 → 收尾」的收口点：消费 pendingMagnetCancel 并落成 cancelled 终态。
+    // 必须早于 _running 复位，避免下一拍调度把这条已取消的任务拉起来。
+    task.acceptForMagnetResume();
     if (task.isChapterTask && task.chapterRestartAfterUnwind) {
       task.chapterRestartAfterUnwind = false;
       task.error = null;
@@ -665,6 +878,13 @@ class OnlineDownloadManager {
 
   bool isDownloading(String id) => _tasks.values.any(
       (t) => (t.id == id || t.taskId == id) && !t.completed && !t.cancelled);
+
+  /// 仅供测试：当前是否有一个任务占用串行执行锁。
+  ///
+  /// 测试需要「等上一趟 runner 完全收尾」再断言暂停/继续/清理，否则
+  /// `version` 可能在 `dispose()` 之后仍被在途 runner 通知。
+  @visibleForTesting
+  bool get isRunningForTesting => _running;
 
   /// Returns the existing receipt when the selected single-work download is
   /// already queued or present in the current local-library indexes.
@@ -936,6 +1156,13 @@ class OnlineDownloadManager {
       task.chapterRestartAfterUnwind = false;
     }
     task.cancelAllTokens();
+    task.onStopRequested?.call(cancelled: true);
+    if (task.downloadType == 3) {
+      // 挡住紧随其后的 `_scheduleNext()`：执行体收尾前不要把刚取消的磁力任务
+      // 再拉起一轮（见 OnlineDownloadTask.acceptForMagnetResume）。
+      task.pendingMagnetCancel = true;
+      unawaited(_cancelMagnetTask(task));
+    }
     unawaited(_saveQueue());
     _scheduleNext();
     _notify();
@@ -965,6 +1192,7 @@ class OnlineDownloadManager {
       task.chapterRestartAfterUnwind = false;
     }
     task.cancelAllTokens();
+    task.onStopRequested?.call(cancelled: false);
     task.stopSpeedTimer();
   }
 
@@ -1024,6 +1252,12 @@ class OnlineDownloadManager {
           task.chapterRestartAfterUnwind = false;
         }
         task.cancelAllTokens();
+        task.onStopRequested?.call(cancelled: true);
+        if (task.downloadType == 3) {
+          // 任务已从 _tasks 摘除，调度器不会再拉它，无需 pendingMagnetCancel；
+          // 但仍要「先让引擎释放 → 再删目录」。
+          unawaited(_cancelMagnetTask(task));
+        }
       }
     }
     unawaited(_saveQueue());
@@ -1359,12 +1593,21 @@ class OnlineDownloadManager {
         final oldComic = task._comic;
         final oldJm = task._jmInfo;
         final oldKomiic = task._komiicInfo;
+        final oldJsDetail = task._jsDetail;
+        final oldJsSourceName = task._jsSourceName;
+        final oldJsCoverHeaders = task._jsCoverHeaders;
         if (identical(task, existing)) {
           task.chapterIndexes = {...task.requestedChapters, ...added}.toList()
             ..sort();
           task._comic = incoming._comic;
           task._jmInfo = incoming._jmInfo;
           task._komiicInfo = incoming._komiicInfo;
+          // 补充下载章节时刷新作品快照：源可能已更新标题/新增章节，
+          // 与上面三种来源的载体替换同一语义。
+          task._jsDetail = incoming._jsDetail;
+          task._jsSourceName = incoming._jsSourceName;
+          // 新快照可能换了封面（改封面后首次入队仍用旧头就会破图），头一起刷新。
+          task._jsCoverHeaders = incoming._jsCoverHeaders;
           task.totalEps = incoming.totalEps;
         } else {
           task.chapterIndexes = added;
@@ -1380,6 +1623,9 @@ class OnlineDownloadManager {
             task._comic = oldComic;
             task._jmInfo = oldJm;
             task._komiicInfo = oldKomiic;
+            task._jsDetail = oldJsDetail;
+            task._jsSourceName = oldJsSourceName;
+            task._jsCoverHeaders = oldJsCoverHeaders;
           } else if (identical(_tasks[task.id], task)) {
             if (existing == null) {
               _tasks.remove(task.id);
@@ -1418,13 +1664,17 @@ class OnlineDownloadManager {
 
   List<String> _chapterStableIds(OnlineDownloadTask task) => task.isDeclarative
       ? task._declarativeDetail!.chapters.keys.toList()
-      : task.sourceKey == 'jm'
-          ? (task._jmInfo!.chapterIds.isEmpty
-              ? [task._jmInfo!.id]
-              : task._jmInfo!.chapterIds)
-          : task.sourceKey == 'Komiic'
-              ? task.komiicInfo.chapters.map((chapter) => chapter.id).toList()
-              : task.comic.eps;
+      : task.isJsSource
+          ? task.jsDetail.chapters.keys.toList()
+          : task.sourceKey == 'jm'
+              ? (task._jmInfo!.chapterIds.isEmpty
+                  ? [task._jmInfo!.id]
+                  : task._jmInfo!.chapterIds)
+              : task.sourceKey == 'Komiic'
+                  ? task.komiicInfo.chapters
+                      .map((chapter) => chapter.id)
+                      .toList()
+                  : task.comic.eps;
 
   Future<Res<bool>> enqueueJm(JmComicInfo info, {List<int>? chapterIndexes}) =>
       _enqueueChapters(
@@ -1441,6 +1691,35 @@ class OnlineDownloadManager {
       ..totalEps = 1
       ..totalPages = int.tryParse(gallery.maxPage) ?? 0
       ..downloadType = type;
+    return _enqueueSingleGallery(task);
+  }
+
+  /// 入队一个 EH **磁力**下载任务（`downloadType=3`，83 实现，84 调用）。
+  ///
+  /// - 与逐页/归档共用 `taskId=getGalleryId(link)` 与 `_enqueueSingleGallery`
+  ///   的去重/队列/调度；
+  /// - `totalPages=100` 用百分比模拟（字节 0-90 / 解开 91-99 / 完成 100）；
+  /// - `magnetUri` 只能由 80 的 [EhTorrentNetwork.magnetUriFor] 生成（三层白名单
+  ///   的唯一地址入口），不接受外部字符串；
+  /// - 缺少 infohash / 画廊身份直接返回错误，不落队列。
+  Future<Res<bool>> enqueueEhentaiMagnet(
+      Gallery gallery, EhTorrentInfo torrent) async {
+    final hash = torrent.hash.trim();
+    if (hash.isEmpty) {
+      return Future.value(const Res.error('缺少种子 infohash'));
+    }
+    final identity = EhTorrentNetwork.parseGalleryIdentity(gallery.link);
+    if (identity == null) {
+      return Future.value(const Res.error('缺少画廊身份，无法创建磁力任务'));
+    }
+    final task = OnlineDownloadTask.ehentai(gallery: gallery)
+      ..totalEps = 1
+      ..totalPages = 100
+      ..downloadType = 3
+      ..torrentInfoHash = hash
+      ..torrentName = torrent.name
+      ..magnetUri = EhTorrentNetwork()
+          .magnetUriFor(identity.gid, torrent.name, hash);
     return _enqueueSingleGallery(task);
   }
 
@@ -1617,6 +1896,108 @@ class OnlineDownloadManager {
         [runtime.downloadId(detail.id)]);
   }
 
+  /// JS 源作品在 `download` 表里的稳定记录 id。
+  ///
+  /// - 为什么不用裸 `comic.id`：不同 JS 源各有独立的 id 空间（`123` 这种 id 在
+  ///   多个源里都可能存在），裸 id 会互相覆盖下载记录；而且 `JsReadingData`
+  ///   原来的 `downloadId` 就是裸 id，与队列任务 id 对不上。
+  /// - 为什么用哈希而不是 `js_<源key>_<comicId>` 拼接：源的 comic id 可能带
+  ///   `/`、查询串乃至超长文本，这条 id 会进数据库主键与候选匹配列表，哈希成
+  ///   固定 64 位十六进制最稳。与 `declarativeDownloadId` 是同一套做法。
+  /// - **三处必须同形**：本函数、队列落库 id（`taskId`）、`JsReadingData.downloadId`。
+  static String jsDownloadId(String prefixedSourceKey, String comicId) =>
+      'js_${sha256.convert(utf8.encode('$prefixedSourceKey:$comicId'))}';
+
+  /// 入队一个 JS 源作品（**有章节**，形态与声明式源一致）。
+  ///
+  /// 入队前校验三件事，任何一件不满足都不落队列：
+  /// 1. 源仍在安装索引里（卸载后队列里的旧任务不重启）；
+  /// 2. 源未被停用（停用的源下载必然失败，提前给明确反馈）；
+  /// 3. 源实现了 `comic.loadEp`（没有它连第一章图片列表都拿不到）。
+  ///
+  /// 第 3 条为什么不用「先入队、失败再说」：`JsSourceRuntime.chapterImages` 对
+  /// 「没有该方法」和「解析失败」都返回空列表，入队后只会得到一条
+  /// 「第1章没有图片」的失败任务，用户无法区分是源不支持还是网络问题。
+  Future<Res<bool>> enqueueJsSource(
+      JsSourceRuntime runtime, JsComicDetail detail,
+      {List<int>? chapterIndexes}) async {
+    if (JsSources.index[runtime.jsKey] == null) {
+      return const Res.error('JS 源未安装或已移除');
+    }
+    final source = ComicSource.find(runtime.prefixedSourceKey);
+    if (source != null && !source.isEnabled) {
+      return const Res.error('JS 源已停用，请先在来源设置里启用');
+    }
+    try {
+      if (!runtime.host.hasPath('__jsSource', 'comic.loadEp')) {
+        return const Res.error('该源没有章节图片接口（comic.loadEp），无法下载');
+      }
+    } catch (_) {
+      // 引擎已释放（如页面长驻后源被卸载）：让用户重开详情页比抛未处理异常好。
+      return const Res.error('JS 源引擎已释放，请重开详情页后重试');
+    }
+    // 封面请求头预取：失败不影响下载（封面的失败值只是队列页破图）。
+    var coverHeaders = const <String, String>{};
+    if (detail.cover.isNotEmpty) {
+      try {
+        final config = await runtime.imageConfig(
+          detail.cover,
+          comicId: detail.id,
+          chapterId: detail.chapters.isEmpty ? '' : detail.chapters.keys.first,
+        );
+        if (config?.headers != null && config!.headers!.isNotEmpty) {
+          coverHeaders = config.headers!;
+        }
+      } catch (_) {
+        // 与上面的能力探测同口径：封面是装饰，不阻断入队。
+      }
+    }
+    return _enqueueJs(
+        detail: detail,
+        sourceKey: runtime.prefixedSourceKey,
+        sourceName: runtime.record.name,
+        coverHeaders: coverHeaders,
+        chapterIndexes: chapterIndexes);
+  }
+
+  /// [_enqueueJs] 的测试入口：跳过「源运行时」能力探测，其余（校验、队列、
+  /// 执行、落库）全部走真实链路。
+  @visibleForTesting
+  Future<Res<bool>> enqueueJsSourceForTesting(
+    JsComicDetail detail, {
+    required String sourceKey,
+    required String sourceName,
+    Map<String, String> coverHeaders = const <String, String>{},
+    List<int>? chapterIndexes,
+  }) =>
+      _enqueueJs(
+          detail: detail,
+          sourceKey: sourceKey,
+          sourceName: sourceName,
+          coverHeaders: coverHeaders,
+          chapterIndexes: chapterIndexes);
+
+  Future<Res<bool>> _enqueueJs({
+    required JsComicDetail detail,
+    required String sourceKey,
+    required String sourceName,
+    Map<String, String> coverHeaders = const <String, String>{},
+    List<int>? chapterIndexes,
+  }) {
+    // 无章节的作品没有可下载内容。`_enqueueChapters` 对空选择会返回
+    // 「已存在」回执，那对用户是错误暗示（其实什么都没做），故提前拒绝。
+    if (detail.chapters.isEmpty) {
+      return Future.value(const Res.error('该作品没有可下载的章节'));
+    }
+    return _enqueueChapters(
+        OnlineDownloadTask.jsSource(
+            detail: detail, sourceKey: sourceKey, sourceName: sourceName)
+          ..totalEps = detail.chapters.length
+          .._jsCoverHeaders = coverHeaders,
+        chapterIndexes,
+        [jsDownloadId(sourceKey, detail.id)]);
+  }
+
   /// 找队列里第一个待下载的任务启动（若已有任务在跑则跳过）
   void _scheduleNext() {
     if (_running || _downloadMigrationLocked) return;
@@ -1629,7 +2010,11 @@ class OnlineDownloadManager {
           !task.cancelled &&
           _sourceEnabled(task.sourceKey) &&
           !task.paused &&
-          task.error == null) {
+          task.error == null &&
+          // 磁力任务在「取消 → 收尾 → 下一轮」的窗口里，运行标志已复位而
+          // cancelled 仍未清除；这里必须挡掉，否则会白跑一轮（见
+          // OnlineDownloadTask.acceptForMagnetResume）。
+          !task.pendingMagnetCancel) {
         task.waitingForNetwork = false;
         _activeTask = task;
         // Install the drain signal before the runner can notify listeners.
@@ -1642,37 +2027,76 @@ class OnlineDownloadManager {
   }
 
   Future<void> _runTask(OnlineDownloadTask task) async {
-    if (task.isDeclarative) {
-      if (!DeclarativeSources.isTaskCurrent(
-          task.sourceKey, task._installationId!, task._definitionRevision!)) {
+    // JM 任务进入真正的下载执行窗口：抬高重组调度器的「下载活跃」预算上限，
+    // 避免阅读侧临时多开的那一路把下载的新页挤出预算；收尾在 `finally` 里置回。
+    // 必须 try/finally 包住：声明式源分支可能提前 return、各分支都可能抛。
+    final jmSource = task.sourceKey == 'jm';
+    if (jmSource) JmRecombine.setDownloadActive(true);
+    try {
+      if (task.isDeclarative) {
+        if (!DeclarativeSources.isTaskCurrent(task.sourceKey,
+            task._installationId!, task._definitionRevision!)) {
+          task.paused = true;
+          task.error = '源未安装、停用或修订不一致；进度已保留';
+          _notify();
+          return;
+        }
+        await _runChapterTask(task);
+      } else if (task.isJsSource) {
+        if (!_jsTaskSourceCurrent(task)) {
+          task.paused = true;
+          task.error = '源未安装或已停用；进度已保留';
+          _notify();
+          return;
+        }
+        await _runJsTask(task);
+      } else if (task.sourceKey == 'jm') {
+        await _runJmTask(task);
+      } else if (task.sourceKey == 'ehentai') {
+        await _runEhentaiTask(task);
+      } else if (task.sourceKey == 'nhentai') {
+        await _runNhentaiTask(task);
+      } else if (task.sourceKey == 'pixiv') {
+        await _runPixivTask(task);
+      } else if (task.sourceKey == 'Komiic') {
+        await _runKomiicTask(task);
+      } else if (task.sourceKey == 'picacg') {
+        await _runPicacgTask(task);
+      } else {
         task.paused = true;
-        task.error = '源未安装、停用或修订不一致；进度已保留';
+        task.error = '未知下载来源，任务已保留';
         _notify();
-        return;
       }
-      await _runChapterTask(task);
-    } else if (task.sourceKey == 'jm') {
-      await _runJmTask(task);
-    } else if (task.sourceKey == 'ehentai') {
-      await _runEhentaiTask(task);
-    } else if (task.sourceKey == 'nhentai') {
-      await _runNhentaiTask(task);
-    } else if (task.sourceKey == 'pixiv') {
-      await _runPixivTask(task);
-    } else if (task.sourceKey == 'Komiic') {
-      await _runKomiicTask(task);
-    } else if (task.sourceKey == 'picacg') {
-      await _runPicacgTask(task);
-    } else {
-      task.paused = true;
-      task.error = '未知下载来源，任务已保留';
-      _notify();
+    } finally {
+      if (jmSource) JmRecombine.setDownloadActive(false);
     }
   }
 
   Future<void> _runPicacgTask(OnlineDownloadTask task) => _runChapterTask(task);
 
   Future<void> _runJmTask(OnlineDownloadTask task) => _runChapterTask(task);
+
+  /// JS 源任务是否仍可执行：源仍在安装索引里，且没有被停用。
+  ///
+  /// 判据参考 `DeclarativeSources.isTaskCurrent`，但 JS 源没有
+  /// `installationId` / `revision`：源 key 就是唯一安装身份（同 key 重装＝升级，
+  /// 升级后队列任务继续按**入队时的章节快照**续传；章节 id 失效时该章会报
+  /// 「没有图片」，进度与已下载章节都保留）。
+  bool _jsTaskSourceCurrent(OnlineDownloadTask task) {
+    final jsKey = jsKeyOfSourceKey(task.sourceKey);
+    if (jsKey == null || JsSources.index[jsKey] == null) return false;
+    // 来源注册表尚未装载（如单元测试）时与 `_sourceEnabled` 同口径放行。
+    return ComicSource.find(task.sourceKey)?.isEnabled ?? true;
+  }
+
+  /// JS 源执行体。
+  ///
+  /// 复用 [_runChapterTask] 的全部章节语义（章节子集、页游标、断点续传、
+  /// 逐章落库、取消/暂停代际、失败文案）：JS 源与声明式源同形态 —— 有序章节 +
+  /// 每章一组图片 URL。单独留一个方法而不是直接在 `_runTask` 里调
+  /// `_runChapterTask`，与 [_runJmTask] / `_runKomiicTask` 的既有写法一致，
+  /// 将来 JS 源需要独占行为（如源级限流）时有落点。
+  Future<void> _runJsTask(OnlineDownloadTask task) => _runChapterTask(task);
 
   Future<Res<List<String>>> _loadChapter(OnlineDownloadTask task, int index) {
     if (task.isDeclarative) {
@@ -1691,21 +2115,31 @@ class OnlineDownloadManager {
       })();
     }
     final source = task.sourceKey.toLowerCase();
-    final comicId = task.sourceKey == 'jm'
-        ? task._jmInfo!.id
-        : task.sourceKey == 'Komiic'
-            ? task.komiicInfo.id
-            : task.comic.id;
-    final chapterId = task.sourceKey == 'jm'
-        ? (task._jmInfo!.chapterIds.isEmpty
+    final comicId = task.isJsSource
+        ? task.jsDetail.id
+        : task.sourceKey == 'jm'
             ? task._jmInfo!.id
-            : task._jmInfo!.chapterIds[index])
-        : task.sourceKey == 'Komiic'
-            ? task.komiicInfo.chapters[index].id
-            : '${index + 1}';
+            : task.sourceKey == 'Komiic'
+                ? task.komiicInfo.id
+                : task.comic.id;
+    final chapterId = task.isJsSource
+        // JS 源的章节 id 是源给的任意字符串（如 `9832`），**不是**序号：
+        // 必须按入队快照的章节顺序取 key，与阅读器 `loadEpNetwork` 同一基准。
+        ? (index >= 0 && index < task.jsDetail.chapters.length
+            ? task.jsDetail.chapters.keys.elementAt(index)
+            : '')
+        : task.sourceKey == 'jm'
+            ? (task._jmInfo!.chapterIds.isEmpty
+                ? task._jmInfo!.id
+                : task._jmInfo!.chapterIds[index])
+            : task.sourceKey == 'Komiic'
+                ? task.komiicInfo.chapters[index].id
+                : '${index + 1}';
+    // 测试注入优先于任何真实网络：JS 源也走这条离线链路。
     if (_chapterLoader != null) {
       return _chapterLoader!(source, comicId, index, chapterId);
     }
+    if (task.isJsSource) return _loadJsChapter(task, index);
     return task.sourceKey == 'jm'
         ? JmNetwork().getChapter(chapterId)
         : task.sourceKey == 'Komiic'
@@ -1713,17 +2147,65 @@ class OnlineDownloadManager {
             : PicacgNetwork().getComicContent(comicId, index + 1);
   }
 
+  /// 取 JS 源某一章的图片 URL 列表。
+  ///
+  /// 空列表在 [_runChapterTask] 里会被判成「第 N 章没有图片」；这里不把
+  /// `chapterImages` 的空返回当错误再包一层，避免把「源没返回图片」和
+  /// 「运行时不可用」混成同一条文案。
+  Future<Res<List<String>>> _loadJsChapter(
+      OnlineDownloadTask task, int index) async {
+    final runtime = await _jsRuntimeFor(task);
+    if (runtime == null) {
+      return const Res<List<String>>.error('JS 源未安装或引擎初始化失败');
+    }
+    final detail = task.jsDetail;
+    if (index < 0 || index >= detail.chapters.length) {
+      return const Res<List<String>>.error('JS 源章节序号超出范围');
+    }
+    try {
+      return Res(
+          await runtime.chapterImages(detail.id, detail.chapters.keys.elementAt(index)));
+    } catch (_) {
+      return const Res<List<String>>.error('JS 源章节图片解析失败');
+    }
+  }
+
+  /// 取 JS 源运行时，并按任务缓存（见 [OnlineDownloadTask._jsRuntime]）。
+  ///
+  /// 缓存要校验 `host.isInitialized`：`JsSources.remove` 会 dispose 运行时，
+  /// 同一 key 重装后旧实例已不可用；只按「缓存非空」复用会让续传一直撞在
+  /// 「引擎尚未初始化」上，直到任务被重建。
+  Future<JsSourceRuntime?> _jsRuntimeFor(OnlineDownloadTask task) async {
+    final cached = task._jsRuntime;
+    if (cached != null && cached.host.isInitialized) return cached;
+    final jsKey = jsKeyOfSourceKey(task.sourceKey);
+    if (jsKey == null || JsSources.index[jsKey] == null) return null;
+    final runtime = await JsSources.runtimeFor(jsKey);
+    task._jsRuntime = runtime;
+    return runtime;
+  }
+
   List<String> _chapterNames(OnlineDownloadTask task) => task.isDeclarative
       ? task._declarativeDetail!.chapters.values.toList()
-      : List.generate(
-          task.totalEps,
-          (index) => task.sourceKey == 'jm'
-              ? (index < task._jmInfo!.epNames.length
-                  ? task._jmInfo!.epNames[index]
-                  : '第${index + 1}章')
-              : task.sourceKey == 'Komiic'
-                  ? task.komiicInfo.chapters[index].displayName
-                  : task.comic.eps[index]);
+      : task.isJsSource
+          // 落库/阅读器用的章节名走共享的 `jsChapterDisplayName`（剥隐藏链接 +
+          // 空标题退序号），与详情页的章节格子同一口径。
+          ? [
+              for (var index = 0;
+                  index < task.jsDetail.chapters.length;
+                  index++)
+                jsChapterDisplayName(
+                    task.jsDetail.chapters.values.elementAt(index), index + 1)
+            ]
+          : List.generate(
+              task.totalEps,
+              (index) => task.sourceKey == 'jm'
+                  ? (index < task._jmInfo!.epNames.length
+                      ? task._jmInfo!.epNames[index]
+                      : '第${index + 1}章')
+                  : task.sourceKey == 'Komiic'
+                      ? task.komiicInfo.chapters[index].displayName
+                      : task.comic.eps[index]);
 
   Future<void> _writeChapterPage(
       OnlineDownloadTask task, int index, String url, String basePath,
@@ -1749,7 +2231,11 @@ class OnlineDownloadManager {
       });
     }
     final file = File('$basePath${_imageExtension(url)}');
-    if (cover && _chapterFileWriter == null) {
+    if (task.isJsSource) {
+      // JS 源必须在覆盖 `_downloadCover` 之前分走：封面同样要过源的
+      // `comic.onImageLoad`（防盗链 headers），裸 HTTP 会 403。
+      await _writeJsImage(task, url, file, index: index, cover: cover);
+    } else if (cover && _chapterFileWriter == null) {
       await _downloadCover(task, url, file, headers: headers);
     } else if (task.isDeclarative) {
       if (await file.exists() && await file.length() > 0) return;
@@ -1798,6 +2284,83 @@ class OnlineDownloadManager {
     _throwIfCancelled(task);
   }
 
+  /// 写一张 JS 源图片（封面或内页）到 [file]。
+  ///
+  /// 三条不能变的口径：
+  /// 1. **必须走 `runtime.loadImageBytes`**：源会用 `comic.onImageLoad` 给出防盗链
+  ///    headers（常见是 Referer），裸 HTTP 会 403；同时它还会执行源的
+  ///    `ImageLoadingConfig.url` 改写与 `modifyImage` 还原。
+  /// 2. **按「同页任意扩展名」判重**：JS 图的 URL 扩展名不稳定（同一页两次请求
+  ///    可能分别拿到 `.jpg` / `.webp`，甚至没有扩展名）。只按当前 URL 的扩展名
+  ///    判重，断点续传会给同一页写出两份文件，阅读器里出现重复页。
+  /// 3. **先写 `.part` 再改名**：字节是整张图一次性返回的，进程中途被杀会留下半
+  ///    张图；半截图如果位于最终文件名上会被续传当成「已完成」。`.part` 不匹配
+  ///    `_inspectChapterFiles` 的页文件正则，续传会重下。
+  Future<void> _writeJsImage(
+    OnlineDownloadTask task,
+    String url,
+    File file, {
+    required int index,
+    required bool cover,
+  }) async {
+    if (cover) {
+      if (await file.exists() && await file.length() > 0) return;
+    } else {
+      final page = int.tryParse(p.basenameWithoutExtension(file.path));
+      if (page != null && await _chapterNumberExists(file.parent, page)) return;
+    }
+    // 测试注入：与其它源共用 `chapterFileWriter` 离线链路。
+    if (_chapterFileWriter != null) {
+      await file.parent.create(recursive: true);
+      await _chapterFileWriter!(
+          task.sourceKey.toLowerCase(), url, file, const <String, String>{});
+      return;
+    }
+    final runtime = await _jsRuntimeFor(task);
+    if (runtime == null) throw StateError('JS 源未安装或引擎初始化失败');
+    final detail = task.jsDetail;
+    // 封面的 `onImageLoad` 也吃 chapterId：取第一话作为上下文（多数源只用它拼
+    // Referer，不会因为不是内页就拒绝）。
+    final chapterId = cover
+        ? (detail.chapters.isEmpty ? '' : detail.chapters.keys.first)
+        : (index >= 0 && index < detail.chapters.length
+            ? detail.chapters.keys.elementAt(index)
+            : '');
+    _throwIfCancelled(task);
+    // 取消/暂停不能中断宿主请求本身（JS 侧接口没有 CancelToken），但可以立即
+    // 停止等待：completer 由 `OnlineDownloadTask._interruptJsLoads` 触发。
+    final interrupt = Completer<void>();
+    task._registerJsLoadInterrupt(interrupt);
+    final Uint8List? bytes;
+    try {
+      final loaded = runtime.loadImageBytes(url,
+          comicId: detail.id, chapterId: chapterId);
+      bytes = await Future.any<Uint8List?>(
+          [loaded, interrupt.future.then<Uint8List?>((_) => null)]);
+    } finally {
+      task._unregisterJsLoadInterrupt(interrupt);
+    }
+    // 被中断 → 走统一的中断异常，由 `_runChapterTask` 的代际/暂停判定收尾。
+    if (bytes == null) throw const _OnlineDownloadCancelled();
+    if (bytes.isEmpty) throw StateError('JS 源返回了空图片：$url');
+    _throwIfCancelled(task);
+    task.onData(bytes.length);
+    await file.parent.create(recursive: true);
+    final temp = File('${file.path}.part');
+    try {
+      await temp.writeAsBytes(bytes, flush: true);
+      await temp.rename(file.path);
+    } catch (_) {
+      // 失败时不要把半截图留成 `.part` 垃圾（rename 成功时它已不存在）。
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {
+        // 清理失败不影响原始错误上抛。
+      }
+      rethrow;
+    }
+  }
+
   DownloadedItem _chapterItem(OnlineDownloadTask task, Directory root) {
     final completed =
         {...task._chapterPreserved, ...task.completedChapters}.toList()..sort();
@@ -1814,6 +2377,32 @@ class OnlineDownloadManager {
           sourceName:
               DeclarativeSources.runtimes[comic.sourceKey]?.definition.name ??
                   comic.sourceKey,
+          cover: comic.cover,
+          comicId: comic.id,
+          chapters: {
+            for (var i = 0; i < names.length; i++) '${i + 1}': names[i]
+          },
+          downloadedEps: completed,
+          comicSize: _chapterSizeMb(task));
+    }
+    if (task.isJsSource) {
+      final comic = task.jsDetail;
+      return CustomDownloadedItem(
+          // id 用 `chapterRecordId ?? taskId`：两者在 JS 源里同形（都是
+          // `js_<哈希>`），恢复队列后沿用库里已有的记录 id，避免同一作品在
+          // `download` 表里出现两条记录（列表里会看到两个重复条目）。
+          id: task.chapterRecordId ?? task.taskId,
+          name: task.taskTitle,
+          subTitle: comic.subTitle,
+          tags: comic.tags,
+          // sourceKey 必须是**带 `custom_js_` 前缀**的形态：已下载记录的封面
+          // 归属（`CoverIdentity.fromSource`）、`local_detail_recommendation`
+          // 的来源展示、`customDownloadedFavoriteType` 的收藏类型都按它判定。
+          // `CustomDownloadedItem.installationId` 留空：JS 源一个 key 只有一份
+          // 安装，没有「同 key 多安装实例」的概念，带上安装时间反而会在重装源
+          // 后把同一作品拆成两个封面身份。
+          sourceKey: task.sourceKey,
+          sourceName: task._jsSourceName ?? task.sourceKey,
           cover: comic.cover,
           comicId: comic.id,
           chapters: {
@@ -2127,9 +2716,17 @@ class OnlineDownloadManager {
           // Only JM pages hold a recombination slot while they download. Its
           // shared scheduler has 8 total slots (running + queued), so clamping
           // here is the backpressure that keeps a 9+ page chapter alive.
+          //
+          // JS 源另有一条上限：取每张图都要先在 **UI isolate** 上跑源的
+          // `comic.onImageLoad`（拿防盗链 headers），且 `loadImageBytes` 把整张
+          // 图字节一次性读进内存（宿主 `fetchBytes` 上限 20MB/张）。按设置里的
+          // 16 路并发会同时跑 16 次 JS 求值 + 最多 320MB 字节驻留，低端机上
+          // 详情页/阅读器都会卡；3 路与阅读器预取量级一致，瓶颈本就在宿主网络。
           final pageConcurrency = source == 'jm'
               ? math.min(configuredPages, _jmMaximumConcurrentDownloadPages)
-              : configuredPages;
+              : task.isJsSource
+                  ? math.min(configuredPages, _jsMaximumConcurrentDownloadPages)
+                  : configuredPages;
           final semaphore = _Semaphore(pageConcurrency);
           await Future.wait(List.generate(
               urls.length,
@@ -2229,6 +2826,10 @@ class OnlineDownloadManager {
       LogManager.addLog(
           LogLevel.error, 'OnlineDownload', '$error\n$stackTrace');
     } finally {
+      // JM 重组调度器的「下载活跃」标记必须与**真正进入下载执行**的窗口重合，
+      // 不能按任务队列状态打（排队/暂停/网络等待期间的 JM 任务并不抢重组槽）。
+      // 幂等：一般已由 `_runTask` 的 finally 置回，这里兜住「异常跳过 _runTask」的路径。
+      if (task.sourceKey == 'jm') JmRecombine.setDownloadActive(false);
       _finishActiveTask(task);
       task.stopSpeedTimer();
       unawaited(_saveQueue());
@@ -2412,7 +3013,7 @@ class OnlineDownloadManager {
           refreshApp: false,
           coverIdentity: task.coverIdentity,
         );
-      } else {
+      } else if (task.downloadType == 1 || task.downloadType == 2) {
         // ── 归档模式（type 1=Original / 2=Resample）───────────────────────
         final archiveUrl = gallery.auth?['archiveDownload'];
         if (archiveUrl == null || archiveUrl.isEmpty) {
@@ -2534,6 +3135,12 @@ class OnlineDownloadManager {
           refreshApp: false,
           coverIdentity: task.coverIdentity,
         );
+      } else if (task.downloadType == 3) {
+        // ── 磁力模式（应用内 BT → 解开 → 平铺入库）────────────────────────
+        await _runEhentaiMagnet(
+            task, gallery, downloadRoot, safeDirectory, root);
+      } else {
+        throw Exception('未知的下载类型：${task.downloadType}');
       }
     } on _OnlineDownloadCancelled {
       _settleTaskInterruption(task, runPauseEpoch);
@@ -2550,6 +3157,310 @@ class OnlineDownloadManager {
       _notify();
       _scheduleNext();
     }
+  }
+
+  /// 磁力下载执行体：引擎下载 → 停止做种 → 解开 → 平铺 `1.ext..N.ext` → 入库。
+  ///
+  /// 进度口径（79 §4.5）：字节段 0-90、解开 91-99、完成 100；测速沿用
+  /// `_runEhentaiTask` 开头已启动的 `startSpeedTimer`，本方法只把**相邻快照的
+  /// `receivedBytes` 差量**交给 `task.onData`（禁止同帧赋值再求差，那是归档分支
+  /// 速度恒 0 的成因）。
+  ///
+  /// 临时目录 `<下载根>/.magnet_temp/<taskId>/` 的删除点只有三处：完成入库成功、
+  /// `MagnetImportCancelled`、取消（`cancel`/`removeAll` 的钩子）。暂停 / 等网络 /
+  /// 失败都保留，供续传与重试。
+  Future<void> _runEhentaiMagnet(
+    OnlineDownloadTask task,
+    Gallery gallery,
+    String downloadRoot,
+    String safeDirectory,
+    Directory root,
+  ) async {
+    // 队列守卫（`loadQueue`）只给缺字段的旧任务置 error，并不阻止 `resumeOne`；
+    // 这里必须自己判空，不能靠 `!` 强解包把 null-check 文本当成错误文案抛给用户。
+    // 文案与队列守卫逐字一致，UI 上看到的是同一句话。
+    final torrentInfoHash = task.torrentInfoHash;
+    final magnetUri = task.magnetUri;
+    if (torrentInfoHash == null ||
+        torrentInfoHash.trim().isEmpty ||
+        magnetUri == null ||
+        magnetUri.trim().isEmpty) {
+      throw StateError(_magnetMissingSeedMessage);
+    }
+
+    final tempDir =
+        Directory(p.join(downloadRoot, '.magnet_temp', task.taskId));
+    await tempDir.create(recursive: true);
+    final nomedia = File(p.join(downloadRoot, '.magnet_temp', '.nomedia'));
+    if (!await nomedia.exists()) {
+      await nomedia.writeAsBytes(const <int>[], flush: true);
+    }
+
+    // 清掉上一次运行残留的速度桶：`_runEhentaiTask` 在 dispatch 时就启动了
+    // 计时器，暂停前的未消费字节会带进本轮（暂停唤醒时先读到旧值）。
+    task.resetSpeedWindow();
+
+    task
+      ..currentEp = 1
+      ..currentEpName = gallery.title
+      ..totalPages = 100;
+    _notify();
+
+    // `.torrent` 优先（79 §4.4）：能拿到就交给引擎用自带 tracker；拿不到只带
+    // magnetUri 继续。失败只记日志，不阻断下载。
+    final gid = EhTorrentNetwork.parseGalleryIdentity(gallery.link)?.gid ?? '';
+    final hash = torrentInfoHash.trim();
+    Uint8List? torrentBytes;
+    if (gid.isNotEmpty) {
+      final res = await EhTorrentNetwork().downloadTorrentFile(gid, hash);
+      if (res.error) {
+        LogManager.addLog(
+          LogLevel.warning,
+          'OnlineDownload',
+          'eh magnet torrent file failed: ${res.errorMessageWithoutNull}',
+        );
+      } else {
+        torrentBytes = res.data;
+      }
+    }
+
+    final engine = _engine;
+    final spec = MagnetTaskSpec(
+      taskId: task.taskId,
+      downloadDirectory: tempDir.path,
+      magnetUri: magnetUri,
+      torrentBytes: torrentBytes,
+      expectedInfoHash: hash,
+      stopSeedingAfterComplete: true,
+    );
+
+    MagnetEngineState? terminal;
+    String? failure;
+    // 首帧只用来建立基线，差量从第二帧开始算：`lastReceived` 初值 0 时，首帧
+    // 的 receivedBytes 会被当成「这一秒下了这么多」，首秒速度虚高（重新开始/
+    // 续传的任务尤其明显，可达数百 MB/s 的假峰值）。
+    int? lastReceived;
+
+    // 恢复链固定「先 resume 再 start」：resume 对未知/终态任务是 no-op，start
+    // 幂等负责「暂停恢复 / 终态同目录重检 / 未知新建」（79 §4.4）。
+    await engine.resume(task.taskId);
+    final stream = await engine.start(spec);
+    task.onStopRequested = ({required bool cancelled}) {
+      unawaited(cancelled
+          ? engine.cancel(task.taskId)
+          : engine.pause(task.taskId));
+    };
+    // 运行期的引擎 attach：取消清理（[_cancelMagnetTask]）据此判断「这趟跑着
+    // 的引擎会不会自己停」，避免与 `engine.cancel` 抢删除临时目录。
+    task.magnetEngineAttached = engine;
+    try {
+      try {
+        await for (final snap in stream) {
+          if (task.cancelled || task.paused || task.waitingForNetwork) {
+            throw const _OnlineDownloadCancelled();
+          }
+          if (snap.state == MagnetEngineState.completed) {
+            terminal = MagnetEngineState.completed;
+            break;
+          }
+          if (snap.state == MagnetEngineState.error) {
+            terminal = MagnetEngineState.error;
+            failure = snap.errorMessage;
+            break;
+          }
+          if (snap.state == MagnetEngineState.cancelled) {
+            throw const _OnlineDownloadCancelled();
+          }
+          // 本拍与上一拍快照的差量：既有的每秒计时器据此折算 currentSpeed。
+          final previous = lastReceived;
+          lastReceived = snap.receivedBytes;
+          if (previous != null && snap.receivedBytes > previous) {
+            task.onData(snap.receivedBytes - previous);
+          }
+          task.magnetReceivedBytes = snap.receivedBytes;
+          task.magnetTotalBytes = snap.totalBytes;
+          if (snap.totalBytes > 0) {
+            task.currentPage = ((snap.receivedBytes / snap.totalBytes) * 90)
+                .round()
+                .clamp(0, 90)
+                .toInt();
+          }
+          task.totalPages = 100;
+          _notify();
+        }
+      } finally {
+        task.onStopRequested = null;
+        // 引擎侧资源随本趟运行结束一并释放，attach 立刻关掉：取消清理
+        // （[_cancelMagnetTask]）只在 attach 非 null 时自己调 engine.cancel，
+        // 关掉它就不会在 `engine.cancel` 进行中并发删目录。
+        task.magnetEngineAttached = null;
+      }
+    } on _OnlineDownloadCancelled {
+      // 取消（而非暂停/等网络）要清临时目录；暂停保留供续传。
+      if (task.cancelled) {
+        await _discardMagnetTemp(task);
+      }
+      rethrow;
+    }
+
+    // 流提前关闭（如 Windows cancel 关流）时，先按标志判中断，再判「异常结束」。
+    if (task.cancelled || task.paused || task.waitingForNetwork) {
+      if (task.cancelled) {
+        await _discardMagnetTemp(task);
+      }
+      throw const _OnlineDownloadCancelled();
+    }
+
+    if (terminal == MagnetEngineState.completed ||
+        terminal == MagnetEngineState.error) {
+      // 释放会话并停止做种；引擎契约 cancel 不删盘，删盘归本层。
+      await engine.cancel(task.taskId);
+    }
+    if (failure != null) {
+      LogManager.addLog(
+          LogLevel.warning, 'OnlineDownload', 'eh magnet engine error: $failure');
+      throw Exception(failure);
+    }
+    if (terminal != MagnetEngineState.completed) {
+      throw Exception('磁力引擎提前结束');
+    }
+
+    MagnetImportResult imported;
+    try {
+      imported = await importMagnetDownload(
+        sourceDir: tempDir,
+        targetDir: root,
+        onProgress: (done, total) {
+          task.currentPage = (91 + (done / total * 8).round())
+              .clamp(91, 99)
+              .toInt();
+          _notify();
+        },
+        isCancelled: () =>
+            task.cancelled || task.paused || task.waitingForNetwork,
+      );
+    } on MagnetImportCancelled {
+      await _discardMagnetTemp(task);
+      throw const _OnlineDownloadCancelled();
+    } on MagnetImportEmptyException {
+      await _discardMagnetTemp(task);
+      throw Exception('磁力内容中未找到图片');
+    }
+
+    if (imported.coverFileName == null && gallery.coverPath.isNotEmpty) {
+      try {
+        await _downloadCover(
+          task,
+          gallery.coverPath.replaceFirst('s.exhentai.org', 'ehgt.org'),
+          File(p.join(root.path, 'cover.jpg')),
+          headers: EhNetwork().galleryHeaders(gallery.link),
+        );
+      } catch (e) {
+        LogManager.addLog(
+            LogLevel.warning, 'OnlineDownload', 'eh magnet cover failed: $e');
+      }
+    }
+
+    await _discardMagnetTemp(task);
+    final item = DownloadedGallery(
+      galleryTitle: gallery.title,
+      subtitle: gallery.subTitle ?? '',
+      uploader: gallery.uploader,
+      link: gallery.link,
+      coverPath: gallery.coverPath,
+      size: _directoryMb(root),
+      tagList: gallery.toBrief().tags,
+      sourceTime: gallery.time,
+      pageCount: imported.pageCount,
+    )
+      ..directory = safeDirectory
+      ..time = DateTime.now();
+    await _upsertDownloadRecord(
+      rootPath: downloadRoot,
+      item: item,
+      directory: safeDirectory,
+    );
+    task.currentPage = 100;
+    task.completed = true;
+    ImageBackgroundNotifications.committed(
+        p.join(downloadRoot, safeDirectory));
+    App.notifyLocalDataChanged(
+      refreshApp: false,
+      coverIdentity: task.coverIdentity,
+    );
+    LogManager.addLog(
+      LogLevel.info,
+      'OnlineDownload',
+      'eh magnet imported: pages=${imported.pageCount} '
+          'cover=${imported.coverFileName ?? 'none'}',
+    );
+  }
+
+  /// 删除某磁力任务的临时目录（幂等）。
+  ///
+  /// 引擎 `cancel` 只释放会话、不删盘（79 §4.4）；Windows aria2 关闭句柄需要
+  /// 一点时间（82 §P1），故这里做少量重试。删除失败只记日志，不盖住业务错误。
+  ///
+  /// **只负责删盘**：需要「先让引擎释放句柄再删」的入口一律走 [_cancelMagnetTask]。
+  Future<void> _discardMagnetTemp(OnlineDownloadTask task) async {
+    try {
+      final downloadRoot = await _resolveOnlineDownloadRoot();
+      final dir =
+          Directory(p.join(downloadRoot, '.magnet_temp', task.taskId));
+      for (var attempt = 0; attempt < 5; attempt++) {
+        if (!await dir.exists()) {
+          return;
+        }
+        try {
+          await dir.delete(recursive: true);
+          LogManager.addLog(LogLevel.info, 'OnlineDownload',
+              'eh magnet temp removed: ${task.taskId}');
+          return;
+        } on FileSystemException {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      LogManager.addLog(LogLevel.warning, 'OnlineDownload',
+          'eh magnet temp remove failed: ${task.taskId}');
+    } catch (e) {
+      LogManager.addLog(LogLevel.warning, 'OnlineDownload',
+          'eh magnet temp cleanup error: ${task.taskId} $e');
+    }
+  }
+
+  /// 取消磁力任务的**统一清理入口**：先确保引擎收到 cancel，再删临时目录。
+  ///
+  /// 为什么必须是一个方法（79 §7.9）：`cancel()` / `removeAll()` 在任务的
+  /// `onStopRequested` 已被 `_runEhentaiMagnet` 的 `finally` 置空之后调用时，
+  /// 旧写法直接删目录，而引擎那头可能仍在写同一个目录 —— Windows aria2 释放
+  /// 文件句柄需要时间（`WindowsMagnetEngine.cancel` 内部 remove 后等 100ms），
+  /// 删盘与其竞争就会留下删不掉的 `.magnet_temp/<taskId>`。所以这里统一
+  /// 「先 `engine.cancel`（等它真的释放句柄）→ 再删目录」。
+  ///
+  /// 与执行体的分工：`_runEhentaiMagnet` 自己的取消分支在 await-for 内调用
+  /// `onStopRequested(cancelled:true)` 让引擎停止；本方法只在任务仍在运行
+  /// （[OnlineDownloadTask.magnetEngineAttached] 非 null）时再补一次
+  /// `engine.cancel` 并 **await** 它，然后删目录；运行已收尾时 attach 已清空，
+  /// 此处只删盘，不会对同一引擎会话并发 cancel/remove。
+  Future<void> _cancelMagnetTask(OnlineDownloadTask task) async {
+    // 在**第一次 await 之前**同步取 attach：`cancel()` 若发生在某趟运行收尾的
+    // 同一拍之后，attach 可能在本方法的后续微任务里才被清空，异步读到 null 就会
+    // 漏掉这次 `engine.cancel`（G4 缺陷的另一种再现形式）。
+    final engine = task.magnetEngineAttached;
+    if (engine != null) {
+      try {
+        await engine.cancel(task.taskId);
+      } catch (e) {
+        // 引擎侧可能已释放；删盘仍是尽力而为，日志留证据。
+        LogManager.addLog(LogLevel.warning, 'OnlineDownload',
+            'eh magnet engine cancel failed: ${task.taskId} $e');
+      }
+      // 引擎已按本入口释放；执行体若已收尾，它的 finally 读到的是 null 也不会重复调。
+      if (identical(task.magnetEngineAttached, engine)) {
+        task.magnetEngineAttached = null;
+      }
+    }
+    await _discardMagnetTemp(task);
   }
 
   /// nhentai 专用下载执行体（单画廊多图、无章节、根目录平铺）。
@@ -3572,6 +4483,21 @@ class OnlineDownloadManager {
             'currentEp': t.currentEp,
             'paused': t.paused
           };
+        } else if (t.isJsSource) {
+          // JS 源：与 declarative-v1 同形态（快照 + 章节游标），但没有
+          // installationId / revision —— 源 key 即安装身份。
+          return {
+            'sourceKey': t.sourceKey,
+            'taskType': 'js-v1',
+            'sourceName': t._jsSourceName,
+            // 封面请求头随队列落盘：重启后队列页仍能显示防盗链源的封面。
+            // 只存展示必需的少量头部，见 [_jsQueueCoverHeaders]。
+            'coverHeaders': _jsQueueCoverHeaders(t._jsCoverHeaders),
+            'detail': _jsDetailToQueueJson(t.jsDetail),
+            ..._chapterQueueFields(t),
+            'currentEp': t.currentEp,
+            'paused': t.paused
+          };
         } else if (t.sourceKey == 'jm') {
           return {
             'sourceKey': 'jm',
@@ -3589,6 +4515,10 @@ class OnlineDownloadManager {
             'currentPage': t.currentPage,
             'paused': t.paused,
             'downloadType': t.downloadType,
+            // 磁力任务三字段（可空，向后兼容；旧版本忽略）。
+            'magnetUri': t.magnetUri,
+            'torrentInfoHash': t.torrentInfoHash,
+            'torrentName': t.torrentName,
             // 003：无章节源的 `error` / `cancelled` 必须显式落盘。
             // 它们不走 _chapterQueueFields（那条路径才写这两个字段），
             // 过去因此完全丢失——重启后「出错」退化成「暂停」、
@@ -3667,7 +4597,9 @@ class OnlineDownloadManager {
                 sourceKey: task.sourceKey,
                 workId: task.isDeclarative
                     ? task._declarativeDetail!.id
-                    : task.taskId,
+                    : task.isJsSource
+                        ? task.jsDetail.id
+                        : task.taskId,
                 ownerId: task.id,
                 installationId: task._installationId,
               )),
@@ -3880,6 +4812,34 @@ class OnlineDownloadManager {
               task.error = '源未安装、停用或修订不一致；进度已保留';
             }
             _tasks[task.id] = task;
+          } else if (item['taskType'] == 'js-v1') {
+            final detail = _jsDetailFromQueueJson(
+                Map<String, dynamic>.from(item['detail'] as Map));
+            // 来源必须是 `custom_js_<key>`：否则 `JsSources.index` 查不到，
+            // 任务也永远不会被执行；当作坏条目隔离比留成幽灵队列好。
+            if (detail.id.isEmpty || jsKeyOfSourceKey(sourceKey) == null) {
+              throw const FormatException('JS 下载任务缺少作品或来源标识');
+            }
+            final task = OnlineDownloadTask.jsSource(
+                detail: detail,
+                sourceKey: sourceKey,
+                sourceName: item['sourceName']?.toString() ?? '')
+              ..totalEps = detail.chapters.length
+              ..currentEp = (item['currentEp'] as int?) ?? 0
+              ..paused = true;
+            final coverHeaders = item['coverHeaders'];
+            if (coverHeaders is Map) {
+              task._jsCoverHeaders = {
+                for (final entry in coverHeaders.entries)
+                  '${entry.key}': '${entry.value}',
+              };
+            }
+            _restoreChapterQueueFields(task, item as Map);
+            _restoreQueueState(task, item);
+            if (!_jsTaskSourceCurrent(task)) {
+              task.error = '源未安装或已停用；进度已保留';
+            }
+            _tasks[task.id] = task;
           } else if (sourceKey == 'jm') {
             final jmJson = item['jmJson'] as Map;
             final info = _jmComicInfoFromQueueJson(jmJson);
@@ -3901,11 +4861,24 @@ class OnlineDownloadManager {
             if (_tasks.containsKey(key)) continue;
             final task = OnlineDownloadTask.ehentai(gallery: gallery)
               ..totalEps = 1
-              ..totalPages = int.tryParse(gallery.maxPage) ?? 0
-              ..currentPage = (item['currentPage'] as int?) ?? 0
               ..downloadType = (item['downloadType'] as int?) ?? 0
+              // 磁力任务用百分比（0-100）；沿用 maxPage 会让重启后
+              // 90/200 只显示 45%，必须固定 100。
+              ..totalPages = (item['downloadType'] as int? ?? 0) == 3
+                  ? 100
+                  : int.tryParse(gallery.maxPage) ?? 0
+              ..currentPage = (item['currentPage'] as int?) ?? 0
+              ..magnetUri = item['magnetUri'] as String?
+              ..torrentInfoHash = item['torrentInfoHash'] as String?
+              ..torrentName = item['torrentName'] as String?
               ..paused = true;
             _restoreQueueState(task, item);
+            // 79 §4.5：旧队列缺三字段或数据损坏时不崩，标记错误并保留任务。
+            if (task.downloadType == 3 &&
+                ((task.torrentInfoHash ?? '').isEmpty ||
+                    (task.magnetUri ?? '').isEmpty)) {
+              task.error = _magnetMissingSeedMessage;
+            }
             _tasks[task.id] = task;
           } else if (sourceKey == 'nhentai') {
             final nhentaiJson = (item['nhentaiJson'] as Map)
@@ -4160,6 +5133,69 @@ class OnlineDownloadManager {
 
   Database _openDownloadDb(String rootPath) =>
       PixivLibrary.openDownloads(rootPath);
+
+  /// JS 队列序列化：只保留恢复下载与写入已下载记录**必需**的字段。
+  ///
+  /// 为什么不存整个 `JsComicDetail`：`description` / `recommendation` /
+  /// `tagCategories` / 点赞评论 / `maxPage` 只服务详情页展示，队列文件（可能长期
+  /// 留档）存它们既占体积，又会在源升级后变成与源不一致的过期快照。详情页会
+  /// 重新拉完整数据，队列只需要「作品身份 + 列表展示字段 + 章节顺序」。
+  ///
+  /// ⚠️ `chapters` 的**顺序必须保留**：下载序号（0-based `chapterIndexes`）是按
+  /// `chapters.keys` 的顺序定义的，`jsonEncode` / `jsonDecode` 对 Map 保持插入
+  /// 顺序，所以这里不能再排序或去重。
+  /// 队列落盘时保留的 JS 封面请求头。
+  ///
+  /// 为什么**丢掉** `cookie` / `authorization` 一类凭据：队列文件在用户的下载
+  /// 目录里，是普通 JSON 明文；封面只需要 Referer / User-Agent 这类公开展示头
+  /// 就能过防盗链。凭据应由源运行时在请求时自行带上（`Network` 走源自己的
+  /// CookieJar），不该被复制到一份无人管理的文件里。
+  static Map<String, String> _jsQueueCoverHeaders(Map<String, String> headers) =>
+      {
+        for (final entry in headers.entries)
+          if (!const {
+            'cookie',
+            'authorization',
+            'proxy-authorization',
+            'x-api-key',
+          }.contains(entry.key.toLowerCase()))
+            entry.key: entry.value,
+      };
+
+  static Map<String, dynamic> _jsDetailToQueueJson(JsComicDetail detail) => {
+        'id': detail.id,
+        'title': detail.title,
+        'subTitle': detail.subTitle,
+        'cover': detail.cover,
+        'tags': detail.tags,
+        'chapters': {
+          for (final entry in detail.chapters.entries) entry.key: entry.value,
+        },
+      };
+
+  static JsComicDetail _jsDetailFromQueueJson(Map json) {
+    String text(Object? value) => value == null ? '' : '$value';
+    final rawChapters = json['chapters'];
+    final chapters = <String, String>{};
+    if (rawChapters is Map) {
+      for (final entry in rawChapters.entries) {
+        final id = text(entry.key);
+        // 空章节 id 无法定位 `comic.loadEp`：丢掉它比留一条永远失败的章节好，
+        // 与 UI 侧跳过脏数据（`_episodeGroups`）同口径。
+        if (id.isEmpty) continue;
+        chapters[id] = text(entry.value);
+      }
+    }
+    final rawTags = json['tags'];
+    return JsComicDetail(
+      id: text(json['id']),
+      title: text(json['title']),
+      subTitle: text(json['subTitle']),
+      cover: text(json['cover']),
+      tags: rawTags is List ? [for (final tag in rawTags) '$tag'] : const [],
+      chapters: chapters,
+    );
+  }
 
   static Map<String, dynamic> _jmComicInfoToQueueJson(JmComicInfo info) => {
         'id': info.id,

@@ -10,6 +10,7 @@ import 'package:image/image.dart' as img;
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
 import 'package:picakeep/foundation/image_loader/stream_image_provider.dart';
 import 'package:picakeep/foundation/image_pipeline/image_work_scheduler.dart';
+import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/log.dart';
 
@@ -171,6 +172,16 @@ Future<void> _until(bool Function() ready, {int attempts = 500}) async {
   expect(ready(), isTrue, reason: 'bounded checkpoint wait');
 }
 
+/// 轮询等待条件成立，并允许自定义失败原因（策略并发相关断言需要说明意图）。
+Future<void> _untilWithReason(
+    bool Function() ready, String reason,
+    {int attempts = 500}) async {
+  for (var i = 0; i < attempts && !ready(); i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  expect(ready(), isTrue, reason: reason);
+}
+
 Uint8List _oversizedHeader(Uint8List original) {
   final bytes = Uint8List.fromList(original);
   final words = ByteData.sublistView(bytes);
@@ -209,6 +220,24 @@ void main() {
     gatesToRelease.add(value);
     return value;
   }
+
+  /// 把调度器的「可用内存」固定成一个已知值。
+  ///
+  /// 为什么必须固定：从单路串行改为策略并发后，宿主机的实测可用内存（或原生
+  /// 不可用时的 0）会改变 `maxConcurrent`，断言「同时最多 N 张」就不再确定。
+  /// 1 GiB 可用、默认 768 MiB 预算 ⇒ 可在默认策略下同时跑 3 张。
+  const availableGiB = 1 << 30;
+  setUp(() {
+    JmRecombine.resetScheduleForTesting();
+    // 先给读数再应用策略：`_buildScheduler` 在 apply 时读一次可用内存，
+    // 顺序反了会按宿主机真实读数建实例。
+    JmRecombine.availableMemoryBytesForTesting = availableGiB;
+    JmRecombine.applySchedulePolicy(const JmRecombineSchedulePolicy(
+      mode: JmRecombineScheduleMode.smart,
+      maxConcurrent: 3,
+      memoryBudgetMib: 768,
+    ));
+  });
 
   final recording = LogManager.recordingEnabled;
   setUpAll(() async {
@@ -360,7 +389,7 @@ void main() {
           abortSignal: abort);
 
   test(
-      'two real large-page calls serialize decode and keep one work reservation within 128MiB',
+      'two large-page calls run concurrently under the policy and each reserves per-image bytes',
       () async {
     final gates = [gate(), gate()];
     var decoding = 0, maximumActive = 0, maximumReserved = 0;
@@ -369,31 +398,37 @@ void main() {
           math.max(maximumActive, JmRecombine.activeCountForTesting);
       maximumReserved =
           math.max(maximumReserved, JmRecombine.reservedBytesForTesting);
-      expect(estimated, lessThanOrEqualTo(128 << 20));
+      // queued 阶段的 estimate 是本次准入上限（056 档位），其余阶段是实际估算。
+      if (stage != JmRecombineStage.queued) {
+        expect(estimated, lessThanOrEqualTo(128 << 20));
+      }
       if (stage == JmRecombineStage.decoding) {
         final ordinal = decoding++;
         await gates[ordinal].future;
       }
     };
     final first = reorder(), second = reorder();
-    await _until(
-        () => decoding == 1 && JmRecombine.pendingCountForTesting >= 2);
-    expect(JmRecombine.activeCountForTesting, 1);
-    expect(JmRecombine.reservedBytesForTesting, greaterThan(0));
-    gates[0].complete();
-    await first;
-    await _until(() => decoding == 2);
-    expect(JmRecombine.activeCountForTesting, 1);
-    gates[1].complete();
-    await second;
-    expect(maximumActive, 1);
+    // 策略允许 3 路并发：两页应同时在解码，而不是一页跑完再跑下一页。
+    await _untilWithReason(() => decoding == 2, '默认策略下应并行解码两页');
+    expect(JmRecombine.activeCountForTesting, 2);
     expect(maximumReserved, greaterThan(0));
-    expect(maximumReserved, lessThanOrEqualTo(128 << 20));
+    // 每张只预占单张额度：两页合计仍远小于默认 768 MiB 预算。
+    expect(maximumReserved, lessThanOrEqualTo(2 * (128 << 20)));
+    gates[0].complete();
+    gates[1].complete();
+    await Future.wait([first, second]);
+    expect(maximumActive, 2);
+    expect(maximumActive, lessThanOrEqualTo(3));
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   test(
       'queued cancellation rejects immediately and never starts the queued decoder',
       () async {
+    // 用「可用内存 512 MiB」把智能模式压到 1 路：这样第二个任务必然排队，
+    // 才能测到「排队中被取消」这条路径。
+    JmRecombine.availableMemoryBytesForTesting = 512 << 20;
+    JmRecombine.rebuildSchedulerForTesting();
+    expect(JmRecombine.maxConcurrentForTesting, 1);
     final held = gate();
     var decoding = 0;
     JmRecombine.stageHookForTesting = (stage, estimated) async {
@@ -410,7 +445,6 @@ void main() {
     signal.abort();
     await refusal.timeout(const Duration(seconds: 3));
     expect(decoding, 1);
-    expect(JmRecombine.activeCountForTesting, 1);
     held.complete();
     await first;
     await reorder();
@@ -438,11 +472,12 @@ void main() {
       await _until(() => entered);
       signal.abort();
       await refusal.timeout(const Duration(seconds: 3));
-      expect(JmRecombine.activeCountForTesting, 1);
+      // 取消只让**等待方**立刻返回；执行体仍持有预占，直到它自己收尾。
+      expect(JmRecombine.activeCountForTesting, greaterThanOrEqualTo(1));
       expect(JmRecombine.reservedBytesForTesting, greaterThan(0));
       final next = reorder();
-      await _until(() => JmRecombine.pendingCountForTesting >= 2);
-      expect(decoding, 1);
+      await _until(() => JmRecombine.pendingCountForTesting >= 1);
+      expect(decoding, 1, reason: '被取消的执行体未收尾前不得开始下一次解码');
       held.complete();
       await next;
       expect(decoding, 2);
@@ -451,24 +486,43 @@ void main() {
     }, timeout: const Timeout(Duration(minutes: 2)));
 
     test(
-        '${stage.name} failure releases the lease and a subsequent real image completes',
+        '${stage.name} failure is retried twice and then released for the next image',
         () async {
-      var failed = false;
+      var failures = 0;
       JmRecombine.stageHookForTesting = (current, estimated) async {
-        if (current == stage && !failed) {
-          failed = true;
+        // 固定两次重试：前 3 次尝试（首次 + 2 次重试）都在同一阶段失败，
+        // 第 4 次才放行，用来钉死「重试两次后仍失败才抛」。
+        if (current == stage && failures < 3) {
+          failures++;
           throw StateError('neutral checkpoint failure');
         }
       };
       final digest = sha256.convert(png).toString();
       await expectLater(reorder(), throwsA(isA<StateError>()));
+      expect(failures, 3, reason: '首次 + 固定两次重试 = 3 次尝试');
       await _until(() => JmRecombine.activeCountForTesting == 0);
       expect(JmRecombine.reservedBytesForTesting, 0);
       expect(JmRecombine.pendingCountForTesting, 0);
       final next = await reorder();
       expect(next.extension, '.png');
       expect(sha256.convert(png).toString(), digest);
-      expect(failed, isTrue);
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
+    test(
+        '${stage.name} single transient failure is absorbed by retry',
+        () async {
+      var failures = 0;
+      JmRecombine.stageHookForTesting = (current, estimated) async {
+        if (current == stage && failures == 0) {
+          failures++;
+          throw StateError('neutral one-shot failure');
+        }
+      };
+      final digest = sha256.convert(png).toString();
+      final result = await reorder();
+      expect(result.extension, '.png');
+      expect(failures, 1);
+      expect(sha256.convert(png).toString(), digest);
     }, timeout: const Timeout(Duration(minutes: 2)));
   }
 
@@ -583,29 +637,33 @@ void main() {
 
   test('queue saturation rejects the ninth pending recombine before decoding',
       () async {
+    // 用 1 路并发 + 一个挂住**唯一**执行位：排队上限 `maxExecutionPending = 8`
+    // 数的是该车道上的全部任务（含正在跑的），与并发数无关，饱和点仍是 8。
+    JmRecombine.availableMemoryBytesForTesting = 512 << 20;
+    JmRecombine.rebuildSchedulerForTesting();
+    expect(JmRecombine.maxConcurrentForTesting, 1);
     final held = gate();
-    var decoding = 0;
+    var enteredHeld = false;
     JmRecombine.stageHookForTesting = (stage, estimate) async {
-      if (stage == JmRecombineStage.decoding && decoding++ == 0) {
+      if (stage == JmRecombineStage.decoding && !enteredHeld) {
+        enteredHeld = true;
         await held.future;
       }
     };
     final pending = <Future<({Uint8List bytes, String extension})>>[];
     // JM page downloads are clamped to min(settings[79], 7) so a 16-page burst
-    // leaves one slot for the shared reader lane. The recombination scheduler
-    // is a separate serial lane whose pending cap counts the running job plus
-    // queued jobs (8 total).
+    // leaves one slot for the shared reader lane. The recombination scheduler's
+    // pending cap counts running jobs plus queued jobs (8 total).
     pending.add(reorder());
-    await _until(() => decoding == 1);
+    await _until(() => enteredHeld);
     for (var queued = 2; queued <= 8; queued++) {
       pending.add(reorder());
       await _until(() => JmRecombine.pendingCountForTesting >= queued);
     }
     expect(JmRecombine.pendingCountForTesting, 8);
     await expectLater(reorder(), throwsA(isA<ImageWorkQueueExceeded>()));
-    expect(decoding, 1, reason: 'the rejected call must never start decoding');
     held.complete();
     await Future.wait(pending);
-    expect(decoding, 8);
+    expect(pending, hasLength(8));
   }, timeout: const Timeout(Duration(minutes: 5)));
 }

@@ -12,6 +12,10 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_search_core.dart';
 import 'package:picakeep/foundation/local_favorite_group_models.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
+// 「收藏 type ↔ sourceKey ↔ 显示名」的统一解析中心；本文件不再自己维护映射表。
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
+// JS 源 key 前缀（`custom_js_`）的唯一定义处：拼下载 id 候选时必须先剥掉它。
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:sqlite3/sqlite3.dart';
 
 part 'local_favorites_folders.dart';
@@ -25,13 +29,6 @@ String getCurTime() {
       .replaceFirst("T", " ")
       .substring(0, 19);
 }
-
-const _legacyCustomFavoriteSourceKeys = <String>[
-  'copy_manga',
-  'Komiic',
-  'ikmmh',
-  'baozi',
-];
 
 String? _extractEhGalleryId(String target) {
   final index = target.indexOf('/g/');
@@ -52,88 +49,30 @@ String? _extractHitomiId(String target) {
   return digitsOnly?.group(0);
 }
 
-String? _preferredCustomFavoriteSourceKey(int type) {
-  final mapping = <int, String>{
-    7: 'copy_manga',
-    8: 'Komiic',
-    'copy_manga'.hashCode: 'copy_manga',
-    'Komiic'.hashCode: 'Komiic',
-    'ikmmh'.hashCode: 'ikmmh',
-    'baozi'.hashCode: 'baozi',
-  };
-  return mapping[type];
-}
-
-int? _legacyBuiltInFavoriteTypeForSourceKey(String sourceKey) {
-  return switch (sourceKey) {
-    'copy_manga' => 7,
-    'Komiic' => 8,
-    _ => null,
-  };
-}
-
-Set<int> _equivalentFavoriteTypeKeys(int type) {
-  final keys = <int>{type};
-  // Pixiv was previously persisted through CustomDownloadedItem's generic
-  // sourceKey hash. New rows use the stable built-in key 9; only this
-  // source-specific alias is accepted for compatibility.
-  if (type == FavoriteType.pixiv.key || type == 'pixiv'.hashCode) {
-    keys.add(FavoriteType.pixiv.key);
-    keys.add('pixiv'.hashCode);
-  }
-  final sourceKey = _preferredCustomFavoriteSourceKey(type);
-  if (sourceKey != null) {
-    keys.add(sourceKey.hashCode);
-    final legacyKey = _legacyBuiltInFavoriteTypeForSourceKey(sourceKey);
-    if (legacyKey != null) {
-      keys.add(legacyKey);
-    }
-  }
-  return keys;
-}
-
 /// 判断两个 [FavoriteType] 是否指向同一来源。
 ///
-/// Komiic 由本应用写入时落库 `'Komiic'.hashCode`、运行期常量为 8；
-/// `==` 按 key 比较会把两者判成不同源。页面层一律用它，不要直接 `==`。
+/// Komiic 由本应用写入时落库 `'Komiic'.hashCode`、运行期常量为 8；`==` 按 key
+/// 比较会把两者判成不同源。页面层一律用它，不要直接 `==`。
+///
+/// 具体「哪些 type 算同一来源」全部交给
+/// [ComicSourceTypeRegistry.equivalentTypesOf] 判定（收藏侧的枚举值、4 个历史
+/// 别名的 hash 形态、JS 源的两种 `custom_*` 哈希都在那里）；这里只是保留一个
+/// 稳定的公开入口，避免页面层去关心落库形态。
 bool isSameFavoriteSource(FavoriteType a, FavoriteType b) =>
-    _equivalentFavoriteTypeKeys(a.key).contains(b.key) ||
-    _equivalentFavoriteTypeKeys(b.key).contains(a.key);
+    ComicSourceTypeRegistry.equivalentTypesOf(SourceTypeDomain.favorite, a.key)
+        .contains(b.key) ||
+    ComicSourceTypeRegistry.equivalentTypesOf(SourceTypeDomain.favorite, b.key)
+        .contains(a.key);
 
-String _canonicalFavoriteTypeIdentity(int type) {
-  if (type == FavoriteType.pixiv.key || type == 'pixiv'.hashCode) {
-    return 'type:${FavoriteType.pixiv.key}';
-  }
-  final sourceKey = _preferredCustomFavoriteSourceKey(type);
-  if (sourceKey != null) {
-    return 'custom:$sourceKey';
-  }
-  return 'type:$type';
-}
-
-int _preferredStorageTypeKey(int type) {
-  final sourceKey = _preferredCustomFavoriteSourceKey(type);
-  return sourceKey?.hashCode ?? type;
-}
-
-String? _favoriteSourceDisplayName(int type) {
-  const builtInNames = <int, String>{
-    7: '拷贝漫画',
-    8: 'Komiic',
-    9: 'Pixiv',
-  };
-  if (builtInNames.containsKey(type)) {
-    return builtInNames[type];
-  }
-  final sourceKey = _preferredCustomFavoriteSourceKey(type);
-  return switch (sourceKey) {
-    'copy_manga' => '拷贝漫画',
-    'Komiic' => 'Komiic',
-    'ikmmh' => '爱看漫',
-    'baozi' => '包子漫画',
-    _ => null,
-  };
-}
+/// 清空「type → 显示名 / type → 源 key」缓存；JS 源索引变化（装 / 卸 / 装载
+/// 完成）后调用。
+///
+/// 只清缓存、不建任何状态：下一次 [FavoriteType.name] 会按当前索引重新计算。
+/// 为什么必须公开：缓存是文件级全局的，而索引变化的通知点在 JS 源注册表那边，
+/// 没有这个入口就只能靠「索引对象是否变化」来猜，装完新源会一直显示旧名字。
+/// 真正的缓存由 [ComicSourceTypeRegistry] 持有（收藏与历史共用），本函数转发。
+void invalidateFavoriteSourceNameCache() =>
+    ComicSourceTypeRegistry.invalidateCaches();
 
 void _addCandidate(Set<String> candidates, String value) {
   final v = value.trim();
@@ -142,14 +81,46 @@ void _addCandidate(Set<String> candidates, String value) {
   }
 }
 
+/// 候选下载 id 的前缀形态。
+///
+/// 为什么一个源要给出两种前缀：自定义/JS 源的下载记录 `id` **不是** `<key>-<target>`，
+/// 而是各源自己的 `<下载前缀><作品 id>`（如 wnacg 的 `Wnacg<aid>`）。而收藏条目的
+/// `type` 在两种来源下是两种形态：
+/// - venera 导入的收藏：`type = 'custom_<源key>'.hashCode`，`target` 是源自己的
+///   作品 id（wnacg 是数字 aid）；
+/// - 应用内从 JS 源详情页打开下载的收藏：`type = 'custom_js_<源key>'.hashCode`
+///   （见 `ComicSource._jsAccountConfig` 同款前缀），`target` 是 `js:<带前缀key>:<id>`。
+///
+/// 两种都必须给出候选，否则「已下载」徽标、本地资料命中与历史进度关联都会失效。
 void _addCustomFavoriteCandidates(Set<String> candidates, String target,
     [String? preferredSourceKey]) {
+  final normalizedTarget = _normalizeJsFavoriteTarget(target);
   if (preferredSourceKey != null && preferredSourceKey.isNotEmpty) {
-    _addCandidate(candidates, '$preferredSourceKey-$target');
+    // 优先按「裸源 key」拼：下载记录与 venera 收藏都用裸 key（`custom_` / `custom_js_`
+    // 前缀不可能出现在下载 id 里）。未归一的话 JS 源会拿到 `custom_wnacg-...`，
+    // 与任何真实记录都对不上。
+    final bareKey = ComicSourceTypeRegistry.normalizeSourceKey(
+        jsKeyOfSourceKey(preferredSourceKey) ?? preferredSourceKey);
+    _addCandidate(candidates, '$bareKey-$normalizedTarget');
+    // 原名形态也保留：历史/其它写入路径曾用过带前缀的 key，不能因为归一而漏掉。
+    _addCandidate(candidates, '$preferredSourceKey-$normalizedTarget');
   }
-  for (final key in _legacyCustomFavoriteSourceKeys) {
-    _addCandidate(candidates, '$key-$target');
+  for (final key in ComicSourceTypeRegistry.legacyCustomSourceKeys) {
+    _addCandidate(candidates, '$key-$normalizedTarget');
   }
+}
+
+/// 把应用内 JS 详情页写入的历史/下载 target 还原成裸作品 id。
+///
+/// `JsReadingData.id` 是 `js:<带前缀 sourceKey>:<作品 id>`（见
+/// `pages/online_comic/js_comic_page.dart`），而下载记录的 id 用的是裸作品 id；
+/// 不清掉这层包装，「已下载」与阅读进度永远对不上。
+String _normalizeJsFavoriteTarget(String target) {
+  final trimmed = target.trim();
+  if (!trimmed.startsWith('js:')) return trimmed;
+  final second = trimmed.indexOf(':', 3);
+  if (second < 0 || second == trimmed.length - 1) return trimmed;
+  return trimmed.substring(second + 1).trim();
 }
 
 List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
@@ -159,6 +130,7 @@ List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
     candidates
         .add(declarativeLocalId(declared.installationId, declared.comicId));
   }
+  _addCandidate(candidates, _normalizeJsFavoriteTarget(target));
   _addCandidate(candidates, target);
 
   // Komiic 的运行期常量是 8，但本应用写入的收藏落库 type 是 `'Komiic'.hashCode`
@@ -218,7 +190,10 @@ List<String> _buildFavoriteDownloadIdCandidates(String target, int type) {
       break;
     default:
       _addCustomFavoriteCandidates(
-          candidates, target, _preferredCustomFavoriteSourceKey(type));
+          candidates,
+          target,
+          ComicSourceTypeRegistry.sourceKeyOf(
+              SourceTypeDomain.favorite, type));
       break;
   }
 
@@ -245,20 +220,11 @@ final class FavoriteType {
   /// hitomi/htManga/(5 空)/nhentai/copyManga/Komiic 占用，不可复用。
   static FavoriteType get pixiv => const FavoriteType(9);
 
-  String get name {
-    const nameMap = {
-      0: "Picacg",
-      1: "E-Hentai",
-      2: "禁漫",
-      3: "Hitomi",
-      4: "绅士漫画",
-      6: "NHentai",
-      7: "拷贝漫画",
-      8: "Komiic",
-      9: "Pixiv",
-    };
-    return nameMap[key] ?? _favoriteSourceDisplayName(key) ?? "Other";
-  }
+  /// 显示名：内置源是固定中文/英文名，JS 源是源自己声明的 name，源未装载时退化为
+  /// sourceKey（如 `hitomi`）。映射全部由 [ComicSourceTypeRegistry] 提供，收藏与
+  /// 历史共用同一套解析规则，不再各写一份只有 4 个源的硬编码表。
+  String get name => ComicSourceTypeRegistry.displayNameOf(
+      SourceTypeDomain.favorite, key);
 
   @override
   bool operator ==(Object other) => other is FavoriteType && other.key == key;
@@ -522,7 +488,8 @@ class LocalFavoriteRelationResult {
   final LocalFavoriteAddStatus status;
   final String? error;
   (String, String) get comicIdentity =>
-      (target, _canonicalFavoriteTypeIdentity(type.key));
+      (target, ComicSourceTypeRegistry.canonicalIdentityOf(
+          SourceTypeDomain.favorite, type.key));
 }
 
 class LocalFavoriteBatchResult {
@@ -603,8 +570,9 @@ class LocalFavoriteLegacyRow {
   String get time => values[6]?.toString() ?? '';
   int get displayOrder => values[7] is int ? values[7] as int : 0;
 
-  /// 与 `local_favorites.dart` 的 `_canonicalFavoriteTypeIdentity` 同口径去重键。
-  String get identity => '$target|${_canonicalFavoriteTypeIdentity(type)}';
+  /// 与 [ComicSourceTypeRegistry.canonicalIdentityOf] 同口径去重键。
+  String get identity => '$target|${ComicSourceTypeRegistry.canonicalIdentityOf(
+      SourceTypeDomain.favorite, type)}';
 }
 
 /// 本地收藏库的唯一写者。

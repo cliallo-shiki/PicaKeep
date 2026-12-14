@@ -289,16 +289,49 @@ class _DownloadingTile extends StatelessWidget {
   String _progressText() {
     if (task.error != null) return '出错：${task.error}';
     if (task.completed) return '';
+    // 磁力任务借用 100 份虚拟进度（0-90 下载字节、91-99 解开、100 完成），
+    // 不能按逐页下载的「第 x/y 页」展示，否则会出现「已下载 0/100」的误解。
+    final magnet = task.downloadType == 3;
     // 003：有进度的取消任务下面挂着「重试」，进度文案要跟着露出来，
     // 否则一个带重试按钮的条目却什么进度都不写，用户不知道能恢复多少。
     if (task.cancelled) {
       if (!task.hasRecoverableProgress) return '';
-      return '已取消 · 已下载 ${task.currentPage}/${task.totalPages}';
+      return magnet
+          ? '已取消 · 已下载 ${_magnetPercent()}%'
+          : '已取消 · 已下载 ${task.currentPage}/${task.totalPages}';
     }
-    if (task.paused) return '已暂停';
+    if (task.paused) {
+      return magnet ? '已暂停 · 已下载 ${_magnetPercent()}%' : '已暂停';
+    }
     if (task.waitingForNetwork) return '等待网络恢复';
+    if (magnet) {
+      final bytes = task.magnetTotalBytes > 0
+          ? ' · ${_formatBytes(task.magnetReceivedBytes)}'
+              '/${_formatBytes(task.magnetTotalBytes)}'
+          : '';
+      return '已下载 ${_magnetPercent()}%$bytes · '
+          '${bytesPerSecToText(task.currentSpeed)}';
+    }
     final pages = '已下载 ${task.currentPage}/${task.totalPages}';
     return '$pages · ${bytesPerSecToText(task.currentSpeed)}';
+  }
+
+  /// 磁力任务的百分比：totalPages 固定 100，currentPage 已是百分比刻度。
+  int _magnetPercent() {
+    final total = task.totalPages;
+    if (total <= 0) return 0;
+    return ((task.currentPage / total) * 100).clamp(0, 100).round();
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   /// 003：右侧操作区。

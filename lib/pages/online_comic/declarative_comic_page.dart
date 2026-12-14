@@ -91,6 +91,12 @@ class DeclarativeComicPage extends BaseOnlineComicPage<DeclarativeDetail> {
       author: data.subTitle,
       type: FavoriteType(sourceKey.hashCode),
       tags: data.tags);
+
+  /// 长按轮盘「收藏到本地」复用同一份构造（[_favorite]），避免两处字段漂移。
+  @override
+  FavoriteItem? buildLocalFavoriteItem(DeclarativeDetail data) =>
+      _favorite(data);
+
   @override
   Future<bool> loadFavoriteState(DeclarativeDetail data) async =>
       isLocallyFavorited(_favorite(data));

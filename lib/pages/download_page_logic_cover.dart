@@ -47,7 +47,7 @@ extension DownloadPageLogicCover on DownloadPageLogic {
           item.id,
           _DownloadedTileViewModel(
             author: _downloadedItemAuthor(item),
-            type: _downloadedItemSource(item),
+            type: _downloadedItemSource(item, _veneraMarks),
             tags: _downloadedItemDisplayTags(item),
             size: _downloadedItemSizeText(item),
             readingHistoryOverride:
@@ -156,7 +156,7 @@ extension DownloadPageLogicCover on DownloadPageLogic {
     return _tileViewModels[item.id] ??
         _DownloadedTileViewModel(
           author: _downloadedItemAuthor(item),
-          type: _downloadedItemSource(item),
+          type: _downloadedItemSource(item, _veneraMarks),
           tags: _downloadedItemDisplayTags(item),
           size: _downloadedItemSizeText(item),
         );

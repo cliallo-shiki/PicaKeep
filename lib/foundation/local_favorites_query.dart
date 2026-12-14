@@ -130,7 +130,8 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
     final normalized = target.trim();
     if (!_storageReady || normalized.isEmpty) return false;
     if (_favoritedTargetsDirty) _cacheFavoritedTargets();
-    final identity = _canonicalFavoriteTypeIdentity(type.key);
+    final identity = ComicSourceTypeRegistry.canonicalIdentityOf(
+        SourceTypeDomain.favorite, type.key);
     return _buildFavoriteDownloadIdCandidates(normalized, type.key).any(
       (candidate) =>
           _cachedFavoritedComics.contains((identity, candidate.trim())),
@@ -152,7 +153,8 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
         for (final row in rows) {
           final target = row['target'] as String;
           final type = row['type'] as int;
-          final identity = _canonicalFavoriteTypeIdentity(type);
+          final identity = ComicSourceTypeRegistry.canonicalIdentityOf(
+              SourceTypeDomain.favorite, type);
           final candidates = <String>{
             target,
             ..._buildFavoriteDownloadIdCandidates(target, type),
@@ -179,8 +181,9 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
     _favoritedTargetsDirty = false;
   }
 
-  List<int> _equivalentTypeList(int type) =>
-      _equivalentFavoriteTypeKeys(type).toList(growable: false);
+  List<int> _equivalentTypeList(int type) => ComicSourceTypeRegistry
+      .equivalentTypesOf(SourceTypeDomain.favorite, type)
+      .toList(growable: false);
 
   int _maxValueInDb(Database db, String folder) {
     final tableName = _folderTableNameInDb(folder, db);
@@ -247,7 +250,8 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
         """);
       for (final row in rows) {
         final type = row["type"] as int? ?? 0;
-        keys.add('${row["target"]}|${_canonicalFavoriteTypeIdentity(type)}');
+        keys.add('${row["target"]}|'
+            '${ComicSourceTypeRegistry.canonicalIdentityOf(SourceTypeDomain.favorite, type)}');
       }
     }
     return keys.length;
@@ -270,8 +274,8 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
         """);
       for (final element in rows) {
         final item = FavoriteItem.fromRow(element);
-        final key =
-            '${item.target}|${_canonicalFavoriteTypeIdentity(item.type.key)}';
+        final key = '${item.target}|'
+            '${ComicSourceTypeRegistry.canonicalIdentityOf(SourceTypeDomain.favorite, item.type.key)}';
         final order = element["display_order"] as int? ?? 0;
         if (!merged.containsKey(key) || db == _db) {
           merged[key] = item;

@@ -73,10 +73,26 @@ Widget exploreErrorView({
   );
 }
 
+/// explore 三入口（结果列表 / 分区 / 概览分页页脚）统一的「网页排查」判断。
+///
+/// 行动集合是唯一的**行动**来源、`diagnosticUrl` 是唯一的**地址**来源，两者必须
+/// 同时成立。口径（64 §11 G4 复审裁定，按计划 §7.1 #8 优先）：
+/// - `context: list` 的 `network` 由 [onlineSourceErrorFromExplore] 补上
+///   `openWebDiagnostics`，能打开站点首页 / API 文档做诊断；
+/// - `continuationExpired` / `rateLimited` 等行动集合不含网页排查的 kind 不显示；
+/// - 详情页的 network 仍不给网页排查（T2 裁定），不经过本函数。
+///
+/// 三处渲染都必须用本函数，禁止某处只看 URL、某处只看 actions（否则同一错误
+/// 会出现「列表有按钮、页脚没按钮」的分裂）。
+bool exploreErrorHasWebDiagnostics(OnlineSourceError error) =>
+    error.diagnosticUrl != null &&
+    error.actions.contains(OnlineSourceErrorAction.openWebDiagnostics);
+
 /// 探索**列表加载失败**的生产错误视图（首页概览 / 结果页 / 分页）。
 ///
 /// - 登记了诊断能力的源（nhentai / pixiv / ehentai）：`ExploreError` → 中文
-///   title/message，并按能力表给出「网页排查」（URL 只来自 `onlineSourceDiagnosticUrl`）。
+///   title/message，并按 [exploreErrorHasWebDiagnostics] 给出「网页排查」
+///   （URL 只来自 `onlineSourceDiagnosticUrl`）。
 /// - 未登记能力的源：**原样**走 [exploreErrorView]，不换文案、不加按钮，
 ///   保证其它源行为与改动前一致（计划 §P0-6 的防回归契约）。
 Widget exploreListErrorView({
@@ -97,10 +113,7 @@ Widget exploreListErrorView({
     itemId: itemId,
   );
   final diagnosticUrl = mapped.diagnosticUrl;
-  // 按钮只按行动集合渲染：`continuationExpired`（仅重试）等错误虽然能力表
-  // 有列表首页 URL，也不应冒出「网页排查」（否则与详情页/文案表口径不一致）。
-  final canOpenWeb = diagnosticUrl != null &&
-      mapped.actions.contains(OnlineSourceErrorAction.openWebDiagnostics);
+  final canOpenWeb = exploreErrorHasWebDiagnostics(mapped);
   return exploreErrorView(
     title: mapped.title,
     error: mapped.message,
@@ -110,7 +123,7 @@ Widget exploreListErrorView({
         : () {
             final target = context ?? exploreGlobalContext();
             if (target == null) return;
-            unawaited(openOnlineSourceWebDiagnostics(target, diagnosticUrl));
+            unawaited(openOnlineSourceWebDiagnostics(target, diagnosticUrl!));
           },
   );
 }

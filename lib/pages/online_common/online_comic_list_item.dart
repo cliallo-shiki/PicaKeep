@@ -19,6 +19,7 @@ import 'blocked_comic_placeholder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
@@ -526,7 +527,11 @@ class OnlineComicListItem extends StatelessWidget {
 Future<void> openOnlineComic(
     BuildContext context, ComicSource source, BaseComic comic,
     {PixivDetailSession? detailSession}) async {
-  final builder = source.comicPageBuilder;
+  // JS 源兜底：源注册表里没有详情构造器时（如装源后尚未刷新注册），
+  // 按 jsKey 直接取 JS 源统一入口；声明式/内置源仍走 [source.comicPageBuilder]。
+  final jsKey = jsKeyOfSourceKey(source.key);
+  final builder = source.comicPageBuilder ??
+      (jsKey == null ? null : ComicSource.jsComicPageBuilderFor(jsKey));
   if (builder == null) return;
   if (source.key == 'pixiv' && detailSession != null) {
     await openPixivDetailSession(context, detailSession, 'online:${comic.id}');

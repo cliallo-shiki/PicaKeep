@@ -7,6 +7,7 @@ library;
 
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -27,6 +28,27 @@ class _Paths extends PathProviderPlatform {
 
   @override
   Future<String?> getApplicationSupportPath() => _dir('support');
+}
+
+/// 平台目录选择器的测试替身：只记录「桌面回退分支有没有真的调它」。
+///
+/// 71 号把点按「浏览」的默认行为改成 Android 内置浏览器；桌面端必须仍走
+/// `FilePicker.platform.getDirectoryPath()`（否则桌面点「浏览」完全没反应）。
+class _FakeDirectoryPicker extends FilePicker {
+  _FakeDirectoryPicker(this.pickedPath);
+
+  final String pickedPath;
+  int directoryCalls = 0;
+
+  @override
+  Future<String?> getDirectoryPath({
+    String? dialogTitle,
+    bool lockParentWindow = false,
+    String? initialDirectory,
+  }) async {
+    directoryCalls++;
+    return pickedPath;
+  }
 }
 
 void main() {
@@ -101,5 +123,56 @@ void main() {
     expect(find.text('/storage/emulated/0/1/pica/maga'), findsOneWidget);
     expect(find.textContaining('Android 路径在 Windows 不可用'), findsOneWidget);
     expect(find.textContaining('实际使用默认位置：$defaultRoot'), findsOneWidget);
+  });
+
+  testWidgets('桌面点按「浏览」回退平台目录选择器，不走内置浏览器（71 号）',
+      (tester) async {
+    // 宿主跑在桌面：App.isAndroid 为 false ⇒ 必须回退平台目录选择器。
+    // 内置浏览器在非 Android 直接返回 null，若被误调，桌面点「浏览」将毫无反应。
+    //
+    // ⚠️ 不能替换 `FilePicker.platform`：它是 `late` 字段，测试进程里从未初始化，
+    // 读 getter 本身就会抛 `LateInitializationError`。改走本模块的注入点。
+    final picker = _FakeDirectoryPicker(p.join(workspace.path, 'picked-dir'));
+    DownloadDirectoryBrowseOverride.fallbackPicker = picker.getDirectoryPath;
+    var internalBrowserCalls = 0;
+    DownloadDirectoryBrowseOverride.internalBrowser = (
+      BuildContext context, {
+      required String title,
+      required DirectoryBrowserPurpose purpose,
+      String? initialPath,
+    }) async {
+      internalBrowserCalls++;
+      return null;
+    };
+    addTearDown(() {
+      DownloadDirectoryBrowseOverride.reset();
+    });
+
+    tester.view.physicalSize = const Size(900, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: buildOriginalDownloadDirTileForTest(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('原应用下载目录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '浏览'));
+    await tester.pumpAndSettle();
+
+    expect(picker.directoryCalls, 1, reason: '桌面端点按浏览必须走平台选择器');
+    expect(internalBrowserCalls, 0, reason: '桌面端不得调用内置浏览器（它返回 null）');
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      p.join(workspace.path, 'picked-dir'),
+      reason: '平台选择器返回的路径要填回输入框',
+    );
+    expect(tester.takeException(), isNull);
   });
 }

@@ -3,10 +3,15 @@ import 'favorite_query_display_setting.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
+import 'package:picakeep/foundation/jm_recombine_schedule.dart';
+import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
+import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 // 40 号计划 §6.4：R18 内置源开关行与来源可见性谓词（`explore_settings.dart`
 // 是 part 文件，import 只能落在本库根）。
 import 'package:picakeep/components/consent_gate.dart';
+// 71 号：下载目录选择引导页复用「整页分步引导」通用壳（part 文件共用）。
+import 'package:picakeep/components/guide_page_scaffold.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 // 066：`PkProgressBar` 原由本库 import 供 part 文件共用；077 起 M1/M2/M4 的
@@ -50,6 +55,9 @@ import 'package:picakeep/foundation/app_update_service.dart';
 import 'package:picakeep/foundation/changelog_service.dart';
 import 'package:picakeep/pages/settings/about_update_section.dart';
 import 'package:picakeep/pages/settings/changelog_page.dart';
+// 70 号：venera 导入指引页（8 步通用引导）。`app_settings.dart` 等设置子页是
+// part 文件、不能自带 import，入口所需的 `ImportGuidePage` 只能落在本库根。
+import 'package:picakeep/pages/settings/import_guide_page.dart';
 import 'package:picakeep/foundation/appearance_settings.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
 import 'package:picakeep/foundation/cover_motion_settings.dart';
@@ -124,6 +132,9 @@ part 'waterfall_tag_settings.dart';
 part 'cover_motion_settings_page.dart';
 part 'network_settings.dart';
 part 'ai_settings_page.dart';
+// 71 号：「下载目录选择引导」页。与设置页共用同一条 `_activateDownloadRoot`
+// 链路，做成 part 是为了直接复用库内的浏览/写入实现（不跨库循环 import）。
+part 'download_directory_guide_page.dart';
 // 57 计划 D2：「设置 → 外观 → 操作队列通知」子页。
 part 'operation_queue_notification_settings_page.dart';
 

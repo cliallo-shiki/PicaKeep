@@ -66,3 +66,11 @@ class Res<T> {
   @override
   String toString() => _data.toString();
 }
+
+/// 主动获取站点通行凭据（EH 的 `igneous`）的入口签名。
+///
+/// 定义放在这里而不是某个页面文件：登录页（`eh_login_page.dart`）、账号页
+/// （`eh_cookie_management_view.dart`）与 Webview 登录基类
+/// （`account_webview_login.dart`）都要用同一个签名，放在页面层会让
+/// `pages/accounts/` 反向依赖 `pages/online_comic/`。这里只依赖 `Res`，无额外耦合。
+typedef IgneousFetcher = Future<Res<bool>> Function();

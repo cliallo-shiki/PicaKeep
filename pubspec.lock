@@ -403,6 +403,13 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "2.0.34"
+  flutter_qjs:
+    dependency: "direct main"
+    description:
+      path: "C:/Users/tanad/AppData/Local/Pub/Cache/git/flutter_qjs-8feae95df7fb00455df129ad7a0dfec1d0e8d8e4"
+      relative: false
+    source: path
+    version: "0.3.7"
   flutter_reorderable_grid_view:
     dependency: "direct main"
     description:

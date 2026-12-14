@@ -31,6 +31,7 @@ import 'package:picakeep/pages/service_info_page.dart';
 import 'package:picakeep/pages/settings/archive_settings_page.dart';
 import 'package:picakeep/pages/tool_display_config.dart';
 import 'package:picakeep/pages/trash_page.dart';
+import 'package:picakeep/pages/venera_import_management_page.dart';
 import 'package:picakeep/tools/io_tools.dart';
 import 'package:picakeep/tools/translations.dart';
 
@@ -426,6 +427,12 @@ class _ToolsPageState extends State<ToolsPage> {
           return Future.value();
         }
         return _showJmIdDialog(context);
+      case veneraImportManagementToolId:
+        return Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => const VeneraImportManagementPage(),
+          ),
+        );
       default:
         return Future.value();
     }

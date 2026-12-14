@@ -83,4 +83,8 @@ dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("androidx.core:core-splashscreen:1.0.1")
+    // 81：应用内 BT 引擎（见 docs/计划/round-01/81-计划-Android磁力下载引擎.md）。
+    // 工程只出 arm64-v8a，必须选 android-arm64 制品，否则 .so 不进包、首调抛 UnsatisfiedLinkError。
+    implementation("org.libtorrent4j:libtorrent4j:2.1.0-35")
+    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-35")
 }

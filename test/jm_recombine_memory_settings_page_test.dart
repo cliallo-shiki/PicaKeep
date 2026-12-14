@@ -11,6 +11,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/pages/settings/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -56,6 +57,11 @@ void main() {
     final settingsFile = File('${App.dataPath}/settings');
     if (await settingsFile.exists()) await settingsFile.delete();
     appdata = Appdata();
+    // 「禁漫 (jm) 网络」分组只在 JM 源可见时渲染（R18 源默认隐藏）。
+    // 不开启它，本文件要测的那条 tile 根本不会出现在树上。
+    final sources = ComicSourceSettings.fromSettings(appdata.settings)
+      ..r18SourcesVisible = true;
+    sources.writeTo(appdata.settings);
   });
 
   File settingsFile() => File('${App.dataPath}/settings');
@@ -92,9 +98,31 @@ void main() {
   JmRecombineMemoryLimit current() =>
       readJmRecombineMemoryLimit(appdata.settings);
 
+  /// 滚动设置页主体直到目标 tile 出现。
+  ///
+  /// 为什么不能直接 `ensureVisible`：设置页是 `ListView.builder`，目标离视口
+  /// 太远时**根本没有构建**，`ensureVisible` 会先抛 `Bad state: No element`。
+  /// 为什么自己算手势起点：`ListView` 的整块区域被各路 tile 覆盖，按"中心点拖"
+  /// 会拖到别的可点控件上；取列表左上角往里一点（页标题下方的留白处）最稳。
+  Future<void> scrollToTile(WidgetTester tester, Finder tile) async {
+    final list = find.byType(ListView).first;
+    final from = tester.getTopLeft(list) + const Offset(120, 40);
+    for (var attempt = 0; attempt < 60 && tile.evaluate().isEmpty; attempt++) {
+      await tester.dragFrom(from, const Offset(0, -300));
+      await tester.pumpAndSettle();
+    }
+    expect(tile, findsOneWidget, reason: '滚动后应能构建出 JM 重组内存上限 tile');
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+  }
+
   Future<void> openDialog(WidgetTester tester) async {
     final tile = find.byKey(const ValueKey('jm-recombine-memory'));
-    await tester.ensureVisible(tile);
+    await scrollToTile(tester, tile);
+    expect(
+        find.descendant(
+            of: tile, matching: find.textContaining('JM 图片重组内存上限')),
+        findsOneWidget);
     await tester.tap(tile);
     await tester.pumpAndSettle();
   }
@@ -133,13 +161,13 @@ void main() {
     await tester.pumpWidget(settingsApp());
     await tester.pumpAndSettle();
     final tile = find.byKey(const ValueKey('jm-recombine-memory'));
-    await tester.ensureVisible(tile);
-    expect(find.descendant(of: tile, matching: find.textContaining('128 MiB')),
-        findsOneWidget);
-    expect(find.descendant(of: tile, matching: find.textContaining('（默认）')),
-        findsOneWidget);
-    expect(
-        find.textContaining('不影响 64 MiB 输入 / 128 MiB 输出硬上限'), findsOneWidget);
+    await scrollToTile(tester, tile);
+    // 只断言这条 tile 自己的副标题：同分组新增的「内存预算」tile 也含
+    // 「256 MiB」等字样，整页 `textContaining` 会误判。
+    final subtitle = tester.widget<ListTile>(tile).subtitle as Text;
+    expect(subtitle.data, contains('128 MiB'));
+    expect(subtitle.data, contains('（默认）'));
+    expect(subtitle.data, contains('不影响 64 MiB 输入 / 128 MiB 输出硬上限'));
 
     await openDialog(tester);
     final dialog = find.byType(AlertDialog);

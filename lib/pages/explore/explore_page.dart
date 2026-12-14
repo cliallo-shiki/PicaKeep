@@ -2492,14 +2492,16 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       return const Padding(padding: EdgeInsets.all(16), child: Text('暂无内容'));
     }
     final mapped = _mappedListError(error);
-    final diagnosticUrl = mapped?.diagnosticUrl;
+    // 与结果页初始列表/页脚同一判断：行动集合 + URL 同时成立才显示按钮。
+    final canOpenWeb =
+        mapped != null && exploreErrorHasWebDiagnostics(mapped);
     return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
         child: Row(children: [
           Expanded(child: Text(mapped?.message ?? error.message)),
-          if (diagnosticUrl != null)
+          if (canOpenWeb)
             TextButton(
-                onPressed: () => _openErrorDiagnostics(mapped!),
+                onPressed: () => _openErrorDiagnostics(mapped),
                 child: const Text('网页排查')),
           TextButton(onPressed: _load, child: const Text('重试'))
         ]));
@@ -2515,7 +2517,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
         ? state.moreError
         : _controller?.state.error ?? _controller?.state.moreError;
     final mapped = error == null ? null : _mappedListError(error);
-    final diagnosticUrl = mapped?.diagnosticUrl;
+    final canOpenWeb =
+        mapped != null && exploreErrorHasWebDiagnostics(mapped);
     if (error != null || state.hasMore) {
       final restart = _retainedRecommendationState != null ||
           error?.code == ExploreErrorCode.expiredContinuation ||
@@ -2540,9 +2543,9 @@ class _ExploreFeedState extends State<_ExploreFeed> {
                       : error != null
                           ? '重试'
                           : '加载更多')),
-              if (diagnosticUrl != null)
+              if (canOpenWeb)
                 TextButton(
-                    onPressed: () => _openErrorDiagnostics(mapped!),
+                    onPressed: () => _openErrorDiagnostics(mapped),
                     child: const Text('网页排查')),
             ]),
           ]));

@@ -227,15 +227,18 @@ class PicacgComicPageV2 extends BaseOnlineComicPage<PicacgComicItem> {
   }
 
   @override
+  FavoriteItem? buildLocalFavoriteItem(PicacgComicItem data) => FavoriteItem(
+        target: data.id,
+        name: data.title,
+        coverPath: data.cover,
+        author: data.author,
+        type: FavoriteType.picacg,
+        tags: data.tags,
+      );
+
+  @override
   Future<void> onFavorite(BuildContext context, PicacgComicItem data) async {
-    final localItem = FavoriteItem(
-      target: data.id,
-      name: data.title,
-      coverPath: data.cover,
-      author: data.author,
-      type: FavoriteType.picacg,
-      tags: data.tags,
-    );
+    final localItem = buildLocalFavoriteItem(data)!;
     final wasFavorite = currentFavorite;
 
     final result = await showPlatformFavoritePanel(

@@ -15,6 +15,7 @@ import 'foundation/comic_source_settings.dart';
 import 'foundation/cover_motion_settings.dart';
 import 'foundation/jm_download_image_encoding.dart';
 import 'foundation/jm_recombine_memory.dart';
+import 'foundation/jm_recombine_schedule.dart';
 import 'foundation/favorite_query_display.dart';
 import 'foundation/app_runtime_mode.dart';
 import 'foundation/illust_card_info_config.dart';
@@ -31,6 +32,7 @@ import 'foundation/reader_background.dart';
 import 'foundation/reader_image_quality.dart';
 import 'foundation/history.dart';
 import 'foundation/history_open_mode.dart';
+import 'foundation/image_loader/jm_image_recombine.dart';
 import 'foundation/local_favorite_group_service.dart';
 import 'foundation/operation_queue_notification_settings.dart';
 import 'foundation/settings_commit_coordinator.dart';
@@ -72,6 +74,16 @@ class Appdata {
   /// 开启后 `tagAliasesForTag` 的结果会额外补上「每个别名的首词」（如 `mari iochi`
   /// → `mari`），让中文查询也能命中标题只有英文短名的作品；代价是结果变宽。
   bool localSearchSmartMatch = false;
+
+  /// Pixiv 专属阅读模式（`'1'..'6'`，默认 `'1'`）。
+  ///
+  /// **与公共 `settings[9]` 完全隔离**：改这里不写 `settings[9]`，改公共也不
+  /// 影响本值（2026-12-06 用户口径「Pixiv 独立、不与其他源互通」）。沿用
+  /// [localTagClickMode] 的「独立 prefs 字段」模式，存 SharedPreferences 独立键
+  /// `pixiv_reader_page_mode`，不占 settings 槽、不触发布局迁移、不随
+  /// `.picadata` 导出。默认 `'1'` 保持存量 Pixiv 单页体验；无 key 的旧用户读取
+  /// 回落 `'1'`，无需迁移脚本。
+  String pixivReaderPageMode = '1';
 
   var history = HistoryManager();
 
@@ -208,7 +220,7 @@ class Appdata {
     '1', //129 readerHighQualityIllust 插画/图集阅读高清模式（legacy 输入）：1=原图（默认开）；0=降采样；与 128 分开是用户要求两类内容各自控制，默认方向相反（原 160）
     '', //130 readerImagePipelineSettings 阅读器图像管线策略（版本化派生槽，由 128/129 派生）（原 165）
     '128', //131 JM image recombine memory ceiling (MiB)，默认 128，见 foundation/jm_recombine_memory.dart（原 179）
-    '', //132 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
+    '{}', //132 jmRecombineSchedule JM 图片重组调度策略（模式/并发/内存预算，JSON）；缺省/脏值逐项回落 智能/3/768，见 foundation/jm_recombine_schedule.dart
     '', //133 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
     '', //134 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
     'local', //135 收藏页来源视图（原 112）
@@ -681,6 +693,17 @@ class Appdata {
     // 056：JM 图片重组内存上限（settings[jmRecombineMemorySettingIndex]）三档归一化；旧盘缺失/空串落 128。
     settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
         st.elementAtOrNull(jmRecombineMemorySettingIndex));
+    // JM 重组调度策略（settings[jmRecombineScheduleSettingIndex]，占阅读器段
+    // 预留区首格 132）：JSON 单槽、逐字段吸附；旧盘缺失/空串/坏 JSON 都落
+    // 智能/3/768。归一化必须在 live 赋值处，否则脏值会带进调度器预算。
+    //
+    // 这里从 `st`（**磁盘原值**）读、写进 `settings`：`st` 是布局迁移后的
+    // 231 项视图，`settings` 在赋值前是默认数组。所以在这条赋值**之前**，
+    // `settings` 里还没有用户自己的策略，绝不能提前同步给调度器（见文件尾部
+    // `_syncJmRecombineSchedule` 的调用位置）。
+    settings[jmRecombineScheduleSettingIndex] =
+        normalizeJmRecombineSchedulePolicy(
+            st.elementAtOrNull(jmRecombineScheduleSettingIndex));
     settings[coverMotionEnabledSettingIndex] = normalizeCoverMotionEnabled(
         st.elementAtOrNull(coverMotionEnabledSettingIndex));
     settings[coverMotionListSettingIndex] = normalizeCoverMotionSlot(
@@ -716,6 +739,11 @@ class Appdata {
     // `LocalFavoriteGroupService.requestManagedDataRootSwitch`（导入、设置页）。
     setManagedDataSourceMode(settings[managedDataSourceModeSettingIndex]);
     _syncArchiveRuntimeSettings();
+    // JM 重组调度策略：**在 live 已被归一化填好之后**同步一次，让冷启动第一页
+    // 就用上用户存的并发/预算。放在这里而不是归一化循环开头：那时 `settings`
+    // 还是默认数组，会先把默认策略塞进调度器、再被真实值覆盖一次（两次建实例，
+    // 且中间那段窗口里页面可能已开始重组）。
+    JmRecombine.syncSchedulePolicyFromSettings();
     var settingsChanged = hadMissingSettings;
     for (var i = 0; i < settings.length; i++) {
       if (settings[i] != loadedSettings[i]) {
@@ -852,6 +880,10 @@ class Appdata {
         normalizeHistoryOpenMode(settings[historyOpenModeSettingIndex]);
     settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
         settings[jmRecombineMemorySettingIndex]);
+    // JM 重组调度策略：与 readSettings 共用同一归一化，短盘补进来的空串不会留在盘上。
+    settings[jmRecombineScheduleSettingIndex] =
+        normalizeJmRecombineSchedulePolicy(
+            settings[jmRecombineScheduleSettingIndex]);
     // 059：写回也走同一归一化，短数组补进来的空串不会长期留在盘上。
     settings[readerBackgroundSettingIndex] = normalizeReaderBackgroundSetting(
         settings[readerBackgroundSettingIndex]);
@@ -870,6 +902,11 @@ class Appdata {
         normalizeOperationQueueBottomOffset(
             settings[operationQueueBottomOffsetSettingIndex]);
     _syncArchiveRuntimeSettings();
+    // JM 图片重组调度策略：**在提交前同步**到调度器，让「改完设置立刻生效」
+    // 不依赖任何 UI 回调。这里是全项目唯一的 settings 落盘出口（`readSettings`
+    // 的归一化写回也走它），接在这里就不会漏掉导入、恢复默认、其它页面改值。
+    // 幂等：策略没变时 `applySchedulePolicy` 直接返回，不重建调度器。
+    JmRecombine.syncSchedulePolicyFromSettings();
     // 归一化也可能改到某些槽（例如老盘里的空串被补成默认值），这些同样属于
     // 本次改动，必须一并提交；否则盘上会留下“内存已归一化、文件还是脏值”的
     // 分裂状态。
@@ -935,6 +972,22 @@ class Appdata {
     await s.setBool("localSearchSmartMatch", value);
   }
 
+  /// 写入 Pixiv 专属阅读模式：独立 prefs 键，绝不写公共 `settings[9]`。
+  ///
+  /// 先改内存让本会话立即生效，再落盘；落盘失败回滚内存并记 error 日志，避免
+  /// 「界面看着改了、重启丢」的静默失真。
+  Future<void> setPixivReaderPageMode(String value) async {
+    final previous = pixivReaderPageMode;
+    pixivReaderPageMode = value; // 先改内存，保证本会话立即生效
+    final s = await SharedPreferences.getInstance();
+    final ok = await s.setString('pixiv_reader_page_mode', value);
+    if (!ok) {
+      pixivReaderPageMode = previous; // 失败回滚，保持内存与磁盘一致
+      LogManager.addLog(LogLevel.error, 'Appdata.setPixivReaderPageMode',
+          'error writing pixiv_reader_page_mode');
+    }
+  }
+
   Future<bool> readEssentialData({
     SettingsCommitResetToken? resetToken,
   }) async {
@@ -974,6 +1027,9 @@ class Appdata {
       // 本地搜索偏好：独立 prefs 字段，不进 versioned settings 数组（见字段注释）。
       localTagClickMode = s.getString("localTagClickMode") ?? 'zh';
       localSearchSmartMatch = s.getBool("localSearchSmartMatch") ?? false;
+      // Pixiv 独立阅读模式：独立 prefs 字段，不进 versioned settings 数组。
+      // 须在任何 Pixiv 阅读器构造前完成预加载（见字段注释与 72 号计划风险 1）。
+      pixivReaderPageMode = s.getString("pixiv_reader_page_mode") ?? '1';
       readImplicitData();
       AppStartupTrace.log('appdata.readDeferredData.done');
     } catch (e) {
@@ -1202,6 +1258,10 @@ class Appdata {
       // 056：导入按备份值覆盖；缺失（052 之前的包）或非法值回落 128。
       settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
           newSettings.elementAtOrNull(jmRecombineMemorySettingIndex));
+      // JM 重组调度策略：导入同样按备份值覆盖，缺失/脏值回落 智能/3/768。
+      settings[jmRecombineScheduleSettingIndex] =
+          normalizeJmRecombineSchedulePolicy(
+              newSettings.elementAtOrNull(jmRecombineScheduleSettingIndex));
       settings[coverMotionEnabledSettingIndex] = normalizeCoverMotionEnabled(
           newSettings.elementAtOrNull(coverMotionEnabledSettingIndex));
       settings[coverMotionListSettingIndex] = normalizeCoverMotionSlot(

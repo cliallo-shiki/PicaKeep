@@ -107,11 +107,20 @@
 
 | 项 | 现状 | 锚点 |
 |---|---|---|
-| 存储位置 | 阅读模式仍存全局 `appdata.settings[9]`，取值 `'1'..'6'`，默认 `'1'`（从左至右）；**只由设置面板写入** | `base.dart:70`、`reading_settings.dart` `setValue` |
+| 存储位置 | **非 Pixiv 来源**存全局 `appdata.settings[9]`，取值 `'1'..'6'`，默认 `'1'`（从左至右），只由设置面板写入；**Pixiv 来源**存独立 prefs 键 `pixiv_reader_page_mode`（内存镜像 `appdata.pixivReaderPageMode`，默认 `'1'`），不占 settings 槽、不参与布局迁移、不随 `.picadata` 导出 | `base.dart` `pixivReaderPageMode`/`setPixivReaderPageMode`、`reading_settings.dart` `setValue` |
 | 六档 | `ReadingMethod { leftToRight, rightToLeft, topToBottom, topToBottomContinuously, twoPage, twoPageReversed }`；方向编码在模式值内（`'2'`/`'6'` 反向） | `reading_type.dart` |
-| 读取入口 | 统一走 `ComicReadingPageLogic.readingMethod`：`ReadingMethod.values[int.parse(sessionPageMode ?? appdata.settings[9]) - 1]` | `reading_logic.dart` |
-| 会话派生 | 构造 `ComicReadingPage` 时用 `readerSessionPageModeFor(...)` 派生；返回 `null`＝沿用全局，返回 `'1'`＝本次按单页左→右呈现。**只派生、不写 `appdata.settings`** | `reading_type.dart`、`comic_reading_page.dart` |
-| 判别口径 | `readerSourcePrefersSinglePage` 复用 `readerReadingIsComic(sourceKey)`（`reader_image_quality.dart:196-227`）＋ `custom_` 前缀＋`local_album` 早退＋`hasEp && eps.length>1` 兜底；**禁止**用 `ComicType` / `DownloadType` 粗判 | `reading_type.dart` |
-| 保留单页默认的来源 | 在线 Pixiv、远程库单话/图集、`sourceKey` 为空或非 `local_album` 的图片收藏（41 §3.4）；**本地图集与本地压缩包（含单章）自 2026-12-05 起尊重全局**（41 §10）；其余有章节漫画（Komiic、copy_manga、`custom_*`、具名漫画源、多话远程库/收藏/图集）同样尊重用户全局设置 | 41 §3.4、41 §10 |
-| 铁律 | 页面层**禁止**再直接改写全局 `settings[9]`；会话内有效模式只放在 `ComicReadingPageLogic.sessionPageMode`，用户显式选择时先写全局并 `writeData()`，再 `clearSessionPageMode()` | `reading_logic.dart`、`reading_settings.dart` |
+| 读取入口 | 统一走 `ComicReadingPageLogic.readingMethod` → `_effectivePageMode`：Pixiv 取 `appdata.pixivReaderPageMode`（**忽略 `sessionPageMode`**），其余取 `sessionPageMode ?? appdata.settings[9]`；构造初始页与 `readingMethod` 共用同一取值 | `reading_logic.dart` |
+| 会话派生 | 仅非 Pixiv 仍用 `readerSessionPageModeFor(...)` 派生（返回 `null`＝沿用全局）；**Pixiv 的派生值不参与取值**，改由独立 prefs 驱动。**只派生、不写 `appdata.settings`** | `reading_type.dart`、`comic_reading_page.dart` |
+| 判别口径 | `readerSourcePrefersSinglePage` **仅 `ComicType.pixiv` 返回 `true`，其余一律 `false`**（2026-12-06，41 §11）。other 桶的 `readerReadingIsComic`/`custom_`/`local_album` 早退与 `return !(hasEp && eps.length>1)`「最后兜底单页」已删除；`readerReadingIsComic` 本身保留（画质开关用）。 | `reading_type.dart` |
+| 保留单页默认的来源 | **仅 Pixiv 在判据侧保留 `true`**（但其阅读器已改读独立 prefs）；**所有非 Pixiv 来源**（远程库单话/图集、图片收藏、venera 导入 `sourceKey='other'` 条目、`ComicType.other` 兜底桶、本地图集/本地压缩包、Komiic/copy_manga/`custom_*`/具名源等）一律共用公共 `settings[9]`，不再有任何「按来源默认单页」的兜底 | 41 §11、72 号计划 |
+| 铁律 | 页面层**禁止**直接改写全局 `settings[9]`：非 Pixiv 显式选择先写 `settings[9]` 并 `writeData()` 再 `clearSessionPageMode()`；**Pixiv 显式选择只调用 `appdata.setPixivReaderPageMode(...)`，绝不写 `settings[9]`**，并执行与旧控制器重置序列等价的逻辑重置使新值立即生效 | `reading_logic.dart`、`reading_settings.dart` |
 | P2 落盘 | 「首页显示单张图片」写 `implicitData[1]` 后必须调 `writeImplicitData()`（`writeData()` 不写 implicitData） | `reading_settings.dart`、`base.dart:354-357` |
+
+### Pixiv 独立阅读模式（2026-12-06 按 72 号计划落地）
+
+- **契约**：Pixiv 使用独立阅读模式 `pixivReaderPageMode`（默认 `'1'`），与公共 `settings[9]` **完全隔离**——改 Pixiv 不写公共、改公共不影响 Pixiv；除 Pixiv 外所有来源共用公共值。
+- **存储与失败处理**：独立 prefs 键 `pixiv_reader_page_mode`；`setPixivReaderPageMode` 先改内存让本会话立即生效，写盘失败回滚内存并记 `LogManager` error。冷启动由 `readDeferredData()` 预加载，无键回落 `'1'`（存量用户无需迁移）。
+- **生效路径**：`ComicReadingPageLogic._effectivePageMode` 对 Pixiv 直接取 `appdata.pixivReaderPageMode`（忽略 `sessionPageMode`），构造初始页与 `readingMethod` 同源，保证「面板切换即生效、页码按新模式重算」。
+- **面板写入**：`ReadingSettings.setValue` 按 `comicType == ComicType.pixiv` 分流——Pixiv 调 `setPixivReaderPageMode`，其余写 `settings[9]`；两条路径都执行同一套控制器重置（`clearSessionPageMode`/关面板/`index=1`/`PageController(initialPage:1)`/清 PhotoView 控制器/`update`）。
+- **面板显示**：有 `ComicReadingPageLogic` 时副标题与选中项由 `logic.readingMethod` 派生，Pixiv 自动显示独立值；无 logic 的独立 pump 无法感知 prefs，回退 `settings[9]` 属可接受降级。
+- **不随导出**：`pixiv_reader_page_mode` 不进入 `.picadata`（与 `implicitData`/`localTagClickMode` 同类设备级偏好），换机/恢复备份后回落 `'1'` 为既定取舍。

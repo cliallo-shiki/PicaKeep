@@ -2232,6 +2232,7 @@ class _DirectoryPathDialog extends StatefulWidget {
     this.effectivePathText,
     this.onRestoreDefault,
     this.extraSectionBuilder,
+    this.onOpenGuide,
   });
 
   final String title;
@@ -2273,6 +2274,14 @@ class _DirectoryPathDialog extends StatefulWidget {
   /// 区块里的开关/单选改动时用它刷新，外层只需持有取值。
   final Widget Function(BuildContext context, StateSetter setState)?
       extraSectionBuilder;
+
+  /// 「看不懂？进入引导」入口（可空）。
+  ///
+  /// 非空时在按钮行**最左侧**多出一个文字按钮，用来打开「下载目录选择引导」。
+  /// 做成可选回调而不是必显示：本弹窗是通用组件，「原应用下载目录」（只读
+  /// 来源）与「Pixiv 专属下载目录」也在用，那里讲「本应用下载目录怎么选」
+  /// 语义完全错位（见 71 号计划 §9.2）。只有「设置本应用下载目录」传值。
+  final VoidCallback? onOpenGuide;
 
   @override
   State<_DirectoryPathDialog> createState() => _DirectoryPathDialogState();
@@ -2423,29 +2432,53 @@ class _DirectoryPathDialogState extends State<_DirectoryPathDialog> {
                 ),
               ],
               const SizedBox(height: 20),
-              // 勾选项与「取消 / 确定」同一行，位于按钮左侧；用 Wrap 保证
-              // 窄屏（勾选项文案 + 两个按钮）放不下时能换行而不是溢出。
-              Wrap(
-                alignment: WrapAlignment.end,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 4,
+              // 按钮行：左侧可选的「看不懂？进入引导」+ 右侧「还原默认路径 /
+              // 转移勾选项 / 取消 / 确定」。
+              //
+              // 为什么是 `Row[引导按钮, Expanded(Wrap)]` 而不是 Spacer + Flexible：
+              // `Spacer` 与 `Flexible` 默认都是 flex:1，会把主轴剩余空间**平分**，
+              // 右侧 Wrap 最大宽度只剩一半 —— 宽屏也会换行、内容短时也贴不到最右。
+              // `Expanded(Wrap)` 让右侧组独占全部剩余宽度并 `alignment: end`，
+              // 左按钮按自身宽度占位，才是「一左一右」的正确表达。
+              //
+              // `onOpenGuide == null` 时 Row 里只剩一个 Expanded(Wrap)，等价于
+              // 改动前「Wrap 独占整行、靠右」的布局（回归测试 D4 锁住）。
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  // 「还原默认路径」贴最左（用户要求的位置），且只在调用方
-                  // 提供了该能力时出现（见 `onRestoreDefault` 的注释）。
-                  if (widget.onRestoreDefault != null)
+                  if (widget.onOpenGuide != null)
                     TextButton(
-                      onPressed: () => widget.onRestoreDefault!(),
-                      child: Text('还原默认路径'.tl),
+                      key: const ValueKey('directory-path-dialog-guide'),
+                      onPressed: widget.onOpenGuide,
+                      child: Text('看不懂？进入引导'.tl),
                     ),
-                  if (_showMigrateOption) _buildMigrateOption(context),
-                  TextButton(
-                    onPressed: widget.onCancel,
-                    child: Text('取消'.tl),
-                  ),
-                  TextButton(
-                    onPressed: () => widget.onConfirm(_migrateDownloads),
-                    child: Text('确定'.tl),
+                  // 右侧整组独占剩余宽度；仍保留 Wrap，窄屏（勾选项文案 + 按钮）
+                  // 放不下时能换行而不是溢出。
+                  Expanded(
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        // 「还原默认路径」在这一组里贴最左（用户要求的位置），
+                        // 且只在调用方提供了该能力时出现（见 `onRestoreDefault`）。
+                        if (widget.onRestoreDefault != null)
+                          TextButton(
+                            onPressed: () => widget.onRestoreDefault!(),
+                            child: Text('还原默认路径'.tl),
+                          ),
+                        if (_showMigrateOption) _buildMigrateOption(context),
+                        TextButton(
+                          onPressed: widget.onCancel,
+                          child: Text('取消'.tl),
+                        ),
+                        TextButton(
+                          onPressed: () => widget.onConfirm(_migrateDownloads),
+                          child: Text('确定'.tl),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -2456,6 +2489,88 @@ class _DirectoryPathDialogState extends State<_DirectoryPathDialog> {
     );
   }
 }
+
+/// 下载目录类设置项「浏览」按钮的统一平台策略签名（生产 = 内置浏览器 /
+/// 平台选择器）。
+typedef DownloadDirectoryBrowserOpener = Future<String?> Function(
+  BuildContext context, {
+  required String title,
+  required DirectoryBrowserPurpose purpose,
+  String? initialPath,
+});
+
+/// 「下载目录」类设置项「浏览」按钮的平台 / 选择器注入点。
+///
+/// 单测跑在桌面上（`Platform.isAndroid` 恒为 false），没有注入点就测不到
+/// Android 分支（内置浏览器）与桌面回退分支（系统选择器）。做法对齐
+/// `UserDataTransferPlatformOverride` / `UserDataImportBrowserOpenerOverride`：
+/// 生产全部为 null → 读真实平台、调真实实现。**仅测试使用**。
+@visibleForTesting
+class DownloadDirectoryBrowseOverride {
+  /// 覆盖 `App.isAndroid`（null = 真实平台）。
+  static bool? isAndroid;
+
+  /// 覆盖内置文件夹浏览器（null = 直接调 [openInternalDirectoryBrowser]）。
+  static DownloadDirectoryBrowserOpener? internalBrowser;
+
+  /// 覆盖「非 Android 的平台目录选择器」（null = 真实 `FilePicker`）。
+  ///
+  /// 为什么需要这一层：`FilePicker.platform` 是 `late` 字段，测试进程里从未
+  /// 初始化过，**读它的 getter 就会抛 `LateInitializationError`**。所以桌面
+  /// 回退分支必须在自己的 seam 上注入，不能靠替换 `FilePicker.platform`。
+  static Future<String?> Function()? fallbackPicker;
+
+  @visibleForTesting
+  static void reset() {
+    isAndroid = null;
+    internalBrowser = null;
+    fallbackPicker = null;
+  }
+}
+
+/// 「下载目录」类设置项的浏览入口：**Android 走内置文件夹浏览器，其它平台
+/// 回退平台自带目录选择器**。
+///
+/// ## 为什么必须分平台，而不能无条件改内置
+///
+/// [openInternalDirectoryBrowser] 在非 Android **直接返回 null**（文档注释也
+/// 写明「调用方保留自己的系统选择器回退」）。无条件换成内置会让 Windows /
+/// Linux / macOS 上点「浏览」完全没反应 —— 而桌面端的导入/选目录正是主要
+/// 场景之一。
+///
+/// [fallbackPicker] 由调用方传自己的平台选择器（各 State 里既有的
+/// `_pickFolder()`），保持「桌面行为与改动前一致」。
+///
+/// 注意：**长按**「浏览」仍走各自原有的内置浏览器入口，本函数只服务点按。
+Future<String?> browseDownloadDirectory(
+  BuildContext context, {
+  required String title,
+  required DirectoryBrowserPurpose purpose,
+  String? initialPath,
+  required Future<String?> Function() fallbackPicker,
+}) async {
+  final android = DownloadDirectoryBrowseOverride.isAndroid ?? App.isAndroid;
+  if (android) {
+    final opener = DownloadDirectoryBrowseOverride.internalBrowser ??
+        openInternalDirectoryBrowser;
+    return opener(
+      context,
+      title: title,
+      purpose: purpose,
+      initialPath: initialPath,
+    );
+  }
+  // 非 Android：回退平台自带目录选择器（行为与改动前一致）。
+  return fallbackPicker();
+}
+
+/// 「设置本应用下载目录」对话框的提示文案。
+///
+/// 生产入口与测试 seam 共用同一份，避免测试自己拼一套文案后与真实界面漂移
+/// （D 组测试用它断言长按说明与新行为一致）。
+const String _appDownloadDirectoryHelperText =
+    '点按「浏览」打开内置文件夹浏览（桌面端为系统选择器），支持安卓全部文件访问权限、'
+    'Shizuku 授权或 Root 模式。看不清怎么选？看左下角的引导。';
 
 /// 进度文案里的阶段名（M4 的 `phase.name` → 中文）。
 String _migrationStageLabel(String stage) => switch (stage) {
@@ -2621,6 +2736,75 @@ String _normalizedDownloadRootForSettings(String path) {
 /// 迁移说 `picakeep/p`"，反而更难对。
 String _logDownloadRootLabel(String path) => downloadRootLogLabel(path);
 
+/// 测试注入：为 true 时「下载目录可写」守卫一律失败（不弹「不可写」对话框）。
+///
+/// 生产环境永远为 false。用来覆盖「保存失败时设置不变、不写 `.nomedia`」这条
+/// 路径 —— 宿主 Windows 上 [ensureWritableDownloadDestination] 对非 Android
+/// 直接放行（不碰真实权限），没有这个开关就测不到失败分支。
+@visibleForTesting
+bool debugForceDownloadRootUnwritable = false;
+
+/// 「保存下载目录」的持久化阶段：校验可写 → 补 `.nomedia` → 写 `settings[22]`。
+///
+/// 从 [_activateDownloadRoot] 抽出来是为了让单测能跳过「重开活动库」：
+/// 宿主测试环境没有 Android 的真实门禁 / 建目录链路，也不需要把全局下载库
+/// 拉起来（sqlite + 真实目录 IO）。
+///
+/// 返回写入前的旧 `settings[22]`；`null` 表示失败（校验未通过，或设置写入异常
+/// 已回滚），调用方必须保持原设置不变。
+///
+/// [debugIsAndroid] 仅测试注入：透传给 [ensureWritableDownloadDestination]
+/// 的「是否按 Android 处理」（生产永远不传 = 读真实平台）。
+Future<String?> _persistVerifiedDownloadRoot(
+  BuildContext context,
+  String normalized, {
+  required bool alreadyVerified,
+  bool? debugIsAndroid,
+}) async {
+  if (!alreadyVerified) {
+    final verified = !debugForceDownloadRootUnwritable &&
+        await ensureWritableDownloadDestination(
+          context,
+          normalized,
+          isAndroid: debugIsAndroid,
+        );
+    if (!verified) {
+      return null;
+    }
+  }
+  if (!context.mounted) {
+    return null;
+  }
+  // ── 补 .nomedia（71 号）────────────────────────────────────────────────
+  // 此时目录已由 `ensureWritableDownloadDestination` → `probeWritableDirectory`
+  // 建好并验证可写（仅 Android 会建；桌面门禁直接放行，目录可能还不存在）。
+  // 写不进去**不阻断**保存：相册多扫一遍不影响下载本身。
+  if (normalized.trim().isNotEmpty) {
+    await DownloadMediaVisibility.instance.load();
+    final hidden = await DownloadMediaVisibility.instance.applyRoot(normalized);
+    if (!hidden && App.isAndroid && context.mounted) {
+      _showSettingMessage(context, '相册隔离未生效：下载内容可能出现在系统相册中'.tl);
+    }
+  }
+  final previousPath = appdata.settings[22];
+  appdata.settings[22] = normalized;
+  try {
+    await appdata.updateSettings();
+  } catch (e) {
+    appdata.settings[22] = previousPath;
+    LogManager.addLog(
+      LogLevel.error,
+      'DownloadMigration',
+      '切换下载根失败：设置写入异常（newRoot=${_logDownloadRootLabel(normalized)}）：$e',
+    );
+    if (context.mounted) {
+      _showSettingMessage(context, '下载目录不可用，已恢复原设置'.tl);
+    }
+    return null;
+  }
+  return previousPath;
+}
+
 /// 写 `settings[22]` 并把活动库切到 [newPath]；失败回滚设置并提示。
 ///
 /// 与 `_setDownloadPath` 的区别：**不碰 UI**（不 `setState`、不重扫）。迁移
@@ -2643,27 +2827,12 @@ Future<bool> _activateDownloadRoot(
     newPath,
     appPrivateRoot: _androidAppPrivateRoot(),
   );
-  if (!alreadyVerified &&
-      !await ensureWritableDownloadDestination(context, normalized)) {
-    return false;
-  }
-  if (!context.mounted) {
-    return false;
-  }
-  final previousPath = appdata.settings[22];
-  appdata.settings[22] = normalized;
-  try {
-    await appdata.updateSettings();
-  } catch (e) {
-    appdata.settings[22] = previousPath;
-    LogManager.addLog(
-      LogLevel.error,
-      'DownloadMigration',
-      '切换下载根失败：设置写入异常（newRoot=${_logDownloadRootLabel(normalized)}）：$e',
-    );
-    if (context.mounted) {
-      _showSettingMessage(context, '下载目录不可用，已恢复原设置'.tl);
-    }
+  final previousPath = await _persistVerifiedDownloadRoot(
+    context,
+    normalized,
+    alreadyVerified: alreadyVerified,
+  );
+  if (previousPath == null) {
     return false;
   }
 
@@ -2728,6 +2897,38 @@ Future<bool> _activateDownloadRoot(
     return false;
   }
   return true;
+}
+
+/// 供「下载目录选择引导」页设置下载目录用。
+///
+/// 与设置页走同一条 [_activateDownloadRoot] 链路（含权限门禁、建目录、
+/// `.nomedia`、写 `settings[22]`、重开活动库、失败回滚）。**不要**在引导页
+/// 里自己写 `settings[22]`：那会绕过上述所有保护。
+Future<bool> applyDownloadRootFromGuide(BuildContext context, String path) =>
+    _activateDownloadRoot(context, path);
+
+/// 仅测试用：跑下载目录保存的「校验 → `.nomedia` → 写 settings[22]」阶段，
+/// 跳过活动库重开（宿主测试环境不需要 sqlite，也避免把全局下载库拖进单测）。
+///
+/// 返回写入前的旧路径；`null` = 校验未通过或设置写入失败（已回滚）。
+/// [isAndroid] 用来在桌面上覆盖「按 Android 处理」的门禁/建目录分支。
+@visibleForTesting
+Future<String?> debugPersistDownloadRootForTest(
+  BuildContext context,
+  String path, {
+  bool alreadyVerified = false,
+  bool? isAndroid,
+}) {
+  final normalized = normalizeDownloadDestinationPath(
+    path,
+    appPrivateRoot: _androidAppPrivateRoot(),
+  );
+  return _persistVerifiedDownloadRoot(
+    context,
+    normalized,
+    alreadyVerified: alreadyVerified,
+    debugIsAndroid: isAndroid,
+  );
 }
 
 /// 单测 seam：直接跑迁移 prelude（跳过目录可写探针，使用临时目录夹具）。
@@ -3997,13 +4198,44 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('导入用户数据'.tl),
-        content: Text(
-          '将导入设置、账号资料与登录凭据、历史记录与本地收藏。\n\n'
-                  '· 设置与账号：设置按导入规则覆盖或合并；'
-                  'R18 内置源开关按「本机已开或导入已开」合并，导入成功后立即生效；\n'
-                  '· 历史与本地收藏：**合并**，本应用已有的记录不会被删除。\n\n'
-                  '账号、凭据与部分运行状态仍需彻底关闭应用后重新打开才会完整加载。'
-              .tl,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '将导入设置、账号资料与登录凭据、历史记录与本地收藏。\n\n'
+              '· 设置与账号：设置按导入规则覆盖或合并；'
+              'R18 内置源开关按「本机已开或导入已开」合并，导入成功后立即生效；\n'
+              '· 历史与本地收藏：**合并**，本应用已有的记录不会被删除。\n\n'
+              '账号、凭据与部分运行状态仍需彻底关闭应用后重新打开才会完整加载。'
+                  .tl,
+            ),
+            const SizedBox(height: 4),
+            // 引导入口放在 content 底部而不是 actions 里：AlertDialog.actions
+            // 内部是 OverflowBar，窄屏放不下时会把 Row 换成 Column；此时往
+            // actions 里塞 Spacer / Expanded 会因无界高度直接抛布局异常。
+            // 放 content 里还能让入口与说明文字左对齐，且不挤占底部操作按钮。
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  minimumSize: const Size(0, 36),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.help_outline, size: 16),
+                label: Text('看不懂？进入引导'.tl),
+                onPressed: () {
+                  // 先关掉确认对话框，避免引导页返回时它还留在栈上。
+                  Navigator.of(ctx).pop(false);
+                  // ctx 属于即将卸载的对话框子树，入栈要用 State 的 context。
+                  Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => const ImportGuidePage(),
+                  ));
+                },
+              ),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -4025,9 +4257,9 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
               openInternalDirectoryBrowser;
       final path = await opener(
         context,
-        title: '选择要导入的 .picadata'.tl,
+        title: '选择要导入的数据包（.picadata / .venera）'.tl,
         purpose: DirectoryBrowserPurpose.pickFile,
-        fileExtensions: const <String>['picadata'],
+        fileExtensions: const <String>['picadata', 'venera'],
       );
       if (path == null || !mounted) {
         return;
@@ -4051,20 +4283,37 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
   }
 
   Future<void> _runImport(String path) async {
+    // 两种包的结构不同：`.picadata` 是本应用/原项目互通格式（设置会按规则
+    // 合并写回），`.venera` 是 venera 的导出包（**不导入设置**，且三张库表
+    // 需要转换后落库）。因此按扩展名分派到两个独立入口。
+    final isVenera = path.toLowerCase().endsWith('.venera');
     setState(() => _busy = true);
     try {
-      final result = await UserDataTransfer.import(path);
+      final result = isVenera
+          ? await UserDataTransfer.importVenera(path)
+          : await UserDataTransfer.import(path);
       if (!mounted) return;
       if (result.ok) {
-        // 221 已在导入归一化中按「本机已开 OR 导入已开」合并并写回；这里只补
-        // 即时刷新通知，覆盖显示类页面、来源列表监听者与 MaterialApp 外壳。
-        App.notifyDisplaySettingsChanged();
-        ComicSource.notifyAvailabilityChanged();
-        App.updater?.call();
-        await _showDetails('导入完成，设置已生效', result);
-        if (!mounted) return;
-        _showSettingMessage(
-            context, '导入已写入。R18 内置源开关已按合并规则生效；账号、凭据和登录状态请彻底关闭并重新打开应用后检查。');
+        if (isVenera) {
+          // venera 包不写设置，所以不广播显示设置变更；但收藏/历史/图片收藏
+          // 变了，仍需刷新来源可用性与应用级监听者。
+          ComicSource.notifyAvailabilityChanged();
+          App.updater?.call();
+          await _showDetails('导入完成', result);
+          if (!mounted) return;
+          _showSettingMessage(
+              context, '导入已写入。账号、凭据和登录状态请彻底关闭并重新打开应用后检查。');
+        } else {
+          // 221 已在导入归一化中按「本机已开 OR 导入已开」合并并写回；这里只补
+          // 即时刷新通知，覆盖显示类页面、来源列表监听者与 MaterialApp 外壳。
+          App.notifyDisplaySettingsChanged();
+          ComicSource.notifyAvailabilityChanged();
+          App.updater?.call();
+          await _showDetails('导入完成，设置已生效', result);
+          if (!mounted) return;
+          _showSettingMessage(
+              context, '导入已写入。R18 内置源开关已按合并规则生效；账号、凭据和登录状态请彻底关闭并重新打开应用后检查。');
+        }
       } else {
         await _showDetails('导入失败', result);
       }
@@ -4164,13 +4413,26 @@ class _UserDataTransferTilesState extends State<_UserDataTransferTiles> {
           subtitle: Text(
             switch (resolveUserDataImportMode()) {
               UserDataImportMode.internalFileBrowser =>
-                '从应用内选择 .picadata 文件（原项目导出的数据包或本应用备份）'.tl,
+                '从应用内选择 .picadata / .venera 数据包（原项目导出、本应用备份或 venera 导出）'.tl,
               UserDataImportMode.systemFilePicker =>
-                '从原项目导出的数据包或本应用的备份导入'.tl,
+                '从原项目导出的数据包、本应用的备份或 venera 导出包导入'.tl,
             },
           ),
           trailing: const Icon(Icons.arrow_right),
           onTap: _busy ? null : _import,
+        ),
+        // 70 号：导入指引入口。紧跟在导入 tile 之后，让「不知道从哪下手」
+        // 的用户可以先跟着引导走一遍，再回到上面的导入动作。
+        ListTile(
+          leading: const Icon(Icons.auto_awesome),
+          title: Text('导入指引'.tl),
+          subtitle: Text('不确定怎么导入？跟着走一遍'.tl),
+          trailing: const Icon(Icons.arrow_right),
+          onTap: _busy
+              ? null
+              : () => Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => const ImportGuidePage(),
+                  )),
         ),
       ],
     );
@@ -4192,6 +4454,14 @@ Widget buildUserDataTransferTilesForTest() => const _UserDataTransferTiles();
 /// `SettingsPage` 会拉起下载库与迁移面板等重 IO，不适合只为测一个 tile 整页挂载。
 @visibleForTesting
 Widget buildDownloadDirTileForTest() => const _DownloadDirTile();
+
+/// 仅测试用：把「原应用下载目录」tile 单独渲染出来。
+///
+/// 与 [buildDownloadDirTileForTest] 同做法：整页 `SettingsPage` 会拉起迁移面板
+/// 等重 IO；这里只挂一个 tile。用于断言它的路径对话框**不出现**「进入引导」
+/// 按钮（71 号 D3b 回归），以及点按「浏览」时 purpose 是只读来源。
+@visibleForTesting
+Widget buildOriginalDownloadDirTileForTest() => const _OriginalDownloadDirTile();
 
 /// 未完成的迁移入口。没有待续任务时整条不渲染。
 class _PendingDownloadMigrationTile extends StatefulWidget {
@@ -4341,6 +4611,12 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
   }
 
   Future<String?> _pickFolder() async {
+    // 桌面回退分支的可注入点：`FilePicker.platform` 是 `late` 字段，测试进程里
+    // 读 getter 会抛 `LateInitializationError`，必须绕开它注入。
+    final override = DownloadDirectoryBrowseOverride.fallbackPicker;
+    if (override != null) {
+      return override();
+    }
     try {
       return await FilePicker.platform.getDirectoryPath();
     } catch (_) {
@@ -4426,9 +4702,7 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
       builder: (ctx) => _DirectoryPathDialog(
         title: '设置本应用下载目录'.tl,
         hintText: isDesktop ? '为空表示使用App数据目录'.tl : '请输入下载目录路径'.tl,
-        helperText:
-            '提示：点按“浏览”调用系统目录选择；长按“浏览”打开内置文件夹浏览，支持安卓全部文件访问权限、Shizuku 授权或 Root 模式。'
-                .tl,
+        helperText: _appDownloadDirectoryHelperText.tl,
         controller: controller,
         initialPath: needsRepair ? normalizedConfigured : configuredPath,
         hasExistingDownloads: hasExistingDownloads,
@@ -4440,9 +4714,21 @@ class _DownloadDirTileState extends State<_DownloadDirTile> {
                 await _restoreDefaultDownloadPath();
               }
             : null,
+        // 71 号：左下角引导入口只在这一处显示（原应用目录 / Pixiv 目录不传）。
+        // 先关对话框再 push 引导页，避免对话框压在新页面之上。
+        onOpenGuide: () {
+          unawaited(openDownloadDirectoryGuidePage(ctx, context));
+        },
         onBrowse: () async {
-          final picked = await _pickFolder();
-          if (picked != null) {
+          // 点按：Android 走内置文件夹浏览器；桌面回退系统目录选择器。
+          final picked = await browseDownloadDirectory(
+            context,
+            title: '选择本应用下载目录'.tl,
+            purpose: DirectoryBrowserPurpose.downloadDestination,
+            initialPath: controller.text,
+            fallbackPicker: _pickFolder,
+          );
+          if (picked != null && ctx.mounted) {
             controller.text = picked;
           }
         },
@@ -4836,6 +5122,12 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
       originalDirUsageModeCopy;
 
   Future<String?> _pickFolder() async {
+    // 桌面回退分支的可注入点：`FilePicker.platform` 是 `late` 字段，测试进程里
+    // 读 getter 会抛 `LateInitializationError`，必须绕开它注入。
+    final override = DownloadDirectoryBrowseOverride.fallbackPicker;
+    if (override != null) {
+      return override();
+    }
     try {
       return await FilePicker.platform.getDirectoryPath();
     } catch (_) {
@@ -4986,8 +5278,10 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
       builder: (ctx) => _DirectoryPathDialog(
         title: '设置原应用下载目录'.tl,
         hintText: '请输入原应用下载目录路径'.tl,
+        // 这里只是扫描来源（只读）：点按同样走内置浏览器（桌面回退系统选择器），
+        // 但不会显示「进入引导」—— 引导讲的是本应用下载目录怎么选，语义错位。
         helperText:
-            '提示：点按“浏览”调用系统目录选择；长按“浏览”打开内置文件夹浏览，支持安卓全部文件访问权限、Shizuku 授权或 Root 模式。'
+            '提示：点按「浏览」打开内置文件夹浏览（桌面端为系统选择器），支持安卓全部文件访问权限、Shizuku 授权或 Root 模式。这里只读取原应用的数据，只用于扫描，不会写入。'
                 .tl,
         controller: controller,
         // 「原应用下载目录」只是扫描来源，不是本应用的下载目的地，
@@ -4997,8 +5291,16 @@ class _OriginalDownloadDirTileState extends State<_OriginalDownloadDirTile> {
         extraSectionBuilder: (_, setSectionState) =>
             _buildUsageModeSection(setSectionState),
         onBrowse: () async {
-          final picked = await _pickFolder();
-          if (picked != null) {
+          // 只读来源：purpose 必须是 readOnlySource，不能用 downloadDestination
+          // （后者会要求真实可写，语义错误）。
+          final picked = await browseDownloadDirectory(
+            context,
+            title: '选择原应用下载目录'.tl,
+            purpose: DirectoryBrowserPurpose.readOnlySource,
+            initialPath: controller.text,
+            fallbackPicker: _pickFolder,
+          );
+          if (picked != null && ctx.mounted) {
             controller.text = picked;
           }
         },

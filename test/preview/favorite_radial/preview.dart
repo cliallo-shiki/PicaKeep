@@ -117,6 +117,9 @@ class _FavoriteRadialDemoPageState extends State<_FavoriteRadialDemoPage> {
   ];
 
   bool _favorited = true;
+
+  /// 圆环上的按钮是否显示文字；默认只在中心盘显示标题。
+  bool _showItemLabels = false;
   RadialActionId? _lastChoice;
 
   String _labelOf(RadialActionId id) {
@@ -268,6 +271,28 @@ class _FavoriteRadialDemoPageState extends State<_FavoriteRadialDemoPage> {
                     color: cs.onPrimaryContainer.withValues(alpha: 0.78),
                     height: 1.35,
                   ),
+                ),
+                const SizedBox(height: 6),
+                // 文字开关：只影响圆环上是否显示标签，标题始终在中心盘。
+                Row(
+                  children: [
+                    Icon(Icons.label_outline,
+                        size: 16,
+                        color: cs.onPrimaryContainer.withValues(alpha: 0.7)),
+                    const SizedBox(width: 6),
+                    Text(
+                      '显示按钮文字',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: cs.onPrimaryContainer.withValues(alpha: 0.78),
+                      ),
+                    ),
+                    const Spacer(),
+                    Switch(
+                      value: _showItemLabels,
+                      onChanged: (value) =>
+                          setState(() => _showItemLabels = value),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -422,6 +447,7 @@ class _FavoriteRadialDemoPageState extends State<_FavoriteRadialDemoPage> {
       // 真实集成的形状：长按宿主包住收藏按钮。
       RadialActionMenuHost(
         actions: _actions,
+        showItemLabels: _showItemLabels,
         onSelected: _handleSelected,
         child: _DemoIconAction(
           icon: _favorited ? Icons.bookmark : Icons.bookmark_border,

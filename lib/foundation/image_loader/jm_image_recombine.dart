@@ -9,10 +9,14 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
+import 'package:picakeep/base.dart';
+import 'package:picakeep_image_engine/picakeep_image_engine.dart';
 
 import '../image_pipeline/image_work_scheduler.dart';
+import '../image_pipeline/jm_recombine_schedule_policy.dart';
 import '../jm_download_image_encoding.dart';
 import '../jm_recombine_memory.dart';
+import '../jm_recombine_schedule.dart';
 import '../log.dart';
 import 'jm_streaming_encoder.dart';
 import 'reader_image_limits.dart';
@@ -383,17 +387,57 @@ Future<int> _encodeToFileInWorker(_DecodedJm data, int segments,
     }, debugName: 'JmRecombineFile');
 
 class JmRecombine {
-  // Reserve the entire per-job ceiling before even creating ImmutableBuffer.
-  // Readers and downloads share this lane, so parallel callers cannot decode
-  // several full rasters while the old encoder queue processes just one.
-  // The budget is the maximum configurable tier (256 MiB), while admission and
-  // each submit use the selected tier (056): a 192/256 job must not be rejected
-  // here with ImageWorkBudgetExceeded before the real admission runs.
-  static final _scheduler = ImageWorkScheduler(
-      maxConcurrent: 1,
-      maxExecutionPending: 8,
-      memoryBudgetBytes: maximumJmRecombineMemoryBytes);
+  /// 阅读与下载共用的执行槽（方案 A）。
+  ///
+  /// ## 为什么从「固定 1 路串行」改成策略驱动
+  ///
+  /// 旧实现对每个任务预占**整个档位**（128/256 MiB），256 MiB 预算只够 1 张，
+  /// 叠加 `maxConcurrent = 1` 就彻底串行：实测单张 386 ms，26 张约 10 秒。
+  /// 现在每个任务只预占 [JmRecombineSchedulePolicy.perImageWorkingBytes]（128 MiB），
+  /// 并发与预算由 [JmRecombineSchedulePolicy] 算出后交给调度器。
+  ///
+  /// ## 为什么是可变静态 + 重建
+  ///
+  /// 并发上限与预算是 `ImageWorkScheduler` 的 **final** 字段（公共设施，不改），
+  /// 所以策略变更只能重建实例。重建时**进行中的任务不受影响**：旧实例继续把它
+  /// 手上的任务跑完，它自己的预算也随任务结束归还；新任务落到新实例。
+  /// 代价是切换策略那一段里可能短暂多占一份预算（旧实例的活跃任务 + 新实例的），
+  /// 这是「不改公共调度器」能拿到的最小代价。
+  ///
+  /// ## 为什么下载真正跑的时候不再重建（重要）
+  ///
+  /// [setDownloadActive] 的语义是「让阅读侧让出配额」，但 `maxConcurrent` 是
+  /// 实例级字段、分不清阅读与下载。下载在跑时重建实例并把并发减半，会把**下载
+  /// 自己的**并发也砍掉一半，于是下载变慢 → 更长时间保持活跃 → 一直不放回，
+  /// 死锁成「下载永远不会全速」。所以：下载开始时**不缩小**并发，只记下状态并
+  /// 压低后续新实例的预算上限（给已经临时多开的那一路留空间）；下载结束时
+  /// 再按策略重建，把并发恢复到满速。阅读侧的「减半」由
+  /// [JmRecombineSchedulePolicy.resolveConcurrency] 中 `isReading + downloadActive`
+  /// 的规则提供，供只关心阅读侧并发的调用方（设置页预测、未来的分车道）使用。
+  static JmRecombineSchedulePolicy _policy =
+      const JmRecombineSchedulePolicy();
+  static bool _downloadActive = false;
+  static bool _rebuilding = false;
+  static ImageWorkScheduler _scheduler = _buildScheduler(_policy, false);
+  static ImageWorkScheduler? _detachedScheduler;
   static int _sequence = 0;
+
+  /// 同一时刻最多保留几代「已被替换、但可能还有任务在跑」的调度器。
+  ///
+  /// 旧实例不会被立刻丢弃：进行中的任务必须跑完、其预占也必须归还。但若用户
+  /// 连续切换设置，无上限地保留会让每一代都带着自己的预算、叠加后反而超过
+  /// 内存上限。超过上限时丢掉**最早**的一代：那一代手上若还有任务，它的预算与
+  /// 活跃计数就不再计入观察视图（见 [schedulerGenerationCountForTesting]），
+  /// 但任务本身仍会正常结束。
+  static const _maximumDetachedSchedulers = 3;
+  static final _detached = <ImageWorkScheduler>[];
+
+  /// 单次重组最多再重试几次（固定两次 = 首次失败后最多再试 2 次）。
+  ///
+  /// 为什么固定两次：重组失败几乎都是解码/编码的瞬时抖动，重试一次能救回
+  /// 绝大多数；连续两次都失败说明是确定性拒绝（尺寸、动画、预算），再多试只是
+  /// 白烧 CPU。取消与预算拒绝**不重试**（重跑结果一样，且会拖延取消响应）。
+  static const _retryLimit = 2;
 
   /// Test-only phase gates do not replace the production decoder/encoder.
   static Future<void> Function(JmRecombineStage, int)? stageHookForTesting;
@@ -401,13 +445,227 @@ class JmRecombine {
   /// Test-only signal fired after the file worker is launched but before its
   /// output is awaited. Production leaves this null.
   static Future<void> Function()? fileEncodeStartedForTesting;
-  static int get activeCountForTesting => _scheduler.activeCount;
-  static int get reservedBytesForTesting => _scheduler.reservedBytes;
-  static int get pendingCountForTesting => _scheduler.pendingCount;
+
+  static int get activeCountForTesting =>
+      _scheduler.activeCount + (_detachedScheduler?.activeCount ?? 0);
+  static int get reservedBytesForTesting =>
+      _scheduler.reservedBytes + (_detachedScheduler?.reservedBytes ?? 0);
+  static int get pendingCountForTesting =>
+      _scheduler.pendingCount + (_detachedScheduler?.pendingCount ?? 0);
   static int get memoryBudgetBytesForTesting => _scheduler.memoryBudgetBytes;
+
+  /// 测试用：当前调度器实例的并发上限（策略重建后应立刻反映新值）。
+  static int get maxConcurrentForTesting => _scheduler.maxConcurrent;
+
+  /// 测试用：当前仍被引用（可能还有任务在跑）的调度器代数。
+  static int get schedulerGenerationCountForTesting => _detached.length + 1;
+
+  /// 把设置槽里的策略 **同步**到调度器（幂等，策略没变就不重建）。
+  ///
+  /// 为什么单独给一个「读 appdata」的入口而不让调用方自己 `read` 再 `apply`：
+  /// 接线点有三处（冷启动读设置 / 每次设置写回 / 设置页保存），任何一处漏了
+  /// 「读」都可能把脏值带进预算。抽成一个函数后，接线点只负责调用它。
+  ///
+  /// 为什么只能由 UI/设置层调用、不能由本文件内部主动调：本文件刻意不 import
+  /// `base.dart`，保持图片加载层对全局应用的依赖是「可选注入」而不是硬编码
+  /// （测试与 headless 路径不该被迫建立 Appdata）。
+  static void syncSchedulePolicyFromSettings() =>
+      applySchedulePolicy(readJmRecombineSchedulePolicy(appdata.settings));
+
+  /// 测试用：覆盖原生可用内存读数（`null` = 走真实
+  /// [PicakeepImageEngine.availableMemoryBytes]）。
+  ///
+  /// 为什么需要：单元测试跑在不支持原生的宿主上，读数恒为 0，否则永远只能
+  /// 测到「原生不可用」这一条分支。
+  static int? availableMemoryBytesForTesting;
+
+  /// 实测到的系统可用内存；原生不可用（Linux / 引擎未加载）时为 0。
+  static int get availableMemoryBytes => availableMemoryBytesForTesting ??
+      (PicakeepImageEngine.isAvailable
+          ? PicakeepImageEngine.availableMemoryBytes
+          : 0);
+
+  /// 当前生效的策略（只读，供诊断与测试）。
+  static JmRecombineSchedulePolicy get schedulePolicy => _policy;
+
+  /// 当前是否已标记下载活跃。
+  static bool get downloadActive => _downloadActive;
+
+  /// 按策略构建一个调度器实例。
+  ///
+  /// [downloadActive] 由调用方显式传入而不是读静态字段：重建时要能区分
+  /// 「按下载结束后的状态建」与「按当前状态建」，读字段会让顺序变得隐晦。
+  ///
+  /// 这里的并发**永远是阅读侧视角**（`isReading: true`）：本调度器是阅读与下载
+  /// 共用的池（方案 A），而 `maxConcurrent` 是实例级、分不清调用方是谁。
+  /// 「下载活跃时阅读让路」因此不能靠压实例并发来实现——那样会连下载自己的
+  /// 并发一起砍半，形成「下载变慢 → 活跃期更长 → 永不恢复」的死锁。真正的让路
+  /// 形态见 [setDownloadActive]。
+  static ImageWorkScheduler _buildScheduler(
+      JmRecombineSchedulePolicy policy, bool downloadActive) {
+    final available = availableMemoryBytes;
+    final concurrency = policy.resolveConcurrency(
+      availableMemoryBytes: available,
+      isReading: true,
+      downloadActive: downloadActive,
+    );
+    final budget =
+        policy.resolveMemoryBudgetBytes(availableMemoryBytes: available);
+    final scheduler = ImageWorkScheduler(
+      maxConcurrent: concurrency,
+      // 排队上限保持 8：JM 页下载并发被夹在 7 以内（`_jmMaximumConcurrentDownloadPages`），
+      // 留 1 个余量给阅读侧，避免 16 页突发时第 9 页拿到 `ImageWorkQueueExceeded`。
+      maxExecutionPending: 8,
+      memoryBudgetBytes: budget,
+    );
+    // 只在真有变化时记一行：`readSettings` 会在每次写回时重入 [_syncSchedule]，
+    // 每帧都刷日志只会把有用的信息淹掉。
+    final signature =
+        '${policy.mode.value}/$concurrency/$budget/$downloadActive/$available';
+    if (signature != _lastBuildSignature) {
+      _lastBuildSignature = signature;
+      Log.info(
+          'JmRecombineSchedule',
+          jsonEncode(<String, Object>{
+            'mode': policy.mode.value,
+            'maxConcurrent': concurrency,
+            'budgetMiB': budget >> 20,
+            'availableMiB': available > 0 ? available >> 20 : 0,
+            'downloadActive': downloadActive,
+          }));
+    }
+    return scheduler;
+  }
+
+  static String? _lastBuildSignature;
+
+  /// 应用新的调度策略（设置变更时调用）。
+  ///
+  /// 进行中的任务不受影响（见 [_scheduler] 的注释）。本方法幂等：策略没变
+  /// 就不重建，避免每帧/每次读设置都换实例。
+  static void applySchedulePolicy(JmRecombineSchedulePolicy policy) {
+    if (policy == _policy) return;
+    _policy = policy;
+    _replaceScheduler();
+  }
+
+  /// 标记 JM 下载任务的开始 / 结束。
+  ///
+  /// 语义见 [_scheduler] 的注释：**开始时把并发收回到「下载侧视角」的满速**
+  /// （不缩小），只让后续新实例按 `downloadActive` 压预算上限，给已经临时多开
+  /// 的那一路留空间；**结束时按策略重建**，把阅读侧配额放回满速。
+  ///
+  /// 为什么不是「下载开始就减半」：调度器的 `maxConcurrent` 是实例级的，
+  /// 阅读与下载共用一个池，分不清是谁占的槽。若在下载活跃时直接把实例并发减半，
+  /// 减掉的那一半里**有下载自己的份**——下载变慢 → 活跃期更长 → 一直不恢复，
+  /// 最终死锁成「下载永远跑不满」。真正的「阅读让路」由
+  /// [JmRecombineSchedulePolicy.resolveConcurrency] 的 `isReading + downloadActive`
+  /// 规则提供，供只关心阅读侧并发的调用方使用。重复调用幂等。
+  static void setDownloadActive(bool active) {
+    if (_downloadActive == active) return;
+    _downloadActive = active;
+    _replaceScheduler();
+  }
+
+  /// 用当前 [_policy] 与 [_downloadActive] 重建实例，并把旧实例挂到
+  /// [_detached]，等它把手上的任务跑完（见 [_maximumDetachedSchedulers]）。
+  ///
+  /// 旧实例**从不被取消**。重建每发生一次，旧实例手上的任务与预占就被并入一次
+  /// 观察视图（[activeCountForTesting] 等取「当前实例 + 上一代」之和），
+  /// 否则切换设置那一刻已经跑着的任务会从计数器里"消失"，测试再也看不见泄漏。
+  static void _replaceScheduler() {
+    if (_rebuilding) return;
+    _rebuilding = true;
+    try {
+      _detached.add(_scheduler);
+      while (_detached.length > _maximumDetachedSchedulers) {
+        _detached.removeAt(0);
+      }
+      _detachedScheduler = _detached.isEmpty ? null : _detached.last;
+      _scheduler = _buildScheduler(_policy, _downloadActive);
+    } finally {
+      _rebuilding = false;
+    }
+  }
+
+  /// 测试用：强制按当前策略与可用内存读数重建调度器。
+  ///
+  /// `applySchedulePolicy` 是幂等的（策略没变就不重建），但测试经常需要「先改
+  /// 可用内存读数、再沿用同一份策略重建」——幂等保护会把这种重建吃掉。
+  static void rebuildSchedulerForTesting() => _replaceScheduler();
+
+  /// 测试用：把策略、下载状态与调度器恢复到默认。
+  ///
+  /// 只在没有任务在跑时重置当前实例；有任务时**保留**它，否则测试里的预占
+  /// 断言会读到 0 而掩盖泄漏。空闲的旧实例直接从观察视图里摘掉。
+  static void resetScheduleForTesting() {
+    availableMemoryBytesForTesting = null;
+    _policy = const JmRecombineSchedulePolicy();
+    _downloadActive = false;
+    if (!_detachedSchedulerBusy(_scheduler)) {
+      _scheduler = _buildScheduler(_policy, false);
+    }
+    _detached.removeWhere((scheduler) => !_detachedSchedulerBusy(scheduler));
+    _detachedScheduler = _detached.isEmpty ? null : _detached.last;
+  }
 
   static Future<void> _stage(JmRecombineStage stage, int estimate) async {
     await stageHookForTesting?.call(stage, estimate);
+  }
+
+  /// 这一代调度器手上还有没有活（任务或排队）。
+  static bool _detachedSchedulerBusy(ImageWorkScheduler scheduler) =>
+      scheduler.activeCount > 0 || scheduler.pendingCount > 0;
+
+  /// 提交一次重组任务并等待结果。
+  ///
+  /// 为什么把 submit 抽成独立方法：重试需要**每次都重新 submit**（新的 ticket、
+  /// 新的预占），而取消绑定（`_JmAbortBinding`）必须在每次尝试里各自释放，
+  /// 内联进两处调用会让「重试」和「取消」的时序纠缠在一起。
+  static Future<T> _runScheduled<T>({
+    required String keyPrefix,
+    required Future<T> Function(ImageWorkCancellation) run,
+    required StreamImageAbortSignal? abortSignal,
+  }) {
+    final ticket = _scheduler.submit<T>(
+        key: '$keyPrefix-${_sequence++}',
+        priority: ImageWorkPriority.visible,
+        // 单张预热额度：**不是**整个档位（见 perImageWorkingBytes 的注释）。
+        estimatedBytes: JmRecombineSchedulePolicy.perImageWorkingBytes,
+        run: run);
+    final abortBinding =
+        abortSignal == null ? null : _JmAbortBinding(ticket.cancel);
+    if (abortSignal != null) {
+      unawaited(abortSignal.aborted.then(abortBinding!.onAborted));
+    }
+    return ticket.future.whenComplete(() => abortBinding?.release());
+  }
+
+  /// 带固定重试地执行一次调度任务。
+  ///
+  /// **不重试**的两类：`ImageWorkCancelled`（用户/系统已放弃，重试只会拖慢取消，
+  /// 且下一个任务本来就该跑）与 `ImageWorkBudgetExceeded`（重跑同样装不下，
+  /// 是确定性拒绝）。另外 `abortSignal` 已取消时也不再重试。
+  static Future<T> _withRetry<T>(
+      Future<T> Function() body, StreamImageAbortSignal? abortSignal) async {
+    for (var attempt = 0;; attempt++) {
+      try {
+        return await body();
+      } catch (error) {
+        if (error is ImageWorkCancelled ||
+            error is ImageWorkBudgetExceeded ||
+            abortSignal?.isAborted == true) {
+          rethrow;
+        }
+        if (attempt >= _retryLimit) rethrow;
+        Log.warning(
+            'JmRecombine',
+            '拼图还原失败，重试 ${attempt + 1}/$_retryLimit：${error.runtimeType}');
+        // 线性退避：瞬时抖动（解码器瞬间内存压力、worker isolate 启动竞争）
+        // 不会在 0 ms 内自愈，给一点喘息时间比立刻重排到队尾更有效。
+        await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+      }
+    }
   }
 
   static Future<({Uint8List bytes, String extension})> recombine(
@@ -432,55 +690,46 @@ class JmRecombine {
           ceilingBytes: maximumWorkingBytes);
       await _stage(JmRecombineStage.queued, maximumWorkingBytes);
       if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
-      final ticket = _scheduler.submit<({Uint8List bytes, String extension})>(
-          key: 'jm-recombine-${_sequence++}',
-          priority: ImageWorkPriority.visible,
-          estimatedBytes: maximumWorkingBytes,
-          run: (cancellation) async {
-            cancellation.throwIfCancelled();
-            final decoded = await _decodeToRgba(
-                imgData, encoding, false, cancellation,
-                ceilingBytes: maximumWorkingBytes);
-            cancellation.throwIfCancelled();
-            await _stage(
-                JmRecombineStage.encoding, decoded.estimatedWorkingBytes);
-            cancellation.throwIfCancelled();
-            Uint8List bytes;
-            try {
-              bytes = await _encodeInWorker(decoded, segments, encoding);
-            } on JmStreamingEncoderLimit {
-              throw JmRecombineLimit('jm-recombine-output-budget',
-                  encodedBytes: imgData.length,
-                  width: decoded.width,
-                  height: decoded.height,
-                  estimatedWorkingBytes: decoded.estimatedWorkingBytes,
-                  limitStage: 'encode',
-                  encoding: encoding,
-                  ceilingBytes: maximumWorkingBytes);
-            }
-            cancellation.throwIfCancelled();
-            _logJmRecombineMemory(
-                completed: true,
-                encoding: encoding,
-                ceiling: maximumWorkingBytes,
-                estimate: decoded.estimatedWorkingBytes,
-                rssAfterReadback: decoded.rssAfterReadback,
-                rssAfterEncode: ProcessInfo.currentRss);
-            await _stage(
-                JmRecombineStage.completed, decoded.estimatedWorkingBytes);
-            cancellation.throwIfCancelled();
-            return (bytes: bytes, extension: _jmExtension(encoding));
-          });
-      final abortBinding =
-          abortSignal == null ? null : _JmAbortBinding(ticket.cancel);
-      if (abortSignal != null) {
-        unawaited(abortSignal.aborted.then(abortBinding!.onAborted));
-      }
-      try {
-        return await ticket.future;
-      } finally {
-        abortBinding?.release();
-      }
+      return await _withRetry(
+          () => _runScheduled<({Uint8List bytes, String extension})>(
+              keyPrefix: 'jm-recombine',
+              abortSignal: abortSignal,
+              run: (cancellation) async {
+                cancellation.throwIfCancelled();
+                final decoded = await _decodeToRgba(
+                    imgData, encoding, false, cancellation,
+                    ceilingBytes: maximumWorkingBytes);
+                cancellation.throwIfCancelled();
+                await _stage(
+                    JmRecombineStage.encoding, decoded.estimatedWorkingBytes);
+                cancellation.throwIfCancelled();
+                Uint8List bytes;
+                try {
+                  bytes = await _encodeInWorker(decoded, segments, encoding);
+                } on JmStreamingEncoderLimit {
+                  throw JmRecombineLimit('jm-recombine-output-budget',
+                      encodedBytes: imgData.length,
+                      width: decoded.width,
+                      height: decoded.height,
+                      estimatedWorkingBytes: decoded.estimatedWorkingBytes,
+                      limitStage: 'encode',
+                      encoding: encoding,
+                      ceilingBytes: maximumWorkingBytes);
+                }
+                cancellation.throwIfCancelled();
+                _logJmRecombineMemory(
+                    completed: true,
+                    encoding: encoding,
+                    ceiling: maximumWorkingBytes,
+                    estimate: decoded.estimatedWorkingBytes,
+                    rssAfterReadback: decoded.rssAfterReadback,
+                    rssAfterEncode: ProcessInfo.currentRss);
+                await _stage(
+                    JmRecombineStage.completed, decoded.estimatedWorkingBytes);
+                cancellation.throwIfCancelled();
+                return (bytes: bytes, extension: _jmExtension(encoding));
+              }),
+          abortSignal);
     } on JmRecombineLimit catch (error) {
       _logJmRecombineMemory(
           completed: false,
@@ -561,65 +810,56 @@ class JmRecombine {
           ceilingBytes: maximumWorkingBytes);
       await _stage(JmRecombineStage.queued, maximumWorkingBytes);
       if (abortSignal?.isAborted == true) throw const ImageWorkCancelled();
-      final ticket = _scheduler.submit<({int length, String extension})>(
-          key: 'jm-recombine-file-${_sequence++}',
-          priority: ImageWorkPriority.visible,
-          estimatedBytes: maximumWorkingBytes,
-          run: (cancellation) async {
-            started = true;
-            try {
-              cancellation.throwIfCancelled();
-              final decoded = await _decodeToRgba(
-                  imgData, encoding, true, cancellation,
-                  ceilingBytes: maximumWorkingBytes);
-              cancellation.throwIfCancelled();
-              await _stage(
-                  JmRecombineStage.encoding, decoded.estimatedWorkingBytes);
-              cancellation.throwIfCancelled();
-              int length;
-              final encodingFuture = _encodeToFileInWorker(
-                  decoded, segments, encoding, stagingPath);
-              // Deterministic window for the cancellation test: the worker is
-              // already running, but its staging writes are not awaited yet.
-              await fileEncodeStartedForTesting?.call();
-              try {
-                length = await encodingFuture;
-              } on JmStreamingEncoderLimit {
-                throw JmRecombineLimit('jm-recombine-output-budget',
-                    encodedBytes: imgData.length,
-                    width: decoded.width,
-                    height: decoded.height,
-                    estimatedWorkingBytes: decoded.estimatedWorkingBytes,
-                    limitStage: 'encode',
-                    encoding: encoding,
-                    ceilingBytes: maximumWorkingBytes);
-              }
-              cancellation.throwIfCancelled();
-              _logJmRecombineMemory(
-                  completed: true,
-                  encoding: encoding,
-                  ceiling: maximumWorkingBytes,
-                  estimate: decoded.estimatedWorkingBytes,
-                  rssAfterReadback: decoded.rssAfterReadback,
-                  rssAfterEncode: ProcessInfo.currentRss);
-              await _stage(
-                  JmRecombineStage.completed, decoded.estimatedWorkingBytes);
-              cancellation.throwIfCancelled();
-              return (length: length, extension: _jmExtension(encoding));
-            } finally {
-              if (!settled.isCompleted) settled.complete();
-            }
-          });
-      final abortBinding =
-          abortSignal == null ? null : _JmAbortBinding(ticket.cancel);
-      if (abortSignal != null) {
-        unawaited(abortSignal.aborted.then(abortBinding!.onAborted));
-      }
-      try {
-        return await ticket.future;
-      } finally {
-        abortBinding?.release();
-      }
+      return await _withRetry(
+          () => _runScheduled<({int length, String extension})>(
+              keyPrefix: 'jm-recombine-file',
+              abortSignal: abortSignal,
+              run: (cancellation) async {
+                started = true;
+                try {
+                  cancellation.throwIfCancelled();
+                  final decoded = await _decodeToRgba(
+                      imgData, encoding, true, cancellation,
+                      ceilingBytes: maximumWorkingBytes);
+                  cancellation.throwIfCancelled();
+                  await _stage(JmRecombineStage.encoding,
+                      decoded.estimatedWorkingBytes);
+                  cancellation.throwIfCancelled();
+                  int length;
+                  final encodingFuture = _encodeToFileInWorker(
+                      decoded, segments, encoding, stagingPath);
+                  // Deterministic window for the cancellation test: the worker is
+                  // already running, but its staging writes are not awaited yet.
+                  await fileEncodeStartedForTesting?.call();
+                  try {
+                    length = await encodingFuture;
+                  } on JmStreamingEncoderLimit {
+                    throw JmRecombineLimit('jm-recombine-output-budget',
+                        encodedBytes: imgData.length,
+                        width: decoded.width,
+                        height: decoded.height,
+                        estimatedWorkingBytes: decoded.estimatedWorkingBytes,
+                        limitStage: 'encode',
+                        encoding: encoding,
+                        ceilingBytes: maximumWorkingBytes);
+                  }
+                  cancellation.throwIfCancelled();
+                  _logJmRecombineMemory(
+                      completed: true,
+                      encoding: encoding,
+                      ceiling: maximumWorkingBytes,
+                      estimate: decoded.estimatedWorkingBytes,
+                      rssAfterReadback: decoded.rssAfterReadback,
+                      rssAfterEncode: ProcessInfo.currentRss);
+                  await _stage(JmRecombineStage.completed,
+                      decoded.estimatedWorkingBytes);
+                  cancellation.throwIfCancelled();
+                  return (length: length, extension: _jmExtension(encoding));
+                } finally {
+                  if (!settled.isCompleted) settled.complete();
+                }
+              }),
+          abortSignal);
     } on JmRecombineLimit catch (error) {
       await settleAndClean();
       _logJmRecombineMemory(

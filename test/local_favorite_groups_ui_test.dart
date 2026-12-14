@@ -41,6 +41,8 @@ import 'package:picakeep/pages/favorites/favorite_group_folder_tile.dart';
 import 'package:picakeep/pages/favorites/favorite_group_pager.dart';
 import 'package:picakeep/pages/favorites/favorite_group_tab_strip.dart';
 import 'package:picakeep/pages/favorites/main_favorites_page.dart';
+import 'package:picakeep/pages/favorites/network_sources_reorder_list.dart';
+import 'package:picakeep/pages/favorites/network_sources_toggle_fab.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqlite3/sqlite3.dart' as sql;
@@ -1649,6 +1651,67 @@ void main() {
                   .join(',') !=
               before.join(','),
           reason: '系统返回必须把拖动后的收藏夹顺序交回并持久化');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('分组 chip 点击收起网络源展开态并同时切组', (tester) async {
+      // 81 号计划：展开态下**点分组 chip 行里的任意一个 chip**要恢复收起态，
+      // 且收起与切组**同时生效**（用户原话："点击下面的本地收藏夹分组也可以
+      // 恢复相当于点击按钮"）。只收起不切组会让人以为点了没反应。
+      //
+      // 注意：展开态下 chip 行整段不在树里（设计如此），所以真实可达的操作序列
+      // 是"展开 → 收起（点按钮或 chip）→ 停在该组"。本用例分两段验：
+      // ① 展开/收起两态本身（操作区在不在树里）；
+      // ② **同一个回调**（`_selectGroup`）在收起态点 chip 时真的切了组 ——
+      //    页面把"收起展开态 + 切组"写在同一个 `setState` 里，所以只要证明
+      //    切组走的是这条路径，展开态就必然被清掉。
+      final targetGroupId =
+          await realIo(tester, () => service.createGroup('展开态切组目标'));
+      await launch(tester);
+      final targetName =
+          service.snapshot.groupById(targetGroupId)!.displayName;
+
+      // ① 展开态：网络源列表在、操作区与分组 chip 行都不在树里。
+      final fab = find.byKey(networkSourcesToggleFabKey);
+      expect(fab, findsOneWidget, reason: '收藏页必须有网络源展开按钮');
+      await tester.tap(fab);
+      // 等抽屉动画 + `ReorderableBuilder` 首帧登记（不能用 pumpAndSettle：
+      // 组快照未就绪时的加载指示器会让它一直等）。
+      await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.byType(NetworkSourcesReorderList), findsOneWidget,
+          reason: '点按钮后必须出现铺满的网络源列表');
+      expect(find.byType(FavoritesActionRow), findsNothing,
+          reason: '展开态操作区必须整段移出树（不是被滚走）');
+      expect(find.byType(FavoriteGroupTabStrip), findsNothing,
+          reason: '展开态分组 chip 行必须整段移出树');
+
+      // ② 收起后再点目标组 chip：必须切到该组（它的空态出现），且仍是收起态。
+      await tester.tap(fab);
+      await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.byType(FavoritesActionRow), findsOneWidget,
+          reason: '收起后操作区必须回来');
+
+      final tab = find.descendant(
+        of: find.byType(FavoriteGroupTabStrip),
+        matching: find.text(targetName),
+      );
+      expect(tab, findsOneWidget, reason: '目标组 chip 必须存在');
+      await tester.tap(tab);
+      await tester.pump();
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      // 目标组是空组 ⇒ 空态出现，说明真的切过去了（顶栏组名也会变）。
+      expect(find.byType(FavoriteGroupEmptyState), findsOneWidget,
+          reason: '点 chip 必须真的切到目标组（空组显示空态）');
+      expect(find.byType(NetworkSourcesReorderList), findsNothing,
+          reason: '切组之后必须仍处于收起态');
       expect(tester.takeException(), isNull);
     });
 

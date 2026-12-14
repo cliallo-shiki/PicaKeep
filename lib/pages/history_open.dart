@@ -26,8 +26,10 @@ import 'package:collection/collection.dart' show IterableExtension;
 
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
 import 'package:picakeep/foundation/declarative_identity.dart';
 import 'package:picakeep/foundation/download.dart';
 import 'package:picakeep/foundation/download_model.dart';
@@ -214,7 +216,10 @@ HistoryOpenTarget decideHistoryOpenTarget(
     return const HistoryOpenUnavailable('历史记录缺少作品标识，无法打开');
   }
 
-  final source = comicSourceForHistory(item);
+  // JS 源与声明式并列：上面几条都查不到时才走这里，既有分支行为不变。
+  final jsKey = _jsSourceKeyForHistory(item);
+  final source = comicSourceForHistory(item) ??
+      (jsKey == null ? null : ComicSource.find(jsKey));
   if (source == null) {
     return const HistoryOpenUnavailable('未找到该漫画的在线来源，无法打开');
   }
@@ -265,6 +270,46 @@ HistoryOpenTarget _decideDeclarative(
     runtime.definition.key,
     DeclarativeComicPage(runtime, declared.comicId),
   );
+}
+
+/// JS 源历史行的来源反查；内置/自定义源都查不到时才调用。
+///
+/// 自定义源（含 JS 源）的历史 type 是 `sourceKey.hashCode`
+/// （`read_history_helper.dart` 的 `_historyTypeForDownload`，其中
+/// `CustomDownloadedItem.sourceKey` 对 JS 源是**裸 key**，如 `wnacg`），所以这里
+/// 要同时认三种形态：裸 key、`custom_<key>`、`custom_js_<key>`——统一交给
+/// [ComicSourceTypeRegistry]，页面层不自己维护哈希形态。
+///
+/// 两轮查找，顺序有意义：
+/// 1. 注册表反查（兼容所有落库形态）；
+/// 2. 逐源比对 `'custom_js_<key>'.hashCode`（老行为）。
+///
+/// 不能只用第 1 轮：`JsSources.load()` 完成前索引为空，注册表会返回 null，此时
+/// 逐源比对仍能命中（它只看已注册源本身，不依赖索引）。
+///
+/// 未装载（未注册）的已卸源返回 null，照旧给「未找到来源」。
+String? _jsSourceKeyForHistory(History item) {
+  // 历史侧与收藏侧枚举值不同，必须用 history domain（见 registry 头注释）。
+  final declared = ComicSourceTypeRegistry.sourceKeyOf(
+      SourceTypeDomain.history, item.type.value);
+  if (declared != null) {
+    final wanted = ComicSourceTypeRegistry.normalizeSourceKey(
+        jsKeyOfSourceKey(declared) ?? declared);
+    for (final source in ComicSource.sources) {
+      final key = source.key;
+      if (!isJsSourceKey(key)) continue;
+      final bare = ComicSourceTypeRegistry.normalizeSourceKey(
+          jsKeyOfSourceKey(key) ?? key);
+      if (bare == wanted) return key;
+    }
+  }
+  for (final source in ComicSource.sources) {
+    final key = source.key;
+    if (isJsSourceKey(key) && HistoryType(key.hashCode) == item.type) {
+      return key;
+    }
+  }
+  return null;
 }
 
 /// 052：按设置档位与 044 的目标，决定"怎么去"。

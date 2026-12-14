@@ -1,7 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/animated_segmented_control.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
+import 'package:picakeep/network/eh_network/eh_igneous.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
+import 'package:picakeep/network/eh_network/eh_site.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/tools/translations.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 
@@ -34,10 +39,17 @@ class EhLoginPage extends StatefulWidget {
     super.key,
     this.webviewFactory = createAccountLoginWebview,
     this.submitCredentials,
+    this.igneousFetcher,
   });
 
   final AccountLoginWebviewFactory webviewFactory;
   final AccountLoginSubmit? submitCredentials;
+
+  /// 测试注入用：替代默认的 `EhNetwork().fetchIgneous()`，避免用例走真实
+  /// 网络。生产代码传 null（默认即 null，注入入口只有 [EhLoginPage] 的构造
+  /// 参数——`AccountConfig.onLogin` 只做导航，从那里注入是死字段）。
+  @visibleForTesting
+  final IgneousFetcher? igneousFetcher;
 
   @override
   State<EhLoginPage> createState() => _EhLoginPageState();
@@ -52,6 +64,7 @@ class _EhLoginPageState extends AccountCookieLoginState<EhLoginPage> {
   final _starController = TextEditingController();
   final _pasteController = TextEditingController();
   bool _showPaste = false;
+  bool _saving = false;
 
   @override
   void dispose() {
@@ -84,6 +97,26 @@ class _EhLoginPageState extends AccountCookieLoginState<EhLoginPage> {
     });
   }
 
+  Future<void> _onSiteChanged(String value) async {
+    final normalized = value == '0' ? '0' : '1';
+    // 归一化只此一处：settings 是位置寻址数组，越界读不到值，按"非 '0' 即里站"取。
+    final settingsValue = appdata.settings.length > 20 ? appdata.settings[20] : '0';
+    final current = ehPublicSiteSelected(settingsValue) ? '0' : '1';
+    if (normalized == current || _saving) return;
+    setState(() => _saving = true);
+    try {
+      await ComicSourcePreferences.save({20: normalized}, sourceKey: 'ehentai');
+      if (mounted) setState(() {}); // 协调器已就地发布 settings[20]，重画选中档
+    } catch (_) {
+      if (mounted) {
+        setState(() {}); // 协调器已撤销本补丁，回到原档位
+        _showMessage('站点设置保存失败，请重试'.tl);
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   void _loginManually() {
     if (_idController.text.trim().isEmpty ||
         _hashController.text.trim().isEmpty) {
@@ -109,17 +142,40 @@ class _EhLoginPageState extends AccountCookieLoginState<EhLoginPage> {
         url: 'https://forums.e-hentai.org/index.php?act=Login&CODE=00',
         factory: widget.webviewFactory,
         submit: widget.submitCredentials ?? _submit,
+        igneousFetcher: _fetchIgneous,
       ));
 
+  /// 统一的 igneous 获取入口：手填与 Webview 两条路径共用，不要各写一份。
+  ///
+  /// 显式判空而不是 `widget.igneousFetcher ?? () => ...`——后者会被解析成
+  /// `(widget.igneousFetcher ?? ()) => ...`，编译不过。
+  Future<Res<bool>> _fetchIgneous() {
+    final fetcher = widget.igneousFetcher;
+    return fetcher != null ? fetcher() : EhNetwork().fetchIgneous();
+  }
+
+  /// 登录提交：合并 jar 中已有的 igneous 后双域落库，再 best-effort 取一次。
+  ///
+  /// 候选（手填 / Webview 抓取）通常不带 igneous，而 [persistAccountCookies]
+  /// 会先删同名再写，不合并就会把两域已有的可用 igneous 一起删掉。
   Future<void> _submit(AccountLoginCandidate candidate) async {
     final network = EhNetwork();
+    // 先取旧值再落库：候选本身已带可用值时 merge 会原样返回，不覆盖用户输入。
+    final stored = readStoredEhIgneous(
+      network.cookieJar,
+      preferredHost: Uri.parse(network.ehBaseUrl).host,
+    );
+    final cookies = mergeEhIgneousCandidate(
+      candidate: candidate.cookies,
+      stored: stored,
+    );
     try {
       await persistAccountCookies(
         jar: network.cookieJar,
         source: ComicSource.require(sourceKey),
         replacements: {
-          Uri.parse('https://e-hentai.org/'): candidate.cookies,
-          Uri.parse('https://exhentai.org/'): candidate.cookies,
+          Uri.parse('https://e-hentai.org/'): cookies,
+          Uri.parse('https://exhentai.org/'): cookies,
         },
         identityCookieNames: const {
           'ipb_member_id',
@@ -139,6 +195,11 @@ class _EhLoginPageState extends AccountCookieLoginState<EhLoginPage> {
           };
         },
       );
+      // best-effort：凭据已落库后才取；失败只影响 igneous 自身，不改变登录
+      // 结果。不能放进 finally——那会盖住登录异常。
+      try {
+        await _fetchIgneous();
+      } catch (_) {}
     } finally {
       await network.getCookies(true);
     }
@@ -158,33 +219,33 @@ class _EhLoginPageState extends AccountCookieLoginState<EhLoginPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
-                DropdownButtonFormField<String>(
-                  key: ValueKey(appdata.settings[20]),
-                  initialValue: appdata.settings[20] == '0' ? '0' : '1',
-                  decoration: InputDecoration(labelText: '搜索站点'.tl),
-                  items: [
-                    DropdownMenuItem(
-                        value: '0', child: Text('E-Hentai（表站）'.tl)),
-                    DropdownMenuItem(
-                        value: '1', child: Text('ExHentai（里站）'.tl)),
-                  ],
-                  onChanged: logging
-                      ? null
-                      : (value) async {
-                          if (value == null) return;
-                          final previous = appdata.settings[20];
-                          setState(() => logging = true);
-                          appdata.settings[20] = value;
-                          try {
-                            await appdata.updateSettings(false);
-                          } catch (_) {
-                            appdata.settings[20] = previous;
-                            if (mounted) _showMessage('站点设置保存失败，请重试'.tl);
-                          } finally {
-                            if (mounted) setState(() => logging = false);
-                          }
-                        },
+                Text(
+                  '搜索站点'.tl,
+                  style: TextStyle(
+                      fontSize: 12, color: colorScheme.onSurfaceVariant),
                 ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 320),
+                    child: AnimatedSegmentedControl<String>(
+                      segments: [
+                        AnimatedSegment<String>(value: '0', label: '表站'.tl),
+                        AnimatedSegment<String>(value: '1', label: '里站'.tl),
+                      ],
+                      selected: ehPublicSiteSelected(
+                              appdata.settings.length > 20
+                                  ? appdata.settings[20]
+                                  : '0')
+                          ? '0'
+                          : '1',
+                      onChanged:
+                          (logging || _saving) ? null : _onSiteChanged,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   child: Text(

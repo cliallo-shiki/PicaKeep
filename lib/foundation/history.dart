@@ -7,15 +7,10 @@ import 'declarative_identity.dart';
 import 'package:flutter/foundation.dart';
 
 import 'package:picakeep/foundation/local_data_source.dart';
+// 「历史 type ↔ sourceKey ↔ 显示名」的统一解析中心；本文件不再自己维护映射表。
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
 import 'package:sqlite3/sqlite3.dart';
 import '../foundation/state_controller.dart';
-
-const _legacyCustomHistorySourceKeys = <String>[
-  'copy_manga',
-  'Komiic',
-  'ikmmh',
-  'baozi',
-];
 
 String? _extractEhGalleryId(String target) {
   final index = target.indexOf('/g/');
@@ -36,15 +31,12 @@ String? _extractHitomiId(String target) {
   return digitsOnly?.group(0);
 }
 
-String? _preferredCustomHistorySourceKey(int type) {
-  final mapping = <int, String>{
-    'copy_manga'.hashCode: 'copy_manga',
-    'Komiic'.hashCode: 'Komiic',
-    'ikmmh'.hashCode: 'ikmmh',
-    'baozi'.hashCode: 'baozi',
-  };
-  return mapping[type];
-}
+/// 历史侧 type → 自定义源 key（与内置源无关）。
+///
+/// 只在**默认分支**（不是任何内置编号）使用：历史表里「内置源」由 switch 的
+/// 显式 case 负责，这里只负责把落库的自定义源 type 认回 key，供拼下载 id 候选。
+String? _preferredCustomHistorySourceKey(int type) =>
+    ComicSourceTypeRegistry.sourceKeyOf(SourceTypeDomain.history, type);
 
 const _currentManagedHistoryPrefix = 'local_download::current_download::';
 const _originalManagedHistoryPrefix = 'local_download::original_download::';
@@ -61,7 +53,7 @@ void _addCustomHistoryCandidates(Set<String> candidates, String target,
   if (preferredSourceKey != null && preferredSourceKey.isNotEmpty) {
     _addCandidate(candidates, '$preferredSourceKey-$target');
   }
-  for (final key in _legacyCustomHistorySourceKeys) {
+  for (final key in ComicSourceTypeRegistry.legacyCustomSourceKeys) {
     _addCandidate(candidates, '$key-$target');
   }
 }
@@ -108,6 +100,10 @@ List<String> _buildHistoryDownloadIdCandidates(String target, int type) {
           candidates, target.startsWith('nhentai') ? target : 'nhentai$target');
       break;
     case 6:
+      // `other` 没有专属前缀：历史行只存过裸 target，或带着**任意**自定义源 key
+      // 前缀的 `<key>-<target>`（早期写入侧不区分是哪个源）。所以这里把内置源之外
+      // 的所有来源前缀都列进候选，再让调用方与真实下载 id 精确比对；用
+      // `sourceKeyOf(history, 6)` 去取 key 会拿到 `other` 本身，反而漏掉真正的源。
       _addCustomHistoryCandidates(candidates, target);
       break;
     case 7:
@@ -138,20 +134,14 @@ final class HistoryType {
 
   final int value;
 
-  String get name {
-    const nameMap = {
-      0: "picacg",
-      1: "ehentai",
-      2: "jm",
-      3: "hitomi",
-      4: "htmanga",
-      5: "nhentai",
-      6: "other",
-      7: "图集",
-      8: "pixiv",
-    };
-    return nameMap[value] ?? _preferredCustomHistorySourceKey(value) ?? "other";
-  }
+  /// 来源显示名：内置源的固定名 / 4 个历史别名 / JS 源自己声明的 name；
+  /// 源未装载（`JsSources.load()` 之前或已卸载）时退化为 sourceKey（如 `hitomi`），
+  /// 不会退化成一串「other」。
+  ///
+  /// 映射全部由 [ComicSourceTypeRegistry] 按**历史侧枚举**解析——历史与收藏的编号
+  /// 不同（nhentai 历史=5/收藏=6，pixiv 历史=8/收藏=9），不能共用一张表。
+  String get name => ComicSourceTypeRegistry.displayNameOf(
+      SourceTypeDomain.history, value);
 
   const HistoryType(this.value);
 

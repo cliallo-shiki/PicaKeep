@@ -324,15 +324,18 @@ class NhentaiComicPageV2 extends BaseOnlineComicPage<NhentaiComic> {
   }
 
   @override
+  FavoriteItem? buildLocalFavoriteItem(NhentaiComic data) => FavoriteItem(
+        target: data.id,
+        name: data.title,
+        coverPath: data.cover,
+        author: resolveNhentaiAuthors(data.tags).join(', '),
+        type: FavoriteType.nhentai,
+        tags: data.tags.values.expand((tags) => tags).toList(),
+      );
+
+  @override
   Future<void> onFavorite(BuildContext context, NhentaiComic data) async {
-    final localItem = FavoriteItem(
-      target: data.id,
-      name: data.title,
-      coverPath: data.cover,
-      author: resolveNhentaiAuthors(data.tags).join(', '),
-      type: FavoriteType.nhentai,
-      tags: data.tags.values.expand((tags) => tags).toList(),
-    );
+    final localItem = buildLocalFavoriteItem(data)!;
     final wasFavorite = data.favorite;
     final loggedIn = ComicSource.find('nhentai')?.isLoggedIn ?? false;
     final accountSnapshot = NhentaiNetwork().identitySnapshot;

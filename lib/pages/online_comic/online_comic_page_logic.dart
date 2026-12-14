@@ -66,6 +66,14 @@ class OnlineComicPageLogic<T> extends StateController {
   /// 收藏请求进行中，用于锁住操作并提供即时反馈。
   bool favoriteBusy = false;
 
+  /// 本地收藏（长按轮盘「收藏到本地」）写入进行中。
+  ///
+  /// 只做**重入保护**（长按连点/轮盘重复选择不重复写库），不驱动 UI ——
+  /// 图标 busy 态用的是 [favoriteBusy]，因此直接赋值即可，不需要 [update]。
+  /// 放在这里是因为页面本体是 [StatelessWidget]、子类还都是 const 构造，
+  /// 本来就放不了可变字段（可变状态统一外置到本类）。
+  bool localFavoriteBusy = false;
+
   /// 点赞态。子类可在 `onLike` 完成后通过 [setLiked] 同步。
   bool liked = false;
 

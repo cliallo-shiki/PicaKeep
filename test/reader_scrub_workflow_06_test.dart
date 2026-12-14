@@ -296,6 +296,7 @@ void main() {
   late List<String> savedSettings;
   late List<String> savedImplicit;
   late bool savedLogging;
+  late String savedPixiv;
   late _ScrubReadingData data;
   late ComicReadingPage page;
   late ComicReadingPageLogic logic;
@@ -328,6 +329,8 @@ void main() {
     savedSettings = List.of(appdata.settings);
     savedImplicit = List.of(appdata.implicitData);
     savedLogging = LogManager.recordingEnabled;
+    savedPixiv = appdata.pixivReaderPageMode;
+    appdata.pixivReaderPageMode = '1';
     LogManager.recordingEnabled = false;
     appdata.settings[9] = '1';
     appdata.settings[28] = '0';
@@ -360,6 +363,7 @@ void main() {
     disposeLogic();
     appdata.settings = savedSettings;
     appdata.implicitData = savedImplicit;
+    appdata.pixivReaderPageMode = savedPixiv;
     LogManager.recordingEnabled = savedLogging;
     TapController.reset();
   });
@@ -1268,13 +1272,16 @@ void main() {
     await gesture.up();
   });
 
-  testWidgets('Pixiv 类来源按会话内派生单页，不写全局 settings[9]', (tester) async {
-    // 会话派生：settings[9] 写 '5'（双页），ComicType.pixiv 会派生出单页
-    // 会话模式（不再临时改全局），所以 readingMethod 是 leftToRight 而
-    // settings[9] 仍是用户值 '5'。双页断言必须先读 logic.readingMethod。
+  testWidgets('Pixiv 读独立 prefs 值、不写全局 settings[9]', (tester) async {
+    // Pixiv 阅读模式走独立 prefs `pixiv_reader_page_mode`（默认 '1' 单页），
+    // 与公共 settings[9] 完全隔离：settings[9] 写 '5'（双页）也不影响 Pixiv，
+    // readingMethod 仍来自独立值 '1'（leftToRight），settings[9] 保持用户值 '5'。
+    // 双页断言必须先读 logic.readingMethod。
+    appdata.pixivReaderPageMode = '1';
     await mount(tester, mode: '5', pages: 8, type: ComicType.pixiv);
-    expect(appdata.settings[9], '5', reason: 'pixiv 不再临时覆盖全局设置');
-    expect(logic.readingMethod, ReadingMethod.leftToRight);
+    expect(appdata.settings[9], '5', reason: 'Pixiv 不写公共 settings[9]');
+    expect(logic.readingMethod, ReadingMethod.leftToRight,
+        reason: 'Pixiv readingMethod 取独立 prefs=1，而非 settings[9]=5');
 
     final gesture =
         await beginScrub(tester, pages: 8, reversed: false, from: 1);

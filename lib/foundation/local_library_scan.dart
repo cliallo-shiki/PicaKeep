@@ -164,6 +164,29 @@ extension LocalLibraryScan on LocalLibraryManager {
       }
     }
 
+    // venera 导入暂存区（SharedPreferences `venera_import_staging_root`）作为
+    // 又一个"本应用下载"源接入。
+    //
+    // 为什么需要它：venera 导入采用「原路径暂存、新目录为最终归宿」的设计，
+    // 暂存区里的 download.db 记录只有被当作受管源扫描，才会出现在已下载页，
+    // 「-缺」后缀与「未覆盖排除」两条逻辑才有数据可判。
+    //
+    // 与 Pixiv 源同构：复用 `currentDownload` kind 让列表渲染、打开详情、删除、
+    // 回收站等既有链路直接可用，不必逐个补 case。
+    Future<void> addVeneraStagingSourceIfConfigured() async {
+      final stagingRoot = await readVeneraStagingRoot();
+      if (stagingRoot == null) return;
+      // 与其它根重合时不重复加源：同一目录挂两遍会让列表出现重复条目。
+      if (stagingRoot == currentPath || stagingRoot == originalPath) return;
+      if (!await _directoryExists(stagingRoot)) return;
+      sources.add(LocalLibrarySource(
+        id: 'venera_staging',
+        title: 'venera 导入暂存区',
+        path: stagingRoot,
+        kind: LocalLibrarySourceKind.currentDownload,
+      ));
+    }
+
     switch (includeAllConfigured
         ? managedDataSourceModeCurrentAndOriginal
         : normalizeManagedDataSourceMode(managedDataSourceMode)) {
@@ -177,6 +200,7 @@ extension LocalLibraryScan on LocalLibraryManager {
           ),
         );
         await addPixivSourceIfConfigured();
+        await addVeneraStagingSourceIfConfigured();
         if (originalPath != null && originalPath != currentPath) {
           sources.add(
             LocalLibrarySource(
@@ -211,6 +235,7 @@ extension LocalLibraryScan on LocalLibraryManager {
           ),
         );
         await addPixivSourceIfConfigured();
+        await addVeneraStagingSourceIfConfigured();
         break;
     }
 

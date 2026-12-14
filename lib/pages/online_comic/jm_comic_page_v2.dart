@@ -173,15 +173,18 @@ class JmComicPageV2 extends BaseOnlineComicPage<JmComicInfo> {
   }
 
   @override
+  FavoriteItem? buildLocalFavoriteItem(JmComicInfo data) => FavoriteItem(
+        target: data.id,
+        name: data.title,
+        coverPath: data.coverUrl,
+        author: data.author,
+        type: FavoriteType.jm,
+        tags: data.tags,
+      );
+
+  @override
   Future<void> onFavorite(BuildContext context, JmComicInfo data) async {
-    final localItem = FavoriteItem(
-      target: data.id,
-      name: data.title,
-      coverPath: data.coverUrl,
-      author: data.author,
-      type: FavoriteType.jm,
-      tags: data.tags,
-    );
+    final localItem = buildLocalFavoriteItem(data)!;
     final wasFavorite = currentFavorite;
 
     final result = await showPlatformFavoritePanel(

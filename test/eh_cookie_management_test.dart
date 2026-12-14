@@ -1,15 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
+import 'dart:ffi' hide Size;
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_operation_scope.dart';
 import 'package:picakeep/pages/accounts/eh_cookie_management_view.dart';
 import 'package:sqlite3/open.dart';
@@ -17,6 +19,7 @@ import 'package:sqlite3/open.dart';
 /// A11–A13：EH cookies 管理区的复制与双域 igneous 改写语义。
 ///
 /// 写入语义用临时 CookieJarSql 验证；复制用真实组件 + mock 剪贴板通道验证。
+/// 87 计划 C 组：两域合并显示、mystery「受限」、刷新 igneous 按钮与门禁。
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -92,6 +95,11 @@ void main() {
     workspace = await Directory.systemTemp.createTemp('picakeep_eh_cookie_');
     PathProviderPlatform.instance = _Paths(workspace.path);
     await App.init(dataPathOverride: '${workspace.path}/data');
+  });
+
+  setUp(() {
+    // 87 计划 C 组：`_readValues` 与刷新按钮都会读 settings[20] 决定「当前站点」。
+    appdata.settings[20] = '0';
   });
 
   tearDownAll(() async {
@@ -599,6 +607,316 @@ void main() {
         isTrue,
       );
       jar.dispose();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 87 计划 C 组：igneous 两域合并显示与「刷新 igneous」
+  // -------------------------------------------------------------------------
+
+  /// 打开指定 jar、展开 cookies 区。`cookieJar` 必须显式注入：注入后组件不会碰
+  /// 全局 `EhNetwork()` 单例（刷新路径也不会把真实 jar 刷一遍）。
+  Future<void> openCookies(
+    WidgetTester tester,
+    CookieJarSql jar, {
+    AccountOperationController? operations,
+    Future<Res<bool>> Function()? igneousFetcher,
+    Size? size,
+    double textScale = 1.0,
+  }) async {
+    if (size != null) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+    }
+    final view = EhCookieManagementView(
+      cookieJar: jar,
+      igneousFetcher: igneousFetcher,
+    );
+    Widget app = MaterialApp(
+      home: Scaffold(body: view),
+      builder: size == null
+          ? null
+          : (context, child) => MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: TextScaler.linear(textScale)),
+                child: child!,
+              ),
+    );
+    if (operations != null) {
+      app = AccountOperationScope(controller: operations, child: app);
+    }
+    await tester.pumpWidget(app);
+    await tester.pump();
+    await tester.tap(find.text('cookies'));
+    await tester.pump();
+  }
+
+  /// 把 igneous 双域改成给定值（`null` = 删掉该域 igneous）。
+  void setIgneous(CookieJarSql jar, {String? publicSite, String? restricted}) {
+    final values = <String, String?>{
+      kEhCookieSites[0]: publicSite,
+      kEhCookieSites[1]: restricted,
+    };
+    for (final entry in values.entries) {
+      final uri = Uri.parse(entry.key);
+      jar.delete(uri, 'igneous');
+      final value = entry.value;
+      if (value == null) continue;
+      jar.saveFromResponse(uri, <Cookie>[seed(uri.host, 'igneous', value)]);
+    }
+  }
+
+  /// igneous 行的 subtitle 文本（行与其它两项同名风险：按 ListTile 内容取）。
+  String igneousSubtitle(WidgetTester tester) {
+    final tile = tester.widget<ListTile>(
+      find.ancestor(
+        of: find.text('igneous'),
+        matching: find.byType(ListTile),
+      ),
+    );
+    final subtitle = tile.subtitle! as Text;
+    return subtitle.data!;
+  }
+
+  group('C 组 igneous 两域合并显示', () {
+    testWidgets('表站下两域都有值时按当前站点取值', (tester) async {
+      final jar = openJar('c-merge-display.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+
+      appdata.settings[20] = '0';
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), 'old-e-hentai.org');
+
+      // 切到里站并重建：同一 jar 应显示里站域的值。
+      await tester.pumpWidget(const SizedBox.shrink());
+      appdata.settings[20] = '1';
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), 'old-exhentai.org');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('当前站点域没有值时回落显示另一域的值', (tester) async {
+      final jar = openJar('c-fallback-domain.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      // 只留里站域：表站下旧实现会显示「未设置」。
+      setIgneous(jar, restricted: 'only-restricted');
+
+      appdata.settings[20] = '0';
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), 'only-restricted');
+      expect(find.text('未设置'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('mystery / null → 「受限」，空字符串仍显示「未设置」', (tester) async {
+      final jar = openJar('c-restricted-label.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+
+      setIgneous(jar, publicSite: 'mystery', restricted: 'mystery');
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), '受限');
+      expect(find.text('mystery'), findsNothing, reason: '受限标记不原样暴露');
+
+      // 字符串 'null' 同属受限标记。
+      setIgneous(jar, publicSite: 'null', restricted: 'null');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), '受限');
+
+      // 两域都没有 igneous：回到「未设置」。
+      setIgneous(jar);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await openCookies(tester, jar);
+      expect(igneousSubtitle(tester), '未设置');
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('C 组 刷新 igneous', () {
+    testWidgets('刷新成功：写入新值、显示新值并提示已更新', (tester) async {
+      final jar = openJar('c-refresh-ok.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      var calls = 0;
+      await openCookies(
+        tester,
+        jar,
+        igneousFetcher: () async {
+          calls++;
+          // 模拟网络层成功落库（双域同值）。
+          setIgneous(jar, publicSite: 'ccc', restricted: 'ccc');
+          return const Res(true);
+        },
+      );
+
+      await tester.tap(find.byTooltip('刷新 igneous'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(calls, 1);
+      expect(igneousSubtitle(tester), 'ccc');
+      expect(find.text('igneous 已更新'), findsOneWidget);
+      expect(valueOf(jar, kEhCookieSites[0], 'igneous'), 'ccc');
+      expect(valueOf(jar, kEhCookieSites[1], 'igneous'), 'ccc');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('刷新失败：提示原因，显示值不变', (tester) async {
+      final jar = openJar('c-refresh-fail.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      await openCookies(
+        tester,
+        jar,
+        igneousFetcher: () async => const Res.error(
+          '里站权限或网络出口受限（mystery），请更换网络后重试',
+          errorCode: ResErrorCode.accessDenied,
+        ),
+      );
+
+      await tester.tap(find.byTooltip('刷新 igneous'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.textContaining('mystery'), findsOneWidget);
+      expect(find.text('igneous 已更新'), findsNothing);
+      expect(igneousSubtitle(tester), 'old-e-hentai.org');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('刷新抛异常：仍给出提示，不静默', (tester) async {
+      final jar = openJar('c-refresh-throw.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      await openCookies(
+        tester,
+        jar,
+        igneousFetcher: () async => throw StateError('jar closed'),
+      );
+
+      await tester.tap(find.byTooltip('刷新 igneous'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.textContaining('刷新 igneous 失败'), findsOneWidget);
+      expect(find.textContaining('jar closed'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('同源有在途操作时刷新与编辑按钮都禁用（连点只执行一次）', (tester) async {
+      final jar = openJar('c-refresh-busy.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      final operations = AccountOperationController();
+      addTearDown(operations.dispose);
+      final gate = Completer<void>();
+      var calls = 0;
+      await openCookies(
+        tester,
+        jar,
+        operations: operations,
+        igneousFetcher: () async {
+          calls++;
+          await gate.future;
+          return const Res(true);
+        },
+      );
+      final running = operations.execute<void>(
+        'ehentai',
+        () => gate.future,
+        operation: 'loadInfo',
+      );
+      await tester.pump();
+
+      expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<IconButton>(
+                find.widgetWithIcon(IconButton, Icons.edit_outlined))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byTooltip('刷新 igneous'), warnIfMissed: false);
+      await tester.pump();
+      expect(calls, 0, reason: '忙碌时点击必须被门禁拦下');
+
+      gate.complete();
+      await running;
+      await tester.pump();
+      expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
+            .onPressed,
+        isNotNull,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('刷新进行中的连点只执行一次', (tester) async {
+      final jar = openJar('c-refresh-double-tap.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      final operations = AccountOperationController();
+      addTearDown(operations.dispose);
+      final gate = Completer<Res<bool>>();
+      var calls = 0;
+      await openCookies(
+        tester,
+        jar,
+        operations: operations,
+        igneousFetcher: () {
+          calls++;
+          return gate.future;
+        },
+      );
+
+      await tester.tap(find.byTooltip('刷新 igneous'));
+      await tester.pump();
+      expect(calls, 1);
+      // 刷新中：按钮禁用（_refreshing 并入 busy），再点也不会有第二次。
+      expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.refresh))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byTooltip('刷新 igneous'), warnIfMissed: false);
+      await tester.pump();
+      expect(calls, 1);
+
+      gate.complete(const Res(true));
+      await tester.pumpAndSettle();
+      expect(find.text('igneous 已更新'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('C 组 窄屏与大字号', () {
+    testWidgets('320dp + textScaler 2.0：展开后无 overflow 且两个按钮都在', (tester) async {
+      final jar = openJar('c-narrow-large-text.db');
+      addTearDown(jar.dispose);
+      seedIdentity(jar);
+      await openCookies(
+        tester,
+        jar,
+        size: const Size(320, 640),
+        textScale: 2.0,
+      );
+
+      expect(find.byTooltip('刷新 igneous'), findsOneWidget);
+      expect(find.byTooltip('编辑 igneous'), findsOneWidget);
+      expect(igneousSubtitle(tester), 'old-e-hentai.org');
+      expect(tester.takeException(), isNull,
+          reason: '320dp + 2.0 倍字号下不得出现 RenderFlex overflow');
     });
   });
 }

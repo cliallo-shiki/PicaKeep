@@ -36,6 +36,22 @@
 - **扩展区 227..230 已由 57 计划占用**；230 之后追加需 R12 重排/新版本章，或把同功能的新项并进既有 JSON 槽；
 - 登记表与统计见 `Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。
 
+## 非内置源的设置面板（77 §11，2026-12-08）
+
+与上面的 `settings` 位置槽位体系**完全无关**：非内置源（JS / 声明式）的设置是
+**源自己声明的**，存在各自的源数据里，不占全局槽位。
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 面板组件 | `SourceSettingsList`（`lib/components/source_settings_list.dart`），朴素 ListTile | 同左 |
+| 设置数据接口 | `SourceSettingsHost`（`lib/foundation/source_settings_host.dart`） | 同左 |
+| JS 源存储位置 | `js_sources/<key>.data` 的 `settings` 键（**不是** `comic_source/<key>.data`） | `js_source/settings_bridge.dart` |
+| 默认值口径 | `用户值 → default → 第一个选项 → 类型兜底`，UI 与 `load_setting` 共用 | `foundation/source_setting_declaration.dart` |
+| 分流判据 | 只有 key 以 **完整** `custom_js_` 开头才走 JS host；声明式 `custom_<key>` 没有面板 | `comic_sources_settings.dart` 的 `nonBuiltInSettingsHostFor` |
+| 内置源面板 | **零变化**：`_preferences()` 的定制项与内置源 `ExpansionTile` 均未改 | 同上 |
+
+⚠️ 改这里时不要碰 `settings` 槽位表，也不要让面板写 `ComicSource.data` —— 源自己读不到那份。
+
 ## 测试
 
 | 范围 | 文件 |
@@ -45,8 +61,10 @@
 | 导入导出 | `test/settings_layout_import_test.dart`、`test/user_data_transfer_test.dart` |
 | 写盘+重启冒烟 | `test/settings_layout_smoke_test.dart`（含 57 计划 F6 四槽用例） |
 | 操作队列通知四槽 | `test/operation_queue_notification_settings_test.dart`、`test/settings_operation_queue_notification_page_test.dart` |
+| 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
 
 ## 已知边界
 
 - 操作队列通知四槽的**下拉 UI 交互**（完成停留时长/位置偏移）只有控件存在断言，值写入由组件/常量测试覆盖；
 - 旧 227 盘真机冷启动升级、设置页改值后真机即时生效、debug/profile 构建冒烟、深色/320dp/2× 字号表现均未验（记在 `交接待办.md`）。
+- 非内置源设置面板：`callback` 类型不渲染（函数在安装期被净化掉）；声明式源暂无设置协议；JS 源经引擎 `saveData()` 写回的分支依赖真实引擎，测试环境只覆盖宿主直写（77 §11.7）。

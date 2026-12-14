@@ -45,6 +45,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.ConcurrentHashMap
 import java.security.MessageDigest
 import java.util.UUID
+import shiki.picakeep.magnet.MagnetRuntime
 import shiki.picakeep.shizuku.IPicaKeepShizukuFileService
 import shiki.picakeep.shizuku.PicaKeepShizukuFileService
 import rikka.shizuku.Shizuku
@@ -274,6 +275,7 @@ class MainActivity : FlutterActivity() {
         originalCopyExecutor.shutdownNow()
         DownloadRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
         MigrationRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
+        MagnetRuntime.disconnect(flutterEngine?.dartExecutor?.binaryMessenger)
         MigrationMediaScanner.disconnect()
         pendingNotificationPermissionResult = null
         pendingLegacyStoragePermissionResult = null
@@ -317,6 +319,7 @@ class MainActivity : FlutterActivity() {
         // 080 P2-3：下载根的 MediaStore 批量通知通道（`.nomedia` 开关用）。
         MigrationMediaScanner.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         AppUpdateDownloadBridge.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        MagnetRuntime.connect(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         appUpdateBrowserBridge?.close()
         appUpdateBrowserBridge = AppUpdateBrowserBridge.connect(this, flutterEngine.dartExecutor.binaryMessenger)
         Log.i(TAG, "startup configureFlutterEngine +${SystemClock.elapsedRealtime() - launchStartElapsedMs}ms")

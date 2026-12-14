@@ -48,6 +48,12 @@ class ImageFavoriteManager {
     });
   }
 
+  /// 供导入流程在**批量**写库后刷新图片收藏相关页面。
+  ///
+  /// 默认的 [add] 是逐条写 + 逐条通知；导入一次可能写入上千行，逐行通知会让
+  /// 页面在导入过程中反复重建。导入方在自己的事务提交后调一次本方法即可。
+  static void notifyImported() => _notifyUpdated();
+
   static void add(ImageFavorite favorite) {
     _db.execute(
       """

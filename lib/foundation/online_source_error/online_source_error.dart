@@ -268,7 +268,7 @@ OnlineSourceError onlineSourceErrorFromExplore({
     }
     variant = OnlineSourceErrorVariant.none;
   }
-  return _assemble(
+  final presentation = _assemble(
     sourceKey: sourceKey,
     context: context,
     kind: kind,
@@ -276,6 +276,30 @@ OnlineSourceError onlineSourceErrorFromExplore({
     rawMessage: raw,
     statusCode: error.statusCode,
     itemId: itemId,
+  );
+  // §7.1 #8 口径（G4 复审裁定）：列表/分页的 network 失败应能打开站点首页 /
+  // API 文档做诊断；详情页 network 仍不给「网页排查」（T2 裁定）。行动集合是
+  // UI 的唯一行动来源，因此在这里补齐，而不是让各入口各自判断 URL。
+  if (presentation.kind == OnlineSourceErrorKind.network &&
+      presentation.diagnosticUrl != null) {
+    return _withWebDiagnostics(presentation);
+  }
+  return presentation;
+}
+
+/// 给已经确认可诊断的呈现补「网页排查」行动（复制其余字段，不改其它语义）。
+OnlineSourceError _withWebDiagnostics(OnlineSourceError error) {
+  return OnlineSourceError(
+    kind: error.kind,
+    variant: error.variant,
+    title: error.title,
+    message: error.message,
+    detail: error.detail,
+    actions: {...error.actions, OnlineSourceErrorAction.openWebDiagnostics},
+    diagnosticUrl: error.diagnosticUrl,
+    statusCode: error.statusCode,
+    sourceKey: error.sourceKey,
+    itemId: error.itemId,
   );
 }
 

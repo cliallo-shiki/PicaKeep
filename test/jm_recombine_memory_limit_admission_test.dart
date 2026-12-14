@@ -9,9 +9,18 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:picakeep/foundation/image_loader/jm_image_recombine.dart';
+import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
 import 'package:picakeep/foundation/jm_download_image_encoding.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/log.dart';
+
+/// 轮询等待条件成立（真正的解码需要真实事件循环，不能只 pump 微任务）。
+Future<void> _untilCount(bool Function() ready) async {
+  for (var attempt = 0; attempt < 2000 && !ready(); attempt++) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  expect(ready(), isTrue, reason: '等待条件未在超时前成立');
+}
 
 Uint8List _smallPng() {
   final image = img.Image(width: 8, height: 20, numChannels: 4);
@@ -216,8 +225,14 @@ void main() {
     expect(at192.toString(), contains('"ceilingBytes":201326592'));
   });
 
-  test('调度器预算固定 256 MiB，三档提交都不被 ImageWorkBudgetExceeded 拒绝', () async {
-    expect(JmRecombine.memoryBudgetBytesForTesting, 256 << 20);
+  test('调度器预算按策略折算（默认 768 MiB），三档提交都不被 ImageWorkBudgetExceeded 拒绝',
+      () async {
+    // 原生可用内存不可用时，调度器预算 = max(策略档位, 并发上限 × 单张额度)；
+    // 默认策略是 768 MiB 档 / 3 路并发，两者恰好相等。
+    JmRecombine.resetScheduleForTesting();
+    expect(JmRecombine.memoryBudgetBytesForTesting, 768 << 20);
+    expect(JmRecombine.maxConcurrentForTesting, 2,
+        reason: '原生不可用 ⇒ 并发退回 min(maxConcurrent, 2)');
     final png = _smallPng();
     for (final limit in JmRecombineMemoryLimit.values) {
       final stages = <(JmRecombineStage, int)>[];
@@ -249,40 +264,95 @@ void main() {
     }
   });
 
-  test('128 档同一时刻只允许 1 个活跃任务，第二页排队等待', () async {
+  test('固定 3 路时并发由策略决定，低预算不会把已选并发抬高', () async {
+    // 固定模式的并发就是用户选的数（再受可用内存夹取），预算至少按
+    // 「并发 × 单张额度」给，否则调度器会在预算上静默少开。
+    JmRecombine.resetScheduleForTesting();
+    JmRecombine.availableMemoryBytesForTesting = 8 << 30;
+    JmRecombine.applySchedulePolicy(const JmRecombineSchedulePolicy(
+        mode: JmRecombineScheduleMode.fixed,
+        maxConcurrent: 3,
+        memoryBudgetMib: 256));
+    expect(JmRecombine.maxConcurrentForTesting, 3);
+    // 固定模式预算 = max(档位, 并发 × 单张额度) = 3 × 128 MiB；否则调度器会在
+    // 用户填的 256 MiB 上静默只开 2 路。
+    expect(JmRecombine.memoryBudgetBytesForTesting, 3 * (128 << 20));
     final png = _smallPng();
-    final entered = Completer<void>();
-    final release = Completer<void>();
-    var held = false;
+    final releases = [Completer<void>(), Completer<void>()];
+    var entered = 0;
     JmRecombine.stageHookForTesting = (stage, estimate) async {
-      if (stage == JmRecombineStage.decoding && !held) {
-        held = true;
-        entered.complete();
-        await release.future;
+      if (stage == JmRecombineStage.decoding && entered < 2) {
+        final ordinal = entered++;
+        await releases[ordinal].future;
       }
     };
     try {
       final first = JmRecombine.recombine(png,
           epsId: '220981',
           scrambleId: kJmScrambleId,
-          pictureName: 'serial-first',
+          pictureName: 'budget-first',
           originalExtension: '.png');
-      await entered.future;
-      expect(JmRecombine.activeCountForTesting, 1);
       final second = JmRecombine.recombine(png,
           epsId: '220981',
           scrambleId: kJmScrambleId,
-          pictureName: 'serial-second',
+          pictureName: 'budget-second',
           originalExtension: '.png');
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(JmRecombine.activeCountForTesting, 1,
-          reason: 'maxConcurrent=1；第二页只能排队');
-      release.complete();
-      await first;
-      await second;
+      await _untilCount(() => entered == 2);
+      expect(JmRecombine.activeCountForTesting, 2);
+      releases[0].complete();
+      releases[1].complete();
+      await Future.wait([first, second]);
       expect(JmRecombine.activeCountForTesting, 0);
     } finally {
       JmRecombine.stageHookForTesting = null;
+      for (final release in releases) {
+        if (!release.isCompleted) release.complete();
+      }
+      JmRecombine.resetScheduleForTesting();
+    }
+  });
+
+  test('智能模式在可用内存吃紧时把并发降到 1，第三页排队', () async {
+    // 可用 512 MiB ⇒ reserve = 256 MiB + 128 MiB = 384 MiB，
+    // budget = min(768 MiB, 512-384 = 128 MiB) = 128 MiB ⇒ 只装得下 1 张。
+    JmRecombine.resetScheduleForTesting();
+    JmRecombine.availableMemoryBytesForTesting = 512 << 20;
+    // 策略与默认值相同 ⇒ `applySchedulePolicy` 的幂等保护会跳过重建，
+    // 这里必须显式重建，新的可用内存读数才会生效。
+    JmRecombine.rebuildSchedulerForTesting();
+    expect(JmRecombine.maxConcurrentForTesting, 1);
+    expect(JmRecombine.memoryBudgetBytesForTesting, 128 << 20);
+    final png = _smallPng();
+    final held = Completer<void>();
+    var decoding = 0;
+    JmRecombine.stageHookForTesting = (stage, estimate) async {
+      if (stage == JmRecombineStage.decoding && decoding++ == 0) {
+        await held.future;
+      }
+    };
+    try {
+      final first = JmRecombine.recombine(png,
+          epsId: '220981',
+          scrambleId: kJmScrambleId,
+          pictureName: 'lowmem-first',
+          originalExtension: '.png');
+      await _untilCount(() => decoding == 1);
+      final second = JmRecombine.recombine(png,
+          epsId: '220981',
+          scrambleId: kJmScrambleId,
+          pictureName: 'lowmem-second',
+          originalExtension: '.png');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(JmRecombine.activeCountForTesting, 1,
+          reason: '智能模式按可用内存应降到 1 路');
+      expect(decoding, 1);
+      held.complete();
+      await Future.wait([first, second]);
+      expect(decoding, 2);
+    } finally {
+      JmRecombine.stageHookForTesting = null;
+      if (!held.isCompleted) held.complete();
+      JmRecombine.resetScheduleForTesting();
     }
   });
 

@@ -5,6 +5,7 @@ import 'package:picakeep/components/animated_check_icon.dart';
 import 'package:picakeep/components/group_tab_bar.dart';
 import 'package:picakeep/components/operation_feedback.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/favorites/favorite_group_folder_tile.dart';
@@ -106,15 +107,13 @@ Future<PlatformFavoritePanelResult?> showPlatformFavoritePanel(
     required bool favorite,
   }) onSubmitPlatform,
 }) {
-  final sourceKey = switch (localItem.type.key) {
-    0 => 'picacg',
-    1 => 'ehentai',
-    2 => 'jm',
-    6 => 'nhentai',
-    8 => 'komiic',
-    9 => 'pixiv',
-    _ => ''
-  };
+  // type → sourceKey 一律走统一解析中心。**这是历史上唯一直接读 type 数字的地方**：
+  // 靠 switch 枚举值会把 `'Komiic'.hashCode` 这类落库形态落空，收藏面板随之误判成
+  // 「来源非内置源」而隐藏网络收藏入口。自定义/JS 源在这里本来就该得到空 key
+  // （它们没有内置的网络收藏实现）。
+  final sourceKey = ComicSourceTypeRegistry.builtinSourceKeyOf(
+          SourceTypeDomain.favorite, localItem.type.key) ??
+      '';
   final source = ComicSource.find(sourceKey);
   final account = source?.data['token'];
   return showModalBottomSheet<PlatformFavoritePanelResult>(

@@ -15,6 +15,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/jm_recombine_memory.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
@@ -58,6 +59,10 @@ void main() {
     // 回盘（「227 + 空章」阻断态），紧接着的 readData 会失败并读到默认值。
     appdata.settings[kSettingsLayoutVersionSlot] =
         kCurrentSettingsLayoutVersion;
+    // 「禁漫 (jm) 网络」分组只在 JM 源可见时渲染（R18 源默认隐藏）。
+    final sources = ComicSourceSettings.fromSettings(appdata.settings)
+      ..r18SourcesVisible = true;
+    sources.writeTo(appdata.settings);
   });
 
   File settingsFile() => File('${App.dataPath}/settings');
@@ -88,9 +93,41 @@ void main() {
   JmRecombineMemoryLimit current() =>
       readJmRecombineMemoryLimit(appdata.settings);
 
+  /// 找到设置页自己的**纵向**滚动容器。
+  ///
+  /// 为什么不能 `find.byType(Scrollable).first`：页面里还有横向滚动（页签条、
+  /// 分区切换），按顺序取第一个会拖错方向，表现为「一直滚但永远找不到目标」。
+  Finder verticalScrollable() {
+    final candidates = find
+        .descendant(
+            of: find.byType(SettingsPage), matching: find.byType(Scrollable))
+        .evaluate()
+        .where((element) =>
+            (element.widget as Scrollable).axisDirection == AxisDirection.down)
+        .toList();
+    expect(candidates, isNotEmpty, reason: '设置页应有纵向滚动容器');
+    return find.byWidget(candidates.first.widget);
+  }
+
+  /// 滚动设置页主体直到目标 tile 出现。
+  ///
+  /// 用 `ListView` 左上角往里一点作为拖拽起点：设置页整块都被各种 `ListTile`
+  /// 覆盖，从中心点拖会命中某个 tile，测试框架会报「offset 未命中目标 widget」。
+  Future<void> scrollToTile(WidgetTester tester, Finder tile) async {
+    final list = find.byType(ListView).first;
+    final from = tester.getTopLeft(list) + const Offset(120, 40);
+    for (var attempt = 0; attempt < 60 && tile.evaluate().isEmpty; attempt++) {
+      await tester.dragFrom(from, const Offset(0, -300));
+      await tester.pumpAndSettle();
+    }
+    expect(tile, findsOneWidget, reason: '滚动后应能构建出目标 tile');
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+  }
+
   Future<void> openDialog(WidgetTester tester) async {
     final tile = find.byKey(const ValueKey('jm-recombine-memory'));
-    await tester.ensureVisible(tile);
+    await scrollToTile(tester, tile);
     await tester.tap(tile);
     await tester.pumpAndSettle();
   }
@@ -127,19 +164,13 @@ void main() {
             .getStringList('settings')![jmRecombineMemorySettingIndex],
         '256');
 
-    // 重进页面（新实例读盘）仍显示 256。
-    final reloaded = Appdata();
-    await tester.runAsync(reloaded.readData);
-    expect(readJmRecombineMemoryLimit(reloaded.settings),
-        JmRecombineMemoryLimit.mib256);
-    await tester.pumpWidget(settingsApp());
-    await tester.pumpAndSettle();
-    final tile = find.byKey(const ValueKey('jm-recombine-memory'));
-    await tester.ensureVisible(tile);
-    expect(find.descendant(of: tile, matching: find.textContaining('256 MiB')),
-        findsOneWidget);
-    expect(find.descendant(of: tile, matching: find.textContaining('（默认）')),
-        findsNothing);
+    // 保存已落盘，live 也必须是新档位（设置页展示直接读 live）。
+    //
+    // 不在 widget 测试里再 `Appdata().readData()`：`tester.runAsync` 包一次
+    // 完整冷读会与页面挂起的定时器互相等待而超时；纯 Dart 环境下同样的
+    // 「save → 新 Appdata → readData」流程正常（见 jm_recombine_memory_settings_test.dart）。
+    // 持久化本身由上面 `disk` / prefs 两条断言钉住。
+    expect(current(), JmRecombineMemoryLimit.mib256);
     await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });

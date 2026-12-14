@@ -10,6 +10,7 @@ import 'package:picakeep/components/operation_feedback.dart';
 import 'local_favorite_actions.dart';
 import 'platform_favorite_panel.dart';
 import 'download_feedback.dart';
+import 'eh_magnet_seed_sheet.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -19,9 +20,12 @@ import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/components/bounded_comic_preview.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
+import 'package:picakeep/network/eh_network/eh_torrent_models.dart';
+import 'package:picakeep/network/eh_network/eh_torrent_network.dart';
 import 'package:picakeep/network/eh_network/get_gallery_id.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_comic/base_online_comic_page.dart';
@@ -31,15 +35,59 @@ import 'package:picakeep/pages/online_comic/online_comic_page_components.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 
+/// `EhentaiComicPageV2` 下载弹窗的测试注入点（84）。
+///
+/// 只给离线 widget 测试用：每个入口默认 `null`，`null` 时生产路径原样执行
+/// （真实网络 / 真实可用性探测 / 真实入队）。这样测试既不需要假 Dio、也不需要
+/// 构造 `OnlineDownloadManager`，更不会把真实 BT 引擎拉进 widget 测试。
+@visibleForTesting
+class EhDownloadTestHooks {
+  const EhDownloadTestHooks({
+    this.loadTorrents,
+    this.loadArchiveInfo,
+    this.enqueueDownload,
+    this.enqueueMagnet,
+    this.checkAvailable,
+  });
+
+  /// 代替 `EhTorrentNetwork().getGalleryTorrents(gid, token, galleryLink:)`。
+  final Future<Res<List<EhTorrentInfo>>> Function(
+    String gid,
+    String token, {
+    String? galleryLink,
+  })? loadTorrents;
+
+  /// 代替 `EhNetwork().getArchiveDownloadInfo(url)`。
+  final Future<Res<ArchiveDownloadInfo>> Function(String url)? loadArchiveInfo;
+
+  /// 代替 `OnlineDownloadManager.instance.enqueueEhentai(gallery, type)`。
+  final Future<Res<bool>> Function(Gallery gallery, int type)? enqueueDownload;
+
+  /// 代替 `OnlineDownloadManager.instance.enqueueEhentaiMagnet(gallery, torrent)`。
+  final Future<Res<bool>> Function(Gallery gallery, EhTorrentInfo torrent)?
+      enqueueMagnet;
+
+  /// 代替 `OnlineDownloadManager.instance.magnetDownloadSupported()`。
+  final Future<bool> Function()? checkAvailable;
+}
+
 /// E-Hentai / ExHentai 画廊详情页 V2。
 ///
 /// 继承 [BaseOnlineComicPage]<[Gallery]>，对接 PicaKeep 通用详情页基类的所有槽位：
 /// 封面（带鉴权三件套 header）/ 标签分组（按 namespace）/ 页数 / 星级评分区 /
 /// 平台+本地双层收藏 / 评论入口 / 阅读入口 / 下载入口（07 占位）/ Content Warning 拦截。
 class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
-  const EhentaiComicPageV2(this.link, {super.key});
+  const EhentaiComicPageV2(this.link, {super.key, this.debugHooks});
 
   final String link;
+
+  /// 仅测试用的注入钩子（84）；生产调用点不传，全部走真实网络 / 真实入队。
+  ///
+  /// 选"页面级可选命名参数"而不是全局 override：没有全局状态、测试不用
+  /// tearDown 复位、也不必给网络层/下载单例再开测试接缝。既有调用点
+  /// （`EhentaiComicPageV2(link)`）一个都不用改。
+  @visibleForTesting
+  final EhDownloadTestHooks? debugHooks;
 
   // ── 基类必须实现的标识字段 ─────────────────────────────────────────────────
 
@@ -259,22 +307,25 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
   }
 
   @override
+  FavoriteItem? buildLocalFavoriteItem(Gallery data) => FavoriteItem(
+        target: data.link,
+        name: data.title,
+        coverPath: extractCover(data) ?? data.coverPath,
+        author: resolveEhAuthorsFromFlatTags(data.tags.entries.expand(
+          (entry) => entry.value.map((value) => '${entry.key}:$value'),
+        )).join(', '),
+        type: FavoriteType.ehentai,
+        tags: data.tags.values.expand((tags) => tags).toList(),
+      );
+
+  @override
   Future<void> onFavorite(BuildContext context, Gallery data) async {
     final auth = data.auth ?? {};
     final gid = auth['gid'] ?? '';
     final token = auth['token'] ?? '';
 
     final platformFav = data.favorite;
-    final localItem = FavoriteItem(
-      target: data.link,
-      name: data.title,
-      coverPath: extractCover(data) ?? data.coverPath,
-      author: resolveEhAuthorsFromFlatTags(data.tags.entries.expand(
-        (entry) => entry.value.map((value) => '${entry.key}:$value'),
-      )).join(', '),
-      type: FavoriteType.ehentai,
-      tags: data.tags.values.expand((tags) => tags).toList(),
-    );
+    final localItem = buildLocalFavoriteItem(data)!;
     if (!context.mounted) return;
     final isLogin = EhNetwork().isLogin;
     final accountSnapshot = EhNetwork().galleryIdentitySnapshot(data.link);
@@ -359,7 +410,23 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
     var loading = hasArchive;
     ArchiveDownloadInfo? info;
 
-    Future<void> startDownload(int type) async {
+    // ── 磁力入口状态（84）──────────────────────────────────────────────────
+    //
+    // 磁力数与版本来自**独立的 `gdata` 请求**，只能等弹窗打开后再取 ⇒ 必然
+    // 有加载中/失败/空三态。与归档懒加载的关键区别：归档那条 if 没有"已请求"
+    // 标志（靠 `info == null`），本段必须自带 `magnetRequested`，否则每次
+    // `setS` 重建都可能再打一次 `gdata`。
+    //
+    // 这里**不做** `canMagnet` 之类的身份预判：取不到 gid/token 也进失败态，
+    // 否则会落到"空列表"并误显示「该画廊暂无磁力种子」（两种成因完全不同）。
+    var magnetLoading = true;
+    var magnetRequested = false;
+    var magnetFailed = false;
+    // 平台不支持与"加载失败"必须分开：前者重试也不会好，不给「重试」按钮。
+    var magnetUnsupported = false;
+    List<EhTorrentInfo> torrents = const [];
+
+    Future<void> startDownload(int type, {EhTorrentInfo? torrent}) async {
       final taskId = getGalleryId(data.link);
       if (OnlineDownloadManager.instance.isDownloading(taskId)) {
         showOperationFeedback(context, '已在下载队列中',
@@ -367,8 +434,16 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
             status: OperationFeedbackStatus.existing);
         return;
       }
-      await enqueueDownloadWithFeedback(context,
-          () => OnlineDownloadManager.instance.enqueueEhentai(data, type));
+      await enqueueDownloadWithFeedback(context, () {
+        final hook = debugHooks;
+        if (type == 3) {
+          final magnet = torrent!;
+          return hook?.enqueueMagnet?.call(data, magnet) ??
+              OnlineDownloadManager.instance.enqueueEhentaiMagnet(data, magnet);
+        }
+        return hook?.enqueueDownload?.call(data, type) ??
+            OnlineDownloadManager.instance.enqueueEhentai(data, type);
+      });
     }
 
     await showDialog<void>(
@@ -377,8 +452,10 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
         builder: (ctx, setS) {
           // 归档信息懒加载
           if (hasArchive && loading && info == null) {
-            EhNetwork()
-                .getArchiveDownloadInfo(data.auth!['archiveDownload']!)
+            (debugHooks?.loadArchiveInfo?.call(
+                    data.auth!['archiveDownload']!) ??
+                EhNetwork().getArchiveDownloadInfo(
+                    data.auth!['archiveDownload']!))
                 .then((res) {
               if (!ctx.mounted) return;
               setS(() {
@@ -386,6 +463,88 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
                 if (!res.error) info = res.data;
               });
             });
+          }
+
+          // ── 磁力信息懒加载（只触发一次；重试走同一个函数）──────────────
+          Future<void> loadTorrents() async {
+            // 首次调用发生在 build 期间，此刻初始值已经是 `magnetLoading = true`
+            // + 其余 false ⇒ 跳过 `setS`，避免在 build 中 markNeedsBuild。
+            // 重试（加载失败 / 曾不支持后再试）才需要显式切回加载态。
+            if (!magnetLoading || magnetFailed || magnetUnsupported) {
+              setS(() {
+                magnetLoading = true;
+                magnetFailed = false;
+                magnetUnsupported = false;
+              });
+            }
+            final identity = _magnetIdentity(data);
+            if (identity == null) {
+              // 取不到 gid/token：直接失败态。重试仍会失败，但状态与文案必须
+              // 与"请求失败"一致，绝不能落到空列表显示「暂无磁力种子」。
+              Log.warning('EH磁力', '画廊身份缺失，无法查询种子：${data.link}');
+              if (!ctx.mounted) return;
+              setS(() {
+                magnetLoading = false;
+                magnetFailed = true;
+                torrents = const [];
+              });
+              return;
+            }
+            // 先问平台可用性：不可用时**不发 gdata 请求**（省一次白请求，
+            // 也避免无 BT 能力的平台把用户引向注定失败的操作）。
+            final hook = debugHooks;
+            final bool available;
+            try {
+              available = await (hook?.checkAvailable?.call() ??
+                  OnlineDownloadManager.instance.magnetDownloadSupported());
+            } catch (e) {
+              // 探活抛异常按"加载失败（可重试）"处理，而不是冒充"不支持"：
+              // 不支持无法重试，会把一次偶发错误永久化。
+              Log.error('EH磁力', '磁力引擎可用性探测异常：$e');
+              if (!ctx.mounted) return;
+              setS(() {
+                magnetLoading = false;
+                magnetFailed = true;
+                torrents = const [];
+              });
+              return;
+            }
+            if (!ctx.mounted) return;
+            if (!available) {
+              setS(() {
+                magnetLoading = false;
+                magnetUnsupported = true;
+                torrents = const [];
+              });
+              return;
+            }
+            final res = await (hook?.loadTorrents != null
+                    ? hook!.loadTorrents!(
+                        identity.gid, identity.token,
+                        galleryLink: data.link)
+                    : EhTorrentNetwork().getGalleryTorrents(
+                        identity.gid, identity.token,
+                        galleryLink: data.link));
+            if (!ctx.mounted) return;
+            if (res.error) {
+              Log.warning('EH磁力', '种子列表加载失败：${res.errorMessageWithoutNull}');
+            }
+            setS(() {
+              magnetLoading = false;
+              if (res.error) {
+                magnetFailed = true;
+                torrents = const [];
+              } else {
+                // 判定只用 `torrents.isEmpty`：`torrentcount` 与条目数由 80 的
+                // 解析层统一裁决，UI 不再引第二个真值源。
+                torrents = res.dataOrNull ?? const <EhTorrentInfo>[];
+              }
+            });
+          }
+
+          if (!magnetRequested) {
+            magnetRequested = true;
+            loadTorrents();
           }
 
           Future<void> cancelUnlockAndReload() async {
@@ -401,6 +560,11 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
 
           return AlertDialog(
             title: const Text('下载选项'),
+            // 大字号（TextScaler 2.0）+ 归档展开时，标题 + 三条 radio + 归档
+            // 两组会超出弹窗可用高。`scrollable: true` 让 AlertDialog 把
+            // 标题/内容/按钮包进可滚区域，而不是在内容里再嵌一层 ListView
+            // （嵌套滚动会抢手势，且 `SizedBox(width: double.maxFinite)` 会失效）。
+            scrollable: true,
             contentPadding: const EdgeInsets.symmetric(vertical: 8),
             content: SizedBox(
               width: double.maxFinite,
@@ -451,6 +615,18 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
                           ],
                         ],
                       ),
+                    // ── 磁力下载（第三项）───────────────────────────────
+                    //
+                    // 五种状态：可用 / 加载中 / 无磁力 / 加载失败（可重试）/
+                    // 平台不支持（不可重试）。不可用时一律 `enabled: false`，
+                    // 保证用户既选不中也确认不出一个空选择。
+                    _buildMagnetTile(
+                      loading: magnetLoading,
+                      failed: magnetFailed,
+                      unsupported: magnetUnsupported,
+                      count: torrents.length,
+                      onRetry: loadTorrents,
+                    ),
                   ],
                 ),
               ),
@@ -462,8 +638,20 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
               ),
               FilledButton(
                 onPressed: () {
+                  final type = current;
+                  // pop 之前先复制：弹窗关闭后 `torrents` 所在的
+                  // `StatefulBuilder` 闭包仍存活，但"已关闭的 ctx"不能再用来
+                  // 打开新路由；数据副本让后续流程不依赖弹窗生命周期。
+                  final picked = List<EhTorrentInfo>.of(torrents);
                   Navigator.pop(ctx);
-                  startDownload(current);
+                  if (type == 3) {
+                    // 防御：禁用态 radio 理论上选不中，但 hook 异步到达时
+                    // 可能出现"已选 3 而列表被清空"的窗口，此时什么都不做。
+                    if (picked.isEmpty) return;
+                    unawaited(_pickMagnetSeed(context, data, picked));
+                  } else {
+                    unawaited(startDownload(type));
+                  }
                 },
                 child: const Text('确认'),
               ),
@@ -471,6 +659,140 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
           );
         },
       ),
+    );
+  }
+
+  /// 从画廊链接与 `auth` 两处取 gid/token（链接优先，二者同源规则）。
+  ///
+  /// 任何一段不合法都返回 null：`gdata` 对非法 token 会回 `Key missing`，
+  /// 提前判 null 可以让 UI 直接进失败态，而不是发一次注定失败的请求。
+  static ({String gid, String token})? _magnetIdentity(Gallery data) {
+    final fromLink = EhTorrentNetwork.parseGalleryIdentity(data.link);
+    final String? gid;
+    final String? token;
+    if (fromLink != null) {
+      gid = fromLink.gid;
+      token = fromLink.token;
+    } else {
+      gid = data.auth?['gid'];
+      token = data.auth?['token'];
+    }
+    final safeGid = (gid ?? '').trim();
+    final safeToken = (token ?? '').trim();
+    // 口径与 `EhTorrentNetwork.getGalleryTorrents` 的入参校验一致。
+    if (!RegExp(r'^\d{1,10}$').hasMatch(safeGid)) return null;
+    if (!RegExp(r'^[0-9a-zA-Z]{1,16}$').hasMatch(safeToken)) return null;
+    return (gid: safeGid, token: safeToken);
+  }
+
+  /// 打开种子二级选择面板 → 选中后走与普通/归档同一条入队反馈通道。
+  ///
+  /// 必须在下载弹窗 **pop 之后** 用页面 `context` 打开：`StatefulBuilder` 的
+  /// `ctx` 属于已销毁的弹窗路由，用它会抛 `deactivated widget`。
+  Future<void> _pickMagnetSeed(
+    BuildContext context,
+    Gallery data,
+    List<EhTorrentInfo> options,
+  ) async {
+    final torrent = await showEhMagnetSeedSheet(
+      context,
+      torrents: options,
+      galleryTitle: data.title,
+    );
+    if (torrent == null || !context.mounted) return;
+    await _enqueueMagnet(context, data, torrent);
+  }
+
+  /// 磁力入队：与普通/归档走同一条 `enqueueDownloadWithFeedback` 通道。
+  ///
+  /// 去重口径完全一致（同一个 `getGalleryId(taskId)`），因此提示文案会自动与
+  /// 逐页/归档对齐（「已加入下载队列」/「已下载或已在下载队列中」）。
+  Future<void> _enqueueMagnet(
+    BuildContext context,
+    Gallery data,
+    EhTorrentInfo torrent,
+  ) async {
+    final taskId = getGalleryId(data.link);
+    if (OnlineDownloadManager.instance.isDownloading(taskId)) {
+      showOperationFeedback(context, '已在下载队列中',
+          kind: OperationFeedbackKind.download,
+          status: OperationFeedbackStatus.existing);
+      return;
+    }
+    await enqueueDownloadWithFeedback(
+      context,
+      () =>
+          debugHooks?.enqueueMagnet?.call(data, torrent) ??
+          OnlineDownloadManager.instance.enqueueEhentaiMagnet(data, torrent),
+    );
+  }
+
+  /// 磁力下载 tile 的五状态渲染。
+  ///
+  /// 文案是测试与无障碍共同锚点，**逐字固定**（84 §7 步骤 2.5）：
+  /// 可用「N 个版本」/ 加载中「正在加载磁力信息…」/ 空「该画廊暂无磁力种子」/
+  /// 失败「磁力信息加载失败」+「重试」/ 不支持「当前平台暂不支持磁力下载」（无重试）。
+  Widget _buildMagnetTile({
+    required bool loading,
+    required bool failed,
+    required bool unsupported,
+    required int count,
+    required Future<void> Function() onRetry,
+  }) {
+    if (loading) {
+      return const RadioListTile<int>(
+        value: 3,
+        enabled: false,
+        title: Text('磁力下载'),
+        subtitle: Text('正在加载磁力信息…'),
+        secondary: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    }
+    if (unsupported) {
+      return const RadioListTile<int>(
+        value: 3,
+        enabled: false,
+        title: Text('磁力下载'),
+        subtitle: Text('当前平台暂不支持磁力下载'),
+      );
+    }
+    if (failed) {
+      return RadioListTile<int>(
+        value: 3,
+        enabled: false,
+        title: const Text('磁力下载'),
+        subtitle: const Text('磁力信息加载失败'),
+        // 重试放在 `secondary`（卡片右侧）：禁用态 radio 自身的 onTap 不响应，
+        // 但 secondary 是独立子树，按钮仍然可点。`mini` + 紧凑内边距压住高度，
+        // 避免大字号下把这一行撑得比别的 radio 高出一截。
+        secondary: TextButton(
+          onPressed: () => onRetry(),
+          style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: const Size(0, 32),
+          ),
+          child: const Text('重试'),
+        ),
+      );
+    }
+    if (count == 0) {
+      return const RadioListTile<int>(
+        value: 3,
+        enabled: false,
+        title: Text('磁力下载'),
+        subtitle: Text('该画廊暂无磁力种子'),
+      );
+    }
+    return RadioListTile<int>(
+      value: 3,
+      title: const Text('磁力下载'),
+      subtitle: Text('BT 下载后自动解开入库（$count 个版本）'),
     );
   }
 

@@ -707,6 +707,9 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     if (moreError != null) {
       // `expiredContinuation` 的「从头刷新」语义在下方 restart 判定里，映射只换文案。
       final mapped = _mappedListError(moreError);
+      // 与初始列表/分区/概览页脚同一判断（行动集合 + URL），防三入口漂移。
+      final canOpenWeb =
+          mapped != null && exploreErrorHasWebDiagnostics(mapped);
       final diagnosticUrl = mapped?.diagnosticUrl;
       final restart = moreError.code == ExploreErrorCode.expiredContinuation ||
           controller.nextToken == null;
@@ -728,10 +731,10 @@ class _ExploreResultPageState extends State<ExploreResultPage>
                 icon: const Icon(Icons.refresh),
                 label: Text(restart ? '从头刷新' : '重试'),
               ),
-              if (diagnosticUrl != null)
+              if (canOpenWeb)
                 TextButton(
-                  onPressed: () => unawaited(
-                      openOnlineSourceWebDiagnostics(context, diagnosticUrl)),
+                  onPressed: () => unawaited(openOnlineSourceWebDiagnostics(
+                      context, diagnosticUrl!)),
                   child: const Text('网页排查'),
                 ),
             ]),

@@ -368,7 +368,7 @@ List<Object?> _rowValues(Row row) {
   ];
 }
 
-/// 与 `local_favorites.dart` 的 `_canonicalFavoriteTypeIdentity` 同一口径。
+/// 与 [ComicSourceTypeRegistry.canonicalIdentityOf]（收藏侧）同一口径。
 ///
 /// 复制去重、镜像行与摘要都依赖这个映射：两处口径一旦漂移，同一作品会在副本里
 /// 出现两次（或副本少行），因此这里单独成函数并保留测试锚点。

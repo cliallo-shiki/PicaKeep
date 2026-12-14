@@ -417,6 +417,36 @@ class OnlineComicActionButton extends StatelessWidget {
 }
 
 // ============================================================
+// 信息区统计项
+// ============================================================
+
+/// 信息区统计行的单项（图标 + 文案 + 可搜索原文）。
+///
+/// 为什么要有这个类型而不是直接传 widget：统计行需要**统一排版**（间距、换行、
+/// 数字缩写成「1.2万」、可点搜索与长按复制）并且要能在窄屏上自动折行。让每个源
+/// 自己拼 `Row`，各源的行高与图标尺寸就会漂移——这正是内置详情页与通用详情页
+/// 观感不一致的来源之一。
+///
+/// [value] 是原始数值的字符串形态（用于语义标签与搜索意图）；[displayText] 是
+/// 屏幕上显示的文字（通常等于 `_formatNumber(value)`，也可能是「12 页」这种带
+/// 单位的形态）。两者分开是为了「显示缩写、搜索原文」。
+class OnlineComicStat {
+  const OnlineComicStat({
+    required this.icon,
+    required this.displayText,
+    this.value,
+    this.tooltip,
+  });
+
+  final IconData icon;
+  final String displayText;
+  final String? value;
+
+  /// 显示文字被缩写（如「1.2万」）时，用长按/悬停补出精确值。
+  final String? tooltip;
+}
+
+// ============================================================
 // 信息 chip
 // ============================================================
 
@@ -431,6 +461,9 @@ class OnlineComicIconAction extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.onLongPress,
+    this.onLongPressAt,
+    this.onLongPressMove,
+    this.onLongPressUp,
     this.busy = false,
     this.active = false,
     this.iconWidget,
@@ -442,6 +475,27 @@ class OnlineComicIconAction extends StatelessWidget {
 
   /// 长按动作（目前只有「收藏」用它做"取消网络收藏"的快捷入口）。
   final VoidCallback? onLongPress;
+
+  /// 带触点坐标的长按动作：给了它就**取代** [onLongPress]，用
+  /// [GestureDetector.onLongPressStart] 拿 `globalPosition`（长按轮盘要靠它定位）。
+  ///
+  /// 两个参数并存是为了不破坏既有调用方：[onLongPress] 保持纯 `VoidCallback`，
+  /// 需要坐标的地方改用这里，二者只会生效一个。
+  final void Function(Offset globalPosition)? onLongPressAt;
+
+  /// 长按的**位移与抬手**回调（轮盘滑动选择必需）。
+  ///
+  /// 为什么不能只给 [onLongPressAt]：长按识别器赢下手势竞技场后，**后续的
+  /// move/up 只发给这个识别器**，不再 hit-test 到别处 —— Overlay 里再挂
+  /// `Listener` 也收不到。所以"按住滑动选轮盘条目"必须由长按识别器自己把
+  /// 位移/抬手转发给轮盘会话，否则表现就是"轮盘弹得出来但滑不动、也松不了手"。
+  ///
+  /// 只在 [onLongPressAt] 非 null 时生效。
+  final void Function(Offset globalPosition)? onLongPressMove;
+
+  /// 长按抬手回调（见 [onLongPressMove]）。
+  final VoidCallback? onLongPressUp;
+
   final bool busy;
   final bool active;
 
@@ -454,9 +508,14 @@ class OnlineComicIconAction extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     // 无圆框：active（如已收藏）用更实的主题色，非 active 用略淡的 onSurface。
     final color = active ? cs.primary : cs.onSurface.withValues(alpha: 0.7);
-    return InkWell(
+    // 两者只生效一个：要坐标时把 InkWell 自己的长按让出去（置空），改由外层
+    // GestureDetector 接管 —— 否则同一次长按会被两个识别器各触发一次。
+    final needPosition = onLongPressAt != null;
+    final longPress = busy || needPosition ? null : onLongPress;
+    final longPressAt = busy ? null : onLongPressAt;
+    final content = InkWell(
       onTap: busy ? null : onTap,
-      onLongPress: busy ? null : onLongPress,
+      onLongPress: longPress,
       borderRadius: BorderRadius.circular(40),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -488,6 +547,20 @@ class OnlineComicIconAction extends StatelessWidget {
           ],
         ),
       ),
+    );
+    if (longPressAt == null) return content;
+    // 只加"长按"系列识别器，不新增 Tap 识别器：点击仍由内层 InkWell.onTap 处理，
+    // 快速点击不会走到这里（长按需要按住 500ms 才赢下手势竞争）。
+    //
+    // move/up 必须在这里转发：识别器赢下手势后，后续指针事件只到这里，
+    // Overlay 里的 Listener 收不到（轮盘滑动失效的根因）。
+    return GestureDetector(
+      onLongPressStart: (details) => longPressAt(details.globalPosition),
+      onLongPressMoveUpdate: (details) =>
+          onLongPressMove?.call(details.globalPosition),
+      onLongPressUp: onLongPressUp,
+      onLongPressCancel: onLongPressUp,
+      child: content,
     );
   }
 }
@@ -762,6 +835,12 @@ class OnlineComicTagsSection extends StatelessWidget {
 // ============================================================
 
 /// 章节列表。超过 [defaultCollapseCount] 条时默认折叠，底部显示「显示全部 (N)」。
+///
+/// 两个可选参数让「同一份平铺列表」能表达分组信息，而不必重排章节：
+/// - [groupLabels]：章节结构词（如「单话 / 单行本 / 番外篇」），显示在标题下；
+/// - [visibleIndexes]：只展示这些 1-based 序号（分组视图里也可能在组内再分组）。
+/// 两者都只影响**展示**：回调拿到的 `ep` 始终是 `episodes` 里的 1-based 序号，
+/// 阅读器的 `loadEpNetwork(ep)` 因此不受展示层影响。
 class OnlineComicEpisodesList extends StatefulWidget {
   const OnlineComicEpisodesList({
     super.key,
@@ -771,6 +850,8 @@ class OnlineComicEpisodesList extends StatefulWidget {
     this.collapsible = true,
     this.defaultCollapseCount = 20,
     this.subtitle,
+    this.groupLabels,
+    this.visibleIndexes,
   });
 
   /// 章节显示名列表。
@@ -788,6 +869,15 @@ class OnlineComicEpisodesList extends StatefulWidget {
   /// 章节标题下方的说明文案（可选）。
   final String? subtitle;
 
+  /// 章节结构词（如分组名）。空 / null → 不渲染这一行。
+  final List<String>? groupLabels;
+
+  /// 只展示这些 1-based 序号；null → 展示 1..N 全部。
+  ///
+  /// 越界序号会被丢弃：调用方（数据层）与这里（UI 层）对章节数量的判断
+  /// 若短暂不一致，宁可少显示一项，也不能让 `episodes[ep - 1]` 越界抛错。
+  final List<int>? visibleIndexes;
+
   @override
   State<OnlineComicEpisodesList> createState() =>
       _OnlineComicEpisodesListState();
@@ -802,21 +892,32 @@ class _OnlineComicEpisodesListState extends State<OnlineComicEpisodesList> {
     final textTheme = Theme.of(context).textTheme;
     final colorScheme = Theme.of(context).colorScheme;
     final total = widget.episodes.length;
-    final collapsed =
-        widget.collapsible && !_expanded && total > widget.defaultCollapseCount;
-    final shown = collapsed ? widget.defaultCollapseCount : total;
 
     // 生成展示用的 1-based 序号序列（支持倒序）。
-    final order = List<int>.generate(total, (i) => i + 1);
-    if (_reversed) {
-      final r = order.reversed.toList();
-      r.length = shown;
-      order
-        ..clear()
-        ..addAll(r);
-    } else {
-      order.length = shown;
-    }
+    //
+    // 有 [OnlineComicEpisodesList.visibleIndexes] 时先按它取子集，**再**折叠与倒序：
+    // 折叠阈值针对「用户实际能看到的章节数」，倒序也只在这个子集内翻转。若先折
+    // 再筛，屏幕上会出现「显示全部 (N)」但展开后条数对不上。
+    final base = widget.visibleIndexes == null
+        ? List<int>.generate(total, (i) => i + 1)
+        : [
+            for (final ep in widget.visibleIndexes!)
+              if (ep >= 1 && ep <= total) ep
+          ];
+    final visibleTotal = base.length;
+    final collapsedVisible = widget.collapsible &&
+        !_expanded &&
+        visibleTotal > widget.defaultCollapseCount;
+    final shownCount =
+        collapsedVisible ? widget.defaultCollapseCount : visibleTotal;
+    final order = _reversed
+        ? base.reversed.take(shownCount).toList()
+        : base.take(shownCount).toList();
+    final collapsedNow = collapsedVisible;
+    // 标题里的总数用可见条数：分组视图下「章节 (656)」而列表只有 20 条会被当成 bug。
+    final titleCount = visibleTotal;
+    final labels = widget.groupLabels;
+    final hasLabels = labels != null && labels.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -824,9 +925,9 @@ class _OnlineComicEpisodesListState extends State<OnlineComicEpisodesList> {
         Row(
           children: [
             Expanded(
-              child: Text('章节 ($total)', style: textTheme.titleSmall),
+              child: Text('章节 ($titleCount)', style: textTheme.titleSmall),
             ),
-            if (total > 1)
+            if (visibleTotal > 1)
               IconButton(
                 visualDensity: VisualDensity.compact,
                 tooltip: _reversed ? '正序' : '倒序',
@@ -843,6 +944,25 @@ class _OnlineComicEpisodesListState extends State<OnlineComicEpisodesList> {
             widget.subtitle!,
             style: textTheme.bodySmall
                 ?.copyWith(color: colorScheme.onSurfaceVariant),
+          ),
+        // 结构词行：分组名的**平铺**摘要。真正按组分开的完整版由
+        // `JsEpisodeGroupsSection` 承担；这里只在基类的单列表里给出一个提示，
+        // 让用户知道这些章节事实上分成了几类（而不是以为 src 只给了一坨平铺）。
+        if (hasLabels)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final label in labels)
+                  OnlineComicInfoChip(
+                    label: label,
+                    color: colorScheme.surfaceContainerHighest,
+                    textColor: colorScheme.onSurfaceVariant,
+                  ),
+              ],
+            ),
           ),
         const SizedBox(height: 8),
         GridView.builder(
@@ -884,11 +1004,12 @@ class _OnlineComicEpisodesListState extends State<OnlineComicEpisodesList> {
             );
           },
         ),
-        if (collapsed)
+        if (collapsedNow)
           Center(
             child: TextButton(
+              // 折叠提示与标题一样用可见条数，避免与展开后的实际数量对不上。
               onPressed: () => setState(() => _expanded = true),
-              child: Text('显示全部 ($total)'),
+              child: Text('显示全部 ($titleCount)'),
             ),
           ),
       ],

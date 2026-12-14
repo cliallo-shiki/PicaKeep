@@ -173,7 +173,8 @@ void main() {
     expect(call.initialPath, isNull,
         reason: '导入不得传上次目录/Download；空初值让浏览器落共享存储根');
     expect(call.purpose, DirectoryBrowserPurpose.pickFile);
-    expect(call.fileExtensions, <String>['picadata']);
+    // 支持两种包：原项目/本应用互通的 `.picadata` 与 venera 导出的 `.venera`。
+    expect(call.fileExtensions, <String>['picadata', 'venera']);
     expect(call.title, contains('.picadata'));
   });
 

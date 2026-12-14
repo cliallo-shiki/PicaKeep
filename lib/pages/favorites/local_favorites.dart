@@ -6,6 +6,10 @@ import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 import 'package:flutter_reorderable_grid_view/widgets/reorderable_builder.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+// type ↔ sourceKey 的统一解析（含 JS 源两种落库形态）；页面层不自己维护哈希表。
+import 'package:picakeep/foundation/comic_source_type_registry.dart';
+// JS 源 key 前缀（`custom_js_`）的唯一定义处。
+import 'package:picakeep/comic_source/js_source/lookup.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/foundation/declarative_identity.dart';
@@ -483,6 +487,101 @@ class OpenFavoriteComicHelper {
     return await dm.getComicOrNullFromCandidates(candidates);
   }
 
+  /// 把自定义/JS 源的 sourceKey 归一成「裸源 key」。
+  ///
+  /// 为什么不能直接比：
+  /// - venera 导入落库的收藏 type 是 `'custom_<源key>'.hashCode`（`custom_wnacg`），
+  ///   而运行期 `ComicSource.key` 是 `custom_js_<源key>`（`custom_js_wnacg`）——
+  ///   两者哈希必然不等，直接比 `key.hashCode == type` 会让「绅士漫画」这类
+  ///   JS 源收藏全部落进「暂不支持在线打开」；
+  /// - 声明式自定义源的 key 形如 `custom_xxx`，本来就相等，归一后同样能匹配。
+  ///
+  /// 这里用 [jsKeyOfSourceKey] 而不是自己写前缀判断：前缀字面量只在该文件定义，
+  /// 两处各写一份迟早分叉。
+  static String _normalizeCustomSourceKey(String sourceKey) {
+    final jsKey = jsKeyOfSourceKey(sourceKey) ?? sourceKey;
+    return ComicSourceTypeRegistry.normalizeSourceKey(jsKey);
+  }
+
+  /// 按「收藏条目的 type」找到它所属的自定义/JS 源并构造在线详情页。
+  ///
+  /// 返回 null 表示这条收藏不属于任何自定义/JS 源（内置源），调用方继续走
+  /// 内置源的在线目标解析。返回 [FavoriteOpenUnavailable] 表示找到了源但当前
+  /// 不能用（停用 / 安装身份不匹配），原因直接给用户。
+  ///
+  /// **匹配一律按归一后的「裸源 key」**，不按 hashCode 相等：
+  /// - 落库形态是 `'custom_<源key>'.hashCode`（venera 导入），运行期
+  ///   `ComicSource.key` 是 `custom_js_<源key>`；两者 hashCode 必然不等，
+  ///   按 hashCode 比会让「绅士漫画」这类 JS 源收藏全部落进「暂不支持在线打开」；
+  /// - 4 个历史别名（copy_manga / Komiic / ikmmh / baozi）也是同一种情况。
+  ///
+  /// 归一后仍有歧义时**不猜**：两遍匹配，第二遍要求「hashCode 也对得上」。
+  /// 例如导入侧遇到 hashCode 撞上已占用枚举值时会写成 `custom_<key>_2`
+  /// （见 `user_data_transfer_venera.dart` 的 `_occupiedRepoTypeKeys`），
+  /// 归一后得到 `key_2`，与任何真实源都对不上——那种条目宁可给「未安装」提示，
+  /// 也不能打开**别的源**的作品。
+  static FavoriteOpenTarget? _resolveCustomSource(FavoriteItem comic) {
+    final declaredKey = ComicSourceTypeRegistry.sourceKeyOf(
+        SourceTypeDomain.favorite, comic.type.key);
+    if (declaredKey == null) return null;
+    final wanted = _normalizeCustomSourceKey(declaredKey);
+    // 两遍匹配：
+    // 1. 归一 key 命中 → 直接用。这是正常路径：声明式 `custom_xxx`、JS 源
+    //    `custom_js_xxx`、venera 落库的 `custom_xxx` 哈希归一后都相等。
+    // 2. 归一 key 命中但该 type **不是**这个源的落库形态 → 视为「同名的另一个源」，
+    //    不打开（导入侧在 hashCode 撞上已占用枚举值时会写成 `custom_<key>_2`，
+    //    归一后是 `key_2`，仍可能撞上一个真实源的归一 key）。
+    for (final source in ComicSource.sources) {
+      if (_normalizeCustomSourceKey(source.key) != wanted) continue;
+      if (!_sourceDeclaresType(source, comic.type.key)) continue;
+      return _buildCustomSourceTarget(comic, source);
+    }
+    // 反查到了来源却找不到已注册的源：说明这个源已被卸载。照实说明比落进
+    // 内置源的兜底文案（「其来源暂不支持在线打开」）更有用——后者会让用户
+    // 以为源不支持，而不是「源被卸掉了」。
+    final displayName = ComicSourceTypeRegistry.normalizeSourceKey(declaredKey);
+    return FavoriteOpenUnavailable('收藏所属来源「$displayName」未安装或已卸载；本地资料仍可使用');
+  }
+
+  /// [type] 是否属于 [source] 的落库形态（`custom_<key>` / `custom_js_<key>` / 裸 key）。
+  ///
+  /// 只用于消歧，不做主判定：主判定是归一 key 相等。两种 `custom_*` 形态都要认，
+  /// 因为导入侧写 `custom_<key>`、运行期注册的是 `custom_js_<key>`。
+  static bool _sourceDeclaresType(ComicSource source, int type) {
+    const prefix = 'custom_';
+    const jsPrefix = 'custom_js_';
+    final bare = _normalizeCustomSourceKey(source.key);
+    return '$prefix$bare'.hashCode == type ||
+        '$jsPrefix$bare'.hashCode == type ||
+        source.key.hashCode == type;
+  }
+
+  /// 由命中的源构造在线详情页（含停用 / 安装身份 / 无详情构造器三种失败）。
+  static FavoriteOpenTarget _buildCustomSourceTarget(
+      FavoriteItem comic, ComicSource source) {
+    if (!source.isEnabled) {
+      return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
+    }
+    final declared = parseDeclarativeReference(comic.target);
+    if (declared != null &&
+        DeclarativeSources.runtimes[source.key]?.installationId !=
+            declared.installationId) {
+      return const FavoriteOpenUnavailable('原安装身份已不可用；同名新安装不能接管此收藏');
+    }
+    final builder = source.comicPageBuilder;
+    if (builder == null) {
+      return const FavoriteOpenUnavailable('该条目没有本地下载，且其来源暂不支持在线打开');
+    }
+    return FavoriteOpenOnline(builder(CustomComic(
+        comic.name,
+        comic.author,
+        comic.coverPath,
+        declared?.comicId ?? comic.target,
+        comic.tags,
+        '',
+        source.key)));
+  }
+
   /// 解析打开目标：本地优先，本地没有则降级到在线详情页。
   ///
   /// **这是本计划的核心分支**：原实现"找不到本地就直接失败"，导致网络来源条目
@@ -493,31 +592,11 @@ class OpenFavoriteComicHelper {
     if (local != null) {
       return FavoriteOpenLocal(local);
     }
-    for (final source in ComicSource.sources) {
-      if (source.key.startsWith('custom_') &&
-          source.key.hashCode == comic.type.key) {
-        if (!source.isEnabled) {
-          return const FavoriteOpenUnavailable('收藏所属源已停用；本地资料仍可使用');
-        }
-        final builder = source.comicPageBuilder;
-        final declared = parseDeclarativeReference(comic.target);
-        if (declared != null &&
-            DeclarativeSources.runtimes[source.key]?.installationId !=
-                declared.installationId) {
-          return const FavoriteOpenUnavailable('原安装身份已不可用；同名新安装不能接管此收藏');
-        }
-        if (builder != null) {
-          return FavoriteOpenOnline(builder(CustomComic(
-              comic.name,
-              comic.author,
-              comic.coverPath,
-              declared?.comicId ?? comic.target,
-              comic.tags,
-              '',
-              source.key)));
-        }
-      }
-    }
+    // 自定义/JS 源优先按「归一源 key」匹配（落库的 `custom_<key>` 与运行期的
+    // `custom_js_<key>` 哈希不等，直接比 hashCode 会把 JS 源收藏判成「不支持」）。
+    // 返回 null 说明这条收藏不属于任何自定义/JS 源，继续按内置源解析。
+    final customSource = _resolveCustomSource(comic);
+    if (customSource != null) return customSource;
     final spec = resolveOnlineTargetSpec(comic.target, comic.type);
     if (spec == null) {
       return FavoriteOpenUnavailable(
@@ -689,6 +768,10 @@ Future<Map<String, History>> _loadFavoriteReadingHistory(
       .map((comic) => comic.toDownloadId().trim())
       .where((id) => id.isNotEmpty)
       .toSet();
+  final targetIds = <String, Set<String>>{
+    for (final comic in comics)
+      comic.toDownloadId(): comic.candidateDownloadIds().toSet(),
+  };
   if (ids.isEmpty) {
     return const <String, History>{};
   }
@@ -696,7 +779,19 @@ Future<Map<String, History>> _loadFavoriteReadingHistory(
   if (!manager.isInitialized) {
     await manager.init();
   }
-  return manager.findManySync(ids);
+  final found = Map<String, History>.of(manager.findManySync(ids));
+  if (found.keys.toSet().containsAll(ids)) return found;
+  // 兜底：自定义/JS 源的历史行 target 是下载记录 id（如 `Wnacg123`），而收藏条目的
+  // 首选下载 id 只是候选里的第一个（可能是裸作品 id）。候选集合没查全时，用候选
+  // 的**全部**再查一次，否则「阅读进度」在自定义源收藏上永远不显示。
+  for (final entry in targetIds.entries) {
+    if (found.containsKey(entry.key)) continue;
+    final extra = manager.findManySync(entry.value);
+    for (final hit in extra.entries) {
+      found.putIfAbsent(hit.key, () => hit.value);
+    }
+  }
+  return found;
 }
 
 // ============================================================

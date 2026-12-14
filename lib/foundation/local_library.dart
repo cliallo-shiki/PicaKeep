@@ -45,6 +45,7 @@ import 'pixiv_download_root.dart';
 import 'pixiv_download_naming.dart' show pixivDownloadDirSettingIndex;
 import 'pixiv_library.dart';
 import 'pixiv_library_locations.dart';
+import 'venera_import_marker.dart';
 import 'image_pipeline/image_background_notifications.dart';
 import 'image_pipeline/reader_page_source.dart';
 

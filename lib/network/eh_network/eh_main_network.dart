@@ -15,6 +15,7 @@ import 'package:picakeep/foundation/comic_preview.dart';
 import 'package:picakeep/foundation/eh_site_filter_preference.dart';
 import 'package:picakeep/network/app_dio.dart';
 import 'package:picakeep/network/cookie_jar.dart';
+import 'package:picakeep/network/eh_network/eh_igneous.dart';
 import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart';
 import 'package:picakeep/network/eh_network/eh_site.dart';
@@ -396,7 +397,8 @@ class EhNetwork {
     if (!sourceEnabled) return const Res.error('漫画源已停用');
     final apiUrl = ehSiteApi(galleryLink, fallback: ehBaseUrl);
     final cookies = await getCookies(false, apiUrl);
-    var dio = logDio(BaseOptions());
+    // 与 `post` 同一测试接缝：override 默认 null，线上行为不变。
+    var dio = dioFactoryOverride?.call(BaseOptions()) ?? logDio(BaseOptions());
     try {
       var res = await dio.post<String>(
         apiUrl,
@@ -524,6 +526,115 @@ class EhNetwork {
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, 'Network', '$e\n$s');
       return false;
+    }
+  }
+
+  /// 主动向 exhentai.org 请求并获取可用的 igneous cookie。
+  ///
+  /// - [force] = false 且 jar 里已有可用 igneous 时直接返回成功，不发请求；
+  ///   用户手填的合法值同样视为可用（刻意避免每次登录覆盖手填值），需要强制
+  ///   重取时由账号页「刷新 igneous」传 `force: true`。
+  /// - 请求只带 nw=1 + ipb_member_id + ipb_pass_hash（剔除旧 igneous），
+  ///   否则站点不会重签。
+  /// - 成功判据：Set-Cookie 含 igneous 且非 mystery/null，且响应正文非空、
+  ///   状态码 200；不能只判 statusCode（无权限时站点返回 200 + 空正文）。
+  /// - 成功后才落库：两域分别写入（host 形式 domain），随后 getCookies(true)。
+  /// - 失败只返回错误，不写坏 cookie；调用方决定是否提示。
+  /// - 不写重试循环；logDio 自带的有限重试保留。
+  Future<Res<bool>> fetchIgneous({bool force = false}) async {
+    if (!sourceEnabled) return const Res.error('漫画源已停用');
+
+    final preferredHost = Uri.parse(ehBaseUrl).host;
+    final stored =
+        readStoredEhIgneous(cookieJar, preferredHost: preferredHost);
+    if (!force && isUsableEhIgneous(stored)) {
+      return const Res(true);
+    }
+
+    final ipbMemberId = readStoredEhCookie(
+      cookieJar,
+      'ipb_member_id',
+      preferredHost: preferredHost,
+    );
+    final ipbPassHash = readStoredEhCookie(
+      cookieJar,
+      'ipb_pass_hash',
+      preferredHost: preferredHost,
+    );
+    if (ipbMemberId == null || ipbPassHash == null) {
+      return const Res.error(
+        '请先登录 E-Hentai 后再刷新 igneous',
+        errorCode: ResErrorCode.loginRequired,
+      );
+    }
+
+    try {
+      final options = BaseOptions(
+        connectTimeout: const Duration(seconds: 8),
+        sendTimeout: const Duration(seconds: 8),
+        receiveTimeout: const Duration(seconds: 12),
+        followRedirects: true,
+        responseType: ResponseType.plain,
+        validateStatus: (_) => true,
+      );
+      final dio = dioFactoryOverride?.call(options) ?? logDio(options);
+      final res = await dio.get<String>(
+        'https://exhentai.org/',
+        options: Options(
+          headers: {
+            'user-agent': ehUA,
+            'cookie':
+                'nw=1; ipb_member_id=$ipbMemberId; ipb_pass_hash=$ipbPassHash',
+          },
+        ),
+      );
+
+      final value = igneousValueFromSetCookieHeaders(
+        (res.headers['set-cookie'] ?? const <String>[]).toList(),
+      );
+      final bodyOk = (res.data ?? '').trim().isNotEmpty;
+
+      if (value != null &&
+          isUsableEhIgneous(value) &&
+          bodyOk &&
+          res.statusCode == 200) {
+        for (final host in const ['e-hentai.org', 'exhentai.org']) {
+          final uri = Uri.parse('https://$host/');
+          cookieJar.delete(uri, ehIgneousName);
+          cookieJar.saveFromResponse(uri, [
+            Cookie(ehIgneousName, value)
+              ..domain = host
+              ..path = '/',
+          ]);
+        }
+        await getCookies(true);
+        return const Res(true);
+      }
+
+      // mystery / 'null'：出口被站点判定为受限，值绝不能落库。
+      if (value != null && !isUsableEhIgneous(value)) {
+        return const Res.error(
+          '里站权限或网络出口受限（mystery），请更换网络后重试',
+          errorCode: ResErrorCode.accessDenied,
+        );
+      }
+      // 无 Set-Cookie 且正文为空：典型的「账号无里站权限」形态。
+      if (value == null && !bodyOk) {
+        return const Res.error(
+          '未获得里站权限（账号无里站访问权限或站点未签发）',
+          errorCode: ResErrorCode.accessDenied,
+        );
+      }
+      return const Res.error(
+        '获取 igneous 失败（网络或站点异常）',
+        errorCode: ResErrorCode.network,
+      );
+    } catch (e) {
+      final firstLine = e.toString().split('\n').first.trim();
+      return Res.error(
+        '获取 igneous 失败：${firstLine.isEmpty ? '未知错误' : firstLine}',
+        errorCode: ResErrorCode.network,
+      );
     }
   }
 

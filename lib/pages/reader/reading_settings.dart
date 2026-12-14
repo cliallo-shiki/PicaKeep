@@ -533,12 +533,19 @@ class _ReadingSettingsState extends State<ReadingSettings> {
 
   void setValue(int i) {
     unawaited(App.maybePopActiveRoute(context: context));
-    appdata.settings[9] = i.toString();
-    appdata.writeData();
-    var readerLogic = StateController.find<ComicReadingPageLogic>();
-    // 用户显式选择：先写全局并提交，再放弃按来源派生的会话模式，
+    final readerLogic = StateController.find<ComicReadingPageLogic>();
+    // 按来源分流写入：Pixiv 写独立 prefs 键，其余写公共 `settings[9]`（2026-12-06，
+    // 用户口径「除 Pixiv 其余共用公共、Pixiv 独立」）。Pixiv 分支绝不触碰
+    // `settings[9]`，公共分支也绝不改 Pixiv 值。
+    if (readerLogic.data.comicType == ComicType.pixiv) {
+      unawaited(appdata.setPixivReaderPageMode(i.toString()));
+    } else {
+      appdata.settings[9] = i.toString();
+      appdata.writeData();
+    }
+    // 用户显式选择：先写值，再放弃按来源派生的会话模式，
     // 之后重置控制器/view 并 update()，保证新选择立即生效且不被
-    // 旧会话模式覆盖（顺序敏感，勿调整）。
+    // 旧会话模式覆盖（顺序敏感，勿调整；与旧 :542-548 完全等价）。
     readerLogic.clearSessionPageMode();
     readerLogic.tools = false;
     readerLogic.showSettings = false;

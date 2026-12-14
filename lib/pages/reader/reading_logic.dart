@@ -493,7 +493,7 @@ class ComicReadingPageLogic extends StateController {
     if (initialPage <= 0) {
       initialPage = 1;
     }
-    final effectiveMode = sessionPageMode ?? appdata.settings[9];
+    final effectiveMode = _effectivePageMode;
     pageController =
         PageController(initialPage: _getPage(initialPage, effectiveMode));
     _index = _getIndex(initialPage, effectiveMode);
@@ -594,8 +594,22 @@ class ComicReadingPageLogic extends StateController {
     update();
   }
 
+  /// 有效阅读模式值的来源：Pixiv 读独立 prefs `appdata.pixivReaderPageMode`；
+  /// 其余来源读公共 `settings[9]`（有会话派生 `sessionPageMode` 时优先）。
+  ///
+  /// **Pixiv 必须忽略 `sessionPageMode`**：41 §11 后 `readerSourcePrefersSinglePage`
+  /// 仍对 Pixiv 返回真，`comic_reading_page` 会据此派生 `'1'`；若这里仍用
+  /// `sessionPageMode ?? …`，会覆盖用户在 Pixiv 面板选的独立值，违背「Pixiv 与
+  /// 其他源不互通」的契约。故 Pixiv 直接取独立值，其余沿用会话派生/全局。
+  String get _effectivePageMode {
+    if (data.comicType == ComicType.pixiv) {
+      return appdata.pixivReaderPageMode;
+    }
+    return sessionPageMode ?? appdata.settings[9];
+  }
+
   ReadingMethod get readingMethod =>
-      ReadingMethod.values[int.parse(sessionPageMode ?? appdata.settings[9]) - 1];
+      ReadingMethod.values[int.parse(_effectivePageMode) - 1];
 
   /// 翻页方向是否反向（'2' 从右至左 / '6' 双页反向）。
   bool get isReversedPageMode =>

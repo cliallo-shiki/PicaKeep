@@ -67,10 +67,13 @@ void main() {
 
   late List<String> savedSettings;
   late List<String> savedImplicit;
+  late String savedPixiv;
 
   setUp(() {
     savedSettings = List.of(appdata.settings);
     savedImplicit = List.of(appdata.implicitData);
+    savedPixiv = appdata.pixivReaderPageMode;
+    appdata.pixivReaderPageMode = '1';
   });
 
   tearDown(() {
@@ -86,6 +89,7 @@ void main() {
     }
     appdata.settings = savedSettings;
     appdata.implicitData = savedImplicit;
+    appdata.pixivReaderPageMode = savedPixiv;
   });
 
   group('判别纯函数 readerSourcePrefersSinglePage / readerSessionPageModeFor', () {
@@ -146,7 +150,10 @@ void main() {
           isFalse);
     });
 
-    test('Pixiv 恒单页；全局 1/2 早退，其余派生成 1', () {
+    test('Pixiv 判据仍为单页（派生值仅供兼容，阅读器已改读独立 prefs）', () {
+      // readerSourcePrefersSinglePage 对 Pixiv 仍返回 true（判据侧保留），
+      // 但 reading_logic 对 Pixiv 直接读 appdata.pixivReaderPageMode，
+      // 故这里派生出的 '1' 已不再驱动阅读器；纯函数行为保持不变。
       expect(
           reader.readerSourcePrefersSinglePage(
             comicType: ComicType.pixiv,
@@ -232,7 +239,7 @@ void main() {
           isFalse);
     });
 
-    test('多话远程库不单页；无 eps 的远程库单页', () {
+    test('多话远程库不单页；无 eps 的远程库也尊重全局', () {
       expect(
           reader.readerSourcePrefersSinglePage(
             comicType: ComicType.other,
@@ -241,6 +248,7 @@ void main() {
             eps: const {'1': 'a', '2': 'b', '3': 'c'},
           ),
           isFalse);
+      // 41 §11（2026-12-06）：非 Pixiv 一律 false，不再有「无多话即单页」兜底。
       expect(
           reader.readerSourcePrefersSinglePage(
             comicType: ComicType.other,
@@ -248,7 +256,7 @@ void main() {
             hasEp: false,
             eps: null,
           ),
-          isTrue);
+          isFalse);
     });
 
     test('具名漫画源 jm 不单页（行为不变）', () {
@@ -283,8 +291,9 @@ void main() {
       expect(logic.sessionPageMode, isNull, reason: '章漫沿用全局，不派生会话模式');
     });
 
-    test('Pixiv 设 5：settings 仍 5，readingMethod 为会话派生单页', () {
+    test('Pixiv 设 5：settings 仍 5，readingMethod 取独立 prefs 值', () {
       appdata.settings[9] = '5';
+      appdata.pixivReaderPageMode = '1'; // 独立值默认单页
       reader.ComicReadingPage(
         _FixtureReadingData(
           sourceKey: 'pixiv',
@@ -296,9 +305,10 @@ void main() {
         1,
       );
       final logic = StateController.find<reader.ComicReadingPageLogic>();
-      expect(appdata.settings[9], '5', reason: 'pixiv 不再临时覆盖全局设置');
+      expect(appdata.settings[9], '5', reason: 'Pixiv 不写公共 settings[9]');
+      // 读独立 prefs='1' 而非 settings[9]='5'：若误读公共值会是双页。
       expect(logic.readingMethod, reader.ReadingMethod.leftToRight);
-      // 会话模式覆盖初始页映射：单页模式下 initialPage=4 不应被双页算法折成 3。
+      // 单页模式下 initialPage=4 不应被双页算法折成 3。
       expect(logic.pageController.initialPage, 4);
     });
 

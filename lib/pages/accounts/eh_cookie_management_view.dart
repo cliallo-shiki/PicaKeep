@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'package:picakeep/network/cookie_jar.dart';
+import 'package:picakeep/network/eh_network/eh_igneous.dart';
 import 'package:picakeep/network/eh_network/eh_main_network.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_operation_scope.dart';
@@ -13,14 +15,25 @@ import 'account_operation_scope.dart';
 ///
 /// 默认折叠；展开依次显示 `ipb_member_id` / `ipb_pass_hash` / `igneous`。
 /// 三项只读展示 + 点按复制完整值，仅 `igneous` 可编辑，且编辑必须两站同时生效。
+/// `igneous` 另提供「刷新 igneous」：主动向里站换取新值（失败给明确提示）。
 class EhCookieManagementView extends StatefulWidget {
-  const EhCookieManagementView({super.key, this.onSaved, this.cookieJar});
+  const EhCookieManagementView({
+    super.key,
+    this.onSaved,
+    this.cookieJar,
+    this.igneousFetcher,
+  });
 
   /// 保存成功后通知外层刷新资料行。
   final VoidCallback? onSaved;
 
   @visibleForTesting
   final CookieJarSql? cookieJar;
+
+  /// 测试注入用：替代默认的 `EhNetwork().fetchIgneous(force: true)`，
+  /// 避免用例走真实网络。生产代码传 null。
+  @visibleForTesting
+  final IgneousFetcher? igneousFetcher;
 
   @override
   State<EhCookieManagementView> createState() => _EhCookieManagementViewState();
@@ -121,20 +134,37 @@ Future<void> applyEhIgneousValue(
 class _EhCookieManagementViewState extends State<EhCookieManagementView> {
   bool _expanded = false;
   bool _dialogOpen = false;
+  bool _refreshing = false;
   late Map<String, String> _values = _readValues();
 
   CookieJarSql get _jar => widget.cookieJar ?? EhNetwork().cookieJar;
 
-  /// 直接从当前选中站点的 CookieJar 读取，不依赖 source.data 或上一次的 net 快照。
-  /// 同名多项（host 与点域）时取最后一项，与 [EhNetwork.getCookies] 的遍历语义一致。
+  /// 先从当前选中站点读全部 cookie（同名多项取最后一项，与
+  /// [EhNetwork.getCookies] 的遍历语义一致），再单独补 `igneous`。
+  ///
+  /// 不依赖 source.data 或上一次的 net 快照。`igneous` 例外：它可能只写在另
+  /// 一域（表站下里站才有值时旧实现会显示「未设置」），故按「当前站点优先、
+  /// 缺则另一域」在两域合并读取。
   Map<String, String> _readValues() {
-    final cookies = _jar
-        .loadForRequest(Uri.parse(EhNetwork().ehBaseUrl).replace(path: '/'));
+    final uri = Uri.parse(EhNetwork().ehBaseUrl).replace(path: '/');
     final values = <String, String>{};
-    for (final cookie in cookies) {
+    for (final cookie in _jar.loadForRequest(uri)) {
       values[cookie.name] = cookie.value;
     }
+    values[kEhIgneousCookieName] =
+        readStoredEhIgneous(_jar, preferredHost: uri.host) ?? '';
     return values;
+  }
+
+  /// igneous 的显示文案：可用值原样显示，站点受限标记显示「受限」，
+  /// 空值 / 无值显示「未设置」。
+  ///
+  /// 判定不能用「有没有值」——`mystery` / `'null'` 都是站点下发的合法 cookie
+  /// 值，但**不可用**，原样显示会让用户以为已可用。
+  String _igneousLabel(String value) {
+    if (value.isEmpty) return '未设置'.tl;
+    if (!isUsableEhIgneous(value)) return '受限'.tl;
+    return value;
   }
 
   void _showMessage(String message) {
@@ -187,6 +217,48 @@ class _EhCookieManagementViewState extends State<EhCookieManagementView> {
     _showMessage('已保存'.tl);
   }
 
+  /// 主动向里站换取新的 `igneous`（等价于旧值失效 / 从未获取时的手动重试）。
+  ///
+  /// 与 [_editIgneous] 共用「编辑中 / 刷新中 / 同源有操作」三态互斥：同源已有
+  /// 在途操作时按钮禁用，这里再判一次防止点击与禁用来不及同步。
+  Future<void> _refreshIgneous() async {
+    final operations = AccountOperationScope.maybeOf(context);
+    if (_refreshing ||
+        _dialogOpen ||
+        (operations?.isBusy(_ehOperationKey) ?? false)) {
+      return;
+    }
+    setState(() => _refreshing = true);
+    try {
+      final injected = widget.igneousFetcher;
+      final fetcher = injected ?? () => EhNetwork().fetchIgneous(force: true);
+      final res = operations == null
+          ? await fetcher()
+          : await operations.execute<Res<bool>>(_ehOperationKey, fetcher,
+              operation: 'refreshIgneous');
+      if (!mounted) return;
+      if (res.error) {
+        // 网络层这 4 条失败文案是固定整句（含 mystery 指引），已进翻译表；
+        // 走 [tl] 让繁中/英文切换生效。插值串（含具体异常文本）仍不生效——
+        // `tl` 是精确匹配，翻译表不收录每次不同的错误内容。
+        _showMessage(res.errorMessageWithoutNull.tl);
+        return;
+      }
+      // 与 `_editIgneous` 的守卫一致：注入 jar（测试）时不碰全局 EhNetwork 单例。
+      if (widget.cookieJar == null) await EhNetwork().getCookies(true);
+      if (!mounted) return;
+      setState(() => _values = _readValues());
+      _showMessage('igneous 已更新'.tl);
+    } catch (error) {
+      // 兜底：fetch / 落库 / 读 jar 任一环节抛错都必须给出提示，不能静默。
+      if (mounted) {
+        _showMessage('刷新 igneous 失败：@error'.tlParams({'error': '$error'}));
+      }
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -218,24 +290,39 @@ class _EhCookieManagementViewState extends State<EhCookieManagementView> {
     final value = _values[name] ?? '';
     final hasValue = value.isNotEmpty;
     final editable = name == kEhIgneousCookieName;
-    final busy = _dialogOpen ||
+    final busy = _refreshing ||
+        _dialogOpen ||
         (AccountOperationScope.maybeOf(context)?.isBusy(_ehOperationKey) ??
             false);
+    // 复制 / 可点沿用「有值」口径；igneous 的展示另按「可用」口径（受限标记
+    // 仍需能看到并复制原始值，但文案不能直接露 mystery）。
+    final shown =
+        editable ? _igneousLabel(value) : (hasValue ? value : '未设置'.tl);
     return ListTile(
       dense: true,
       contentPadding: const EdgeInsets.only(left: 32, right: 8),
       title: Text(name, style: const TextStyle(fontSize: 12)),
       subtitle: Text(
-        hasValue ? value : '未设置'.tl,
+        shown,
         style: TextStyle(
           color: hasValue ? null : colorScheme.outline,
         ),
       ),
       trailing: editable
-          ? IconButton(
-              icon: const Icon(Icons.edit_outlined, size: 20),
-              tooltip: '编辑 igneous'.tl,
-              onPressed: busy ? null : _editIgneous,
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.refresh, size: 20),
+                  tooltip: '刷新 igneous'.tl,
+                  onPressed: busy ? null : _refreshIgneous,
+                ),
+                IconButton(
+                  icon: const Icon(Icons.edit_outlined, size: 20),
+                  tooltip: '编辑 igneous'.tl,
+                  onPressed: busy ? null : _editIgneous,
+                ),
+              ],
             )
           : Icon(
               Icons.copy_outlined,

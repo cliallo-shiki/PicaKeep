@@ -43,6 +43,9 @@ const archiveSettingsToolId = 'archive_settings';
 /// 084：已丢失的漫画（download.db 有记录、磁盘页图已没）。
 const lostDownloadsToolId = 'lost_downloads';
 
+/// venera 导入管理：查看导入时匹配到的覆盖 / 未覆盖条目。
+const veneraImportManagementToolId = 'venera_import_management';
+
 /// 测试专用：图标动效实验室。**永远可见**，不受工具定制里的显隐设置影响。
 const iconMotionLabToolId = 'icon_motion_lab';
 const onlineToolsToolId = 'online_tools';
@@ -123,6 +126,13 @@ const List<ToolDisplayDefinition> allToolDisplayDefinitions = [
     title: '动效实验室',
     subtitle: '测试收藏轻提示的图标填充动效与配色（测试用）',
     quickLabel: '动效实验室',
+  ),
+  ToolDisplayDefinition(
+    id: veneraImportManagementToolId,
+    icon: Icons.swap_horiz,
+    title: 'venera 导入管理',
+    subtitle: '管理从 venera 导入的覆盖 / 未覆盖条目',
+    quickLabel: '导入管理',
   ),
 ];
 

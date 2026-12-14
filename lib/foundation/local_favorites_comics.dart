@@ -11,7 +11,8 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     if (tableName == null) {
       throw Exception('Folder does not exist');
     }
-    final storageTypeKey = _preferredStorageTypeKey(comic.type.key);
+    final storageTypeKey = ComicSourceTypeRegistry.storageTypeOf(
+        SourceTypeDomain.favorite, comic.type.key);
     db.execute("""
         insert into "$tableName" (target, name, author, type, tags, cover_path, time, display_order)
         values (?, ?, ?, ?, ?, ?, ?, ?);
@@ -148,7 +149,11 @@ extension LocalFavoritesManagerComics on LocalFavoritesManager {
     final unique = <(String, String), FavoriteItem>{};
     for (final item in comics) {
       unique.putIfAbsent(
-          (item.target, _canonicalFavoriteTypeIdentity(item.type.key)),
+          (
+            item.target,
+            ComicSourceTypeRegistry.canonicalIdentityOf(
+                SourceTypeDomain.favorite, item.type.key)
+          ),
           () => item);
     }
     final generation = _storageGeneration;

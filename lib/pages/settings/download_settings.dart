@@ -34,6 +34,12 @@ Widget _buildDownloadSettings(double width) {
           SettingsTitle('禁漫 (jm) 网络'.tl),
           const _JmApiDomainsTile(),
           const _JmDownloadImageEncodingTile(),
+          // 调度策略（模式 / 最大并行 / 内存预算）。本组是 StatefulWidget：
+          // 三项改完要立刻反映到显示上，而这里是常量子树、没有重建入口。
+          const _JmScheduleSection(),
+          // 056 的内存上限 tile 保持独立（**不要**搬进 `_JmScheduleSection`）：
+          // 它自己从 live 读当前档位、保存后 setState 刷新；实测把它挂到调度
+          // 分组下会让设置页的保存流程在重建时一直悬停。
           const _JmRecombineMemoryTile(),
         ],
         SettingsTitle('Pixiv'.tl),
@@ -155,10 +161,12 @@ class _JmDownloadImageEncodingTileState
   }
 }
 
-/// JM 图片重组内存上限（`settings[179]`，056）。
+/// JM 图片重组内存上限（`settings[jmRecombineMemorySettingIndex]`，056）。
 ///
 /// 为什么不用 `SelectSetting`：它"先写值再回调"，本项需要在调高时先确认；
 /// 所以走自定义 tile：弹窗选择 → 调高再确认 → 确认后才保存 → 失败回滚。
+///
+/// 内容读 live（保存成功由协调器发布，随后本 tile setState 即是最新值）。
 class _JmRecombineMemoryTile extends StatefulWidget {
   const _JmRecombineMemoryTile();
 
@@ -236,8 +244,7 @@ class _JmRecombineMemoryTileState extends State<_JmRecombineMemoryTile> {
     return ListTile(
         key: const ValueKey('jm-recombine-memory'),
         leading: const Icon(Icons.memory_outlined),
-        title: const Text('JM 图片重组内存上限'),
-        subtitle: Text('${current.label}'
+        title: Text('JM 图片重组内存上限'.tl),        subtitle: Text('${current.label}'
             '${current == JmRecombineMemoryLimit.mib128 ? '（默认）' : ''}\n'
             '默认 128 已覆盖绝大多数页；调高可拼超大图，低端机可能闪退；'
             '不影响 64 MiB 输入 / 128 MiB 输出硬上限。'),
@@ -740,12 +747,20 @@ class _PixivDownloadDirTileState extends State<PixivDownloadDirTile> {
         builder: (ctx) => _DirectoryPathDialog(
               title: '设置 Pixiv 专属下载目录',
               hintText: '留空使用默认位置',
-              helperText: '勾选转移会连同自定义文件夹和数据库迁移到空目录；不勾选则保留旧位置供浏览。长按浏览可打开内置目录选择。',
+              helperText: '勾选转移会连同自定义文件夹和数据库迁移到空目录；不勾选则保留旧位置供浏览。'
+                  '点按「浏览」打开内置目录选择（桌面端为系统选择器）。',
               controller: controller,
               initialPath: appdata.settings[pixivDownloadDirSettingIndex],
               hasExistingDownloads: Directory(previous).existsSync(),
               onBrowse: () async {
-                final path = await _pickFolder();
+                // 点按：Android 走内置浏览器；桌面回退系统目录选择器。
+                final path = await browseDownloadDirectory(
+                  context,
+                  title: '选择 Pixiv 下载目录'.tl,
+                  purpose: DirectoryBrowserPurpose.downloadDestination,
+                  initialPath: controller.text,
+                  fallbackPicker: _pickFolder,
+                );
                 if (path != null && ctx.mounted) controller.text = path;
               },
               onLongPressBrowse: () async {
@@ -2036,6 +2051,212 @@ class _ExportManifestFieldsTileState extends State<_ExportManifestFieldsTile> {
       trailing: const Icon(Icons.chevron_right),
       onTap: _edit,
     );
+  }
+}
+
+/// 两个设置项共同决定调度器真正拿到的内存预算（仅用于设置页**展示**）。
+///
+/// `settings[131]`（056 单页准入上限）与 `settings[132]`（本次调度预算）语义
+/// 正交、写进同一个调度器 `memoryBudgetBytes`，所以页面要把合成规则复现一次，
+/// 否则显示的数字与实际不符：
+/// * 智能：`min(策略档位, 准入上限)` —— 准入上限都没开到的页，给再多预算也用不上；
+/// * 固定：`max(准入上限, 并发 × 128 MiB)` —— 固定的**是并发**，预算必须容得下
+///   用户选的并发数，否则调度器会静默少开。
+///
+/// 注意：运行期调度器**不**读 056 上限（那个是逐页准入阈值，不是调度预算），
+/// 所以这里的展示口径是「页面能解释给用户的数字」，不是调度器字段的回读。
+int _effectiveMemoryBudgetMib(
+  JmRecombineSchedulePolicy policy, {
+  required JmRecombineMemoryLimit memoryLimit,
+}) {
+  final ceiling = memoryLimit.mib;
+  if (!policy.isFixed) {
+    return policy.memoryBudgetMib < ceiling ? policy.memoryBudgetMib : ceiling;
+  }
+  final concurrencyMib = policy.concurrencyBudgetBytes >> 20;
+  final floor = ceiling > concurrencyMib ? ceiling : concurrencyMib;
+  return policy.memoryBudgetMib > floor ? policy.memoryBudgetMib : floor;
+}
+
+/// 「禁漫 (jm) 网络」分组里的重组调度设置：紧跟 JM 下载图片保存方式，
+/// 与 056「JM 图片重组内存上限」相邻（同属阅读器与图像段、语义相邻）。
+///
+/// 本组是**一个有状态的分组**（不是散落的 const tile）：模式/并行/预算三项改完
+/// 必须立刻反映到显示上，而 `_buildDownloadSettings` 建成的是常量子树，
+/// 散装 tile 没有重建入口。
+class _JmScheduleSection extends StatefulWidget {
+  const _JmScheduleSection();
+
+  @override
+  State<_JmScheduleSection> createState() => _JmScheduleSectionState();
+}
+
+class _JmScheduleSectionState extends State<_JmScheduleSection> {
+  /// 本页会话策略：初值读 live，保存成功后更新。
+  late JmRecombineSchedulePolicy _policy =
+      readJmRecombineSchedulePolicy(appdata.settings);
+
+  /// 拖动滑块前的并发值：只在拖动期间非 null，写盘失败时用它精确回滚。
+  int? _concurrencyBeforeDrag;
+
+  @override
+  Widget build(BuildContext context) {
+    final policy = _policy;
+    final effectiveMib = _effectiveMemoryBudgetMib(policy,
+        memoryLimit: readJmRecombineMemoryLimit(appdata.settings));
+    return Column(
+      key: const ValueKey('jm-schedule-section'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        // 模式：智能 / 固定。不用 SelectSetting —— 它「先写值再回调」，本项需要
+        // 在写盘失败时保持原选择，并且要同步把策略应用到正在运行的调度器。
+        ListTile(
+          key: const ValueKey('jm-recombine-schedule-mode'),
+          leading: const Icon(Icons.speed_outlined),
+          title: const Text('JM 图片重组调度'),
+          subtitle: Text('当前：${policy.mode.label}\n'
+              '${policy.mode.description}'),
+          trailing: Select(
+            width: 130,
+            initialValue: policy.mode.value,
+            values: [
+              for (final mode in JmRecombineScheduleMode.values) mode.value
+            ],
+            titles: [
+              for (final mode in JmRecombineScheduleMode.values) mode.label
+            ],
+            onChanged: (value) {
+              final mode = JmRecombineScheduleMode.parse(value);
+              if (mode == policy.mode) return;
+              unawaited(_save(
+                JmRecombineSchedulePolicy(
+                  mode: mode,
+                  maxConcurrent: policy.maxConcurrent,
+                  memoryBudgetMib: policy.memoryBudgetMib,
+                ),
+                errorHint: '保存失败，仍使用原调度模式',
+                previousMode: policy.mode,
+                
+              ));
+            },
+          ),
+        ),
+        // 最大并行：3~6 滑块。拖动过程只改本页状态，松手才写盘 —— 每格都写一次
+        // 会把调度器重建 4 次，白跑。
+        ListTile(
+          key: const ValueKey('jm-recombine-schedule-concurrency'),
+          leading: const Icon(Icons.splitscreen_outlined),
+          title: const Text('最大并行数'),
+          subtitle: Slider(
+            value: policy.maxConcurrent
+                .clamp(minimumJmRecombineConcurrency,
+                    maximumJmRecombineConcurrency)
+                .toDouble(),
+            min: minimumJmRecombineConcurrency.toDouble(),
+            max: maximumJmRecombineConcurrency.toDouble(),
+            divisions: maximumJmRecombineConcurrency -
+                minimumJmRecombineConcurrency,
+            label: '${policy.maxConcurrent} 张',
+            onChanged: (value) {
+              final next = value.round();
+              if (next == policy.maxConcurrent) return;
+              // 拖动中只改本页预览值，并把「落盘前的旧值」记下来：松手写盘失败
+              // 时要能精确回到旧值，而不是回到拖动途中的某个中间值。
+              _concurrencyBeforeDrag ??= policy.maxConcurrent;
+              setState(() {
+                _policy = JmRecombineSchedulePolicy(
+                  mode: policy.mode,
+                  maxConcurrent: next,
+                  memoryBudgetMib: policy.memoryBudgetMib,
+                );
+              });
+            },
+            onChangeEnd: (value) {
+              final previous = _concurrencyBeforeDrag;
+              _concurrencyBeforeDrag = null;
+              unawaited(_save(_policy,
+                  errorHint: '保存失败，仍使用原并行数',
+                  restoreConcurrency: previous));
+            },
+          ),
+          trailing: SizedBox(
+            width: 56,
+            child: Text('${policy.maxConcurrent}',
+                style: const TextStyle(fontSize: 14),
+                textAlign: TextAlign.end),
+          ),
+        ),
+        // 内存预算：256 MiB ~ 1.2 GiB，步长 256。
+        ListTile(
+          key: const ValueKey('jm-recombine-schedule-budget'),
+          leading: const Icon(Icons.memory_outlined),
+          title: const Text('内存预算'),
+          subtitle: Text('给重组调度的总预算；实际生效 $effectiveMib MiB'
+              '（单张按 128 MiB 预留，$effectiveMib MiB 可装 '
+              '${effectiveMib ~/ 128} 张）'),
+          trailing: Select(
+            width: 130,
+            initialValue: '${policy.memoryBudgetMib}',
+            values: [for (final mib in jmRecombineBudgetMibOptions()) '$mib'],
+            titles: [
+              for (final mib in jmRecombineBudgetMibOptions()) '$mib MiB'
+            ],
+            onChanged: (value) {
+              final mib = snapJmRecombineBudgetMib(value);
+              if (mib == policy.memoryBudgetMib) return;
+              unawaited(_save(
+                JmRecombineSchedulePolicy(
+                  mode: policy.mode,
+                  maxConcurrent: policy.maxConcurrent,
+                  memoryBudgetMib: mib,
+                ),
+                errorHint: '保存失败，仍使用原内存预算',
+              ));
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 保存策略：先落盘，成功才更新本页会话值并同步到运行中的调度器。
+  ///
+  /// 顺序要求：调度器同步放在 `save` 成功之后。反过来（先应用后保存）会在写盘
+  /// 失败时留下「本次会话提速、重启后回到旧值」的分裂状态，而本项直接影响内存
+  /// 占用，分裂比慢一点危险得多。
+  ///
+  /// 失败回滚：[previousMode] / [restoreConcurrency] 由调用方给出**落盘前的旧值**，
+  /// 因为滑块与下拉在提交前已经先把本页预览值改了；只把策略"设成当前值"并不会
+  /// 撤销那次预览，必须显式写回旧值。
+  Future<void> _save(
+    JmRecombineSchedulePolicy next, {
+    required String errorHint,
+    JmRecombineScheduleMode? previousMode,
+    int? restoreConcurrency,
+  }) async {
+    try {
+      await ComicSourcePreferences.save({
+        jmRecombineScheduleSettingIndex: encodeJmRecombineSchedulePolicy(next),
+      });
+    } catch (_) {
+      if (mounted) {
+        _showSettingMessage(context, errorHint);
+        setState(() {
+          _policy = JmRecombineSchedulePolicy(
+            mode: previousMode ?? _policy.mode,
+            maxConcurrent:
+                restoreConcurrency ?? _policy.maxConcurrent,
+            memoryBudgetMib: _policy.memoryBudgetMib,
+          );
+        });
+      }
+      return;
+    }
+    // 这里不能读 `mounted` 决定是否同步：策略已经落盘成功，运行期调度器必须
+    // 跟上，否则用户以为改完了但内存占用仍是旧值。
+    JmRecombine.applySchedulePolicy(next);
+    if (mounted) setState(() => _policy = next);
   }
 }
 
