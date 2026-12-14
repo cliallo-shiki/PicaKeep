@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:picakeep/comic_source/favorite_data.dart';
 import 'package:picakeep/comic_source/js_source/models.dart';
 import 'package:picakeep/comic_source/js_source/runtime_ops.dart';
+import 'package:picakeep/comic_source/js_source/search_option_list.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/comic_source/js_source/storage_handlers.dart';
 import 'package:picakeep/foundation/app.dart';
@@ -426,7 +427,13 @@ class ComicSource {
     final host = runtime.host;
     bool has(String path) =>
         host.hasPath('__jsSource', 'account.$path') == true;
-    Object? read(String path) => host.readPath('__jsSource', 'account.$path');
+    // ⚠️ `read('')` 读的是 `account` 本身，必须走不带点的分支：`readPath` 是直接
+    // 拼 `globalThis.<global>.<path>`，传 `''` 会拼出 `globalThis.__jsSource.account.`
+    // （末尾多一个点），JS 报 `SyntaxError: expecting field name`。曾经这里抛错被
+    // 下面的 catch 吞成「探测失败」，于是回退成 `JsAccountCapability.maybe()`
+    // （hasLogin=true、无 webviewUrl），只声明网页登录的源永远弹账密表单。
+    Object? read(String path) => host.readPath('__jsSource',
+        path.isEmpty ? 'account' : 'account.$path');
 
     try {
       final rawAccount = read('');
@@ -537,14 +544,27 @@ class ComicSource {
 
   /// 重新注册全部 JS 源（装/卸源后调用，免重启）；已存在 key 跳过、不重建运行时。
   static void refreshJsSourceRegistrations() {
+    // 已占用的显示名：内置源 + 先注册的自定源。逐个注册时累加，保证
+    // 「后注册的同名源」能拿到后缀。
+    final takenNames = <String>{
+      for (final source in builtIn) source.name,
+    };
     for (final jsKey in JsSources.index.keys) {
       final prefixedKey = 'custom_js_$jsKey';
-      if (sources.any((s) => s.key == prefixedKey)) continue;
+      if (sources.any((s) => s.key == prefixedKey)) {
+        // 已注册过：名字已定，把它计入占用，免得后面同名的新源抢不到后缀。
+        final existing = sources.firstWhere((s) => s.key == prefixedKey);
+        takenNames.add(existing.name);
+        continue;
+      }
+      final displayName = resolveCustomSourceDisplayName(
+        JsSources.index[jsKey]!.name,
+        takenNames: takenNames,
+      );
+      takenNames.add(displayName);
       sources.add(ComicSource.named(
         key: prefixedKey,
-        // 非内置源统一加「自定-」前缀，避免与内置源同名（如 JS 的 jm 与内置 jm
-        // 都叫「禁漫天堂」，来源列表里无法分辨）。
-        name: '自定-${JsSources.index[jsKey]!.name}',
+        name: displayName,
         // JS 源的登录态存在 JsSources 自己的存储里（`account` 键），
         // 而 [isLoggedIn] 只看 `data['token']`，两者当前不互通：置 true 会让该源
         // 永久停在「未登录」，用户没有入口可解。声明的 `account` 能力只表示
@@ -557,15 +577,52 @@ class ComicSource {
           loadPage: (keyword, page, option) async {
             final runtime = await JsSources.runtimeFor(jsKey);
             if (runtime == null) throw StateError('JS 源 $jsKey 初始化失败');
-            final result =
-                await runtime.search(keyword, option: option, page: page);
+            // 无游标的兼容入口只知道单个 option 值：按「单值兜底实参」发，
+            // 与改动之前完全一致（`'mr'` → `['mr']`；空选项 → 空数组）。
+            final result = await runtime.search(
+                keyword,
+                jsOptions: option.isEmpty ? const <Object?>[] : <Object?>[option],
+                page: page);
             if (result == null) throw StateError('JS 源 $jsKey 搜索失败');
             return Res<List<BaseComic>>(result.comics,
                 subData: result.maxPage);
           },
-          // JS 源的搜索选项由源自己在 search.load 里解析，P0 不声明选项。
-          searchOptions: const [],
-          defaultOption: '',
+          // 源在 `search.optionList` 里声明的选项组（排序 / 分类 / 语言…）。
+          //
+          // 取数优先级见 [jsOptionGroupsOf]：索引声明 → 运行期探测缓存 → 空。
+          optionGroups: jsOptionGroupsOf(jsKey),
+          // 单值兼容层：`searchOptions` + `defaultOption` 是**内置源**的契约
+          // （picacg/jm 那种「一排排序按钮 + 一个默认值」），JS 源的多组走
+          // `optionGroups`。这里从第一组派生一份，让仍只认单值的老入口
+          // （历史记录回放、收藏的搜索词）也能拿到可用的选项。
+          //
+          // 多条声明时**不给默认值**：多组的默认值无法压成一个字符串，
+          // 硬塞第一条会让源收到一个它没期望的组合。
+          searchOptions: jsSingleOptionViewOf(jsKey).options,
+          defaultOption: jsSingleOptionViewOf(jsKey).defaultOption,
+          // 多组路径的实参构造点。`buildJsSearchArguments` 按组顺序拼出
+          // venera 要的 `string[]`；源没有声明任何组时返回 null，改走单值兜底。
+          createSession: (query) {
+            final arguments =
+                buildJsSearchArguments(jsOptionGroupsOf(jsKey), query.jsOptions);
+            return (page, {bool refresh = false}) async {
+              final runtime = await JsSources.runtimeFor(jsKey);
+              if (runtime == null) throw StateError('JS 源 $jsKey 初始化失败');
+              final List<Object?> wire;
+              if (arguments != null) {
+                wire = arguments;
+              } else if (query.option.isEmpty) {
+                wire = const <Object?>[];
+              } else {
+                wire = <Object?>[query.option];
+              }
+              final result = await runtime.search(query.effectiveKeyword,
+                  jsOptions: wire, page: page);
+              if (result == null) throw StateError('JS 源 $jsKey 搜索失败');
+              return Res<List<BaseComic>>(result.comics,
+                  subData: result.maxPage);
+            };
+          },
         ),
       ));
     }
@@ -585,6 +642,204 @@ class ComicSource {
     }
     return null;
   }
+
+  // ── JS 源搜索选项组：运行期探测 + 缓存 ────────────────────────────────────
+  //
+  // ## 为什么是「探测 + 缓存」而不是「装源时写进索引」
+  //
+  // 搜索页要在**首帧**就画出选项组，不能等引擎（30 个源逐个建引擎会卡死启动），
+  // 所以理想形态是装源时把 `search.optionList` 的元信息落进索引。那需要给
+  // `JsSourceRecord` 增字段并迁移索引，超出「多组选项渲染」这次改动的范围，
+  // 所以这里用等价做法：**第一次取某个源时探一次、结果按源缓存**（同一进程内
+  // 只建那一次引擎），探到后 [ComicSource.availabilityChanges] 自增让搜索页重建。
+  //
+  // 与「每次渲染都读」的关键区别：搜索页 rebuild 很频繁，不缓存的实现会每帧
+  // 都去问一次。缓存键带上 `installedAt`，重装同名源（改动过 optionList）时
+  // 自动失效。
+  static final Map<String, _JsOptionGroupProbe> _jsOptionGroupProbes = {};
+  static final Map<String, List<SearchOptionGroup>> _jsOptionGroups = {};
+
+  /// 取某 JS 源的选项组（同步）。注册与渲染路径都调它。
+  ///
+  /// ## 取数优先级：索引声明 → 运行期探测缓存 → 空
+  ///
+  /// 1. **索引里的 `declaredSearchOptions`**：装源时采集、老源由
+  ///    [upgradeLegacyJsSearchOptions] 补写。这是权威来源，**首帧直接可读**，
+  ///    冷启动零成本——搜索页每次进入都调，绝不能在这一步建引擎。
+  /// 2. 运行期探测缓存：索引里没有（老源还没升级完）时的过渡结果，让用户在
+  ///    本次会话就能看到选项，不必等下次启动。
+  /// 3. 都没有 → 空列表，UI 降级成「没有自定义选项」（不崩、不阻塞搜索）。
+  static List<SearchOptionGroup> jsOptionGroupsOf(String jsKey) {
+    final declared = JsSources.index[jsKey]?.declaredSearchOptions;
+    if (declared != null && declared.isNotEmpty) {
+      return SearchOptionDeclaration.toOptionGroups(declared);
+    }
+    return _jsOptionGroups[jsKey] ?? const <SearchOptionGroup>[];
+  }
+
+  /// 探测某 JS 源的选项组；结果进缓存并通知页面重建。失败返回空列表（不抛）。
+  ///
+  /// [onlyIfMissing] 为 true 时，已经探过的源直接复用缓存（搜索页每次进入都会
+  /// 调一次，不必重复建引擎）。
+  ///
+  /// 探到结果会**顺手写回索引**（`JsSources.recordSearchOptions`），这样下次
+  /// 冷启动 `jsOptionGroupsOf` 直读索引、首帧就有，不必再建引擎。这也是
+  /// [upgradeLegacyJsSearchOptions] 之外的**增量补数据**路径：用户第一次点开
+  /// 某个源时就把它补上，而不必等全量升级跑完。
+  static Future<List<SearchOptionGroup>> probeJsOptionGroups(String jsKey,
+      {bool onlyIfMissing = true}) {
+    final installedAt =
+        JsSources.index[jsKey]?.installedAt.millisecondsSinceEpoch ?? 0;
+    final cached = _jsOptionGroupProbes[jsKey];
+    if (cached != null && cached.installedAtMs == installedAt) {
+      return cached.future;
+    }
+    final probe = _readJsOptionGroups(jsKey).then((groups) async {
+      if (groups.isEmpty) return groups;
+      _jsOptionGroups[jsKey] = groups;
+      // 写回索引：失败只记日志（内存结果仍然可用），下次冷启动再补。
+      await JsSources.recordSearchOptions(
+          jsKey, SearchOptionDeclaration.fromGroups(groups));
+      // 注册表里的 `optionGroups` 是注册时快照的，索引变了要让它重建一次。
+      sources.removeWhere((source) => source.key == 'custom_js_$jsKey');
+      refreshJsSourceRegistrations();
+      availabilityChanges.value++;
+      return groups;
+    });
+    _jsOptionGroupProbes[jsKey] =
+        _JsOptionGroupProbe(installedAt, probe);
+    return probe;
+  }
+
+  static Future<List<SearchOptionGroup>> _readJsOptionGroups(
+      String jsKey) async {
+    final JsSourceRuntime? runtime;
+    try {
+      runtime = await JsSources.runtimeFor(jsKey);
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 建引擎时抛错，搜索选项按空处理：$error');
+      return const [];
+    }
+    if (runtime == null) return const [];
+    try {
+      // ⚠️ 只读 `search.optionList` 这一个值：整包读 `search` 会把 `load` 函数
+      // 读回来（_JSFunction，无法序列化），而且源可能把 search 写成 getter，
+      // 必须只访问一次。
+      final raw = runtime.host.readPath('__jsSource', 'search.optionList');
+      return SearchOptionDeclaration.toOptionGroups(
+          SearchOptionDeclaration.fromJs(raw));
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 读取搜索选项声明失败：$error');
+      return const [];
+    }
+  }
+
+  /// 仅测试用：清空选项组探测缓存（内存里的组与在途探测）。
+  @visibleForTesting
+  static void resetJsOptionGroupCacheForTesting() {
+    _jsOptionGroupProbes.clear();
+    _jsOptionGroups.clear();
+    JsSources.onSearchOptionCachesReset = _clearJsOptionGroupCaches;
+  }
+
+  /// 清空本类的两处选项组缓存（供 `JsSources` 的测试接缝回调）。
+  static void _clearJsOptionGroupCaches() {
+    _jsOptionGroupProbes.clear();
+    _jsOptionGroups.clear();
+  }
+
+  /// 把上层缓存清理接到 `JsSources` 的测试接缝上。
+  ///
+  /// `JsSources.resetSearchOptionProbesForTesting` 要清两处缓存：它自己的
+  /// 「探过没有」记录，和这里的选项组。前者无法反向 import 后者所在的文件
+  /// （会成环），所以走回调注入。
+  ///
+  /// ⚠️ Dart 静态字段**懒初始化**：这个字段只有在第一次被读到时才执行初始化，
+  /// 所以不能指望 `init()` 顺序——测试里每次 `resetSearchOptionProbesForTesting`
+  /// 都会重新把回调指过来（见 [resetJsOptionGroupCacheForTesting]）。
+  static final bool _searchOptionCacheWired = () {
+    JsSources.onSearchOptionCachesReset = _clearJsOptionGroupCaches;
+    return true;
+  }();
+
+  /// 仅用于让 [_searchOptionCacheWired] 的副作用被读一次（避免未使用告警）。
+  static bool get searchOptionCacheWired => _searchOptionCacheWired;
+
+  /// 把 JS 源的多组选项降级成**单值契约**（`searchOptions` + `defaultOption`）。
+  ///
+  /// ## 为什么需要这份降级
+  ///
+  /// `SearchPageData.searchOptions` 是内置源的老契约：一排互斥选项 + 一个默认值
+  /// （picacg 的「最新/最热」、jm 的排序）。JS 源真正要用的是 [SearchPageData.optionGroups]
+  /// （多组、每组独立），但**仍有老入口只认单值**（历史回放、收藏的搜索词），
+  /// 它们不知道 `optionGroups` 的存在。
+  ///
+  /// 所以这里从**第一组**派生一份单值视图：
+  /// - 只有一组声明 → 选项全部转过去，默认值取该组的 `effectiveDefault`；
+  /// - 多组声明 → 选项转第一组的，**默认值留空**：多组的默认值压不成一个
+  ///   字符串，硬塞第一条会让源收到它没期望的组合（venera 的 `search.load`
+  ///   按位置消费，错位就查错分类）。
+  ///
+  /// 组为空时返回空 `searchOptions`，UI 不渲染选项块（降级，不崩）。
+  static ({List<SearchOption> options, String defaultOption})
+      jsSingleOptionViewOf(String jsKey) {
+    final groups = jsOptionGroupsOf(jsKey);
+    if (groups.isEmpty) {
+      return (options: const <SearchOption>[], defaultOption: '');
+    }
+    final first = groups.first;
+    final options = <SearchOption>[
+      for (final entry in first.options.entries)
+        SearchOption(label: entry.value, value: entry.key),
+    ];
+    // 只有一组时才能给出可靠的默认值（多组的默认值无法合并成一个字符串）。
+    final defaultOption = groups.length == 1 && options.isNotEmpty
+        ? (first.defaultValue is String
+            ? first.defaultValue as String
+            : options.first.value)
+        : '';
+    return (options: options, defaultOption: defaultOption);
+  }
+
+  /// 全量补数据：给索引里**没有** `searchOptions` 的 JS 源逐个现探并写回索引。
+  ///
+  /// ## 与「按需探测」的关系
+  ///
+  /// 日常路径是**按需**的：用户在搜索页选中某个 JS 源时，
+  /// [probeJsOptionGroups] 只探那一个源、顺手写回索引（见其文档）。用户装了
+  /// 30 个源但常用 3 个，就没必要为另外 27 个各建一次引擎。
+  ///
+  /// 本方法是**可选的全量预热**：一次性把所有老源补齐，适合用户主动触发
+  /// （例如「刷新源信息」）。**不要放在 app 启动路径上自动跑**：
+  /// `flutter_qjs` 的引擎建在 UI isolate，25+ 个源连续初始化会把首帧后的界面
+  /// 卡住数秒。
+  ///
+  /// ## 幂等与容错
+  ///
+  /// 已有声明的源直接跳过（重装会换 `installedAt` 并重写声明，不需要重探）；
+  /// 单个源探测失败只跳过它，不影响其它源，也不写空结果——下次还能再试。
+  static Future<void> upgradeLegacyJsSearchOptions() async {
+    final pending = <String>[
+      for (final entry in JsSources.index.entries)
+        // 已有声明 → 不重复探测。
+        if (entry.value.declaredSearchOptions.isEmpty) entry.key,
+    ];
+    // ⚠️ 这里**不能**用 `declaredCapabilities.contains('search')` 过滤：
+    // 那是安装期能力探测的结果，老版本装的源可能根本没有这个字段（能力探测本身
+    // 就是后来才加的），用它把关等于把最需要升级的老源全排除掉。探不到
+    // `optionList` 的源会在 `groups.isEmpty` 时被跳过，代价只是一次引擎初始化。
+    for (final jsKey in pending) {
+      // 探测成功时 `probeJsOptionGroups` 自己会写回索引，这里不重复写。
+      await probeJsOptionGroups(jsKey, onlyIfMissing: false);
+    }
+    if (pending.isNotEmpty) refreshJsSourceRegistrations();
+  }
+
+  /// 把探测到的选项组落到索引（内存 + 磁盘），并让注册表按新索引重建。
+  static Future<void> recordSearchOptionsForTesting(String jsKey,
+          List<SearchOptionGroup> groups) =>
+      JsSources.recordSearchOptions(
+          jsKey, SearchOptionDeclaration.fromGroups(groups));
 
   static ComicSource require(String key) {
     final source = find(key);
@@ -959,6 +1214,7 @@ class SearchPageData {
     required this.loadPage,
     this.searchOptions = const <SearchOption>[],
     this.defaultOption = '',
+    this.optionGroups = const <SearchOptionGroup>[],
     this.enableTagsSuggestions = false,
     this.supportsEmptyKeyword = false,
     this.supportsLanguage = false,
@@ -969,8 +1225,34 @@ class SearchPageData {
   });
 
   final OnlineSearchLoader loadPage;
+
+  /// **单值**搜索选项（扁平列表）：内置源（picacg / jm / nhentai / pixiv /
+  /// komiic / ehentai）与声明式自定源用。值是 `query.option`，原样交给源的
+  /// `loadPage` / `createSession`。
+  ///
+  /// 与 [optionGroups] 是**两套互斥的契约**：JS 源的多组选项走
+  /// [optionGroups]，此时本字段与 [defaultOption] 都为空（见 JS 源注册处）。
   final List<SearchOption> searchOptions;
+
+  /// [searchOptions] 的默认值；[optionGroups] 非空时**不使用**。
   final String defaultOption;
+
+  /// **多组**搜索选项：JS 源 `search.optionList` 声明的每一组（如 ehentai.js 的
+  /// 「Category(多选) + Min Stars(下拉) + Language(下拉)」）。
+  ///
+  /// ## 为什么必须独立，而不是塞进 [searchOptions]
+  ///
+  /// venera 里每组各取一个值、按**声明顺序**对齐成 `string[]` 交给
+  /// `search.load`。摊平成同一个扁平列表会出现两个真实问题：
+  ///   - 不同组可能声明**同一个值**（ehentai.js 的两个 `dropdown` 都有空值
+  ///     `"-<none>"`），选中一个会连带点亮另一组；
+  ///   - 只有一个 `option` 槽位，选完分类再选评分会把分类覆盖掉 —— 这正是本次
+  ///     要修的 bug（「只有第一个选项组被渲染出来」）。
+  ///
+  /// 多组的值单独放在 `SearchQuery.jsOptions`（键 = 本列表的下标），再按顺序
+  /// 拼成实参，与 venera 的 `options[i]` 一一对应；**不按组标题索引**，因为源
+  /// 可以写出同标题的组（manga_dex.js 三组都没有 label，全是空串）。
+  final List<SearchOptionGroup> optionGroups;
 
   /// 是否在搜索框输入时显示标签建议列表。
   /// eh/nh 源设为 true；picacg/jm 保持默认 false。
@@ -982,6 +1264,76 @@ class SearchPageData {
     ?? ((page, {bool refresh = false}) => loadPage(query.effectiveKeyword, page, query.option));
 }
 
+/// venera JS 源 `search.optionList` 里的一「组」选项；字段与其 `SearchOptions`
+/// 类一一对应：`options`（值 → 显示文本的有序映射）、`label`（组标题）、
+/// `type`（`select` / `multi-select` / `dropdown`）、`defaultValue`。
+///
+/// **venera 没有组 id 字段**：组只靠在列表里的下标区分，本类同样不造 id ——
+/// 实参是按下标对齐的，标题可能重复甚至为空。
+class SearchOptionGroup {
+  const SearchOptionGroup({
+    required this.label,
+    required this.type,
+    required this.options,
+    this.defaultValue,
+  });
+
+  /// 单选：点一颗 chip 换一个值，源收到裸字符串。
+  static const String selectType = 'select';
+
+  /// 多选：每颗 chip 独立开关，源收到 JSON 数组字符串（`'["0","1"]'`）。
+  static const String multiSelectType = 'multi-select';
+
+  /// 下拉：最多一个值，没选时源收到 `null`（源普遍用 `if (x)` 判断「不限」）。
+  static const String dropdownType = 'dropdown';
+
+  /// 组标题；源没写时为空串（表单回落成「选项」，**不再**臆造成「排序」）。
+  final String label;
+
+  /// 归一化后的类型：未知值一律按 [selectType]（与 venera parser 的
+  /// `element['type'] ?? 'select'` 同口径）。
+  final String type;
+
+  /// 「值 → 显示文本」的有序映射（保持源里 `options` 数组的顺序）。
+  final Map<String, String> options;
+
+  /// 源声明的默认值，**原样保留 JSON 值**（`String` / `List<String>` / `null`）。
+  final Object? defaultValue;
+
+  bool get isMultiSelect => type == multiSelectType;
+  bool get isDropdown => type == dropdownType;
+  bool get isEmpty => options.isEmpty;
+
+  /// 默认值里的全部键：多选保留数组的每一项，其余取第一个；无法解读时为空。
+  List<String> get defaultKeys {
+    final raw = defaultValue;
+    if (raw is String) return raw.isEmpty ? const [] : [raw];
+    if (raw is List) {
+      return [
+        for (final item in raw)
+          if (item is String && item.isNotEmpty) item,
+      ];
+    }
+    return const [];
+  }
+
+  /// [defaultKeys] 里**真正存在于 [options]** 的那些。
+  ///
+  /// 必须过滤：源里 `options[i]` 收到一个它不认识的键时行为差异很大（有的回落
+  /// 到全量，有的直接报错）。
+  List<String> get validDefaultKeys =>
+      [for (final key in defaultKeys) if (options.containsKey(key)) key];
+
+  /// 用户没有其它来源时的默认选中值（单选 / 下拉）。
+  ///
+  /// 顺序：`default` 的第一个合法值 → `options` 的第一个值 → 空串。
+  String get effectiveDefault {
+    final valid = validDefaultKeys;
+    if (valid.isNotEmpty) return valid.first;
+    return options.isEmpty ? '' : options.keys.first;
+  }
+}
+
 class SearchOption {
   const SearchOption({
     required this.label,
@@ -990,4 +1342,51 @@ class SearchOption {
 
   final String label;
   final String value;
+}
+
+/// 一次 JS 源选项组探测（连同探测时的安装标识，见 [ComicSource.probeJsOptionGroups]）。
+class _JsOptionGroupProbe {
+  const _JsOptionGroupProbe(this.installedAtMs, this.future);
+
+  final int installedAtMs;
+  final Future<List<SearchOptionGroup>> future;
+}
+
+/// 算出某个自定源的**显示名**：源声明的名字，撞名时追加 `(JS)` 后缀。
+///
+/// ## 为什么不再加「自定-」前缀
+///
+/// 那是早期的区分手段，代价是**名字被污染**：用户在 venera 里看到的是
+/// 「包子漫画」，在本仓看到「自定-包子漫画」，同一个源两个名字。用户明确
+/// 要求去掉——venera 与我们的搜索页并排对比时，「自定-包子漫画」明显不是
+/// venera 的形态。
+///
+/// ## 撞名怎么办
+///
+/// venera 备份里有大量与内置源同名的自定源（`jm.js` 的 `name` 就是「禁漫天堂」，
+/// 与内置 jm 完全一致；`nhentai` / `picacg` / `ehentai` 同理）。不加前缀就会在
+/// 来源列表和搜索目标里出现两个一模一样的名字，用户分不出谁是谁。
+///
+/// 所以**只在真的撞名时**加后缀：名字与 [takenNames] 里某一项完全相同
+/// （**区分大小写**——源名是给人看的，`Picacg` 与 `picacg` 视觉上能区分，
+/// 不该因为它们相等而硬加后缀）时，追加 `(JS)` 标明这是脚本源。
+///
+/// 若 `名字(JS)` 也被占用，继续追加数字，保证一定能区分（用户可能装了同一个源的
+/// 两个版本，两个都叫 `nhentai`）。
+String resolveCustomSourceDisplayName(
+  String rawName, {
+  required Set<String> takenNames,
+}) {
+  final name = rawName.trim();
+  // 空名字原样返回：造一个只有 `(JS)` 的显示名比空更糟——用户完全看不出这是
+  // 哪个源，而且多个空名源会各自拿到 `(JS)` / `(JS2)`，看起来像有内容的名字。
+  if (name.isEmpty) return '';
+  if (!takenNames.contains(name)) return name;
+  var candidate = '$name(JS)';
+  var counter = 2;
+  while (takenNames.contains(candidate)) {
+    candidate = '$name(JS$counter)';
+    counter++;
+  }
+  return candidate;
 }

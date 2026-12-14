@@ -36,6 +36,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/jm_recombine_schedule.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
@@ -861,8 +862,11 @@ void main() {
           kCurrentSettingsLayoutVersion,
           reason: '版本章在 journal 转换 + 恢复后保持不变');
       // 旧索引槽仍是默认值（混排只有一次映射，绝不二次写旧索引）。
+      // 读盘路径会给 live 数组做**归一化**（132 = JM 重组调度策略，默认 `'{}'`
+      // 归一化后是显式的 smart/3/256），所以这里比的是「读盘后的规范化默认值」，
+      // 而不是 `Appdata.defaultSettingsValues[132]` 这个原始哨兵。
       final defaults = Appdata.defaultSettingsValues;
-      expect(recovered[132], defaults[132]);
+      expect(recovered[132], normalizeJmRecombineSchedulePolicy(defaults[132]));
       expect(recovered[136], defaults[136]);
       expect(recovered[137], defaults[137]);
 

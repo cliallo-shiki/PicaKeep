@@ -244,7 +244,7 @@ class JsAccountCapability {
     this.hasCookieValidate = false,
     this.registerWebsite,
     this.observed = true,
-  });
+  }) : _unknown = false;
 
   /// 源声明了 `account.login(username, password)`（账密登录）。
   final bool hasLogin;
@@ -279,6 +279,57 @@ class JsAccountCapability {
   /// 账号对象」这一已知事实不被丢掉。
   factory JsAccountCapability.maybe({required bool declaresAccount}) =>
       JsAccountCapability(hasLogin: declaresAccount, observed: false);
+
+  /// 「完全未知」——**探测还没跑过 or 探测彻底失败**，连「有没有 account 对象」
+  /// 都不知道。
+  ///
+  /// 与 [maybe] 的区别：`maybe` 至少知道源有没有声明 `account`（`declaresAccount`
+  /// 来自索引里的能力位），所以能猜「大概有账密登录」；本构造连这个都不知道
+  /// （索引里连 `capabilities` 都没有），此时**任何登录入口都不该显示**——给一个
+  /// 猜出来的入口，用户点进去大概率撞「该源不支持此登录方式」。
+  const JsAccountCapability.unknown()
+      : hasLogin = false,
+        webviewUrl = null,
+        hasWebviewCheckStatus = false,
+        hasWebviewOnLoginSuccess = false,
+        cookieFields = const <String>[],
+        hasCookieValidate = false,
+        registerWebsite = null,
+        observed = false,
+        _unknown = true;
+
+  /// 「已登录但拿不到账号资料」——网页登录成功后 CookieJar 里有凭据，但源没有
+  /// 实现能读账号信息的入口，拿不到昵称/头像这类展示数据。
+  ///
+  /// ## 为什么 `hasLogin` 是 false、`isEmpty` 也是 true
+  ///
+  /// 本类描述的始终是**「源声明了哪些登录方式」**，不是「当前登没登录」。
+  /// 源登录成功与否由 `ComicSource.isLoggedIn`（看 `data['token']` / 源侧
+  /// `isLogged()`）判定，两者不要混。
+  ///
+  /// 所以这里表达的是：**源的声明里没有任何可用的登录方式**（`isEmpty == true`），
+  /// 但能力是**真的探过**的（`observed == true`，而不是 `unknown` 那种「不知道」）。
+  /// 账号页据此显示「已登录 + 退出登录」，同时不画「去登录」入口。
+  const JsAccountCapability.loggedInWithoutProfile()
+      : hasLogin = false,
+        webviewUrl = null,
+        hasWebviewCheckStatus = false,
+        hasWebviewOnLoginSuccess = false,
+        cookieFields = const <String>[],
+        hasCookieValidate = false,
+        registerWebsite = null,
+        observed = true,
+        _unknown = false;
+
+  /// 是否是 [JsAccountCapability.unknown] 造出来的「什么都不知道」实例。
+  bool get isUnknown => _unknown;
+
+  final bool _unknown;
+
+  /// 有没有可展示的账号资料（昵称/头像）。网页登录后源可能不实现 `account.info`，
+  /// 此时只有「已登录」这一个事实，没有资料可画。
+  bool get hasProfile =>
+      observed && (hasLogin || (webviewUrl ?? '').isNotEmpty || cookieFields.isNotEmpty);
 
   /// 源声明了 `account.loginWithWebview` 时的登录页 URL。
   ///

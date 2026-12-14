@@ -4,6 +4,33 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_qjs/flutter_qjs.dart';
 
+/// 拼出「读取实例上某个属性路径」的 JS 表达式。
+///
+/// ## 为什么单独抽成顶层函数
+///
+/// 这段拼接规则曾经把空路径拼成 `globalThis.__jsSource.`（末尾多一个点），
+/// 产生 `SyntaxError: expecting field name`；而两个调用方都把异常吞成「读不到」，
+/// 于是**所有** JS 源的账号元信息都读不到（见 `test/js_engine_path_join_test.dart`
+/// 顶部的完整事故说明）。抽成纯函数后，测试可以直接断言生成结果，不必起真引擎
+/// （`flutter_qjs` 的原生库在测试环境不可用）。
+///
+/// ⚠️ 空 [path] 表示**读取实例本身**，不带尾点。
+String readPathScript(String globalName, String path) =>
+    path.isEmpty ? 'globalThis.$globalName' : 'globalThis.$globalName.$path';
+
+/// 拼出「调用实例上某个方法」的 JS 表达式。
+///
+/// [path] 不能为空：空路径意味着调用实例本身，而实例是对象不是函数，
+/// 拼出来一定是语法错误。这里显式拒绝，避免又产生一条会被上层 catch 吞掉的
+/// SyntaxError。
+String callPathScript(String globalName, String path,
+    {List<String> encodedArgs = const <String>[]}) {
+  if (path.isEmpty) {
+    throw ArgumentError.value(path, 'path', 'callPath 不能接受空路径');
+  }
+  return 'globalThis.$globalName.$path(${encodedArgs.join(', ')})';
+}
+
 /// 单个 JS 源的运行宿主：一个源一个实例，彼此隔离。
 /// 基于 FlutterQjs（不是 IsolateQjs，没有宿主回调通道）；JS 跑在 UI isolate，timeout 是 UI 冻结的尽力兜底。
 class JsEngineHost {
@@ -82,16 +109,21 @@ class JsEngineHost {
 
   /// 读取实例上的属性路径，如 'key' / 'comic' / 'settings'。
   /// JS 对象会被转成 Dart Map；基本类型原样返回。
+  ///
+  /// 拼接规则见 [readPathScript]（空路径读实例本身，不带尾点）。
   Object? readPath(String globalName, String path) =>
-      eval('globalThis.$globalName.$path', name: '<read $path>');
+      eval(readPathScript(globalName, path), name: '<read $path>');
 
   /// 调用实例上的方法或能力对象成员，如 'comic.loadInfo' / 'search.load'。
   ///
   /// [args] 用 JSON 逐个序列化后拼成调用实参；异步方法返回的 Promise 会被
   /// flutter_qjs 转成 Dart Future，由调用方 await。
+  ///
+  /// 拼接规则见 [callPathScript]（空路径会抛 [ArgumentError]）。
   Object? callPath(String globalName, String path, [List<Object?> args = const []]) {
-    final encoded = args.map(_encodeArg).join(', ');
-    return eval('globalThis.$globalName.$path($encoded)', name: '<call $path>');
+    final encoded = args.map(_encodeArg).toList();
+    return eval(callPathScript(globalName, path, encodedArgs: encoded),
+        name: '<call $path>');
   }
 
   /// 判断实例上某个路径是否存在且为函数。

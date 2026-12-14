@@ -43,6 +43,7 @@ class SourceSettingDeclaration {
     this.options = const [],
     this.validatorPattern,
     this.buttonText,
+    this.hasCallback,
   });
 
   /// 设置键：写入 `.data['settings'][key]`，也是源调 `loadSetting(key)` 的名字。
@@ -72,6 +73,26 @@ class SourceSettingDeclaration {
 
   /// `callback` 项的按钮文字（源没写时用通用「执行」）。
   final String? buttonText;
+
+  /// 安装期探测结果：源里有没有这个设置项对应的 JS 函数。
+  ///
+  /// **三态，不能塌成 bool**：
+  /// - `true`  = 安装时探到这个函数，按钮确定能点通；
+  /// - `false` = 安装时确定没有（源改过结构 / 写了空的 callback）；
+  /// - `null`  = 不知道：老版本装的源索引里没有这一位，或探测本身失败。
+  ///
+  /// 为什么必须区分 `false` 与 `null`：探到 `false` 还画按钮就是画一个点了
+  /// 必报错的按钮；而把 `null` 当 `false` 会**永久废掉老源的功能**——函数本体
+  /// 一直在磁盘的 `.js` 里，只是索引没记，用户不重装源就再也点不到。见
+  /// [canInvokeCallback] 的判据。
+  final bool? hasCallback;
+
+  /// 面板是否该画这个 callback 按钮。
+  ///
+  /// 只有「确定没有」才不画；`null`（老源 / 探测失败）**乐观渲染**——源文件里的
+  /// 函数本体还在，运行期现取现调仍然能执行；真没有时点击会拿到明确原因。
+  bool get canInvokeCallback =>
+      type == _SourceSettingType.callback && hasCallback != false;
 
   /// 在给定类型下解析出的默认值（venera 的声明项里没有 `default` 时）。
   Object? get typeFallback => switch (type) {
@@ -134,11 +155,10 @@ class _SourceSettingType {
   static const String isSwitch = 'switch';
   static const String input = 'input';
 
-  /// `callback`：venera 的"按钮 + JS 函数"设置项。
+  /// `callback`：venera 的"按钮 + JS 函数"设置项（如 `jm.js` 的刷新域名列表）。
   ///
-  /// 值本身没有 Dart 侧语义（函数在安装期就被净化掉了），常量只用于日志与
-  /// 文档锚点；面板对它的处理与未知类型一致——跳过。
-  // ignore: unused_field
+  /// 函数本体在安装期被净化掉了（无法序列化进索引），但运行中的源实例上还能
+  /// 取到；面板是否渲染由 [SourceSettingDeclaration.canInvokeCallback] 三态判定。
   static const String callback = 'callback';
 }
 
@@ -175,6 +195,7 @@ List<SourceSettingDeclaration> parseSourceSettings(
       options: _parseOptions(raw['options']),
       validatorPattern: _asText(raw['validator']),
       buttonText: _asText(raw['buttonText']),
+      hasCallback: _asBool(raw['hasCallback']),
     ));
   }
   return out;
@@ -292,6 +313,14 @@ String? _asText(Object? value) => switch (value) {
       bool b => '$b',
       _ => null,
     };
+
+/// 严格取值：**只认真 bool**，其余（`'true'` / `1` / 缺失）一律返回 null。
+///
+/// 这里刻意不复用 [_asText] 的宽松转换：`hasCallback` 的三态语义决定了
+/// 「不知道」与「确定没有」不能互相冒充。把源写错的 `'true'` 猜成 true 会让
+/// 面板画按钮；猜成 false 会让本来能用的源被跳过。只有 JSON 里是真正的布尔
+/// 才采纳，脏值一律当「不知道」，交给面板的乐观渲染兜底。
+bool? _asBool(Object? value) => value is bool ? value : null;
 
 /// 值的字符串形态（用于选项去重与显示）；标量走 [_asText]，其它退回 `toString`。
 String _stringOf(Object value) => _asText(value) ?? '$value';

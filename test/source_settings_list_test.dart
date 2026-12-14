@@ -267,12 +267,20 @@ void main() {
       expect(find.text('没有类型（安装期就被丢弃的情形）'), findsNothing);
     });
 
-    testWidgets('callback 类型不渲染按钮（面板无法执行源的函数）', (tester) async {
+    testWidgets('callback 类型：安装期明确探到没有函数时不渲染', (tester) async {
+      // 2026-12-09 更新：面板现在能执行源的函数（见 77 计划 §12），判据从
+      // 「callback 一律跳过」改成 `hasCallback` 三态：
+      //   true  → 画按钮
+      //   false → 跳过（画了也点不动）
+      //   缺失  → 乐观画（老安装的源索引里没这一位，但函数本体还在 .js 里）
+      // 所以这条用例固定用 `hasCallback: false` 表达「确定没有」。
+      // 老源（缺失）必须渲染的正向用例在 `source_setting_callback_test.dart`。
       final host = _MemoryHost({
         'refresh': {
           'title': 'Refresh Domain List',
           'type': 'callback',
           'buttonText': 'Refresh',
+          'hasCallback': false,
         },
       });
       await pump(tester, host);

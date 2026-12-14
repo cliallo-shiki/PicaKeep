@@ -13,6 +13,7 @@ import 'package:path_provider_platform_interface/path_provider_platform_interfac
 import 'package:picakeep/base.dart';
 import 'package:picakeep/components/comic_tile.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/option_chip.dart';
 import 'package:picakeep/comic_source/built_in/ehentai.dart';
 import 'package:picakeep/comic_source/built_in/jm.dart';
 import 'package:picakeep/network/jm_network/jm_models.dart';
@@ -722,12 +723,12 @@ void main() {
       await tester.pump();
 
       await openOptionDialog(tester);
-      final selected = tester.widget<ChoiceChip>(
-        find.widgetWithText(ChoiceChip, 'A1'),
+      final selected = tester.widget<OptionChip>(
+        find.widgetWithText(OptionChip, 'A1'),
       );
       expect(selected.selected, isTrue);
-      final other = tester.widget<ChoiceChip>(
-        find.widgetWithText(ChoiceChip, 'A2'),
+      final other = tester.widget<OptionChip>(
+        find.widgetWithText(OptionChip, 'A2'),
       );
       expect(other.selected, isFalse);
     });
@@ -784,8 +785,8 @@ void main() {
       await tester.pump();
 
       await openOptionDialog(tester);
-      final all = tester.widget<ChoiceChip>(
-        find.widgetWithText(ChoiceChip, '全部'),
+      final all = tester.widget<OptionChip>(
+        find.widgetWithText(OptionChip, '全部'),
       );
       expect(all.selected, isTrue);
     });
@@ -1092,8 +1093,8 @@ void main() {
 
       expect(alpha.requests, hasLength(1));
       await openOptionDialog(tester);
-      final selected = tester.widget<ChoiceChip>(
-        find.widgetWithText(ChoiceChip, 'A1'),
+      final selected = tester.widget<OptionChip>(
+        find.widgetWithText(OptionChip, 'A1'),
       );
       expect(selected.selected, isTrue);
     });
@@ -1142,11 +1143,11 @@ void main() {
 
     // 新源的选项列表与高亮立即可用
     await openOptionDialog(tester);
-    final selected = tester.widget<ChoiceChip>(
-      find.widgetWithText(ChoiceChip, 'B1'),
+    final selected = tester.widget<OptionChip>(
+      find.widgetWithText(OptionChip, 'B1'),
     );
     expect(selected.selected, isTrue);
-    expect(find.widgetWithText(ChoiceChip, 'A1'), findsNothing);
+    expect(find.widgetWithText(OptionChip, 'A1'), findsNothing);
   });
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -1178,8 +1179,8 @@ void main() {
     expect(handle.requests.last.option, 'a2');
 
     await openOptionDialog(tester);
-    final selected = tester.widget<ChoiceChip>(
-      find.widgetWithText(ChoiceChip, 'A2'),
+    final selected = tester.widget<OptionChip>(
+      find.widgetWithText(OptionChip, 'A2'),
     );
     expect(selected.selected, isTrue);
     await tester.tap(find.widgetWithText(TextButton, '取消'));
@@ -2102,7 +2103,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
           tester
-              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'A2'))
+              .widget<OptionChip>(find.widgetWithText(OptionChip, 'A2'))
               .selected,
           isTrue);
       await tester.longPress(find.text('sample 9'));

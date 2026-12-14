@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -10,6 +12,7 @@ import 'package:picakeep/foundation/favorite_query_display.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/components/operation_feedback.dart';
+import 'package:picakeep/components/option_chip.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/tools/tags_translation.dart'
     show
@@ -22,6 +25,7 @@ import 'online_search_logic.dart';
 import 'online_search_result_page.dart';
 import 'package:picakeep/pages/settings/comic_sources_settings.dart';
 import 'search_options_form.dart';
+import 'search_sources_settings_page.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  辅助类型 & 纯函数
@@ -123,6 +127,12 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
     QueryCollections.changes.addListener(_changed);
     App.displaySettingsVersion.addListener(_changed);
     _keywordController.addListener(_onKeywordChanged);
+    // 首帧后补探当前默认源（如果是 JS 自定源）的搜索选项组。
+    // 放到 addPostFrameCallback 里：initState 期间不能安全触发会影响注册表的
+    // 异步操作，而且首帧应当先画出来。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureJsSearchOptions();
+    });
     // tags 懒加载；加载完毕后触发一次 setState，确保后续输入能命中数据
     loadTagTranslations().then((_) {
       if (mounted) setState(() => _tagsReady = true);
@@ -248,10 +258,39 @@ class _OnlineSearchPageState extends State<OnlineSearchPage> {
 
   void _message(String message) => ScaffoldMessenger.of(context)
       .showSnackBar(SnackBar(content: Text(message)));
-  void _changeSource(ComicSource source) => setState(() {
-        _source = source;
-        _suggestions = [];
-      });
+
+  /// 选中某个 JS 自定源时，按需补探它的搜索选项组。
+  ///
+  /// ## 为什么在「选中时」探，而不是进页面时批量探
+  ///
+  /// `flutter_qjs` 的引擎建在 **UI isolate**，来源里 25+ 个源各建一次会把界面
+  /// 卡住数秒。用户通常只用少数几个源，所以只探「当前选中」这一个，探到就写回
+  /// 索引（下次冷启动首帧直读，不再需要引擎）。
+  ///
+  /// 内置源与声明式源不需要探测（它们的选项是静态绑定的），只有
+  /// `custom_js_*` 才走这条路径。
+  ///
+  /// 探测是幂等的：`probeJsOptionGroups` 按源缓存 future，重复调用不会重复建
+  /// 引擎；探到结果后 `availabilityChanges` 自增，页面上的监听会触发重建，
+  /// 选项组自然出现。
+  void _ensureJsSearchOptions() {
+    final source = _source;
+    const jsPrefix = 'custom_js_';
+    if (source == null || !source.key.startsWith(jsPrefix)) return;
+    final jsKey = source.key.substring(jsPrefix.length);
+    // 索引里已有声明 → `jsOptionGroupsOf` 直接能读到，不必建引擎。
+    if (ComicSource.jsOptionGroupsOf(jsKey).isNotEmpty) return;
+    unawaited(ComicSource.probeJsOptionGroups(jsKey));
+  }
+
+  void _changeSource(ComicSource source) {
+    setState(() {
+      _source = source;
+      _suggestions = [];
+    });
+    // 放到 setState 之后：先让目标 chip 的选中态立刻响应，再做可能耗时的探测。
+    _ensureJsSearchOptions();
+  }
   Future<void> _favoriteQuery(String raw) async {
     if (raw.trim().isEmpty) {
       _message('纯筛选没有非空搜索词，无法收藏');
@@ -704,7 +743,7 @@ class _SearchConfigContent extends StatelessWidget {
         .where(_isFavoriteVisible)
         .toList(growable: false);
     return ListView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 104),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 104),
         children: [
           _IdNavigationHints(keywordController: keywordController),
           Row(children: [
@@ -712,16 +751,25 @@ class _SearchConfigContent extends StatelessWidget {
             TextButton.icon(
                 onPressed: onOpenAccounts,
                 icon: const Icon(Icons.account_circle_outlined),
-                label: const Text('账号'))
+                label: const Text('账号')),
+            // venera 搜索页的齿轮（`buildSearchTarget` 的 `ListTile` trailing）：
+            // 打开「搜索源管理」，选择哪些源出现在下面的目标列表里。
+            IconButton(
+                tooltip: '搜索源管理',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.settings_outlined),
+                onPressed: () => Navigator.of(context).push(
+                    AppPageRoute(builder: (_) => const SearchSourcesSettingsPage()))),
           ]),
-          Wrap(spacing: 8, runSpacing: 8, children: [
+          Wrap(spacing: 8, runSpacing: 0, children: [
             for (final s in loggedInSources)
-              ChoiceChip(
-                  label: Text(s.name),
+              OptionChip(
+                  key: ValueKey(('target-source', s.key)),
+                  label: s.name,
                   selected: source?.key == s.key,
-                  onSelected: (_) => onChangeSource(s))
+                  onTap: () => onChangeSource(s))
           ]),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
           Builder(builder: (context) {
             final options = source == null || query == null
                 ? const SizedBox.shrink()

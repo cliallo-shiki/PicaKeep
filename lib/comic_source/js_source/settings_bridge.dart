@@ -24,10 +24,12 @@
 // `saveData()` 在 venera 的 JS API 里是同步的（`comic_source_page.dart:941` 就是
 // `source.saveData();` 不 await），所以这里同步调用、`Future.sync` 解包即可。
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/source_settings_host.dart';
+import 'package:picakeep/network/res.dart';
 
 import 'lookup.dart';
 import 'dispatch.dart';
@@ -37,6 +39,19 @@ import 'store.dart';
 
 /// 实例上保存用户设置的键（与 venera `source.data['settings']` 同名）。
 const String _settingsDataKey = 'settings';
+
+/// 运行期执行「设置项对应的 JS 函数」时用的 eval name。
+///
+/// 公开常量：测试用假引擎按 name 分派（`test/source_setting_callback_test.dart`），
+/// 改名会让「这次 eval 走的是调用还是探测」的断言立刻失败。安装期探测用的是
+/// `settingCallbackProbeEvalName`（`sources.dart`），两者不能混用。
+const String settingCallbackCallEvalName = '<call setting callback>';
+
+/// callback 设置项的执行上限。
+///
+/// 取 30 秒：`HostBudget` 的单操作预算是 60 秒，这里必须**先**超时，才能给用户
+/// 一个「超时」的可读原因，而不是落到「宿主调用超预算」这种内部说法。
+const Duration kSettingCallbackTimeout = Duration(seconds: 30);
 
 /// 把 `ComicSource.key`（`custom_js_<key>`）绑定到该 JS 源的设置存储。
 ///
@@ -84,6 +99,11 @@ class JsSourceSettingsHost extends SourceSettingsHost {
     }
     await _writeThroughStore(key, value);
   }
+
+  /// 执行源声明的 callback 设置项（走与 `invokeSettingCallback` 同一条通道）。
+  @override
+  Future<Res<bool>> invokeCallback(String settingKey) =>
+      invokeSettingCallback(jsKey, settingKey);
 
   /// 经源的实例写：`this.data['settings'][k] = v; this.saveData()`。
   ///
@@ -181,6 +201,81 @@ class JsSourceSettingsHost extends SourceSettingsHost {
   /// 面板据此提示「源未装载」：JS 源列表为空时，用户不该以为"这个源没有设置项"。
   bool get isAvailable => _record != null;
 }
+
+/// 执行源声明的 `callback` 设置项（venera 的"按钮 + 源函数"）。
+///
+/// 流程：取运行时 → 重置宿主预算 → 运行期再探一次「有没有函数」→ 现取现调
+/// `settings[key].callback()` → 等 Promise 完成 / 超时。
+///
+/// ## 为什么调用前还要再探一次
+///
+/// 索引里的 `hasCallback` 是**安装那一刻**的快照；源文件被手工替换、源实例结构
+/// 变化后它会过期。这里用运行中的实例现探一次，明确 false 时给出「没有可执行的
+/// 函数」而不是让 JS 抛 `TypeError`（后者的文案对用户没有意义）。**探测抛错
+/// （不知道）时仍然尝试调用**——不把「不知道」当「没有」，否则老源与
+/// `get settings()` getter 形态的源（`wnacg.js`）会被永远拒绝。
+///
+/// ## 超时的诚实边界
+///
+/// JS 跑在 UI isolate，Dart 侧没有中断手段。`Future.timeout` 只是**放弃等待**，
+/// 源函数可能仍在引擎里跑。所以文案只说「超时 / 已停止等待」，**绝不写
+/// 「已终止」**——声称终止是撒谎。同步死循环型 callback 连超时都拦不住
+/// （会阻塞到引擎自身的 20s timeout），这是已知边界，不在文案里承诺。
+Future<Res<bool>> invokeSettingCallback(
+  String jsKey,
+  String settingKey, {
+  Duration timeout = kSettingCallbackTimeout,
+}) async {
+  if (settingKey.isEmpty) {
+    return const Res.error('设置键不能为空，无法执行源函数');
+  }
+  // 已建引擎的源直接用；否则走 runtimeFor（它会建引擎并执行源文件）。两条
+  // 都拿不到时如实说「还没装载完成」，不要假装「源没有这个功能」。
+  final runtime = JsSources.runtimes[jsKey] ?? await JsSources.runtimeFor(jsKey);
+  if (runtime == null) {
+    return const Res.error('该源的 JS 引擎还没装载完成（未安装或初始化失败），暂时无法执行回调');
+  }
+  // 每次用户操作前重置预算：HostBudget 的 60s 计时从首次 tick 起算，不重置的话
+  // 引擎建好 60 秒后第一次宿主调用就会误报「超预算」。
+  budgetFor(jsKey).reset();
+  try {
+    if (JsSources.probeSettingCallback(runtime.host, settingKey) == false) {
+      return Res.error(
+          '源没有可执行的函数：设置项「$settingKey」的 callback 不存在；'
+          '若这是旧版本安装的源，重新安装该源即可');
+    }
+    final literal = jsStringKeyLiteral(settingKey);
+    // 用字符串下标取键（理由同 probes：键可能带点号 / 引号，点号路径会拼坏）。
+    // 明确不存在时抛一个带标记的错误，避免「探测失败 → 调用时没找到 → 误报成功」。
+    final call = runtime.host.eval(
+      '(() => {'
+      ' const settings = globalThis.__jsSource && globalThis.__jsSource.settings;'
+      ' const item = settings ? settings[$literal] : undefined;'
+      ' if (!item || typeof item.callback !== "function")'
+      '   throw new Error("<picakeep:no-callback>");'
+      ' return item.callback();'
+      ' })()',
+      name: settingCallbackCallEvalName,
+    );
+    // 同步源函数直接返回普通值；async 源函数返回 Promise → flutter_qjs 转成
+    // Dart Future，`Future.value` 会把它展平成「等这次调用完成」。
+    await Future<Object?>.value(call).timeout(timeout);
+    return const Res(true);
+  } on TimeoutException {
+    return Res.error(
+        '执行设置项「$settingKey」超时（${_describeDuration(timeout)}），已停止等待；'
+        '源函数可能仍在 JS 引擎中运行，宿主无法中断它');
+  } catch (error) {
+    if ('$error'.contains('<picakeep:no-callback>')) {
+      return Res.error('源没有可执行的函数：设置项「$settingKey」的 callback 不存在');
+    }
+    return Res.error('执行源函数失败：$error');
+  }
+}
+
+/// 超时文案里的时长（30 秒 / 30 毫秒）；避免 `inSeconds` 把 30ms 说成「0 秒」。
+String _describeDuration(Duration value) =>
+    value.inSeconds >= 1 ? '${value.inSeconds} 秒' : '${value.inMilliseconds} 毫秒';
 
 /// 把字符串转成 JS 单引号字面量（设置键来自不可信的外部源文件）。
 ///

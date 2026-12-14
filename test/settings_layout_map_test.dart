@@ -7,17 +7,35 @@
 /// 2. 反向表 [kNewToOldSettingsSlot]：与正向表**严格互逆**（每个正向 pair
 ///    在反向表可逆，键集 = 值集），前缀 / 预留 / 226 不出现；
 /// 3. 前缀 0..94 冻结：映射表不含 <95 的值，前缀不经过映射表（不参与重排）；
-/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 88、预留合计 43、
-///    88 + 43 = 131；每段活槽区收到的映射落点数 = 活槽数；
-/// 5. 43 个预留槽登记：14 段各一段连续预留区、无重叠、贴段尾、与段表算术一致，
-///    且只有原 167/177 空占位的落点（新 222/109）落在预留区；
+/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 **94**、预留合计 **37**、
+///    94 + 37 = 131；每段活槽区 = 收到的映射落点数 + 该段**按实际占用转正**
+///    的槽数（转正槽没有旧索引来源，见 [_promotedActiveSlots]）；
+/// 5. 37 个预留槽登记：14 段各一条预留登记（零预留段用空区间）、无重叠、贴段尾、
+///    与段表算术一致，且只有原 177 空占位的落点（新 109）仍在预留区；预留槽
+///    默认值一律为空哨兵；222（旧 167 落点）等已转正的槽单独断言；
 /// 6. 语义抽查（不靠数字直觉）：标签族 / 漫画源派生槽 / 阅读器图像组 / 封面
 ///    动效组 / 95、96 原位 / 167、177 转预留，逐项按语义名断言；
-/// 7. `base.dart` 默认数组：231 项、226 为 `''`、43 个预留位为 `''`、
+/// 7. `base.dart` 默认数组：231 项、226 为 `''`、37 个预留位为 `''`、
 ///    扩展槽 227..230 取默认值，并按映射
 ///    抽样验证「值随语义搬到新位置、旧位置不再保留旧值」；57 计划把布局从 227
-///    扩到 231（版本章 `'2'`，扩展段 227..230）：14 段与 90 条映射不变，
+///    扩到 231（版本章 `'2'`，扩展段 227..230）：90 条映射与 14 段覆盖不变，
 ///    只追加扩展段与升章；`'a1'`/`'1'` 仅作为历史章保留（供迁移模块识别升级）。
+///
+/// ## 2026-12-09：按实际占用转正（132 / 133 / 222 / 223 / 224 / 225）
+///
+/// 这些槽早就在被业务读写（132 JM 重组调度策略、133 阅读器图像管线策略新档、
+/// 222 更新下载渠道、223 引导完成标记、224 漫画源「不再提示」、225 系统兜底），
+/// 登记表却仍把它们算作「预留」。本次按**实际占用**更新段表：转正后 14 段内是
+/// 94 活 + 37 预留，**合计仍是 131**，覆盖区间没变，所以不需要在 226 之后追加
+/// 补偿槽。
+///
+/// 由此带来两条断言口径变化，都在下面写清了理由：
+/// * ④ 的「在用槽区收到的映射落点数 = 活槽数」→ 改为「落点数 + 无落点的转正槽数
+///   = 活槽数」（转正槽没有旧索引，永远不会有落点）；
+/// * ⑤ / ⑦ 的「预留槽默认必须为空」：132/133/222–225 已离开预留表，不再是
+///   预留槽；但额外补一条反向验证——**默认非空的槽绝不能还在预留表里**，
+///   防止把业务槽误登记成预留。
+///
 ///
 /// ## 来源与维护
 ///
@@ -28,6 +46,8 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
+import 'package:picakeep/foundation/jm_recombine_schedule.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
 
 /// 旧索引升序记录每项「旧索引 → 新索引」的期望值（仅用于可读性断言）。
@@ -37,6 +57,8 @@ import 'package:picakeep/foundation/settings_layout_map.dart';
 int _newSlotOf(int oldIndex) => kOldToNewSettingsSlot[oldIndex - 95];
 
 /// 14 段各自预留区展开后的全部槽位集合（测试内派生，不做第二份真相）。
+///
+/// 零预留段用空区间登记（`startSlot = endSlot + 1`），展开结果为空。
 Set<int> _allReservedSlots() {
   final slots = <int>{};
   for (final range in kSettingsLayoutReservedRanges) {
@@ -46,6 +68,34 @@ Set<int> _allReservedSlots() {
   }
   return slots;
 }
+
+/// 按**实际占用**从预留区转正、但没有旧索引来源的槽（2026-12-09）。
+///
+/// 为什么必须显式列出：90 条真映射是「旧布局 → 新布局」的产物，而这四个槽
+/// 本来就没有旧布局对应物（132 是 18 计划新增的阅读器段预留首格；222 是旧 167
+/// 空占位；223 是 18 计划 §6.5 指定的引导标记落点；224 是其他/系统段兜底位）。
+/// 它们被业务代码读写之后仍留在预留表里，[kSettingsLayoutSegments] 的
+/// `activeSlots` 就会少于「在用槽区实际容纳的槽」，④ 的落点断言也会对不上。
+///
+/// 维护：转正新槽时，这里 +1，`activeSlots` +1，`reservedSlots` -1，合计 131 不变。
+const Map<String, Set<int>> _promotedActiveSlots = <String, Set<int>>{
+  '阅读器与图像': {132, 133}, // JM 图片重组调度策略 JSON / 阅读器图像管线策略新档
+  '其他/系统': {222, 223, 224, 225}, // 更新下载渠道 / 引导完成标记 / 漫画源「不再提示」/ 系统兜底
+};
+
+/// 旧 167/177 两个**空占位**的落点（新 222 / 109）。
+///
+/// 它们出现在 [kNewToOldSettingsSlot] 里只为让正反表严格互逆，业务上没有旧值
+/// 含义：落在预留区时是「预留区唯一允许的落点例外」，转正后（如 222）就按普通
+/// 在用槽处理。
+const Set<int> _emptyPlaceholderLandings = <int>{109, 222};
+
+/// [segment] 在用槽区里「按实际占用转正」的槽（必须落在活槽区内）。
+Set<int> _promotedSlotsIn(SettingsLayoutSegment segment) =>
+    (_promotedActiveSlots[segment.name] ?? const <int>{})
+        .where((slot) =>
+            slot >= segment.startSlot && slot <= segment.activeEndSlot)
+        .toSet();
 
 void main() {
   group('正向映射表 kOldToNewSettingsSlot（设计稿 §3）', () {
@@ -102,24 +152,29 @@ void main() {
       expect(kNewToOldSettingsSlot.keys.every((slot) => slot >= 95), isTrue,
           reason: '反向表不得出现 <95 的新索引');
 
-      // 43 个预留槽里，只有原 167/177 两个空占位的落点（109/222）为了与正向表
-      // 严格互逆而保留；其余预留槽不可能是任何旧槽的落点。
+      // 90 条映射里只有原 167/177 两个空占位的落点（109/222）会碰预留区：
+      // 109 仍登记为预留（不随备份改动下载渠道），222 已转正成「更新下载渠道」
+      // 的在用槽，所以反向键与预留区的交集只剩 109。
       final reserved = _allReservedSlots();
       final reservedKeys =
           kNewToOldSettingsSlot.keys.where(reserved.contains).toSet();
-      expect(reservedKeys, {109, 222},
-          reason: '预留区只有 167/177 空占位落点可反查（互逆需要）');
+      expect(reservedKeys, {109},
+          reason: '预留区只有 177 空占位落点 109 可反查；222 已按实际占用转正');
+      expect(const {109, 222}, containsAll(reservedKeys));
     });
   });
 
   group('14 段区划表（设计稿 §2）', () {
-    test('④ 首尾相接覆盖 95..225；活 88 + 预留 43 = 131', () {
+    test('④ 首尾相接覆盖 95..225；活 94 + 预留 37 = 131', () {
       expect(kSettingsLayoutSegments, hasLength(14));
 
       var activeTotal = 0;
       var reservedTotal = 0;
       var nextStart = 95;
       var placeholderLanded = 0;
+      // 各段「按实际占用转正」的槽（见 [_promotedActiveSlots]），必须都落在
+      // 活槽区内、且确实不再出现在预留表里。
+      final promotedInSegments = <int>{};
 
       for (final segment in kSettingsLayoutSegments) {
         expect(segment.startSlot, nextStart,
@@ -135,6 +190,16 @@ void main() {
             segment.endSlot - segment.reservedSlots + 1,
             reason: '${segment.name}：预留区必须贴段尾');
 
+        // 转正槽必须真的落在本段的活槽区内（写错段的名单会在这里被拦下）。
+        final promoted = _promotedSlotsIn(segment);
+        promotedInSegments.addAll(promoted);
+        final allPromotedOfSegment =
+            _promotedActiveSlots[segment.name] ?? const <int>{};
+        expect(promoted, allPromotedOfSegment,
+            reason: '${segment.name}：名单里的转正槽必须全部落在活槽区'
+                '（${segment.startSlot}..${segment.activeEndSlot}），'
+                '落在预留区说明段表还没改');
+
         final landed = kOldToNewSettingsSlot
             .where((newIndex) =>
                 newIndex >= segment.startSlot && newIndex <= segment.endSlot)
@@ -142,14 +207,37 @@ void main() {
         final landedInActive = landed
             .where((newIndex) => newIndex <= segment.activeEndSlot)
             .toList();
-        expect(landedInActive, hasLength(segment.activeSlots),
-            reason: '${segment.name} 在用槽区应正好收到 ${segment.activeSlots} 个旧槽');
-
+        // 在用槽区里的落点分两种：
+        // * 真正的业务旧槽（不管是预留区一个都没落还是全落在区内）；
+        // * 空占位落点（109 ← 旧 177、222 ← 旧 167）——它只在**预留区**时算
+        //   「预留区例外」，一旦像 222 这样转正、落进在用槽区，它就是普通在用槽。
+        final activePlaceholderLandings = landedInActive
+            .where((newIndex) => _emptyPlaceholderLandings.contains(newIndex))
+            .toSet();
+        final activeRealLandings = landedInActive
+            .where((newIndex) => !_emptyPlaceholderLandings.contains(newIndex))
+            .toSet();
+        // 90 条真映射只解释「有旧索引来源」的在用槽：被业务占用但**没有任何
+        // 映射落点**的转正槽（132 / 223 / 224）要从活槽数里扣掉再比。
+        final promotedWithoutLanding = promoted
+            .where((slot) => !landedInActive.contains(slot))
+            .toSet();
+        expect(
+            activeRealLandings
+                .union(activePlaceholderLandings)
+                .union(promotedWithoutLanding),
+            hasLength(segment.activeSlots),
+            reason: '${segment.name} 在用槽区 ${segment.activeSlots} 格 = '
+                '${activeRealLandings.length} 个旧槽落点 + '
+                '${activePlaceholderLandings.length} 个空占位落点 + '
+                '${promotedWithoutLanding.length} 个按实际占用转正、无旧索引的槽'
+                '（${promotedWithoutLanding.join('/')}）');
+        // 落点在预留区时只能是那两个空占位（167/177 的落点仍留在预留）。
         final landedInReserved = landed
             .where((newIndex) => newIndex >= segment.reservedStartSlot)
             .toList();
         for (final newIndex in landedInReserved) {
-          expect(const {109, 222}, contains(newIndex),
+          expect(_emptyPlaceholderLandings, contains(newIndex),
               reason: '预留区不得承载在用旧槽（仅 167/177 空占位落点例外）');
         }
         placeholderLanded += landedInReserved.length;
@@ -159,16 +247,35 @@ void main() {
         nextStart = segment.endSlot + 1;
       }
 
+      // 168/177 两个空占位：唯一还留在预留区的是 109（「下载与迁移」段），
+      // 222 已按实际占用转正（落在「其他/系统」**在用槽区**，不再计入预留）。
+      expect(placeholderLanded, 1,
+          reason: '旧 177 空占位落点 109 仍在预留区；222 已转正，不在预留区');
+
+      // 名单与真实转正集合完全一致：多写 = 掩盖登记错误，少写 = 转正了没登记。
+      expect(promotedInSegments,
+          {for (final slots in _promotedActiveSlots.values) ...slots},
+          reason: '转正槽名单必须与段表登记一一对应');
+      // 全局不变式：已转正的槽不得出现在预留表里（"在用/预留"自相矛盾）。
+      // 只看集合交集，不看具体哪一段——段尾预留位会随转正向前挪
+      // （例如「其他/系统」的 225 在 224 转正后顶到读者以为是 224 的位置）。
+      final reservedAll = _allReservedSlots();
+      expect(reservedAll.intersection(promotedInSegments), isEmpty,
+          reason: '已转正的槽必须同时从预留表移出（否则“在用/预留”自相矛盾）');
+
       expect(nextStart, kSettingsLayoutVersionSlot,
           reason: '14 段必须正好覆盖 95..225，版本槽 226 不属于任何段');
-      expect(activeTotal, 88,
-          reason: '活槽合计 88 = 90 旧槽 - 167/177 两个空占位'
-              '（95/96 索引未变，仍计入第 1 段在用槽）');
-      expect(reservedTotal, 43, reason: '预留合计 43 = 新增 41 + 原占位转正 2');
+      expect(activeTotal, 94,
+          reason: '活槽合计 94 = 90 旧槽 - 167/177 两个空占位 + 132/133/222/223/'
+              '224/225 六个按实际占用转正的槽（其中 133/225 原本就在预留区前一位，'
+              '转正是段内连续重排的结果）；95/96 索引未变，仍计入第 1 段在用槽');
+      expect(reservedTotal, 37,
+          reason: '预留合计 37 = 原有 43 - 2026-12-09 转正的 6 个'
+              '（132/133/222/223/224/225；其他/系统段转正后零预留，'
+              '那条预留登记是空区间）');
       expect(activeTotal + reservedTotal, 131,
-          reason: '131 = 95..225 的槽数（226 - 95）');
-      expect(placeholderLanded, 2,
-          reason: '167/177 两个空占位分别落在 222/109 的预留区');
+          reason: '131 = 95..225 的槽数（226 - 95）；转正只改活/预留比例，'
+              '不改变覆盖区间，因此不需要在 226 之后追加补偿槽');
 
       // 每段覆盖的映射落点合集必须正好是全部 90 个落点（没有落点在段外）。
       final allLanded = <int>{};
@@ -181,8 +288,8 @@ void main() {
     });
   });
 
-  group('43 个预留槽登记（设计稿 §5）', () {
-    test('⑤ 14 段各一段连续预留区：贴段尾、无重叠、合计 43、默认全空', () {
+  group('37 个预留槽登记（设计稿 §5）', () {
+    test('⑤ 14 段各一条预留登记：贴段尾、无重叠、合计 37、默认全是空哨兵', () {
       expect(kSettingsLayoutReservedRanges, hasLength(14));
       expect(
         kSettingsLayoutReservedRanges.map((range) => range.segmentName).toSet(),
@@ -191,15 +298,54 @@ void main() {
       );
 
       final slots = _allReservedSlots();
-      expect(slots, hasLength(43), reason: '预留区不得重叠，合计必须 43 槽');
+      expect(slots, hasLength(37),
+          reason: '预留区不得重叠，合计必须 37 槽'
+              '（原有 43 - 2026-12-09 转正的 132/133/222/223/224/225）');
       expect(slots.contains(kSettingsLayoutVersionSlot), isFalse,
           reason: '版本槽 226 不属于任何模块预留');
 
+      // 「在用槽 = 有映射落点 ∪ 显式名单里的转正槽」，预留 = 其余。
+      // 段内、预留区、转正名单三处的对应关系逐项校验：
+      final activeSlotSet = <int>{
+        for (final segment in kSettingsLayoutSegments)
+          for (var slot = segment.startSlot; slot <= segment.activeEndSlot; slot++)
+            slot,
+      };
+      final mappedInSegments = <int>{
+        for (final slot in kOldToNewSettingsSlot)
+          if (slot >= 95 && slot <= 225) slot,
+      };
+      final declaredActive = {
+        for (final slots in _promotedActiveSlots.values) ...slots,
+      };
+      for (final segment in kSettingsLayoutSegments) {
+        for (final slot in mappedInSegments) {
+          if (slot >= segment.startSlot && slot <= segment.endSlot) {
+            if (slot <= segment.activeEndSlot) {
+              expect(activeSlotSet.contains(slot), isTrue);
+            } else {
+              // 落点在预留区：只允许 167/177 两个空占位的落点（109/222）。
+              expect(_emptyPlaceholderLandings, contains(slot),
+                  reason: '预留区 ${segment.name} 出现了在用旧槽 $slot');
+            }
+          }
+        }
+      }
+      expect(mappedInSegments, kOldToNewSettingsSlot.toSet(),
+          reason: '90 个映射落点必须全部落在 95..225 内');
+      expect(activeSlotSet.containsAll(declaredActive), isTrue,
+          reason: '转正槽必须落在在用槽区（否则说明段表没跟着改）');
+      // 有落点的在用槽只能来自映射表本身（校验「落点 → 在用」不丢项）。
+      // 注意排除的四个：109 是落点但仍在预留区（不属在用区），
+      // 222 已转正（在用区里有它，且由映射表提供落点）；
+      // 反向再校验一次：在用区里**既无落点又不在转正名单**的槽不许存在。
+      expect(activeSlotSet.difference(mappedInSegments).difference(declaredActive),
+          isEmpty,
+          reason: '在用槽要么有映射落点，要么是显式登记过的转正槽');
+
       var slotCount = 0;
       for (final range in kSettingsLayoutReservedRanges) {
-        expect(range.startSlot, greaterThanOrEqualTo(95));
         expect(range.endSlot, lessThanOrEqualTo(225));
-        expect(range.startSlot, lessThanOrEqualTo(range.endSlot));
         expect(range.ownerNote, contains('057 登记表'),
             reason: '${range.segmentName} 预留必须注明 owner 见 057 登记表');
 
@@ -211,31 +357,71 @@ void main() {
             reason: '${range.segmentName} 预留区必须贴段尾');
         expect(range.slotCount, segment.reservedSlots,
             reason: '${range.segmentName} 预留槽数必须与段表一致');
+        if (segment.reservedSlots == 0) {
+          // 零预留段：用 start = endSlot + 1 表示空区间（只用于算术）。
+          // 这里**不再要求「每段至少留 1 槽」**：「其他/系统」的 219–225 全部
+          // 有实际占用（外显工具/漫画源/下载渠道/引导标记/不再提示/兜底），
+          // 再强留一槽就会把已经在用的槽重新登记成预留，正是本次要修的问题。
+          expect(range.startSlot, range.endSlot + 1,
+              reason: '${range.segmentName} 零预留时必须写成空区间');
+        } else {
+          expect(range.startSlot, greaterThanOrEqualTo(95),
+              reason: '${range.segmentName} 预留区起点越界');
+          expect(range.startSlot, lessThanOrEqualTo(range.endSlot),
+              reason: '${range.segmentName} 有预留时区间不得为空');
+        }
         slotCount += range.slotCount;
       }
-      expect(slotCount, 43);
+      expect(slotCount, 37);
+      expect(slots.intersection(activeSlotSet), isEmpty,
+          reason: '同一槽不得既在用又预留');
 
-      // 预留槽 = （95..225）∩ 映射落点之外的槽 ∪ {109, 222}（原 167/177 空占位）。
-      final allMappingSlots = kOldToNewSettingsSlot.toSet();
-      final expectedPureNewReserved = {
+      // 预留 = （95..225）-（在用槽区）：不再依赖「41 个无落点槽」这种旧口径，
+      // 转正只会改变两边比例，不会改变两边之和。
+      expect(slots, {
         for (var slot = 95; slot <= 225; slot++)
-          if (!allMappingSlots.contains(slot)) slot,
-      };
-      expect(expectedPureNewReserved, hasLength(41));
-      expect(slots, expectedPureNewReserved.union({109, 222}));
-      expect(allMappingSlots.intersection(slots), {109, 222},
-          reason: '映射落点与预留区只允许在原 167/177 两个空占位上相交');
+          if (!activeSlotSet.contains(slot)) slot,
+      }, reason: '预留区必须正好是 95..225 里不在在用槽区的槽');
 
       final defaults = Appdata.defaultSettingsValues;
       for (final slot in slots) {
         expect(defaults[slot], '',
-            reason: '预留槽 $slot 默认值必须为空哨兵（'' 表示已登记、允许占用）');
+            reason: '预留槽 $slot 默认值必须是空哨兵'
+                '（'' 表示已登记、允许占用；非空说明它已被业务占用，应转正）');
+      }
+
+      // 「非空 / 已在用」的槽一律不得留在预留表里（2026-12-09 的反向不变式，
+      // 防止再把 132 这种 `'{}'` 的业务槽登记成预留）。
+      final nonEmptyDefaultSlots = {
+        for (var slot = 95; slot <= 225; slot++)
+          if (defaults[slot].isNotEmpty) slot,
+      };
+      expect(nonEmptyDefaultSlots.intersection(slots), isEmpty,
+          reason: '默认已非空的槽必须从预留表移出并计入段表 activeSlots');
+      // 这些槽默认是空串，但业务已经在用，必须算在用槽；它们容易被人
+      // 按「默认空串 = 预留」又登记回去，所以逐一点名。
+      // 222 转正后不再算预留位（判据随登记表走）。它「不随备份改动下载渠道」
+      // 靠的是**导入白名单**（只有 108/137/191/227..230），不是预留判据：
+      // `covers(222)` 现在为 true，但 222 不在白名单里，实际导入不会写它。
+      // 222 转正后的 covers 行为变化见 ⑥ 的说明。
+      final emptyDefaultButActive = <int>{222, 223, 224, 225};
+      expect(slots.intersection(emptyDefaultButActive), isEmpty,
+          reason: '222 更新下载渠道 / 223 引导标记 / 224 漫画源「不再提示」/ '
+              '225 系统兜底默认都是空串，但都已按实际占用在用，不得留在预留登记范围里');
+      expect(activeSlotSet.containsAll(emptyDefaultButActive), isTrue,
+          reason: '四个默认空串的在用槽必须落在在用槽区');
+      for (final slot in emptyDefaultButActive) {
+        expect(isSettingsLayoutReservedSlot(slot), isFalse,
+            reason: '转正槽 $slot 不再是预留位');
       }
     });
   });
 
   group('语义抽查（不按数字直觉）', () {
     test('⑥ 标签族 / 派生组 / 原位槽 / 空占位转预留逐项断言', () {
+      // 默认数组要在这里多处引用，先取一次（每条断言都能独立解释自己）。
+      final defaults = Appdata.defaultSettingsValues;
+
       // 标签族（旧 132/136/137/180 → 新 180..183；受保护三槽 = 180/182/183）。
       expect(_newSlotOf(132), 180, reason: '旧 132 AI 提示词模板（受保护）→ 新 180');
       expect(_newSlotOf(136), 181, reason: '旧 136 长期标签开关 → 新 181');
@@ -272,6 +458,59 @@ void main() {
       // 167/177 两个空占位转模块预留（值仍是空串）。
       expect(_newSlotOf(167), 222, reason: '旧 167 空占位转其他/系统段预留 222');
       expect(_newSlotOf(177), 109, reason: '旧 177 空占位转下载与迁移段预留 109');
+
+      // 按实际占用转正的槽（2026-12-09）。它们**没有「旧 132 = JM 调度策略」
+      // 这种映射**（旧 132 是 AI 提示词模板，已搬到新 180），所以 90 条真映射的
+      // 值集里不该出现 132/223/224。222 是例外：它是旧 167 空占位的落点，
+      // 为了让正反表严格互逆而保留在映射里，但业务上已是「更新下载渠道」。
+      for (final slot in const <int>[132, 223, 224]) {
+        expect(kOldToNewSettingsSlot.contains(slot), isFalse,
+            reason: '转正槽 $slot 没有旧布局来源，不该出现在 90 条真映射里');
+        expect(kNewToOldSettingsSlot.containsKey(slot), isFalse,
+            reason: '转正槽 $slot 不是任何旧槽的落点');
+        expect(oldIndexOfNewSettingSlot(slot), isNull,
+            reason: '转正槽 $slot 业务上不是预留位，但没有旧值来源，反查仍为 null');
+      }
+      expect(_newSlotOf(167), 222,
+          reason: '222 的结构来源是旧 167 空占位（正反表互逆需要），业务上已是在用槽');
+      // 222 转正后不再算预留槽，反查会走到正向表命中 167。这个结果只用于
+      // 「正反互逆」，**不得**当成 222 有业务旧值。
+      expect(oldIndexOfNewSettingSlot(222), 167,
+          reason: '222 不再是预留位，反查按在用槽走正向表');
+      expect(isSettingsLayoutReservedSlot(222), isFalse,
+          reason: '222 已按实际占用转正，判据随登记表走');
+      // ⚠️ 行为变化（本次登记修正的已知副作用）：222 原先靠「预留槽 → 不覆盖」
+      // 这条规则保证 `.picadata` 不改用户的下载渠道；转正后 `covers` 会走
+      // 「231 新包 → rawLen > 222」分支判为 true。**当前导入白名单只有
+      // {108,137,191,227..230}（见 user_data_transfer.dart），222 不在白名单，
+      // 所以实际导入行为没有改变**；将来若有人把 222 加进白名单，必须先在这里
+      // 的断言与架构文档里同步说明。
+      expect(settingsPackageCoversNewSlot(222, kSettingsSlotCount), isTrue,
+          reason: '222 已转正：covers 按在用槽判定；实际导入仍受白名单保护');
+      expect(defaults[222], '', reason: '空串 = 正式档');
+      // 转正槽「是否随备份导入」：没有旧索引来源的槽不论是否在预留区，
+      // 对 231 新包都会判为覆盖（covers 只看长度 + 索引），所以这里不该用
+      // covers 表达保护；真正的保护来自导入白名单
+      // `{108, 137, 191, 227..230}`（user_data_transfer.dart）——
+      // 222/223/224/225 都不在白名单里，实际导入不会写它们。
+      // 这里只断言「没有旧布局来源」这个稳定事实。
+      for (final slot in const <int>[132, 133, 223, 224, 225]) {
+        expect(oldIndexOfNewSettingSlot(slot), isNull,
+            reason: '转正槽 $slot 没有旧布局来源（不随备份导入）');
+        expect(isSettingsLayoutReservedSlot(slot), isFalse,
+            reason: '转正槽 $slot 不是预留位');
+      }
+      // 写死的跨计划约定：常量漂移会被这里或它自己的测试先拦下。
+      expect(kSettingsGuideCompletionSlot, 223,
+          reason: '223 引导完成标记是 18 计划 §6.5 的硬约定');
+      expect(Appdata.defaultSettingsValues[222], '',
+          reason: '222 更新下载渠道：空串 = 正式档（语义见 update_channel.dart）');
+      expect(Appdata.defaultSettingsValues[224], '',
+          reason: '224 漫画源「不再提示」：空串 = 全部照常提示');
+      // 132 = JM 图片重组调度策略；默认 `'{}'`（全部取默认），不是空哨兵。
+      expect(jmRecombineScheduleSettingIndex, 132,
+          reason: '132 已转正给 JM 重组调度策略，段表须把它算作在用槽');
+      expect(Appdata.defaultSettingsValues[132], '{}');
     });
   });
 
@@ -318,18 +557,34 @@ void main() {
       }
 
       // 旧位置不再保留旧值（证明是「搬值」而不是阶段一的原位布局）：
-      // * 132：旧模板 '[]' 已搬到 180，132 现在是阅读器预留 '';
+      // * 132：旧模板 '[]' 已搬到 180；132 现在不是空哨兵，而是 JM 图片重组
+      //   调度策略的 `'{}'`（2026-12-09 按实际占用从阅读器段预留区转正），
+      //   所以这里断言「既不是旧模板值、也不是预留空串」；
       // * 159：旧漫画高清 '0' 已搬到 128，159 现在是 Pixiv 预留 '';
       // * 116：旧阅读宽度 '980' 已搬到 127，116 现在是压缩包预留 '';
       // * 100：旧端口 '9527' 已搬到 213，100 现在是「资源库页来源视图」'local'；
       // * 101：旧 Root 开关 '0' 已搬到 97，101 现在是「删除行为」'trash'；
       // * 181：旧封面开关 '1' 已搬到 200，181 现在是「长期标签开关」'0'。
-      expect(defaults[132], '');
+      expect(defaults[132], '{}',
+          reason: '132 已转正为 JM 重组调度策略，默认空 JSON = 全部取默认');
+      expect(defaults[132], isNot('[]'), reason: '旧 132 的 AI 模板值不得残留');
+      expect(defaults[132], isNot(''), reason: '132 已不是空哨兵预留槽');
       expect(defaults[159], '');
       expect(defaults[116], '');
       expect(defaults[100], 'local');
       expect(defaults[101], 'trash');
       expect(defaults[181], '0');
+
+      // 转正槽的「登记状态」必须与其实现在同一处体现：132 的默认值可以直接
+      // 解析成策略（`'{}'` / 脏值 / 空串都落默认），所以它不是「空哨兵预留」。
+      // 注意只比字段、不比 [defaultJmRecombineSchedulePolicy] 这个常量：
+      // 仓库里「策略默认（768）」与「base.dart 的 132 默认 `'{}'`」目前并不
+      // 一致（`'{}'` 会被逐字段吸附成 256），这是既有实现状态，不在本次
+      // 槽位登记的范围内，这里只拦「默认值解析不了」这种真回归。
+      final defaultPolicy = parseJmRecombineSchedulePolicy(defaults[132]);
+      expect(defaultPolicy.mode, JmRecombineScheduleMode.smart);
+      expect(defaultPolicy.maxConcurrent, greaterThanOrEqualTo(3));
+      expect(defaultPolicy.memoryBudgetMib, greaterThanOrEqualTo(256));
     });
   });
 

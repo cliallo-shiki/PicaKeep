@@ -10,8 +10,9 @@
 //   - **声明式源**（`custom_<key>`）：配置是纯数据的 JSON 定义，当前**没有**
 //     声明式设置的数据模型，面板只会显示"这个源没有提供可调整的设置"。
 //
-// 面板不关心这些差异，只认本文件的四个成员：`declaredSettings`（渲染什么）、
-// `savedSettings`（当前值）、`writeSetting`（怎么保存）、`sourceLabel`（日志用）。
+// 面板不关心这些差异，只认本文件的五个成员：`declaredSettings`（渲染什么）、
+// `savedSettings`（当前值）、`writeSetting`（怎么保存）、`invokeCallback`
+// （怎么执行 callback 项）、`sourceLabel`（日志用）。
 // 具体实现分派在 `pages/settings/comic_sources_settings.dart` 的
 // `nonBuiltInSettingsHostFor` 里，**按前缀硬判 JS 源、不做猜测**——`custom_` 前缀
 // 被两类源共用，凭前缀猜会串源。
@@ -22,6 +23,7 @@
 // （`loadSetting`）共用，放 foundation 才不会让 `comic_source` 反过来依赖 pages。
 
 import 'package:picakeep/foundation/source_setting_declaration.dart';
+import 'package:picakeep/network/res.dart';
 
 /// 一个非内置源的设置存取入口。
 ///
@@ -44,6 +46,14 @@ abstract class SourceSettingsHost {
 
   /// 保存一项设置。值为 null 表示清除（回到源码的默认值）。
   Future<void> writeSetting(String key, Object? value);
+
+  /// 执行一个 `callback` 类型的设置项（venera 的"按钮 + 源函数"）。
+  ///
+  /// 默认实现返回「不支持」：声明式源在协议层还没有设置，更谈不上执行；只有
+  /// 能拿到源实例的宿主（如 `JsSourceSettingsHost`）才覆盖它。放在基类而不是
+  /// 让面板判断宿主类型：面板只认接口，新增宿主时不用改面板。
+  Future<Res<bool>> invokeCallback(String settingKey) async =>
+      const Res.error('该宿主不支持执行回调');
 
   /// 声明项的解析结果（按声明顺序）。
   ///

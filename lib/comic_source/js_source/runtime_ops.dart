@@ -35,9 +35,20 @@ extension JsSourceRuntimeOps on JsSourceRuntime {
   void beginOperation() => budgetFor(jsKey).reset();
 
   /// 搜索。返回 null 表示该源没有 search 能力或调用失败。
+  ///
+  /// ## 第二个实参（venera `search.load(keyword, options, page)`）
+  ///
+  /// venera 传的是**按 `optionList` 声明顺序对齐的 `string[]`**，元素可以是
+  /// `null`（源侧证据整理在 `search_option_list.dart` 顶部）。这里只做「拿来就
+  /// 发」：实参由调用方按源声明构造好（见 `buildJsSearchArguments`），本层不再
+  /// 编码，避免同一个值被转两次（历史上有过 `'["mr"]'` 再被包一层的风险）。
+  ///
+  /// 放在这一层而不是 `comic_source.dart` 的 `loadPage` 里的是「实参原样透传」这
+  /// 个决定：`search` 是「调用源能力」的唯一出口，任何调用方（搜索页 / 结果页 /
+  /// 详情页直跳）只要给了同样的 [jsOptions]，源侧拿到的就一模一样。
   Future<JsSearchPage?> search(
     String keyword, {
-    String option = '',
+    List<Object?> jsOptions = const <Object?>[],
     int page = 1,
   }) async {
     beginOperation();
@@ -46,7 +57,7 @@ extension JsSourceRuntimeOps on JsSourceRuntime {
       final raw = await _call(
         () => host.callPath('__jsSource', 'search.load', [
           keyword,
-          option,
+          jsOptions,
           page,
         ]),
       );

@@ -11,10 +11,19 @@ import 'dispatch.dart';
 import 'engine.dart';
 import 'host/host_cookie.dart';
 import 'models.dart';
+import 'search_option_list.dart';
 import 'storage_handlers.dart';
 import 'store.dart';
 
 const _storageMethods = <String>{'load_setting', 'load_data', 'save_data', 'delete_data', 'isLogged'};
+
+/// 安装期探测「设置项有没有对应 JS 函数」时用的 eval name。
+///
+/// 公开常量：测试用假引擎按 name 分派（`test/source_setting_callback_test.dart`），
+/// 改名会让「这次 eval 走的是探测还是调用」的断言立刻失败。运行期执行走
+/// `settingCallbackCallEvalName`（`settings_bridge.dart`），两者不能混用。
+const String settingCallbackProbeEvalName = '<probe setting callback>';
+
 
 /// 安装期（`new Class()` 期间）允许直接交给真实宿主实现处理的顶层 method。
 ///
@@ -160,6 +169,47 @@ class JsSources {
     _dataCache.clear();
   }
 
+  /// 仅测试用：清空「搜索选项探测」的去重记录。
+  ///
+  /// 探测结果会按 `jsKey` 记住「是否已探过」，避免同一进程内反复建引擎。
+  /// 用例之间要重置，否则上一个用例探过的源在下一个用例里会被当成「已探过」。
+  ///
+  /// ⚠️ 选项组缓存本体在 `ComicSource`（上层持有 UI 形态的组），本层清不到，
+  /// 只能通过 [onSearchOptionCachesReset] 回调转告。**测试里调完本方法后，
+  /// 还要调 `ComicSource.resetJsOptionGroupCacheForTesting()`**——两者分属不同
+  /// 的类，一个静态方法清不了另一边的私有字段。
+  @visibleForTesting
+  static void resetSearchOptionProbesForTesting() {
+    _searchOptionProbes.clear();
+    onSearchOptionCachesReset?.call();
+  }
+
+  /// 「已探过搜索选项」的源集合（按 `installedAt` 判定，重装自动失效）。
+  ///
+  /// 放在这一层是因为探测本身在这里发起（`runtimeFor` 归本类管）；
+  /// UI 形态的组仍在 `ComicSource` 缓存。两者用同一把「是否探过」的尺子。
+  static final Map<String, int> _searchOptionProbes = <String, int>{};
+
+  /// 清空上层（`ComicSource`）选项组缓存的回调，由上层在静态初始化时接上。
+  ///
+  /// 为什么用回调而不是直接 import：`ComicSource` 在 `comic_source.dart`
+  /// （上层），本文件在 `js_source/` 内层，反向依赖会成环。
+  static void Function()? onSearchOptionCachesReset;
+
+  /// 该源在本次安装下是否已经探过搜索选项。
+  static bool hasProbedSearchOptions(String jsKey) {
+    final installedAt =
+        index[jsKey]?.installedAt.millisecondsSinceEpoch ?? 0;
+    return _searchOptionProbes[jsKey] == installedAt;
+  }
+
+  /// 标记某源已探过（`installedAt` 变化后自动失效）。
+  static void markSearchOptionsProbed(String jsKey) {
+    final installedAt =
+        index[jsKey]?.installedAt.millisecondsSinceEpoch ?? 0;
+    _searchOptionProbes[jsKey] = installedAt;
+  }
+
   /// `load()` 是否**成功**执行过。
   ///
   /// 为什么 `foundation` 层需要它：收藏来源名要在同步 getter 里把 type 反查回
@@ -266,6 +316,38 @@ class JsSources {
     onIndexChanged?.call();
   }
 
+  /// 把探测到的搜索选项声明写回某个源的索引记录（内存 + 磁盘）。
+  ///
+  /// ## 为什么要有这个「补写」入口
+  ///
+  /// `searchOptions` 是后加的持久化字段，老版本装的源索引里没有。运行期探测能
+  /// 探到，但**不写回索引**的话每次冷启动都要重新建引擎探测（30 个源逐个探 =
+  /// 每次进搜索页卡顿）。补写一次后 [JsSourceRecord.declaredSearchOptions]
+  /// 就是权威来源，搜索页首帧直读。
+  ///
+  /// ## 入参为什么是声明而不是 UI 形态的 `SearchOptionGroup`
+  ///
+  /// `SearchOptionGroup` 定义在 `comic_source.dart`（上层），本文件在
+  /// `js_source/` 内层；反向 import 会成环。调用方（`ComicSource`）负责把
+  /// UI 形态转成声明再传进来。
+  ///
+  /// 写失败（磁盘满 / 权限）只记 warning：补写是优化，不该让调用方失败——
+  /// 内存里的声明仍然可用，下次冷启动再补一次即可。
+  static Future<void> recordSearchOptions(
+      String jsKey, List<SearchOptionDeclaration> declarations) async {    final record = index[jsKey];
+    if (record == null) return;
+    if (declarations.isEmpty) return;
+    final updated = record.copyWith(searchOptions: declarations);
+    final nextIndex = Map<String, JsSourceRecord>.from(index)..[jsKey] = updated;
+    _commitIndex(nextIndex);
+    try {
+      await _store?.saveIndex(index);
+    } catch (error) {
+      Log.warning('JS源', '$jsKey 的搜索选项声明写回索引失败（下次冷启动再试）：$error');
+    }
+    onIndexChanged?.call();
+  }
+
   static Future<void> disposeAll() async {
     for (final runtime in runtimes.values) {
       runtime.dispose();
@@ -342,8 +424,18 @@ class JsSources {
       final declaredSettings = <String, Map<String, dynamic>>{};
       if (rawSettings is Map) {
         for (final entry in rawSettings.entries) {
+          final settingKey = '${entry.key}';
           final setting = _sanitizeSetting(entry.value);
-          if (setting != null) declaredSettings['${entry.key}'] = setting;
+          if (setting == null) continue;
+          // callback 项的函数本体在净化时被丢掉（无法序列化进索引），但「源里
+          // 到底有没有这个函数」要留一位给面板：只有这一位能让面板区分「点了
+          // 会报错」和「老源可能还能用」。探测失败（抛错）不写 false，见
+          // [probeSettingCallback] 的三态说明。
+          if (setting['type'] == 'callback') {
+            final hasCallback = probeSettingCallback(host, settingKey);
+            if (hasCallback != null) setting['hasCallback'] = hasCallback;
+          }
+          declaredSettings[settingKey] = setting;
         }
       }
 
@@ -459,6 +551,46 @@ class JsSources {
     return sanitized is Map<String, dynamic> ? sanitized : null;
   }
 
+  /// 安装期探测：源实例的 `settings[settingKey].callback` 是不是函数。
+  ///
+  /// 返回 `true` / `false`；**探测本身抛错时返回 null**（「不知道」），不冒充
+  /// 「没有」——例如 `wnacg.js` 的 `settings` 是 getter，可能在安装期上下文里
+  /// 抛错，把它当 false 会永久跳过本来能用的按钮。
+  ///
+  /// ## 为什么用字符串下标，而不是 `hasPath` 或点号路径
+  ///
+  /// 设置键来自不可信的外部源文件，可能含 `.`（如 `a.b`）或引号。`hasPath`
+  /// 按 `.` 拆路径：`settings.a.b` 会被当成两级属性，指向根本不存在的对象；
+  /// 带引号的键更会直接拼出 `SyntaxError`。这里用 [jsStringKeyLiteral] 编码成
+  /// JS **双引号字符串字面量**再作下标，键内容不会改变表达式结构。
+  ///
+  /// ## 只取布尔，不读函数本体
+  ///
+  /// 表达式只返回 `typeof item.callback === "function"` 的布尔结果。把函数读到
+  /// Dart 侧会得到 `_JSFunction`，既无法序列化（落盘会抛），也没有调用价值。
+  ///
+  /// 成本：每个 callback 项一次 eval。真实源里 callback 项通常 0–2 个（`jm`
+  /// 两个），而安装本身就要建引擎并执行整个源文件，这点开销可以忽略。
+  static bool? probeSettingCallback(JsEngineHost host, String settingKey) {
+    try {
+      final result = host.eval(
+        '(() => {'
+        ' const settings = globalThis.__jsSource && globalThis.__jsSource.settings;'
+        ' if (!settings || typeof settings !== "object") return false;'
+        ' const item = settings[${jsStringKeyLiteral(settingKey)}];'
+        ' return !!item && typeof item.callback === "function";'
+        ' })()',
+        name: settingCallbackProbeEvalName,
+      );
+      // 引擎把 JS 布尔转成 Dart bool；其它形态说明表达式没按预期求值（引擎
+      // 版本差异 / 被源改写了全局），按「不知道」处理，不硬猜成 true/false。
+      return result is bool ? result : null;
+    } catch (error) {
+      Log.warning('JS源', '探测设置项「$settingKey」的 callback 失败（按未知处理）：$error');
+      return null;
+    }
+  }
+
   /// 读取源的账号能力元信息（安装期，临时引擎仍在）。
   ///
   /// ## 为什么是「逐项 typeof 探测」而不是整包读回来再筛
@@ -481,7 +613,14 @@ class JsSources {
 
     Object? read(String path) {
       try {
-        return host.readPath('__jsSource', 'account.$path');
+        // ⚠️ 空 path 必须单独处理：`readPath` 是直接拼 `globalThis.<global>.<path>`，
+        // 传 `''` 会拼出 `globalThis.__jsSource.account.`（末尾多一个点），
+        // JS 引擎报 `SyntaxError: expecting field name`，整段探测被吞成 null。
+        // 这个坑曾让**所有** JS 源的账号元信息读不到（安装期吞异常后落成
+        // `account = null`，运行期探测失败后回退成「有账密登录」），表现为
+        // 只声明 `loginWithWebview` 的源（如 ehentai）永远不显示网页登录入口。
+        return host.readPath('__jsSource',
+            path.isEmpty ? 'account' : 'account.$path');
       } catch (_) {
         return null;
       }
@@ -609,6 +748,40 @@ class JsSourceKeyConflict implements Exception {
 
   @override
   String toString() => 'JsSourceKeyConflict($key)';
+}
+
+/// 把设置键编码成 JS **双引号**字符串字面量（用于 `settings["..."]` 下标）。
+///
+/// 为什么不用点号路径 / `jsonEncode` 凑合：
+/// - 点号路径会被引擎按 `.` 拆成多级属性，键里的点号与引号都会拼坏表达式；
+/// - 键来自外部源文件，直接拼进 eval 源码等于允许源注入代码，必须完整转义。
+///
+/// 转义顺序不能反：先处理反斜杠，再处理引号；`U+2028` / `U+2029` 在旧版 JS
+/// 里会被当成换行，一并转义。返回的字符串两侧带双引号，可直接拼进下标。
+String jsStringKeyLiteral(String value) {
+  final buffer = StringBuffer('"');
+  for (final unit in value.codeUnits) {
+    switch (unit) {
+      case 0x5C: // \
+        buffer.write(r'\\');
+      case 0x22: // "
+        buffer.write(r'\"');
+      case 0x0A: // 换行
+        buffer.write(r'\n');
+      case 0x0D: // 回车
+        buffer.write(r'\r');
+      case 0x09: // 制表符
+        buffer.write(r'\t');
+      case 0x2028: // JS 里的行分隔符
+        buffer.write(r'\u2028');
+      case 0x2029:
+        buffer.write(r'\u2029');
+      default:
+        buffer.writeCharCode(unit);
+    }
+  }
+  buffer.write('"');
+  return buffer.toString();
 }
 
 /// 正则静态提取类名：venera 的源不导出任何东西，运行时没法反射。

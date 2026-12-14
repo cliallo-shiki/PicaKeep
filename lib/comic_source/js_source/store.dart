@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:picakeep/foundation/log.dart';
 
 import 'models.dart';
+import 'search_option_list.dart';
 
 /// 一个已安装 JS 源的元信息（来自 installations.json）。
 class JsSourceRecord {
@@ -13,7 +14,7 @@ class JsSourceRecord {
     required this.key, required this.name, required this.version,
     required this.minAppVersion, required this.url, required this.installedAt,
     this.sourceUrl, this.declaredSettings = const {}, this.declaredCapabilities = const [],
-    this.account,
+    this.account, this.declaredSearchOptions = const [],
   });
   final String key; // 源内部 key，如 'jm'；索引与磁盘文件都按它定位
   final String name, version, minAppVersion, url;
@@ -35,11 +36,26 @@ class JsSourceRecord {
   /// 多一轮磁盘写入。
   final JsAccountCapability? account;
 
+  /// 源在 `search.optionList` 里声明的搜索选项组（分类 / 排序 / 语言 …）。
+  ///
+  /// **必须持久化**，理由与 [declaredSettings] 相同但更硬：搜索页要在**首帧**
+  /// 就画出选项组，现场建引擎探测会让每次进入搜索页都等一次引擎初始化，冷启动
+  /// 时 30 个源逐个探更是卡死启动。落进索引后首帧直接可读，探测只作为**老源
+  /// 升级**的补数据手段（见 `ComicSource.upgradeLegacyJsSearchOptions`）。
+  ///
+  /// 老版本装的源没有这一项 → 空列表，运行期降级成「没有自定义选项」，
+  /// 不崩也不阻塞搜索（只是少一排按钮）。
+  final List<SearchOptionDeclaration> declaredSearchOptions;
+
   Map<String, dynamic> toJson() => {
         'key': key, 'name': name, 'version': version, 'minAppVersion': minAppVersion, 'url': url,
         'installedAt': installedAt.toUtc().toIso8601String(), 'sourceUrl': sourceUrl,
         'declaredSettings': declaredSettings, 'declaredCapabilities': declaredCapabilities,
         if (account != null && !account!.isEmpty) 'account': account!.toJson(),
+        // 空数组不写：几十个源的索引里全是 `"searchOptions": []` 只是噪声，
+        // 读侧缺省成空列表，语义完全一致。
+        if (declaredSearchOptions.isNotEmpty)
+          'searchOptions': [for (final d in declaredSearchOptions) d.toJson()],
       };
   /// 解析索引里的一条：`key` 非法返回 null（调用方隔离该条），其余字段缺省成空值。
   static JsSourceRecord? tryParse(Object? raw) {
@@ -53,7 +69,39 @@ class JsSourceRecord {
         sourceUrl: raw['sourceUrl'] is String ? raw['sourceUrl'] as String : null,
         declaredSettings: _declaredSettings(raw['declaredSettings']),
         declaredCapabilities: _caps(raw['declaredCapabilities']),
-        account: JsAccountCapability.tryParse(raw['account']));
+        account: JsAccountCapability.tryParse(raw['account']),
+        declaredSearchOptions: _declaredSearchOptions(raw['searchOptions']));
+  }
+
+  /// 复制并替换部分字段；只给「后补元信息」这类场景用（目前只有搜索选项声明）。
+  ///
+  /// 为什么不写全套参数的 copyWith：本类字段只增不减，整套 copyWith 每加字段
+  /// 都要同步改一遍、漏一个就是静默丢数据。这里用 `Object?` 哨兵只处理需要
+  /// 替换的那几个键，其余原样带过去。
+  JsSourceRecord copyWith({List<SearchOptionDeclaration>? searchOptions}) =>
+      JsSourceRecord(
+        key: key,
+        name: name,
+        version: version,
+        minAppVersion: minAppVersion,
+        url: url,
+        installedAt: installedAt,
+        sourceUrl: sourceUrl,
+        declaredSettings: declaredSettings,
+        declaredCapabilities: declaredCapabilities,
+        account: account,
+        declaredSearchOptions: searchOptions ?? declaredSearchOptions,
+      );
+
+  /// 解析 `searchOptions` 数组；坏条目单独丢弃，不让一条声明毁掉整个索引。
+  static List<SearchOptionDeclaration> _declaredSearchOptions(Object? raw) {
+    if (raw is! List) return const <SearchOptionDeclaration>[];
+    final out = <SearchOptionDeclaration>[];
+    for (final item in raw) {
+      final parsed = SearchOptionDeclaration.tryParse(item);
+      if (parsed != null) out.add(parsed);
+    }
+    return out;
   }
 }
 

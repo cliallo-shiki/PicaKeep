@@ -221,7 +221,7 @@ class Appdata {
     '', //130 readerImagePipelineSettings 阅读器图像管线策略（版本化派生槽，由 128/129 派生）（原 165）
     '128', //131 JM image recombine memory ceiling (MiB)，默认 128，见 foundation/jm_recombine_memory.dart（原 179）
     '{}', //132 jmRecombineSchedule JM 图片重组调度策略（模式/并发/内存预算，JSON）；缺省/脏值逐项回落 智能/3/768，见 foundation/jm_recombine_schedule.dart
-    '', //133 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
+    '', //133 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表；132 已转正为 JM 重组调度策略）
     '', //134 预留：阅读器与图像段（阶段二预留，owner 见 057 登记表）
     'local', //135 收藏页来源视图（原 112）
     'local', //136 图片收藏页来源视图（原 113）
@@ -310,9 +310,9 @@ class Appdata {
     '["service_info","local_files","app_capabilities","trash"]', //219 外显工具顺序 JSON（原 106）
     '["service_info","local_files","app_capabilities","trash"]', //220 外显工具显示 JSON（原 107）
     '', //221 versioned comic source management 版本化漫画源管理 JSON（派生槽；原 171）
-    '', //222 预留：其他/系统段（原 167 空占位转正：通用预留；阶段二预留，owner 见 057 登记表）
-    '', //223 预留：其他/系统段（18 计划 §6.5 约定为引导完成标记落点，owner=引导实现计划；阶段二预留，owner 见 057 登记表）
-    '', //224 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
+    '', //222 kUpdateChannelSettingIndex 更新下载渠道（'stable'=正式 / 'beta'=测试；空串/脏值回落正式，见 foundation/update_channel.dart）（原 167 空占位，2026-12-09 按实际占用转正；默认仍空串）
+    '', //223 kSettingsGuideCompletionSlot 引导完成标记（18 计划 §6.5 约定落点，owner=引导实现计划；迁移时把 186 盘的 raw[185] 搬到这里，见 foundation/onboarding_settings.dart）（2026-12-09 按实际占用转正）
+    '', //224 confirmPreference 漫画源管理「停用源/删源」的「不再提示」勾选（稳定 ASCII 键名，逗号分隔）；空串=全部照常提示，见 pages/settings/comic_sources_settings.dart（原「其他/系统」段预留，2026-12-09 按实际占用转正）
     '', //225 预留：其他/系统段（阶段二预留，owner 见 057 登记表）
     '', //226 layoutVersion：空=未盖章；仅布局迁移模块可写；'a1'=阶段一过渡布局，'1'=旧 227 最终布局（必须升级），'2'=当前 231 布局
     '0', //227 operationQueueShowCounts 操作队列通知：计数行显示（默认关）
@@ -693,9 +693,13 @@ class Appdata {
     // 056：JM 图片重组内存上限（settings[jmRecombineMemorySettingIndex]）三档归一化；旧盘缺失/空串落 128。
     settings[jmRecombineMemorySettingIndex] = normalizeJmRecombineMemoryLimit(
         st.elementAtOrNull(jmRecombineMemorySettingIndex));
-    // JM 重组调度策略（settings[jmRecombineScheduleSettingIndex]，占阅读器段
-    // 预留区首格 132）：JSON 单槽、逐字段吸附；旧盘缺失/空串/坏 JSON 都落
-    // 智能/3/768。归一化必须在 live 赋值处，否则脏值会带进调度器预算。
+    // JM 重组调度策略（settings[jmRecombineScheduleSettingIndex]）：JSON 单槽、
+    // 逐字段吸附；旧盘缺失/空串/坏 JSON 都落 智能/3/768。归一化必须在 live
+    // 赋值处，否则脏值会带进调度器预算。
+    //
+    // 该槽是 2026-12-09 按实际占用从「阅读器与图像」段预留区转正的（当时是
+    // 132..134 的第一格，见 `settings_layout_map.dart` 段表算术），默认 `'{}'`；
+    // 剩下 133–134 仍为预留。
     //
     // 这里从 `st`（**磁盘原值**）读、写进 `settings`：`st` 是布局迁移后的
     // 231 项视图，`settings` 在赋值前是默认数组。所以在这条赋值**之前**，

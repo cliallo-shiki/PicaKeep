@@ -23,18 +23,32 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('完成标记常量', () {
-    test('落点在 18 计划登记的其他/系统段预留位 223，且不是版本槽', () {
+    test('落点在 18 计划登记的其他/系统段 223，且不是版本槽', () {
       expect(kOnboardingCompletedSettingIndex, kSettingsGuideCompletionSlot);
       expect(kOnboardingCompletedSettingIndex, 223);
       expect(
         kOnboardingCompletedSettingIndex,
         lessThan(kSettingsLayoutVersionSlot),
       );
+      // 223 于 2026-12-09 按实际占用从「其他/系统」段预留区转正（引导实现
+      // 计划已真正写入这个槽），因此它不再是预留位；仍然必须是 **18 计划
+      // §6.5 书面指定**的那一格，不能是匿名空位——由上面的常量相等 + 本段
+      // 段表的范围断言共同保证。
       expect(
         isSettingsLayoutReservedSlot(kOnboardingCompletedSettingIndex),
-        isTrue,
-        reason: '必须是 057/18 计划登记过的预留槽，不能是匿名空位',
+        isFalse,
+        reason: '223 已转正为在用槽，不再是「预留位」',
       );
+      final segment = kSettingsLayoutSegments.firstWhere(
+        (segment) =>
+            segment.startSlot <= kSettingsGuideCompletionSlot &&
+            kSettingsGuideCompletionSlot <= segment.endSlot,
+      );
+      expect(segment.name, '其他/系统',
+          reason: '引导完成标记仍落在 18 计划指定的「其他/系统」段');
+      expect(kSettingsGuideCompletionSlot,
+          lessThanOrEqualTo(segment.activeEndSlot),
+          reason: '223 必须落在该段在用槽区（转正后）');
       expect(kOnboardingCompletedValue, '1');
     });
 

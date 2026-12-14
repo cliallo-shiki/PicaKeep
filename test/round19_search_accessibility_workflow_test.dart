@@ -27,6 +27,7 @@ import 'package:picakeep/network/eh_network/eh_list_parsing.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
+import 'package:picakeep/components/option_chip.dart';
 import 'package:picakeep/pages/online_search/online_search_page.dart';
 import 'package:picakeep/pages/online_search/online_search_result_page.dart';
 import 'package:picakeep/pages/online_search/search_options_form.dart';
@@ -446,12 +447,12 @@ void main() {
                 child: child!),
             home: const OnlineSearchPage()));
         await tester.pumpAndSettle();
-        await _activate(tester, find.widgetWithText(ChoiceChip, '英文'));
+        await _activate(tester, find.widgetWithText(OptionChip, '英文'));
         final animation = reducedMotion
             ? find.byType(SearchOptionsForm)
             : find.byType(AnimatedSize);
         final originalHeight = tester.getSize(animation).height;
-        final betaChip = find.widgetWithText(ChoiceChip, 'Fixture Beta');
+        final betaChip = find.widgetWithText(OptionChip, 'Fixture Beta');
         await _reveal(tester, betaChip);
         await tester.tap(betaChip);
         await tester.pump();
@@ -467,22 +468,22 @@ void main() {
           expect(middleHeight, greaterThan(endHeight));
           expect(middleHeight, lessThan(originalHeight));
         }
-        expect(find.widgetWithText(ChoiceChip, '英文'), findsNothing,
+        expect(find.widgetWithText(OptionChip, '英文'), findsNothing,
             reason: 'outgoing source choices cannot remain interactive');
         for (final label in ['E-Hentai', 'Fixture Beta', 'E-Hentai']) {
-          await _reveal(tester, find.widgetWithText(ChoiceChip, label));
-          await tester.tap(find.widgetWithText(ChoiceChip, label));
+          await _reveal(tester, find.widgetWithText(OptionChip, label));
+          await tester.tap(find.widgetWithText(OptionChip, label));
           await tester.pump(const Duration(milliseconds: 16));
         }
         await tester.pumpAndSettle();
         expect(
             tester
-                .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'E-Hentai'))
+                .widget<OptionChip>(find.widgetWithText(OptionChip, 'E-Hentai'))
                 .selected,
             isTrue);
         expect(
             tester
-                .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '英文'))
+                .widget<OptionChip>(find.widgetWithText(OptionChip, '英文'))
                 .selected,
             isTrue);
         expect(scenario.requests, isEmpty);
@@ -622,36 +623,36 @@ void main() {
               // Change source by focus/tap semantics; drafts and capabilities are
               // actually rebuilt while transport remains idle.
               await _semanticActivate(
-                  tester, find.widgetWithText(ChoiceChip, 'Fixture Beta'),
+                  tester, find.widgetWithText(OptionChip, 'Fixture Beta'),
                   focus: true);
               await _activate(
-                  tester, find.widgetWithText(ChoiceChip, 'Fixture popular'));
+                  tester, find.widgetWithText(OptionChip, 'Fixture popular'));
               await _semanticActivate(
-                  tester, find.widgetWithText(ChoiceChip, 'E-Hentai'),
+                  tester, find.widgetWithText(OptionChip, 'E-Hentai'),
                   focus: true);
               await _semanticActivate(
-                  tester, find.widgetWithText(ChoiceChip, '英文'),
+                  tester, find.widgetWithText(OptionChip, '英文'),
                   focus: true);
-              await _activate(tester, find.widgetWithText(FilterChip, 'Misc'));
+              await _activate(tester, find.widgetWithText(OptionChip, 'Misc'));
               await _activate(
-                  tester, find.widgetWithText(ChoiceChip, 'Fixture Beta'));
+                  tester, find.widgetWithText(OptionChip, 'Fixture Beta'));
               expect(
                   tester
-                      .widget<ChoiceChip>(
-                          find.widgetWithText(ChoiceChip, 'Fixture popular'))
+                      .widget<OptionChip>(
+                          find.widgetWithText(OptionChip, 'Fixture popular'))
                       .selected,
                   isTrue);
               await _activate(
-                  tester, find.widgetWithText(ChoiceChip, 'E-Hentai'));
+                  tester, find.widgetWithText(OptionChip, 'E-Hentai'));
               expect(
                   tester
-                      .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '英文'))
+                      .widget<OptionChip>(find.widgetWithText(OptionChip, '英文'))
                       .selected,
                   isTrue);
               expect(
                   tester
-                      .widget<FilterChip>(
-                          find.widgetWithText(FilterChip, 'Misc'))
+                      .widget<OptionChip>(
+                          find.widgetWithText(OptionChip, 'Misc'))
                       .selected,
                   isFalse);
 
@@ -706,13 +707,13 @@ void main() {
                   tester,
                   find.descendant(
                       of: dialog,
-                      matching: find.widgetWithText(ChoiceChip, '英文')),
+                      matching: find.widgetWithText(OptionChip, '英文')),
                   focus: true);
               await _activate(
                   tester,
                   find.descendant(
                       of: dialog,
-                      matching: find.widgetWithText(FilterChip, 'Misc')));
+                      matching: find.widgetWithText(OptionChip, 'Misc')));
               final fromPages = find.byKey(const ValueKey('ehentai-最少页数'));
               final toPages = find.byKey(const ValueKey('ehentai-最多页数'));
               await _reveal(tester, fromPages);
@@ -732,7 +733,7 @@ void main() {
                   tester,
                   find.descendant(
                       of: dialog,
-                      matching: find.widgetWithText(ChoiceChip, '0')));
+                      matching: find.widgetWithText(OptionChip, '0')));
               await _activate(
                   tester,
                   find.descendant(

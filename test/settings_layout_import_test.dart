@@ -569,8 +569,15 @@ void main() {
       expect(oldIndexOfNewSettingSlot(94), 94);
       // 预留槽 / 版本槽没有可导入语义；57 计划扩展槽没有旧值来源。
       expect(oldIndexOfNewSettingSlot(109), isNull);
-      expect(oldIndexOfNewSettingSlot(222), isNull);
+      // 222 于 2026-12-09 按实际占用从预留区转正（更新下载渠道），反查按在用槽
+      // 走正向表得到 167——那只是「正反表互逆」的结构落点，**不是**可导入的旧值：
+      // 222 不在导入白名单里，且 227 旧最终包对它的覆盖判据仍为 false。
+      expect(oldIndexOfNewSettingSlot(222), 167);
       expect(oldIndexOfNewSettingSlot(223), isNull);
+      expect(oldIndexOfNewSettingSlot(224), isNull,
+          reason: '224 已转正（漫画源「不再提示」），但没有旧索引来源');
+      expect(oldIndexOfNewSettingSlot(225), isNull,
+          reason: '225 已转正（系统兜底），但没有旧索引来源');
       expect(oldIndexOfNewSettingSlot(kSettingsLayoutVersionSlot), isNull);
       for (final slot in <int>[227, 228, 229, 230]) {
         expect(oldIndexOfNewSettingSlot(slot), isNull,
@@ -638,11 +645,19 @@ void main() {
         isFalse,
         reason: '109 = 原 177 空占位转预留，不得被包内默认值覆盖',
       );
+      // 222 已于 2026-12-09 转正（更新下载渠道）：覆盖判据随之变为 true，
+      // 但**实际导入行为不变**——它不在导入白名单 `{108,137,191,227..230}` 里，
+      // 导入侧不会写它。227 旧最终包仍按旧索引判覆盖（旧 167 在包内）。
       expect(
         settingsPackageCoversNewSlot(222, kSettingsSlotCount,
             isFinalNewLayout: true),
-        isFalse,
-        reason: '222 = 原 167 空占位转预留，不得被包内默认值覆盖',
+        isTrue,
+        reason: '222 已转正，covers 按在用槽判定；导入保护靠白名单而非此判据',
+      );
+      expect(
+        settingsPackageCoversNewSlot(222, 186, isFinalNewLayout: false),
+        isTrue,
+        reason: '186 旧包内旧 167 存在（空占位），结构上可覆盖——白名单仍兜底',
       );
       // 57 计划：扩展槽 227..230 对 231 新包 true、对旧 227 最终包 false。
       for (final slot in <int>[227, 228, 229, 230]) {

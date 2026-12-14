@@ -491,6 +491,10 @@ class _OnlineSearchResultPageState extends State<OnlineSearchResultPage> {
     final data = _source.searchPageData;
     return data != null &&
         (data.searchOptions.isNotEmpty ||
+            // JS 自定源的多组选项走 `optionGroups`。第一组恰好没有选项时
+            // `searchOptions`（从第一组派生的单值视图）会是空的，但后面几组
+            // 可能仍有选项 —— 只判 `searchOptions` 会让「改选项」入口消失。
+            data.optionGroups.isNotEmpty ||
             data.supportsLanguage ||
             data.supportsEhFilters);
   }

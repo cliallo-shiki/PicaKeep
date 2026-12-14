@@ -18,6 +18,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
+import 'package:picakeep/components/option_chip.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
@@ -299,9 +300,9 @@ void main() {
       expect(find.textContaining('Nhentai'), findsNothing);
       expect(find.text('打开漫画: Komiic  123456'), findsOneWidget);
 
-      expect(find.widgetWithText(ChoiceChip, '禁漫'), findsNothing);
-      expect(find.widgetWithText(ChoiceChip, 'Nhentai'), findsNothing);
-      expect(find.widgetWithText(ChoiceChip, 'Komiic'), findsOneWidget);
+      expect(find.widgetWithText(OptionChip, '禁漫'), findsNothing);
+      expect(find.widgetWithText(OptionChip, 'Nhentai'), findsNothing);
+      expect(find.widgetWithText(OptionChip, 'Komiic'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
@@ -316,9 +317,9 @@ void main() {
       expect(find.text('打开漫画: Nhentai  123456'), findsOneWidget);
       expect(find.text('打开漫画: Komiic  123456'), findsOneWidget);
 
-      expect(find.widgetWithText(ChoiceChip, '禁漫'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Nhentai'), findsOneWidget);
-      expect(find.widgetWithText(ChoiceChip, 'Komiic'), findsOneWidget);
+      expect(find.widgetWithText(OptionChip, '禁漫'), findsOneWidget);
+      expect(find.widgetWithText(OptionChip, 'Nhentai'), findsOneWidget);
+      expect(find.widgetWithText(OptionChip, 'Komiic'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

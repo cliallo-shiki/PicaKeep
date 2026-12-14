@@ -38,6 +38,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/app.dart';
+import 'package:picakeep/foundation/jm_recombine_schedule.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/settings_commit_coordinator.dart';
 import 'package:picakeep/foundation/settings_layout_map.dart';
@@ -396,7 +397,12 @@ void main() {
     expect(data.settings[185], 'transition-141', reason: '旧 141 → 新 185');
     expect(data.settings[115], 'transition-111', reason: '旧 111 → 新 115');
     // 旧位置不再保留旧值。
-    expect(data.settings[132], _defaults()[132]);
+    // 132 现在是 JM 重组调度策略（2026-12-09 按实际占用从阅读器段预留区转正），
+    // 冷读会给它做归一化（`'{}'` → smart/3/256），所以比的是规范化后的默认值；
+    // 关键是**不得残留旧 132 的 AI 模板值**。
+    expect(data.settings[132],
+        normalizeJmRecombineSchedulePolicy(_defaults()[132]),
+        reason: '旧 132 的模板值不得留在新 132');
     expect(data.settings[141], _defaults()[141]);
     // 223 的引导标记保留（阶段一已经把 186 盘的标记搬到这里）。
     expect(data.settings[kSettingsGuideCompletionSlot], 'guide-a1');
