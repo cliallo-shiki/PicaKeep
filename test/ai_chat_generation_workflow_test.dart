@@ -40,6 +40,31 @@ Future<void> _frames(WidgetTester tester, [int count = 20]) async {
   expect(tester.takeException(), isNull);
 }
 
+/// 有界等输入区 800ms 高度过渡结束，再留出去抖 + 贴底动画时间。
+///
+/// v8 输入区外观对齐给输入框高度加了 800ms `AnimatedSize`：发送清空草稿后
+/// 输入区变矮、消息区视口变高，贴底跟随会在过渡结束后才做最后一次
+/// `animateTo`。断言前必须等它收敛，否则读到的是过渡中期的偏移。
+Future<void> _waitForComposerSettled(WidgetTester tester) async {
+  final anim = find.byKey(const ValueKey('ai-composer-autoheight'));
+  double? last;
+  var stable = 0;
+  for (var i = 0; i < 120 && stable < 3; i++) {
+    await tester.pump(const Duration(milliseconds: 20));
+    final h = anim.evaluate().isEmpty ? null : tester.getSize(anim).height;
+    if (h != null && last != null && (h - last).abs() < 0.01) {
+      stable++;
+    } else {
+      stable = 0;
+    }
+    last = h;
+  }
+  expect(stable, greaterThanOrEqualTo(3),
+      reason: '输入区高度过渡应在有界时间内结束');
+  // 贴底去抖 100ms + animateTo 200ms。
+  await _frames(tester, 20);
+}
+
 Future<void> _wait(WidgetTester tester, bool Function() complete) async {
   for (var i = 0; i < 120 && !complete(); i++) {
     await tester
@@ -513,6 +538,10 @@ void main() {
               () => Future<void>.delayed(const Duration(milliseconds: 90)));
           sink(reasoning: '${List.filled(20, '真实思考增量').join('\n')}\n');
           await _frames(tester, 30);
+          // v8 输入区外观对齐：输入框高度变化有 800ms 过渡（发送清空草稿后
+          // 变矮），「跟随最新」会在这段过渡停下来之后再补最后一次贴底。
+          // 这里只等过渡结束，下面的贴底断言本身不放宽。
+          await _waitForComposerSettled(tester);
           final list = find.byType(ScrollablePositionedList);
           final scroll =
               tester.widget<ScrollablePositionedList>(list).scrollController;
@@ -715,8 +744,12 @@ void main() {
     expect(inputField.keyboardType, TextInputType.multiline);
     expect(inputField.onSubmitted, isNull);
     expect(tester.widget<FilledButton>(send).onPressed, isNull);
+    // v8 输入区外观对齐：发送按钮改为圆形箭头图标（不再有「发送」文字），
+    // 用图标语义定位；按钮自身的禁用/停止语义断言不变。
     expect(
-        find.descendant(of: send, matching: find.text('发送')), findsOneWidget);
+        find.descendant(
+            of: send, matching: find.byIcon(Icons.arrow_upward_rounded)),
+        findsOneWidget);
     expect(
         find.descendant(of: send, matching: find.byIcon(Icons.pause_rounded)),
         findsNothing);
@@ -742,8 +775,12 @@ void main() {
     expect(captured, isEmpty);
     expect(find.widgetWithText(InputChip, '#搜jm'), findsOneWidget);
     expect(file.existsSync(), isTrue);
+    // v8 输入区外观对齐：发送按钮改为圆形箭头图标（不再有「发送」文字），
+    // 用图标语义定位；按钮自身的禁用/停止语义断言不变。
     expect(
-        find.descendant(of: send, matching: find.text('发送')), findsOneWidget);
+        find.descendant(
+            of: send, matching: find.byIcon(Icons.arrow_upward_rounded)),
+        findsOneWidget);
     expect(
         find.descendant(of: send, matching: find.byIcon(Icons.pause_rounded)),
         findsNothing);
@@ -772,8 +809,12 @@ void main() {
     gate.complete(const LlmResponse(content: 'late cancelled reply'));
     await _wait(tester, () => !ctrl.isLoading);
     expect(captured, hasLength(1));
+    // v8 输入区外观对齐：发送按钮改为圆形箭头图标（不再有「发送」文字），
+    // 用图标语义定位；按钮自身的禁用/停止语义断言不变。
     expect(
-        find.descendant(of: send, matching: find.text('发送')), findsOneWidget);
+        find.descendant(
+            of: send, matching: find.byIcon(Icons.arrow_upward_rounded)),
+        findsOneWidget);
     expect(
         find.descendant(of: send, matching: find.byIcon(Icons.pause_rounded)),
         findsNothing);

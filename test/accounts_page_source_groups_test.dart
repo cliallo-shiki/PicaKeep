@@ -36,6 +36,8 @@ import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 import 'package:picakeep/pages/settings/comic_sources_settings.dart';
 
+import 'accounts_page_test_support.dart';
+
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
 
@@ -462,10 +464,14 @@ void main() {
       }
       expect(find.descendant(of: picacgRow, matching: find.byType(CircularIotToggle)),
           findsNothing, reason: '内置源没有启用开关');
-      // 但它有「内置源」方形图标位与账号正文区。
+      // 但它有「内置源」方形图标位与账号正文区（正文默认折叠，点标题行才展开）。
       expect(find.descendant(of: picacgRow, matching: find.byType(BuiltInSourceMark)),
           findsOneWidget);
-      expect(find.byKey(AccountsPageKeys.body('picacg')), findsOneWidget);
+      expect(find.byKey(AccountsPageKeys.body('picacg')), findsNothing,
+          reason: '内置源行默认折叠，正文不构建');
+      await expandAccountsBuiltInRow(tester, 'picacg');
+      expect(find.byKey(AccountsPageKeys.body('picacg')), findsOneWidget,
+          reason: '点标题行展开后才出现账号正文区');
       expect(tester.takeException(), isNull);
     });
 
@@ -487,6 +493,8 @@ void main() {
           ),
         ));
       await pumpAccounts(tester);
+      // 账号正文默认折叠：展开这一行（用户操作路径）后再断言资料项。
+      await expandAccountsBuiltInRow(tester, 'ehentai');
       expect(find.text('用户名'), findsOneWidget);
       expect(find.text('ehtest'), findsOneWidget);
       expect(find.text('退出登录'), findsOneWidget);
@@ -512,12 +520,14 @@ void main() {
       //
       // ## 为什么用 `dragFrom` 而不是 `drag`
       //
-      // `tester.drag(widget, …)` 从被测 widget 的**中心**起手；账号页一屏里有多个
-      // `Scrollable`（每个内置源的正文区各一个），落点可能是行内滚动视图，手势被它
-      // 吃掉，外层列表纹丝不动——断言就会"看着在跑、其实没滑过"。这里显式从列表顶部
-      // 的分组标题行起手，只可能命中外层列表。
+      // `tester.drag(widget, …)` 从被测 widget 的**中心**起手；账号页一屏里可能有
+      // 行内可滚/可点控件，落点可能被内层手势吃掉，外层列表纹丝不动——断言就会
+      // "看着在跑、其实没滑过"。这里显式从列表顶部的分组标题行起手，只可能命中外层列表。
+      //
+      // ⚠️ 视口取 400×600：内置源行默认折叠（每行 41dp）后，400×800 下整页内容
+      // 高度刚好等于可视高度（`maxScrollExtent == 0`），用例没有可滚的余地。
       installCustom();
-      await pumpAccounts(tester, size: const Size(400, 800));
+      await pumpAccounts(tester, size: const Size(400, 600));
       final position = listPosition(tester);
       expect(position.maxScrollExtent, greaterThan(0), reason: '内容得够长才能滚');
 
@@ -550,11 +560,16 @@ void main() {
       // 这里断言两件事：位置前后一致（`didChangeScrollMetrics` 的行锚定生效），
       // 以及内容确实换成了新状态——只钉位置却压根没刷新，是另一种错误。
       final source = installCustom();
-      await pumpAccounts(tester, size: const Size(400, 800));
+      // ⚠️ 视口取 400×600 而不是 800：内置源行现在默认折叠（每行 41dp），400×800 下
+      // 整页内容高度刚好等于可视高度（`maxScrollExtent == 0`），`jumpTo(120)` 会越界，
+      // 断言就变成了"和物理夹回比赛"。视口压低后内容必然可滚，用例意图不变。
+      await pumpAccounts(tester, size: const Size(400, 600));
       final position = listPosition(tester);
       position.jumpTo(120);
       await tester.pump();
       final before = position.pixels;
+      expect(position.maxScrollExtent, greaterThan(before),
+          reason: '120 必须在合法滚动范围内，否则本用例证明不了「位置没被推走」');
 
       // 登录态翻转：源侧凭据 + 账号名同时写入（与真实登录成功后的写入一致）。
       JsSources.dataOf('baozimh')['account'] = ['user', 'pwd'];

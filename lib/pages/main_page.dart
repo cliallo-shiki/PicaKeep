@@ -89,6 +89,20 @@ class _MainPageState extends State<MainPage> {
 
   bool get _showAiTab => appdata.settings[showAiTabSettingIndex] == '1';
 
+  /// 导航桥（111 §4.1）：AI 页面与导航壳只读消费它，桥本身不持有导航真源。
+  ///
+  /// `late final`：`initState` 里创建并注册，`dispose` 里注销；不参与 rebuild。
+  late final AiMainNavBridge _naviBridge;
+
+  /// 当前是否停在 AI 根页。
+  ///
+  /// 按 [MainTabId] 在**当前可见列表**里查下标再比对，**不硬编码** AI 的位置：
+  /// 关闭/开启 AI 或服务信息 Tab 后下标会漂移，硬编码会把别的页面误判成 AI。
+  bool get _isAiActive {
+    final aiIndex = _tabs.indexWhere((tab) => tab.id == MainTabId.ai);
+    return aiIndex >= 0 && _activeTab.value == aiIndex;
+  }
+
   /// 当前可见的 tab 声明（**唯一来源**）：手机底栏与桌面侧栏都由它生成，
   /// 避免"两份索引各写一遍"后分叉。
   List<({MainTabId id, Widget page, PaneItemEntry item})> get _tabs => [
@@ -244,6 +258,20 @@ class _MainPageState extends State<MainPage> {
     _activeTabId = ValueNotifier<MainTabId>(
       _tabs.isNotEmpty ? _tabs[initialIndex].id : MainTabId.me,
     );
+    // 111 §4.1：导航桥随 MainPage 创建/销毁。三个读值是闭包（切 Tab 时
+    // MainPage 不 rebuild，必须实时读）；三个入口回调包装正式的 `_openHubPage`，
+    // 保留导航锁与 350ms 防连点。
+    _naviBridge = StateController.put(
+      AiMainNavBridge.create(
+        activeIndex: () => _activeTab.value,
+        tabs: () => _paneItems,
+        isAiActive: () => _isAiActive,
+        selectTab: _selectMainTab,
+        onOnlineSearch: () => _openHubPage(() => const OnlineSearchPage()),
+        onSearch: () => _openHubPage(() => const LocalSearchPage()),
+        onSettings: () => _openHubPage(() => const SettingsPage()),
+      ),
+    );
     StateController.putIfNotExists(MainPageHub());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       AppStartupTrace.log('MainPage.firstPostFrame');
@@ -261,6 +289,8 @@ class _MainPageState extends State<MainPage> {
   void dispose() {
     _clipboardCheckTimer?.cancel();
     App.serviceConfigVersion.removeListener(_handleServiceConfigChanged);
+    // 先注销导航桥、再释放 `_activeTab`：桥的闭包仍指向它，注销后不再有人读。
+    _naviBridge.dispose();
     _activeTab.dispose();
     _activeTabId.dispose();
     super.dispose();
@@ -399,6 +429,9 @@ class _MainPageState extends State<MainPage> {
     if (next >= 0 && next < _tabs.length) {
       _activeTabId.value = _tabs[next].id;
     }
+    // 桥的导航变化通知点：B2 在 `_NaviPaneState` 内订阅它启动底栏过渡动画
+    // （本轮没有订阅者，`update()` 是空转，不改变既有行为）。
+    _naviBridge.update();
   }
 
   /// 给 tab 页面套上导航 padding 与**路由恢复作用域**。

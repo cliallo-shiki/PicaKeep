@@ -11,6 +11,8 @@ import 'package:picakeep/pages/accounts/account_operation_scope.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
 
+import 'accounts_page_test_support.dart';
+
 /// A06 / A17：单源操作门禁、失败重试、容器忙碌时拒绝关闭、Scope 缺失不崩。
 
 class _Paths extends PathProviderPlatform {
@@ -172,6 +174,8 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(AccountsPage), findsOneWidget);
+      // 内置源正文默认折叠（2026-12-14）：展开后才能触发「退出登录」。
+      await expandAccountsBuiltInRow(tester, 'alpha');
 
       // 触发一个挂起的真实操作
       await tester.tap(find.text('退出登录'));
@@ -240,6 +244,8 @@ void main() {
       expect(find.byType(AccountsPage), findsOneWidget);
       expect(tester.takeException(), isNull);
 
+      // 正文默认折叠：展开后才有「重新登录」可点。
+      await expandAccountsBuiltInRow(tester, 'alpha');
       await tester.tap(find.text('重新登录'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));

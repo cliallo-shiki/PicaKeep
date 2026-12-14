@@ -280,7 +280,7 @@ class Appdata {
     '0', //189 aiPersistentCardDismissed AI 长期状态卡片已了解（1=永久隐藏；原 148）
     '0', //190 aiAutoDownloadEnabled AI 自动下载（0=关闭=工具不暴露给 AI；1=允许 AI 自行入队；原 149）
     '0', //191 请求中文 AI 思考（request Chinese AI reasoning；独立于 thinking/display；原 174）
-    '', //192 预留：AI 段（阶段二预留，owner 见 057 登记表）
+    '1', //192 aiToolRunFold AI 工具与思考折叠显示（1=折叠成一条；0=逐条显示；空串视同开，见 foundation/ai/ai_settings.dart，112 计划 2026-12-14 从预留转正）
     '', //193 预留：AI 段（阶段二预留，owner 见 057 登记表）
     '', //194 预留：AI 段（阶段二预留，owner 见 057 登记表）
     '', //195 预留：AI 段（阶段二预留，owner 见 057 登记表）

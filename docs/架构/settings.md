@@ -1,20 +1,20 @@
 # 设置布局与导入导出（settings）
 
-> 已核实范围：`lib/foundation/settings_layout_map.dart`、`lib/foundation/settings_layout_migration.dart`、`lib/foundation/user_data_transfer.dart`、`lib/foundation/source_repository.dart`、`lib/base.dart` 的默认数组与三处归一化、`docs/计划/round-01/18-计划-设置槽位重排与兼容迁移.md`、`57-计划-操作队列通知设置项.md`、`59-审查-执行审查-操作队列通知设置项.md`、`101-计划-漫画源页源仓库列表与检查更新.md`、`Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。**真机/构建验证未做**（见 `交接待办.md`）。
+> 已核实范围：`lib/foundation/settings_layout_map.dart`、`lib/foundation/settings_layout_migration.dart`、`lib/foundation/user_data_transfer.dart`、`lib/foundation/source_repository.dart`、`lib/base.dart` 的默认数组与三处归一化、`docs/计划/round-01/18-计划-设置槽位重排与兼容迁移.md`、`57-计划-操作队列通知设置项.md`、`59-审查-执行审查-操作队列通知设置项.md`、`101-计划-漫画源页源仓库列表与检查更新.md`、`109-计划-自定源显示顺序.md`、`112-计划-AI工具与思考折叠显示.md`、`Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。**真机/构建验证未做**（见 `交接待办.md`）。
 
 `settings` 是 `List<String>` 的**位置寻址**数组：索引即槽位，语义由布局表唯一决定。改槽位/加设置前先读本文与 057 登记表。
 
-## 当前布局（2026-12-11 起：232 槽）
+## 当前布局（2026-12-12 起：233 槽）
 
 | 事实 | 值 | 证据 |
 |---|---|---|
-| 槽数 | `kSettingsSlotCount = 232`（0..231） | `settings_layout_map.dart` |
+| 槽数 | `kSettingsSlotCount = 233`（0..232） | `settings_layout_map.dart` |
 | 版本槽 | 226 `kSettingsLayoutVersionSlot`，**固定不移动**（58 号审查前的旧规则「版本槽永远是最后一位」已作废） | 同上 |
-| 当前版本章 | `kCurrentSettingsLayoutVersion = '3'`；`'2'` = 57 计划 231 布局（必须升级）；`'1'` = 18 计划旧最终布局（必须升级）；`'a1'` = 阶段一过渡 | 同上 |
+| 当前版本章 | `kCurrentSettingsLayoutVersion = '4'`；`'3'` = 101 计划 232 布局（必须升级）；`'2'` = 57 计划 231 布局（必须升级）；`'1'` = 18 计划旧最终布局（必须升级）；`'a1'` = 阶段一过渡 | 同上 |
 | 前缀 | 0..94 冻结（95 项，不参与重排） | 同上 |
-| 14 段重排区 | 95..225：**95 活 + 36 预留**（`kSettingsLayoutSegments` / `kSettingsLayoutReservedRanges`；2026-12-09 转正 132/133/222–225，2026-12-11 转正 138；此前为 88 活 + 43 预留） | 同上 |
-| 扩展段 | 227..231：「操作队列通知与源仓库」5 活 0 预留（`kSettingsLayoutExtensionSegments`），不属于 14 段 | 同上 |
-| 默认数组 | `base.dart` 232 项；末尾 `'0'/'0'/'2000'/'0'/''` | `base.dart` |
+| 14 段重排区 | 95..225：**96 活 + 35 预留**（`kSettingsLayoutSegments` / `kSettingsLayoutReservedRanges`；2026-12-09 转正 132/133/222–225，2026-12-11 转正 138，**2026-12-14 转正 192**；此前为 88 活 + 43 预留） | 同上 |
+| 扩展段 | 227..232：「操作队列通知、源仓库与自定源排序」6 活 0 预留（`kSettingsLayoutExtensionSegments`），不属于 14 段 | 同上 |
+| 默认数组 | `base.dart` 233 项；末尾 `'0'/'0'/'2000'/'0'/''/'[]'` | `base.dart` |
 
 ### 101 计划：231 → 232（源仓库地址槽，2026-12-11）
 
@@ -35,7 +35,25 @@
 `231` 已从「未知长度」变成「可升级的 57 布局」，任何把 231 写进阻断长度清单的
 代码/测试都必须同步移除。
 
-## 按实际占用转正（2026-12-09 / 2026-12-11）
+### 109 计划：232 → 233（自定源显示顺序槽，2026-12-12）
+
+同样是**正式的 R12 布局变更**（用户 2026-12-11 授权「对应区域的用完了就增加槽位」），
+不是私开槽位：
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 新槽 | **232** = 自定源显示顺序（`kCustomSourceOrderSettingIndex`），默认 `'[]'` = 安装顺序 | `foundation/custom_source_order.dart`、`base.dart` 233 项 |
+| 存储形态 | jsKey 的 JSON 数组（不带 `custom_js_` 前缀）；空串 / JSON 坏 / 根非数组 / 元素非字符串一律回落安装顺序，**不抛错** | `CustomSourceOrder.read` |
+| 为什么不占预留 | 14 段内已无可用的自定源归属预留（「其他/系统」零预留），232 是扩展段尾 | `kSettingsLayoutReservedRanges` |
+| 段名 | 「操作队列通知与源仓库」→「**操作队列通知、源仓库与自定源排序**」（段名只用于文档与算术校验） | `kSettingsLayoutExtensionSegments` |
+| 版本章 | `'3'` → **`'4'`**（`kSettingsLayoutVersionV4`）；`'3'` 保留为历史章 | 同上 |
+| 迁移新分支 | `previousV3Layout`（232 + `'3'`）→ 复制 0..231 + 226 盖 `'4'` + 232 取默认值；**不需要重排**；备份 `settings.pre-layout-v4.from-232.bak` | `settings_layout_migration.dart` |
+| 导入 | 232 不进导入白名单（与 231 同理：换设备的显示偏好）；旧包对它 `covers=false` | `user_data_transfer.dart` |
+
+⚠️ **233 只认 `'4'`**；`233+'3'`/`233+''` 等长度与章错配一律阻断留证。`232+'3'` 是
+现网用户盘的主升级路径（`_SettingsLayoutKind.v3Layout`），必须识别并升级为 233 + `'4'`。
+
+## 按实际占用转正（2026-12-09 / 2026-12-11 / 2026-12-14）
 
 登记表此前把**已经在被业务读写**的槽记成「预留」，导致
 `test/settings_layout_map_test.dart` 的 ④⑤⑦ 断言与实际不符。本次按用户指示
@@ -50,16 +68,25 @@
 | 222 | 更新下载渠道（`kUpdateChannelSettingIndex`，默认 `''` = 正式档） | 其他/系统段预留 | 在用 |
 | 223 | 引导完成标记（`kSettingsGuideCompletionSlot`） | 其他/系统段预留 | 在用 |
 | 224 | 漫画源「停用/删除不再提示」（`confirmPreferenceIndex`） | 其他/系统段预留 | 在用 |
+| **192** | **AI 工具与思考折叠显示（`aiToolRunFoldSettingIndex`，默认 `'1'`；空串视同开）** | **AI 段预留首格** | **在用（2026-12-14，112 号计划）** |
 | 225 | 其他/系统段尾兜底位 | 其他/系统段预留 | 在用 |
 
-段表算术：**95 活 + 36 预留 = 131**（`kSettingsLayoutSegments` 的 14 段；
-「收藏与查询」4+1、「阅读器与图像」9+1、「其他/系统」7+0）。
+段表算术：**96 活 + 35 预留 = 131**（`kSettingsLayoutSegments` 的 14 段；
+「收藏与查询」4+1、「阅读器与图像」9+1、「AI」33+7、「其他/系统」7+0）。
 
 **138 的取号理由**：收藏条目的打开优先度属于「收藏」模块，必须占**本模块段尾
 预留**（057 R12）——「收藏与查询」段 135..139 里 135/136/137 在用、138/139 预留，
 从低索引起的第一个预留槽就是 138，占用后 135..138 在用 + 139 预留，尾部连续。
 默认值 `'0'`（内置源优先）；空串/脏值在读取端回落默认档
 （`SourceOpenPriority.fromStorage`），并在进入「设置 → 本地收藏」时归一化落盘。
+
+**192 的取号理由**：折叠开关属于本模块的「行为 / 显示项」，按 R12 占 **AI 段
+（160..199）从低索引起的第一个预留槽**（192），占完是 160..192 在用 + 193..199 预留，
+尾部仍连续。⚠️ 它的读取口径与 188 **故意不同**：**空串按「开」**——192 在 108 号扩容时
+就是该段的空预留值，老用户盘上它早已存在且是 `''`（不是缺失项），改 `base.dart`
+默认值只影响新装机与补齐缺失项。若沿用 188 的「空 = 关」，升级用户会等于功能没上线
+（112 号计划 §3 P0 第 8 条）。归一化只在读取侧（`readAiToolRunFold`：只有精确 `'0'` 关），
+盘上值不改写。
 
 **为什么 222–225 要一起转正而不是只动 224**：段表要求「在用槽从段首连续排满、
 预留紧跟其后贴段尾」。224 夹在 222/223 之后，只把 224 标成在用会把段切成
@@ -80,25 +107,26 @@
 
 ## 迁移（`settings_layout_migration.dart`）
 
-- 包布局判读：legacy（≤185）、legacyWithGuideMarker（186）、transitionIdentity（227 + `'a1'`）、**previousFinalLayout（227 + `'1'`）**、**previousV2Layout（231 + `'2'`）**、finalNewLayout（232 + `'3'`）；其余长度/章组合一律阻断（含 232 + 非 `'3'`、231 + 非 `'2'`）。
-- 旧盘/镜像冷读：`prepareSettingsLayout` → 备份（`settings.pre-layout-v2.bak`、`settings.pre-layout-v2.from-a1.bak`、`settings.pre-layout-v2.from-227.bak`、`settings.pre-layout-v3.from-231.bak`）→ 原子单次写 → 重写 prefs 镜像。
-- 四条升级分支的搬值规则不同：`'a1'` 按 90 条真映射**重排**；`'1'` 复制 0..225；`'2'` 复制 0..230；三者都只补「更靠后的扩展槽默认值」并盖 `'3'`。
+- 包布局判读：legacy（≤185）、legacyWithGuideMarker（186）、transitionIdentity（227 + `'a1'`）、**previousFinalLayout（227 + `'1'`）**、**previousV2Layout（231 + `'2'`）**、**previousV3Layout（232 + `'3'`）**、finalNewLayout（233 + `'4'`）；其余长度/章组合一律阻断（含 232 + 非 `'3'`、231 + 非 `'2'`）。
+- 旧盘/镜像冷读：`prepareSettingsLayout` → 备份（`settings.pre-layout-v2.bak`、`settings.pre-layout-v2.from-a1.bak`、`settings.pre-layout-v2.from-227.bak`、`settings.pre-layout-v3.from-231.bak`、`settings.pre-layout-v4.from-232.bak`）→ 原子单次写 → 重写 prefs 镜像。
+- 各升级分支的搬值规则不同：legacy（≤186）与 `'a1'` 按 90 条真映射**重排**；`'1'` 复制 0..225、`'2'` 复制 0..230、`'3'` 复制 0..231；三条「值已在新索引」的旧盘都只补更靠后的扩展槽默认值并盖 `'4'`。
 - **226 只有迁移模块能写**：`readSettings` / `updateSettings` / `readDataFromJson` / `UserDataTransfer` / 任何 `normalize*` 一律不得写它。
-- 232 新盘被旧二进制读到会按「不支持长度」阻断（不是兼容降级）；回滚 = 用备份恢复旧数组。
+- 233 新盘被旧二进制读到会按「不支持长度」阻断（不是兼容降级）；回滚 = 用备份恢复旧数组。
 
 ## 导入导出（`user_data_transfer.dart`）
 
-- 导出：`.picadata` 内 `appdata` 打包**完整 232 项**（含版本章 `'3'`）。
-- 导入覆盖域：前缀 0..94（跳过保护表）+ 高号白名单 `{108, 137, 191, 227, 228, 229, 230}`；受保护表 `{180, 182, 183, 22, 13, 90, 91}` 永不导入；**231 源仓库地址也不进白名单**（换设备不一定适用的网络来源偏好）。
-- 包布局决定覆盖：232 + `'3'` 新包可覆盖白名单高槽（含操作队列通知四槽）；231 + `'2'` 包与 227 + `'1'` 旧包对扩展槽 `covers=false`（**保本机**），避免旧备份把新设置冲成默认。
-- 关键判据只用「原始包长度 + 索引查表」，**绝不用 mapped.length**（mapped 恒为 232，会假阳）。
+- 导出：`.picadata` 内 `appdata` 打包**完整 233 项**（含版本章 `'4'`）。
+- 导入覆盖域：前缀 0..94（跳过保护表）+ 高号白名单 `{108, 137, 191, 227, 228, 229, 230}`；受保护表 `{180, 182, 183, 22, 13, 90, 91}` 永不导入；**231 源仓库地址与 232 自定源顺序也不进白名单**（换设备不一定适用的网络/显示偏好）。
+- 包布局决定覆盖：233 + `'4'` 新包可覆盖白名单高槽（含操作队列通知四槽）；232 + `'3'`、231 + `'2'`、227 + `'1'` 旧包对**后追加**的扩展槽 `covers=false`（**保本机**），避免旧备份把新设置冲成默认。
+- 关键判据只用「原始包长度 + 索引查表」，**绝不用 mapped.length**（mapped 恒为 233，会假阳）。
 
 ## 取号规则（057 登记表）
 
 - 新设置优先占本模块段尾预留（`kSettingsLayoutReservedRanges`）；「其他/系统」段
   2026-12-09 起已零预留，该段的系统级新设置必须走 R12 布局变更；
-- **扩展区 227..231 已被占用**（227–230 操作队列通知、231 源仓库地址）；231 之后
-  追加需 R12 重排/新版本章，或把同功能的新项并进既有 JSON 槽；
+- **AI 段 193..199 仍是预留**（192 于 2026-12-14 转正，占掉段内第一个预留格）；
+- **扩展区 227..232 已全部占用**（227–230 操作队列通知、231 源仓库地址、
+  232 自定源显示顺序）；再需追加时按 R12 走布局变更／新版本章，或把同功能的新项并进既有 JSON 槽；
 - 登记表与统计见 `Z-plan/新需求-主线-第二十轮/057-计划-设置索引登记与取号治理.md` §5。
 
 ## 非内置源的设置面板（77 §11，2026-12-08）
@@ -175,11 +203,13 @@
 | 登录页（唯一） | `pages/accounts/login_page.dart`；组合规则是纯函数 `buildLoginFormPlan(capability)`（77 §15） | 同左 |
 | 能力获取时机 | 进登录页时解析**这一个**源：新装源纯内存读索引、老源建一次引擎现探并缓存。设置页 / 账号页的 `build` 不做批量探测 | `LoginPage._resolveCapability` |
 | 「有没有登录入口」判据 | `sourceHasLoginEntry`（`js_source_login_page.dart`）：**不是** `source.account != null`（JS 源的 `AccountConfig` 无条件挂上）。JS 源看安装索引：`record.account != null` 或 `record.declaredCapabilities.contains('account')`；索引缺失 / 能力位为空（未知）一律**乐观给入口**，绝不误藏老源 | 同左；证据 `test/js_source_login_entry_test.dart` |
-| 账号区是否显示 | `sourceShowsAccountEntry` = `sourceHasLoginEntry` **或** `sourceAccountLoggedIn`：已登录一定显示，否则用户没有地方退出 | 同左 |
-| 退出登录 | `logoutSourceAccount`：调源 `account.logout` → 清宿主代写进 `cookieJarFor(jsKey)` 的 Cookie → `notifyAvailabilityChanged` → 清探索快照 → 重同步签到。与内置源口径一致（nhentai / pixiv / jm 的 logout 也是先清凭据） | `js_source_login_page.dart` |
+| 账号区是否显示 | `sourceShowsAccountEntry` 覆盖可登录、已登录、旧 Cookie 待验证三种情况，后两种始终保留清理入口 | 同左 |
+| 退出登录 | `logoutSourceAccount` 等源退出完成，再并行清除该源 jar、源侧 `.data` 的 `account` 与移动端 WebView Cookie，最后通知并异步清探索快照。wnacg 1.0.6 的源退出只删 Cookie，宿主直接清理，避免初始化时联网刷新域名 | `js_source_login_page.dart` |
 | 降级 | 能力读不到（`observed == false`）→ 一句「暂时读不到该源的登录方式」+「前往账号管理」；**一条表单都不画**（不按保守的 `hasLogin` 猜账密表单） | `LoginFormPlan.legacyAccounts` |
 | `loginWithCookies` 提交 | 宿主**不写 Cookie**：按 `fields` 顺序整理 `values` 交给源的 `validate`（域名由源自己指定、自己跨域复制） | `pages/settings/source_cookie_login_dialog.dart` 的 `submitCookieLogin` |
-| 登录成功镜像 | `data['token'] = 'logged_in'`，**不写假账号名** | `submitCookieLogin` |
+| 登录成功镜像 | 源声明的校验成功后写登录标记，不写假账号名。wnacg 通过 Cookie 验证的新标记为 `verified_cookie` | `submitCookieLogin` / `submitFreeCookieLogin` |
+| 兜底网页登录与粘贴 | 两条路径共用 `checkFreeCookies`。wnacg 点「我已登录」时先识别当前网页的同站退出链接或「我的空间」账号区与退出控件。取 Cookie 前后核对网页快照，按实际站点归档。没有当前页身份证据时，仍请求收藏夹表单，跳转、访客页和未知页面均无法确认。粘贴 Cookie 只走收藏夹表单检查。其他源沿用站点可达检查与兼容标记，不保证身份已验证 | `comic_source/js_source/cookie_login_probe.dart` |
+| wnacg 旧数据 | 读入只有 `logged_in` 且无账号或名字依据的旧记录时，改为 `unverifiedCookies`，保留 jar，显示「登录状态未验证」和「清除 Cookie」。重新验证或退出后清除该标志 | `ComicSource._restoreWnacgAccount` / `SourceActions.loginTile` |
 
 「没声明」与「不知道」必须分开：`const JsAccountCapability()` 的 `observed` 默认 `true`
 （= 探测过、源就是没声明）；「未知」显式表达为 `observed == false && isEmpty`（`isUnknown`）。
@@ -203,7 +233,7 @@
 | 登录入口 | 自定源展开区的账号区 = `SourceActions.loginTile`（两页共用）：有登录能力 → 一行「登录 ›」直接进登录页；已登录 → 状态行 + 「退出登录」；**没有登录能力且未登录 → 整块不画**（2026-12-12 用户要求，见 77 §21） | `sourceHasLoginEntry` / `sourceShowsAccountEntry` → `openSourceLoginPage` |
 | 能力探测时机 | 进登录页时解析**这一个**源（新装源纯内存、老源建一次引擎并缓存）；设置页 build 不探测 | `LoginPage._resolveCapability` |
 | 登录态判据 | `sourceAccountLoggedIn`：本地 `token` **或** 源侧 `.data['account']` | `js_source_login_page.dart` |
-| 退出登录 | 调源 `logout` + 清 `cookieJarFor(jsKey)` 的宿主写入 Cookie + 清探索快照 + 重同步签到；失败提示「退出失败：…」（不假装已退出） | `logoutSourceAccount` |
+| 退出登录 | 两页共用 `jsAccountOperations`，同源提交和退出互斥，等待时显示进度。JS 源不参加内置源的自动签到调度 | `logoutSourceAccount` |
 | 停用确认 | 标题行开关关掉时弹「停用『X』？」+ **不再提示**勾选；正文即原先页顶常驻的那段说明（常驻说明已删除） | `_confirmOnce` / `disableSourceConfirmMessage` |
 | 删除 | 二次确认（**同样有"不再提示"**），文案写明「下载的漫画、收藏、历史与设置全部保留」；实际只调 `JsSources.remove`（删 `.js`/`.data`/cookie 目录 + 索引）再 `refreshJsSourceRegistrations` | `_removeSource` / `removeSourceConfirmMessage` |
 | 「编辑」 | JS 源：只读展示源文件路径 + 前 40 行 + 「用重新安装的方式改」的说明，**不提供原地写回**（写回不会更新安装索引里的版本 / 能力声明）。内置源：弹框说明它没有源文件 | `_showSourceCode` / `_editSource` |
@@ -250,7 +280,10 @@
 | 内置 / 自定判据 | **以 `custom_js_` 前缀为准**：非 JS 源一律按内置源（账号块）处理。原因是测试与宿主会塞匿名源（`ComicSource.named`），它们不在 `ComicSource.builtIn` 白名单里也不是 JS 源 | `accounts_page.dart` `_isBuiltInSource` |
 | 自定源呈现 | 标题行（`SourceEntryCompactHeaderRow`，开关经 `switchBuilder` 由账号页提供）+ 账号区（`SourceActions.loginTile`：登录 › / 已登录 + 退出登录）+ `SourceSettingsList` + 尾分隔线；与漫画源页唯一差别是开关的持有者 | 同左 `_CustomSourceTile` |
 | 三按钮归属 | 编辑 / 更新 / 删除 / 启用 全部走 `SourceActions`（与漫画源页同一份），确认文案、「不再提示」、更新前 key 校验都不可能有第二套 | `components/source_actions.dart` |
-| 滚动弹回 | **不再靠固定行高**：列表不传 `itemExtentBuilder`，改为 `ScrollMetricsNotification` 上按"当前视口第一行 + 行内偏移"重新定位。内置源行仍定高（40+72+1） | `accounts_page.dart` `didChangeScrollMetrics` |
+| 滚动弹回 | **不再靠固定行高**：列表不传 `itemExtentBuilder`，改为 `ScrollMetricsNotification` 上按"当前视口第一行 + 行内偏移"重新定位。`_rowExtent` 只做**反查行号的估算** | `accounts_page.dart` `didChangeScrollMetrics` |
+| 内置源行展开 | 标题行（40dp + 分隔线 1dp）是**整行点击区**，点它展开/折叠正文（`AnimatedSize`，自然高度）。默认折叠：一屏能扫过所有源的登录态。展开状态存在页面级 `Set<String> _expandedBuiltIns`（按 `source.key`），滚出缓存区再回来不丢 | 同左 `_expandedBuiltIns` / `_AccountSourceTile` |
+| ⚠️ 折叠态高度恒定 | 折叠时**完全不构建正文**（`SizedBox.shrink()`），行高精确 41dp 且不含任何异步内容 —— 这是「加载完成不推动滚动位置」的前提。展开态才按自然高度渲染 | 同左 |
+| ⚠️ 点击冲突 | 标题行 `InkWell` 包住整行，内层 EH 表里站切换（`AnimatedSegmentedControl`）在手势竞技场先消费 tap —— 点「表站/里站」只切站、不展开 | 同左，有测试锁定 |
 | ⚠️ 监听位置 | `NotificationListener<ScrollMetricsNotification>` 必须包在 `Scaffold` **外面**；直接顶着 `ListView` 会让列表「向下滑能滚、向上滑无响应」 | 同左 `build` |
 | ⚠️ 上下文 | 页面 State 取不到列表的 `Scrollable`（`Scrollable.maybeOf(context)` 返回 null），要用 `notification.context.findAncestorStateOfType<ScrollableState>()` | 同左 |
 
@@ -284,6 +317,7 @@
 | 范围 | 文件 |
 |---|---|
 | 布局/常量/白名单 | `test/settings_layout_map_test.dart`、`settings_layout_constants_test.dart` |
+| 折叠开关 192 的读取口径（2026-12-14，112 号） | `test/ai_tool_run_fold_setting_test.dart`（`'0'` 关 / **空串开** / `'1'` 开 / 脏值开；短盘不越界；常量 = 192） |
 | 迁移 | `test/settings_layout_migration_test.dart`、`wiring_test.dart`、`journal_test.dart`、`blocked_gate_test.dart` |
 | 导入导出 | `test/settings_layout_import_test.dart`、`test/user_data_transfer_test.dart` |
 | 写盘+重启冒烟 | `test/settings_layout_smoke_test.dart`（含 57 计划 F6 四槽用例） |
@@ -291,6 +325,7 @@
 | 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
 | 漫画源分区与能力入口 | `test/js_source_login_form_plan_test.dart`（`buildLoginFormPlan` 的组合规则：三种能力的任意组合 / `observed == false` 不画表单 / Cookie 非空不画账密框）、`test/comic_source_settings_capability_test.dart`（分区标题 / 登录页一步直达 / 各组合的界面结果 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
 | 账号页复用源入口（2026-12-10，99 号） | `test/accounts_page_source_groups_test.dart`（分组顺序 / 自定源元素齐全 / 三按钮真可用 / 两页几何一致 / 内置源零变化 / 混合列表上滑 / 登录态翻转不移动位置）、`test/accounts_page_scroll_stability_test.dart`（防弹回） |
+| wnacg 访客、旧标记与网页登录确认（77 §23–24） | `test/js_wnacg_account_test.dart` 覆盖访客、会员快照、站内切页重试、域名校验、跳转提示、异常、重载、清理与同源防重 |
 | 登录入口判据 / 退出登录（2026-12-12，77 §21） | `test/js_source_login_entry_test.dart`（判据六形态 / 已登录必显示 / 退出登录调 logout + 清 jar / 漫画源页界面 / 登录页空能力说明 + 返回）、`test/js_webview_login_domain_acquire_test.dart`（网页登录地址四级全空时现建引擎读 baseUrl） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
 | 源仓库与检查更新（2026-12-11，101 号） | `test/source_repository_test.dart`（协议解析 / 拼接边界 / 版本比较 / 检查更新三态 / 条目状态 / 231 槽落盘） |
@@ -307,7 +342,6 @@
   `cookieJarFor(jsKey)` 里宿主写入的 Cookie——这两条都只有真机才能确认真实盘形态与
   站点侧登录态是否真的解除。ehentai 的 Cookie 登录需真机点一次（`validate` 会发
   `forums.e-hentai.org` 请求，测试环境无法覆盖）；`loginWithCookies` 的域名由源自己
-  决定，宿主代码里没有「猜域名」的分支——将来若要支持「宿主写 Cookie」，必须先让源
-  声明域，否则别加。
+  决定。通用兜底入口使用用户确认的域名。wnacg 网页确认可接受原站点、同主机的 HTTPS 升级及 `wnacg.com`、`www.wnacg.com`、`m.wnacg.com` 间的 HTTPS 别名，Cookie 仅归档到实际采集的主机。真机仍需验证移动版账号页控件、源配置域名与收藏请求是否能使用该会话，以及空收藏夹和退出。移动端仍沿用 `deleteAllCookies()`，可能影响同一 WebView 存储内的其他站点。
 - 漫画源页对齐 venera 后：**真机未验**（窄屏只到测试环境的 360dp × 2× 字号无溢出断言）；「不再提示」占用 224 槽使
   `test/settings_layout_map_test.dart` 的预留槽默认值断言变红，需把 224 从"必须为空"里排除——**该测试由设置槽位模块维护，本任务未改它**。

@@ -11,6 +11,8 @@ import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_operation_scope.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
+
+import 'accounts_page_test_support.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -128,6 +130,8 @@ void main() {
       ));
       await tester.tap(find.text('open'));
       await pumpFrames(tester);
+      // 内置源正文默认折叠（2026-12-14）：先点标题行展开，才有「登录」入口。
+      await expandAccountsBuiltInRow(tester, 'alpha');
       await tester.tap(find.text('登录'));
       await pumpFrames(tester);
       await tester.enterText(find.byType(TextField).first, 'test-user');
@@ -189,6 +193,8 @@ void main() {
     };
     ComicSource.sources.add(source);
     await pumpAccounts(tester, controller);
+    // 正文默认折叠：展开后才能看到「退出登录」。
+    await expandAccountsBuiltInRow(tester, 'alpha');
 
     await tester.tap(find.text('退出登录'));
     await pumpFrames(tester);
@@ -232,6 +238,7 @@ void main() {
       ),
     ));
     await pumpAccounts(tester, controller);
+    await expandAccountsBuiltInRow(tester, 'alpha');
     await tester.tap(find.text('重新登录'));
     await pumpFrames(tester);
 
@@ -269,6 +276,8 @@ void main() {
     );
     ComicSource.sources.add(source);
     await pumpAccounts(tester, controller);
+    // 正文默认折叠：展开后才能观测「加载中 → 退出登录禁用」这条路径。
+    await expandAccountsBuiltInRow(tester, 'alpha');
 
     expect(infoCalls, 1);
     expect(controller.isBusy('alpha'), isTrue);

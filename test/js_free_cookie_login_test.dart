@@ -26,11 +26,13 @@ const String _jsKey = 'freepaste';
 const String _prefixedKey = 'custom_js_freepaste';
 
 /// 验证替身：单测不联网，默认让站点验证通过。
-Future<String?> _okProbe(Uri uri, List<Cookie> cookies) async => null;
+Future<CookieProbeResponse> _okProbe(Uri uri, List<Cookie> cookies) async =>
+    (status: 200, body: '');
 
 ComicSource _source() => ComicSource.named(
       key: _prefixedKey,
       name: '自由粘贴测试源',
+      sourceDataPath: 'freepaste.test',
       requiresLogin: false,
     );
 
@@ -232,7 +234,7 @@ void main() {
         host: 'wnacg.com',
         cookieText: 'a=1',
         jarOverride: jar,
-        probe: (uri, cookies) async => '站点返回 HTTP 403：域名可能不对，或 Cookie 无效 / 已过期',
+        probe: (uri, cookies) async => (status: 403, body: ''),
       );
       expect(result.ok, isFalse);
       expect(result.message, contains('HTTP 403'));
@@ -253,7 +255,7 @@ void main() {
         probe: (uri, cookies) async {
           probedUri = uri;
           probedCookies = cookies;
-          return null;
+          return (status: 200, body: '');
         },
       );
       expect(probedUri.toString(), 'https://wnacg.com/');
@@ -336,7 +338,7 @@ void main() {
       // 展开后再加两个：域名（默认 wnacg.com）+ Cookie。
       expect(find.byType(TextField), findsNWidgets(4));
       expect(find.text('wnacg.com'), findsOneWidget);
-      expect(find.text('写入并标记登录'), findsOneWidget);
+      expect(find.text('验证并保存 Cookie'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 

@@ -13,9 +13,15 @@ import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 
+import 'accounts_page_test_support.dart';
+
 /// A01–A05：账号页能力表、资料加载与重试、重登显隐、本地/NAS、登录页错误路径。
 ///
 /// 全部使用假源与受控回调，不触碰真实账号或网络。
+///
+/// ⚠️ 2026-12-14 起内置源行**默认折叠**（用户要求「点击可展开」），正文（资料 /
+/// 登录 / 重登 / 退出）不在树里。本文件要断言这些正文时，先用
+/// `expandAccountsBuiltInRow` 展开对应行——这也是用户实际的操作路径。
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -93,6 +99,7 @@ void main() {
         ..add(buildSource(key: 'alpha', name: 'Alpha', loggedIn: false));
 
       await pumpAccounts(tester);
+      await expandAccountsBuiltInRow(tester, 'alpha');
 
       expect(find.text('Alpha'), findsOneWidget);
       expect(find.text('登录'), findsOneWidget);
@@ -128,6 +135,9 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      // 两行的账号正文都要看：默认折叠态不构建正文，先展开。
+      await expandAccountsBuiltInRow(tester, 'alpha');
+      await expandAccountsBuiltInRow(tester, 'beta');
 
       expect(find.text('用户名'), findsOneWidget);
       expect(find.text('someone'), findsOneWidget);
@@ -154,6 +164,8 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      // 展开后正文才在树里，「不显示重新登录」才有验证意义。
+      await expandAccountsBuiltInRow(tester, 'eh');
       expect(find.text('重新登录'), findsNothing);
     });
 
@@ -169,6 +181,7 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      await expandAccountsBuiltInRow(tester, 'alpha');
       expect(find.text('重新登录'), findsNothing);
     });
 
@@ -191,6 +204,7 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      await expandAccountsBuiltInRow(tester, 'alpha');
       expect(find.text('重新登录'), findsOneWidget);
 
       await tester.tap(find.text('重新登录'));
@@ -225,6 +239,8 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      // 正文默认折叠：展开后才看得到错误态与重试入口。
+      await expandAccountsBuiltInRow(tester, 'alpha');
 
       expect(find.text('账号信息加载失败'), findsOneWidget);
       // 失败不等于登出：退出登录入口仍在
@@ -262,6 +278,7 @@ void main() {
         );
 
       await pumpAccounts(tester);
+      await expandAccountsBuiltInRow(tester, 'eh');
 
       expect(find.text('自定义 cookies 区'), findsOneWidget);
       expect(find.text('不应显示的占位值'), findsNothing);
@@ -645,6 +662,9 @@ void main() {
       await tester.tap(find.text('open'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
+
+      // 正文默认折叠：先展开这一行，才有「登录」入口可点（与用户操作路径一致）。
+      await expandAccountsBuiltInRow(tester, 'alpha');
 
       Future<void> submit() async {
         await tester.enterText(find.byType(TextField).first, 'user');

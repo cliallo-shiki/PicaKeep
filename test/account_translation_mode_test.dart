@@ -13,6 +13,8 @@ import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 import 'package:picakeep/tools/translations.dart';
 
+import 'accounts_page_test_support.dart';
+
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
 
@@ -160,6 +162,10 @@ void main() {
         ]);
 
         await pumpPage(tester, const AccountsPage());
+        // 内置源正文默认折叠（2026-12-14）：两行的正文都展开，翻译断言才覆盖
+        // 资料项 / 登录 / 重登 / 退出这些位置。
+        await expandAccountsBuiltInRow(tester, 'alpha');
+        await expandAccountsBuiltInRow(tester, 'beta');
 
         for (final text in [
           labels.accounts,

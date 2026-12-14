@@ -372,65 +372,71 @@ class SourceActions {
   /// 2. **已登录一定显示**（[sourceShowsAccountEntry]）：哪怕索引里已经没有该源的
   ///    账号能力声明（老索引、或源在新版本里删了 `account`），也必须留一个能退出
   ///    登录的地方——凭据还在、界面却假装没有账号区，等于把人锁在外面。
-  /// 3. **退出登录与内置源同语义**（[logoutSourceAccount]）：调源自己的 logout、
-  ///    清宿主代写的 Cookie、清探索快照、重新同步签到。失败时如实说「退出失败」，
-  ///    不吞掉——否则用户会以为已经退出了。
-  ///
-  /// [onChanged] 在登录页返回 / 退出登录完成后调用（登录态可能变了），由调用方据此
-  /// 重画。两行都没有时返回空 `Column`（高度 0），调用方也可以先用
-  /// [sourceShowsAccountEntry] 跳过整块。
+  /// 3. 两页监听同一源的操作状态。退出期间保留进度反馈，直到本地清理完成。
   Widget loginTile(
     BuildContext context,
     ComicSource source, {
     VoidCallback? onChanged,
   }) {
-    final loggedIn = sourceAccountLoggedIn(source);
-    final name = source.data['name']?.toString() ?? '';
-    final hasEntry = sourceHasLoginEntry(source);
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (hasEntry)
-          ListTile(
-            leading: Icon(loggedIn
-                ? Icons.account_circle_outlined
-                : Icons.login_outlined),
-            title: const Text('登录'),
-            subtitle: Text(loggedIn
-                ? (name.isEmpty ? '已登录' : '已登录：$name')
-                : '未登录'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () async {
-              await openSourceLoginPage(context, source, onChanged: onChanged);
-            },
-          )
-        else if (loggedIn)
-          // 索引里已没有登录能力声明，但人确实登着：只说明状态，不给一个点进去
-          // 只会说「该源没有提供登录方式」的入口。
-          ListTile(
-            leading: const Icon(Icons.account_circle_outlined),
-            title: Text(name.isEmpty ? '已登录' : '已登录：$name'),
-          ),
-        if (loggedIn)
-          ListTile(
-            leading: const Icon(Icons.logout),
-            title: const Text('退出登录'),
-            onTap: () async {
-              if (isBusy?.call() ?? false) return;
-              onBusyChanged?.call(true);
-              try {
-                await logoutSourceAccount(source);
-              } catch (error) {
-                // 与账号管理页内置源的退出失败提示同一句：退出失败时用户需要
-                // 知道登录态可能还在，静默吞掉会让人以为已经退出了。
-                _message('退出失败：$error');
-              } finally {
-                onBusyChanged?.call(false);
-                onChanged?.call();
-              }
-            },
-          ),
-      ],
+    return ListenableBuilder(
+      listenable: jsAccountOperations,
+      builder: (context, _) {
+        final busy = jsAccountOperations.isBusy(source.key);
+        final loggedIn = sourceAccountLoggedIn(source);
+        final unverified = sourceHasUnverifiedCookies(source);
+        final name = source.data['name']?.toString() ?? '';
+        final status = loggedIn
+            ? (name.isEmpty ? '已登录' : '已登录：$name')
+            : (unverified ? '登录状态未验证' : '未登录');
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (sourceHasLoginEntry(source))
+              ListTile(
+                leading: Icon(loggedIn
+                    ? Icons.account_circle_outlined
+                    : Icons.login_outlined),
+                title: const Text('登录'),
+                subtitle: Text(status),
+                trailing: const Icon(Icons.chevron_right),
+                enabled: !busy,
+                onTap: () async {
+                  if (jsAccountOperations.isBusy(source.key)) return;
+                  await openSourceLoginPage(context, source, onChanged: onChanged);
+                },
+              )
+            else if (loggedIn || unverified)
+              ListTile(
+                leading: const Icon(Icons.account_circle_outlined),
+                title: Text(status),
+              ),
+            if (loggedIn || unverified || busy)
+              ListTile(
+                leading: busy
+                    ? const SizedBox.square(dimension: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.logout),
+                title: Text(busy
+                    ? '正在处理账号…'
+                    : (unverified ? '清除 Cookie' : '退出登录')),
+                enabled: !busy,
+                onTap: () async {
+                  if (jsAccountOperations.isBusy(source.key) ||
+                      (isBusy?.call() ?? false)) {
+                    return;
+                  }
+                  try {
+                    await logoutSourceAccount(source);
+                  } catch (error) {
+                    if (context.mounted) _message('退出失败：$error');
+                  } finally {
+                    if (context.mounted) onChanged?.call();
+                  }
+                },
+              ),
+          ],
+        );
+      },
     );
   }
 

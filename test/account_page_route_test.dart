@@ -10,6 +10,8 @@ import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 
+import 'accounts_page_test_support.dart';
+
 /// A14 / A15：账号容器的自适应宽度与返回栈顺序。
 
 class _Paths extends PathProviderPlatform {
@@ -92,6 +94,9 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
+    // 内置源正文默认折叠（2026-12-14 用户要求）：本文件多处要点「登录」进内层页，
+    // 统一在这里把唯一那个源展开，点入口才落在真实控件上。
+    await expandAccountsBuiltInRow(tester, 'alpha');
   }
 
   testWidgets('A14 500dp 及以下全屏，501dp 以上固定 500 宽居中', (tester) async {

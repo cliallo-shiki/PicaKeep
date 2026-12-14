@@ -389,13 +389,15 @@ void main() {
       source = ComicSource.named(
         key: _prefixedKey,
         name: '绅士漫画',
+        sourceDataPath: 'wnacgt.test',
         requiresLogin: false,
       );
       // 登录态镜像会走文件写入；本用例只关心 data 里的键。
       source.writeDataFile = (path, contents) async {};
     });
 
-    Future<String?> okProbe(Uri uri, List<Cookie> cookies) async => null;
+    Future<CookieProbeResponse> okProbe(Uri uri, List<Cookie> cookies) async =>
+        (status: 200, body: '');
 
     Future<FreeCookieLoginResult> persist(
       CookieJar jar, {
@@ -442,7 +444,7 @@ void main() {
       final jar = CookieJar();
       final result = await persist(
         jar,
-        probe: (uri, cookies) async => '站点返回 HTTP 403：域名可能不对，或 Cookie 无效 / 已过期',
+        probe: (uri, cookies) async => (status: 403, body: ''),
       );
       expect(result.ok, isFalse);
       expect(result.message, contains('HTTP 403'));

@@ -61,6 +61,31 @@ const aiThinkingEnabledSettingIndex = 187;
 // 188（原旧 147）显示思考过程：纯 UI 开关。'0' 时思考内容仍接收+存档，只是不渲染。
 const aiShowReasoningSettingIndex = 188;
 
+/// 112 号计划：AI 工具与思考折叠显示（纯 UI 开关；'1' = 把连续的工具调用与
+/// 思考过程合并成一条、点击展开，'0' = 逐条显示）。
+///
+/// ⚠️ **与 188 不同：本槽的空串按「开」处理**。192 在 108 号扩容时就是 AI 段的
+/// 空预留值，老用户盘上它早已存在且是 `''`（不是缺失项）；改 `base.dart` 默认值
+/// 只影响新装机与补齐缺失项，读盘不会把 `''` 改写成 `'1'`。若沿用「空 = 关」，
+/// 升级用户会等于功能没上线（112 计划 §3 P0 第 8 条）。
+const aiToolRunFoldSettingIndex = 192;
+
+/// 折叠开关归一化：**只有精确 `'0'` 关闭**，其余（含空串 / 脏值 / 缺项）都开。
+///
+/// 只归一化读取结果，不改写盘上值（老盘保持 `''`）。
+String normalizeAiToolRunFold(String? value) => value == '0' ? '0' : '1';
+
+/// 读取「折叠工具与思考步骤」开关；短盘 / 缺项 / 空串一律视为**开**。
+bool readAiToolRunFold([List<String>? settings]) =>
+    normalizeAiToolRunFold(
+      (settings ?? appdata.settings)
+          .elementAtOrNull(aiToolRunFoldSettingIndex),
+    ) ==
+    '1';
+
+/// 同上，供 widget 直接取当前值（不传 settings 时读当前盘）。
+bool get isAiToolRunFoldEnabled => readAiToolRunFold();
+
 /// Request Chinese reasoning from the model without changing whether reasoning
 /// is enabled or displayed. Providers may ignore this language preference.
 const aiChineseReasoningSettingIndex = 191;

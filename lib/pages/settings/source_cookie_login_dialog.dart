@@ -47,10 +47,9 @@
 import 'dart:async';
 
 import 'package:cookie_jar/cookie_jar.dart';
-import 'package:dio/dio.dart';
-import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart';
+import 'package:picakeep/comic_source/js_source/cookie_login_probe.dart';
 import 'package:picakeep/comic_source/js_source/engine.dart';
 import 'package:picakeep/comic_source/js_source/host/host_cookie.dart';
 import 'package:picakeep/comic_source/js_source/load_outcome.dart';
@@ -66,6 +65,8 @@ import 'package:picakeep/foundation/log.dart';
 // 新文件 import，不从本文件绕一层。
 export 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart'
     show normalizeCookieHost;
+export 'package:picakeep/comic_source/js_source/cookie_login_probe.dart'
+    show CookieProbeResponse, FreeCookieProbe;
 
 /// 一次 Cookie 登录提交的结果。用类而不是 `bool`：失败原因要原样带回界面。
 class CookieLoginResult {
@@ -137,6 +138,7 @@ Future<CookieLoginResult> submitCookieLogin(
 }) async {
   final ordered = cookieLoginValues(fields, values);
   final JsSourceRuntime? runtime;
+
   /// 拿不到引擎时的「病因 + 出路」（中文整句），失败信息直接用它。
   String? unavailableDetail;
   try {
@@ -159,8 +161,7 @@ Future<CookieLoginResult> submitCookieLogin(
     return CookieLoginResult.failure('源「${source.name}」的引擎启动失败：$error');
   }
   if (runtime == null) {
-    return CookieLoginResult.failure(
-        '源「${source.name}」的引擎没能启动，本次无法提交 Cookie：'
+    return CookieLoginResult.failure('源「${source.name}」的引擎没能启动，本次无法提交 Cookie：'
         '${unavailableDetail ?? '请重新安装该源或更新应用后再试'}');
   }
   final host = runtime.host;
@@ -205,7 +206,8 @@ Future<CookieLoginResult> submitCookieLogin(
   // 账号名不写：Cookie 登录没有名字可用，写一个假名字（如源名）会让账号页把
   // 源名当用户名显示。`AccountConfig.infoItems` 取不到 `name` 时不产出行。
   try {
-    source.data['token'] = 'logged_in';
+    source.data.remove('unverifiedCookies');
+    source.data['token'] = jsKey == 'wnacg' ? 'verified_cookie' : 'logged_in';
     await source.saveData();
   } catch (error) {
     // 登录本身已经成功（源的 Cookie 已在 jar 里），只是本地镜像没写成。
@@ -358,10 +360,30 @@ class FreeCookieLoginResult {
     required this.message,
     this.count = 0,
     this.skipped = 0,
+    this.verified = false,
   });
 
-  const FreeCookieLoginResult.success({int count = 0, int skipped = 0})
-      : this._(ok: true, message: '', count: count, skipped: skipped);
+  const FreeCookieLoginResult.success({
+    int count = 0,
+    int skipped = 0,
+    bool verified = false,
+  }) : this._(
+            ok: true,
+            message: '',
+            count: count,
+            skipped: skipped,
+            verified: verified);
+
+  /// 站点是否确认了账号身份。保存成功仅表示本地写入完成。
+  final bool verified;
+
+  /// 网页和粘贴入口共用保存结果文案。
+  String get confirmation {
+    final skippedNote = skipped > 0 ? '，跳过 $skipped 条格式不合法的条目' : '';
+    return verified
+        ? '已确认登录，已保存 $count 条 Cookie$skippedNote'
+        : '已保存 $count 条 Cookie，账号登录状态尚未验证$skippedNote';
+  }
 
   const FreeCookieLoginResult.failure(String message)
       : this._(ok: false, message: message);
@@ -376,82 +398,8 @@ class FreeCookieLoginResult {
   final int skipped;
 }
 
-/// 「粘贴 Cookie」的站点验证回调。
-///
-/// 入参是待验证的站点根地址与**待写入**的 Cookie 列表；返回 null 表示验证通过，
-/// 返回字符串表示失败原因（直接展示给用户）。
-///
-/// 抽成回调是为了测试：真实验证会发网络请求，单测不能联网。
-typedef FreeCookieProbe = Future<String?> Function(
-    Uri uri, List<Cookie> cookies);
-
-/// 默认验证：用一次性 Dio + CookieManager 请求站点根路径。
-///
-/// ## 为什么必须验证
-///
-/// 「写进 jar」只证明本地容器收下了数据，不证明站点认这串 Cookie。用户很可能把
-/// 别的站点的 Cookie 贴过来、或 Cookie 已过期——不验证就提示成功，用户要等到
-/// 下一次搜索失败才发现，还以为是 App 的问题。
-///
-/// ## 为什么只能验证到「站点可达 + 接受了请求」
-///
-/// 通用的「是否已登录」判断在 venera JS API 里没有：`isLogged` 是宿主方法
-/// （读本地 account 数据），源自己的业务请求才带登录态语义。所以这里做的是
-/// **HTTP 层**验证：带 Cookie 请求站点根路径，2xx/3xx 视为通过；401/403 说明
-/// 域名或 Cookie 有问题；网络异常说明域名/网络有问题。真正的登录态由源下一次
-/// 业务请求体现——提示只报告已保存的数量，不承诺「登录成功」。
-Future<String?> _defaultFreeCookieProbe(Uri uri, List<Cookie> cookies) async {
-  final probeJar = CookieJar();
-  await probeJar.saveFromResponse(uri, cookies);
-  final dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 10),
-    receiveTimeout: const Duration(seconds: 10),
-    followRedirects: true,
-    // 用常见桌面浏览器 UA：不少站点对空 UA / Dart 默认 UA 直接 403，
-    // 那会把「Cookie 没问题」误判成失败。这里只验证页面可达，不伪装成源请求。
-    headers: const <String, Object>{
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-          'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-    },
-    // 4xx 也当正常响应返回：要按状态码给用户不同的原因，而不是抛异常。
-    validateStatus: (_) => true,
-  ));
-  dio.interceptors.add(CookieManager(probeJar));
-  try {
-    final response = await dio.get<dynamic>(uri.toString());
-    final status = response.statusCode ?? 0;
-    if (status >= 200 && status < 400) return null;
-    if (status == 401 || status == 403) {
-      return '站点返回 HTTP $status：域名可能不对，或 Cookie 无效 / 已过期';
-    }
-    return '站点返回 HTTP $status，未通过验证；请确认域名是否正确';
-  } on DioException catch (error) {
-    return '无法访问 ${uri.host}（${error.type.name}）：请检查网络与域名';
-  } catch (error) {
-    return '无法访问 ${uri.host}：$error';
-  }
-}
-
-/// 把用户粘贴的 Cookie 写进该源的 CookieJar，并镜像本地登录态。
-///
-/// ## 流程
-///
-/// 1. 校验并规范化域名（见 [normalizeCookieHost]）；
-/// 2. 解析 Cookie 串（见 [parseCookieHeader]）；
-/// 3. **带这串 Cookie 请求一次站点根路径**（见 [_defaultFreeCookieProbe]）：
-///    验证失败直接返回原因，不写 jar——避免「本地写成功、站点不认」的假成功；
-/// 4. 以 `https://<host>` 为来源调用 `saveFromResponse`：`cookie_jar` 对**没有
-///    domain 属性**的 cookie 按 `uri.host` 归档，这正是我们要的「只对该站点生效」；
-///    写完立刻 `loadForRequest` 读回，确认归档真的生效；
-/// 5. 标记 `ComicSource.isLoggedIn`（写 `data['token'] = 'logged_in'` 并落盘）。
-///
-/// ## 为什么不需要引擎
-///
-/// 写 jar 与写 `token` 都是宿主侧的事，不需要执行源文件。因此这条入口在源引擎
-/// 起不来时也能用——它恰好是「源登录流程坏了」时用户唯一还能自救的路。
-///
-/// [jarOverride] 只为测试注入：正常路径走 [cookieJarFor]（按 jsKey 隔离的持久 jar）。
-/// [probe] 同为测试接缝；正常路径走 [_defaultFreeCookieProbe]（真实网络验证）。
+/// 两个兜底入口共用。先用独立临时容器检查本次提交，失败时保留原账号和 jar。
+/// [probe] 只替换 HTTP 收发，[jarOverride] 用于离线验证写入边界。
 Future<FreeCookieLoginResult> submitFreeCookieLogin(
   ComicSource source,
   String jsKey, {
@@ -459,6 +407,7 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
   required String cookieText,
   CookieJar? jarOverride,
   FreeCookieProbe? probe,
+  WnacgWebviewPage? webviewPage,
 }) async {
   final normalizedHost = normalizeCookieHost(host);
   if (normalizedHost == null) {
@@ -484,42 +433,53 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
     return FreeCookieLoginResult.failure(
         'Cookie 名称或值的格式不合法（被系统拒绝：${rejected.join('、')}）');
   }
-  final origin = Uri.parse('https://$normalizedHost/');
+  if (webviewPage != null &&
+      (jsKey != 'wnacg' || webviewPage.origin.host != normalizedHost)) {
+    return const FreeCookieLoginResult.failure(
+        '登录页面和 Cookie 的站点地址不一致，请重新打开网页登录');
+  }
+  final origin = webviewPage?.origin ?? Uri.parse('https://$normalizedHost/');
   // 先验证再落盘：验证失败时不在 jar 里留半套凭据，用户重试也不会撞上旧数据。
-  final verifier = probe ?? _defaultFreeCookieProbe;
-  final probeError = await verifier(origin, cookies);
+  final probeError = await checkFreeCookies(jsKey, origin, cookies,
+      probe: probe, webviewPage: webviewPage);
   if (probeError != null) {
     return FreeCookieLoginResult.failure(probeError);
   }
   final jar = jarOverride ?? cookieJarFor(jsKey);
   try {
-    // 用 https 作为来源：`cookie_jar` 只用它取 host（以及给无 path 的 cookie 一个
-    // 默认 path「/」），不会发任何请求。
+    // Cookie 写到实际采集站点。无 path 的条目默认归档到「/」。
     await jar.saveFromResponse(origin, cookies);
     // 写后读回：确认 cookie_jar 真的按 host 归档了（domain / path 规则都参与匹配）。
     // 读不回来说明这个 jar 实现下写入没生效，不能当成成功。
     final loaded = await jar.loadForRequest(origin);
-    if (loaded.isEmpty) {
+    if (!cookies.every((candidate) => loaded.any((item) =>
+        item.name == candidate.name && item.value == candidate.value))) {
       return const FreeCookieLoginResult.failure(
           'Cookie 写入后读不回来（CookieJar 未生效），请重试');
     }
   } catch (error) {
-    Log.warning('JS源', '$jsKey 写入粘贴的 Cookie 失败（$normalizedHost）：$error');
-    return FreeCookieLoginResult.failure('写入 Cookie 失败：$error');
+    Log.warning(
+        'JS源', '$jsKey 写入 Cookie 失败（$normalizedHost）：${error.runtimeType}');
+    return const FreeCookieLoginResult.failure('写入 Cookie 失败，请检查存储后重试');
   }
-  // 镜像本地登录态：与源自己的 `validate` 成功路径同一口径（见 [submitCookieLogin]）。
-  // 不写 `name`：Cookie 里没有可读的账号名，写源名会让账号页把源名当用户名显示。
+  // wnacg 的旧版匿名标记没有身份证据，用独立标记区分本次验证结果。
+  final verified = jsKey == 'wnacg';
+  final previous = source.data['token'];
+  final unverified = source.data.remove('unverifiedCookies');
   try {
-    source.data['token'] = 'logged_in';
+    source.data['token'] = verified ? 'verified_cookie' : 'logged_in';
     await source.saveData();
-  } catch (error) {
-    Log.warning('JS源', '$jsKey 的本地登录态写入失败：$error');
-    return FreeCookieLoginResult.success(
-        count: cookies.length, skipped: rejected.length);
+  } catch (_) {
+    if (unverified != null) source.data['unverifiedCookies'] = unverified;
+    if (previous == null) {
+      source.data.remove('token');
+    } else {
+      source.data['token'] = previous;
+    }
+    Log.warning('JS源', '$jsKey 的本地登录状态保存失败');
+    return const FreeCookieLoginResult.failure('Cookie 已写入，但账号状态保存失败，请重试');
   }
-  Log.info('JS源',
-      '$jsKey 已保存 Cookie：域名 $normalizedHost，写入 ${cookies.length} 条'
-      '（跳过 ${rejected.length} 条非法项；未验证账号登录状态）');
+  Log.info('JS源', '$jsKey 已写入 ${cookies.length} 条 Cookie，账号验证：$verified');
   return FreeCookieLoginResult.success(
-      count: cookies.length, skipped: rejected.length);
+      count: cookies.length, skipped: rejected.length, verified: verified);
 }

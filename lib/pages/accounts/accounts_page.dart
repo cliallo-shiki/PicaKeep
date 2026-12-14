@@ -142,23 +142,40 @@ final class _EmptyRow extends _AccountRow {
 ///
 /// 56 = 单行标题行高度；144 = 保守估计的"登录一行（约 56）+ 两三条设置项"。
 const double _kCustomRowExtentEstimate = 56 + 144 + 1;
-/// 内置源一行的标题行高度。
+/// 内置源一行的标题行高度（折叠 / 展开两态相同）。
 ///
 /// 标题行里最高的是 EH 的表里站切换（32dp），上下各 4dp 即 40dp；20sp 源名在其中
 /// 垂直居中。旧实现是 36（上下各 2dp）——多出来的 4dp 给了左侧新增的
 /// 「内置源」方形图标位（[BuiltInSourceMark]），它比一行小字更需要垂直呼吸。
+///
+/// 整行是展开 / 折叠的点击区（[InkWell] 包住它），所以这个高度同时是点击区高度。
 const double _kBuiltInRowTitleExtent = 40;
 
-/// 内置源一行的正文区高度。
+/// 内置源一行在**折叠**态的总高度：标题行 + 分隔线 1dp。
 ///
-/// 正文区的可见高度按「一条 `dense` 资料行 / 一条带副标题的 `ListTile`」设计，
-/// 默认 24dp 的图标会让一条行更靠近 56dp，给内部滚动增加不必要的行程；20dp
-/// 在视觉上与 20sp 源名同级，也留出更多可见内容。
-const double _kBuiltInRowBodyExtent = 72;
+/// 折叠态**不构建**正文（不是高度为 0 的空壳，见 `_AccountSourceTileState.build`），
+/// 所以这个值是精确值，不是估算。它有两个作用：
+/// 1. 账号页默认折叠，一屏能扫过所有源的登录态（见 `_AccountsPageState._expandedBuiltIns`）；
+/// 2. 折叠行的 extent 恒定，资料异步到达不会改变列表总高度——92 号计划那条
+///    「上滑弹回」的触发器在内置源上彻底消失（正文没进树，自然没有高度变化）。
+const double _kBuiltInRowCollapsedExtent = _kBuiltInRowTitleExtent + 1;
 
-/// 内置源一行的总高度：标题行 + 正文区 + 分隔线 1dp。
-const double _kBuiltInRowExtent =
-    _kBuiltInRowTitleExtent + _kBuiltInRowBodyExtent + 1;
+/// 内置源行在**展开**态的正文高度**估算**（只给 `_rowExtent` 的行锚定用）。
+///
+/// 展开态正文按内容自然撑开：资料条数由源决定，重登 / 退出行有无也不固定，
+/// 不可能事先算准。这里取「一条资料 + 重登 + 退出」的量级，只用于把视口首行
+/// 反查到正确的行号。它**不参与布局**，估多估少都不会裁剪内容。
+const double _kBuiltInRowBodyExtentEstimate = 200;
+
+/// 内置源行展开态的总高度估算：标题行 + 正文估算 + 分隔线 1dp。
+const double _kBuiltInRowExpandedExtentEstimate =
+    _kBuiltInRowTitleExtent + _kBuiltInRowBodyExtentEstimate + 1;
+
+/// 内置源正文展开 / 折叠的尺寸动画时长。
+///
+/// 只做「尺寸过渡」，不改布局结果；系统开启「减少动态效果」时用 [Duration.zero]
+/// 直接跳终态（见 `_expandDuration`）。
+const Duration _kBuiltInExpandDuration = Duration(milliseconds: 180);
 
 /// 正文区内部的上下留白。
 const double _kAccountBodyPadding = 4;
@@ -192,10 +209,21 @@ abstract final class AccountsPageKeys {
   /// 外层源列表。
   static const Key list = ValueKey<String>('accounts-source-list');
 
-  /// 单个源分组在列表里的行（内置源：标题 + 正文；自定源：完整源块）。
+  /// 单个源分组在列表里的行（内置源：标题 + 可展开正文；自定源：完整源块）。
   static Key row(String sourceKey) => ValueKey<String>('accounts-row-$sourceKey');
 
-  /// 内置源分组的正文区（固定高度、可内部滚动的部分）。
+  /// 内置源行的**标题行**（也就是展开 / 折叠的点击区）。
+  ///
+  /// 与 [row] 的分工：[row] 是列表行级的稳定锚点，本 Key 是"点哪里会展开"的
+  /// 精确对象——测试点它不会误点到行内的 EH 表里站切换。
+  static Key title(String sourceKey) =>
+      ValueKey<String>('accounts-title-$sourceKey');
+
+  /// 内置源行的展开指示箭头（`AnimatedRotation`，读 `turns` 可断言旋转状态）。
+  static Key expandIndicator(String sourceKey) =>
+      ValueKey<String>('accounts-expand-$sourceKey');
+
+  /// 内置源分组的正文区。**只有展开态才存在**：折叠态不构建正文。
   static Key body(String sourceKey) =>
       ValueKey<String>('accounts-body-$sourceKey');
 
@@ -268,6 +296,35 @@ class _AccountsPageState extends State<AccountsPage> {
 
   /// 上一帧的滚动指标，供 [didChangeScrollMetrics] 判断"内容尺寸是不是变了"。
   ScrollMetrics? _lastMetrics;
+
+  /// 正文区当前处于展开状态的内置源（按 `source.key` 记）。
+  ///
+  /// ## 为什么状态住在页面级，而不是行自己的 State
+  ///
+  /// 两个理由：
+  /// 1. 展开状态要参与 [_rowExtent] 的行高估算——那个函数在页面级、按行清单取值，
+  ///    读不到子行 State；
+  /// 2. 列表是懒加载的，行滚出 `cacheExtent` 之后 State 会被回收。状态住在行里时，
+  ///    「展开一个源 → 往下滚十几行 → 滚回来」会变回折叠，用户会以为操作丢了。
+  ///
+  /// ## 为什么默认折叠
+  ///
+  /// 账号页的首要任务是「一眼扫过所有源的登录态」：内置源 6 个 + 自定源可能几十个，
+  /// 全部展开会把列表拉得很长，反而找不到要看的那一个。资料 / 重登 / 退出这些详情
+  /// 点一下标题行即可展开；不强制手风琴，允许同时展开多个（用户可能要比对两个账号）。
+  final Set<String> _expandedBuiltIns = <String>{};
+
+  /// 切换某个内置源正文区的展开状态。
+  ///
+  /// 只改状态、**不动滚动位置**：展开发生在用户点的那一行上，该行行顶以上的内容
+  /// 没有任何变化，列表的 `pixels` 不需要重设——这也是「展开 / 折叠不弹回」的前提。
+  void _toggleBuiltInExpanded(String sourceKey) {
+    setState(() {
+      if (!_expandedBuiltIns.remove(sourceKey)) {
+        _expandedBuiltIns.add(sourceKey);
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -399,14 +456,19 @@ class _AccountsPageState extends State<AccountsPage> {
   /// 仍然被保持住，只是锚点可能不是视觉上最正的那一行。这比"整个视野平移一格"
   /// 好得多，也是不做测量就无法避免的误差。
   ///
-  /// 内置源与分段控件、分组标题是**固定高度**（正文定高、超出的部分在区内滚），
-  /// 所以只有自定源那一档是估算。
+  /// 分段控件、分组标题、**折叠态**的内置源行是固定高度（精确值）；**展开态**的
+  /// 内置源行与自定源行只能估算——正文 / 设置项的高度随内容变化。估算只用于
+  /// 「反查到哪一行」：`didChangeScrollMetrics` 用同一个函数重算锚定行起点，
+  /// 因此估算误差不会把滚动位置推走，它只影响锚到了哪一行。
   double? _rowExtent(int index, List<_AccountRow> rows) {
     if (index < 0 || index >= rows.length) return null;
     return switch (rows[index]) {
       _ModeRow() => _kModeRowExtent,
       _GroupRow() => _kGroupHeaderExtent,
-      _BuiltInRow() => _kBuiltInRowExtent,
+      // 折叠态不构建正文，是精确的 41；展开态正文随内容变，用估算值。
+      _BuiltInRow(:final source) => _expandedBuiltIns.contains(source.key)
+          ? _kBuiltInRowExpandedExtentEstimate
+          : _kBuiltInRowCollapsedExtent,
       _CustomRow() => _kCustomRowExtentEstimate,
       _EmptyRow() => _kEmptyRowExtent,
     };
@@ -590,6 +652,10 @@ class _AccountsPageState extends State<AccountsPage> {
             // 「已展开」等交互状态）跟着同一个源走，而不是跟着行号走。
             key: AccountsPageKeys.row(row.source.key),
             source: row.source,
+            // 展开状态住在页面级：行被列表回收后状态仍在，`_rowExtent` 也读得到
+            // （见 `_expandedBuiltIns`）。
+            expanded: _expandedBuiltIns.contains(row.source.key),
+            onToggleExpanded: () => _toggleBuiltInExpanded(row.source.key),
           ),
         _CustomRow() => _CustomSourceTile(
             key: AccountsPageKeys.row(row.source.key),
@@ -629,7 +695,7 @@ class _AccountsPageState extends State<AccountsPage> {
       );
 }
 
-/// 内置源一行的标题：`[■] 名字  [已登录] [表里站] …` + 正文区。
+/// 内置源一行：标题行（`[■] 名字 [已登录] [表里站] ▾`）+ **可展开**的正文区。
 ///
 /// ## 与自定源行的区别（为什么内置源不套 [SourceEntryHeaderRow]）
 ///
@@ -638,15 +704,43 @@ class _AccountsPageState extends State<AccountsPage> {
 /// 用户在账号页对内置源的诉求是"登录 / 退出 / 看资料"，给它塞一个启用开关与三个
 /// 源管理按钮既不是它要的，也会把 40dp 的标题行撑成两行。
 ///
-/// ## 行高是固定的（[_kBuiltInRowExtent]）
+/// ## 行高：折叠态固定，展开态跟内容（2026-12-14 用户要求）
 ///
-/// 标题行 40dp 定高 + 正文区 72dp 定高 + 分隔线 1dp。正文区**内部**滚动：资料行、
-/// 重登、退出这些内容多少都不影响行高，于是"资料异步到达"这类变化不可能推动
-/// 滚动位置——这是 92 号计划那条防线在内置源上的延续。
+/// 旧实现把正文区**钉死 72dp**、内容超出在区内滚。用户原话：
+/// 「内置源应该是现在这样但得有展开功能啊，你这样全部折叠了，我虽然能滑动一点，
+/// 但太小了，因该有展开才对。……空白处可以展开」。
+///
+/// 所以现在是：
+///
+/// ```text
+/// 折叠（默认）：[■] 名字 [已登录] [表|里] ▾            ← 41dp（标题 40 + 分隔线 1）
+/// 展开（点标题行）：[■] 名字 [已登录] [表|里] ▴
+///                   ┌ 资料 / 重登 / 退出（完整显示，自然高度）┐
+///                   └────────────────────────────────────────┘  ← 高度跟随内容
+/// ```
+///
+/// - 折叠态**不构建**正文（见 [build] 里的 `AnimatedSize`）——不是留 72dp 空壳，
+///   所以折叠行的 extent 是精确的 41dp，资料异步到达不会改变列表高度；
+/// - 展开态正文按内容自然撑开（正文由 `Column(min)` + `ListTile` 组成，可自适应），
+///   行高随内容变化。防「上滑弹回」由页面级行锚定负责（见
+///   `_AccountsPageState.didChangeScrollMetrics`），且**展开 / 折叠只发生在用户点的
+///   那一行上**，该行行顶以上没有变化，滚动位置不需要也不应该被重设。
 class _AccountSourceTile extends StatefulWidget {
-  const _AccountSourceTile({super.key, required this.source});
+  const _AccountSourceTile({
+    super.key,
+    required this.source,
+    required this.expanded,
+    required this.onToggleExpanded,
+  });
 
   final ComicSource source;
+
+  /// 正文区是否展开。状态由页面持有（见 `_AccountsPageState._expandedBuiltIns`）：
+  /// 行被列表回收后状态不能丢，`_rowExtent` 的行高估算也需要读到它。
+  final bool expanded;
+
+  /// 点标题行时切换展开 / 折叠。
+  final VoidCallback onToggleExpanded;
 
   @override
   State<_AccountSourceTile> createState() => _AccountSourceTileState();
@@ -660,8 +754,8 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
   /// 为什么存它：登录/退出的**【加载中】**过渡帧（`_openLogin` / `_logout` 已把
   /// 门禁置忙、但磁盘上的登录标记还没变）不该让行内容整体换一套。旧实现每次都按
   /// 实时登录态渲染，于是一次登录会让这一行「登录行 → 资料占位 → 资料行」连跳两次。
-  /// 现在整行高度已固定，这里保留它是为了让过渡帧不闪烁、且与 [didUpdateWidget]
-  /// 里跨源重建的语义保持一致。
+  /// 折叠态下这只影响标题行的「已登录 / 未登录」，展开态下还会影响正文；保留它是
+  /// 为了让过渡帧不闪烁、且与 [didUpdateWidget] 里跨源重建的语义保持一致。
   bool _lastLoggedIn = false;
 
   /// 非账号容器入口（取不到 Scope）时的页内退路，保证不因缺 Scope 崩溃。
@@ -892,6 +986,14 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     return null;
   }
 
+  /// 展开 / 折叠相关动画的时长。
+  ///
+  /// 系统开启「减少动态效果」时返回 [Duration.zero]：直接跳终态，不做尺寸过渡。
+  Duration _expandDuration(BuildContext context) =>
+      (MediaQuery.maybeDisableAnimationsOf(context) ?? false)
+          ? Duration.zero
+          : _kBuiltInExpandDuration;
+
   @override
   Widget build(BuildContext context) {
     final source = widget.source;
@@ -905,139 +1007,185 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     final error = _operations?.errorOf(source.key);
     final retryLogout =
         error != null && _operations?.failedOperationOf(source.key) == 'logout';
-    // 内置源行是**固定高度**的：标题行定高 + 正文区定高 + 分隔线 1dp。
-    // 见 [_kBuiltInRowExtent] 与第 92 号计划——资料异步到达、忙碌态切换都只改
-    // 行内内容，不改这一行的 extent，所以不可能推动滚动位置。
-    return SizedBox(
+    return Column(
       key: AccountsPageKeys.row(source.key),
-      height: _kBuiltInRowExtent,
-      child: Column(
-        // ⚠️ 必须是 `min`：列表行给的是**松约束**（列表要自己量出这一行多高），
-        // `MainAxisSize.max`（默认）会让 Column 吃掉整段可用高度。无界高度下
-        // `Column` 也只允许 `min`——这不是风格选择。
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 标题行：方形图标位 + 20sp 源名 + 登录态徽标 + EH 表里站切换。
-          //
-          // 固定高度让行内可用高度变成有限值，所以：
-          //   1. 标题行定高 [_kBuiltInRowTitleExtent]；
-          //   2. 正文区定高 [_kBuiltInRowBodyExtent]，内容超出自己滚；
-          //   3. 任何子元素都**不能**再按自然高度顺序堆叠。
-          SizedBox(
-            height: _kBuiltInRowTitleExtent,
-            child: Padding(
-              // 上下各 4dp：标题行主要给行内的 EH 表里站切换控件（32dp）留出
-              // 完整高度，4+32+4 = 40 恰好等于 [_kBuiltInRowTitleExtent]。
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Row(
-                children: [
-                  // 「内置源」方形图标位：它与分组标题配合，让每一行自己说明"我属于
-                  // 内置源组"，不必回头找标题；自定源行这里正好是空的（没有箭头、
-                  // 没有缩进），两类行并排时更容易一眼分开。
-                  const BuiltInSourceMark(),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      source.name,
-                      maxLines: 1,
-                      style: const TextStyle(fontSize: 20),
-                      overflow: TextOverflow.ellipsis,
+      // ⚠️ 必须是 `min`：列表行给的是**松约束**（列表要自己量出这一行多高），
+      // `MainAxisSize.max`（默认）会让 Column 吃掉整段可用高度。无界高度下
+      // `Column` 也只允许 `min`——这不是风格选择。
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildTitleRow(
+          context,
+          source: source,
+          loggedIn: loggedIn,
+          busy: busy,
+        ),
+        // 正文区：折叠态**不构建**正文（不是留一段 72dp 的空壳），展开态按内容
+        // 自然撑开。旧实现把正文钉死 72dp、内容在区内滚，用户因此抱怨"太小了"。
+        //
+        // 为什么用 `AnimatedSize` 过渡而不是硬切：高度变化只发生在用户点的那一行上，
+        // 该行行顶以上没有任何变化，`pixels` 不需要重设；正文高度增长时
+        // `ClampingScrollPhysics` 也不会把位置 clamp 回去，所以过渡期间不会把用户
+        // 的阅读位置推走。`alignment: topCenter` 让内容从标题行下沿往下展开。
+        AnimatedSize(
+          duration: _expandDuration(context),
+          alignment: Alignment.topCenter,
+          child: widget.expanded
+              ? KeyedSubtree(
+                  key: AccountsPageKeys.body(source.key),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        vertical: _kAccountBodyPadding),
+                    child: _buildBody(
+                      context,
+                      source: source,
+                      busy: busy,
+                      error: error,
+                      retryLogout: retryLogout,
+                      loggedIn: loggedIn,
                     ),
                   ),
-                  if (loggedIn) ...[
-                    const SizedBox(width: 8),
-                    Builder(builder: (context) {
-                      final cs = Theme.of(context).colorScheme;
-                      return Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: cs.primaryContainer,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          '已登录'.tl,
-                          maxLines: 1,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: cs.onPrimaryContainer,
-                          ),
-                        ),
-                      );
-                    }),
-                  ],
-                  if (loggedIn && source.key == 'ehentai') ...[
-                    const SizedBox(width: 8),
-                    SizedBox(
-                      width: 96,
-                      child: AnimatedSegmentedControl<String>(
-                        height: 32,
-                        fontSize: 11,
-                        segments: [
-                          AnimatedSegment<String>(value: '0', label: '表站'.tl),
-                          AnimatedSegment<String>(value: '1', label: '里站'.tl),
-                        ],
-                        selected: ehPublicSiteSelected(
-                                appdata.settings.length > 20
-                                    ? appdata.settings[20]
-                                    : '0')
-                            ? '0'
-                            : '1',
-                        onChanged: (busy || _opening || _savingSite)
-                            ? null
-                            : _changeSite,
-                      ),
+                )
+              : const SizedBox.shrink(),
+        ),
+        // 分隔线固定 1dp：展开与折叠都只由它收尾，行尾永远有一条完整的线。
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  /// 标题行：`[■] 名字 [已登录] [表|里] ▾`，**整行**都是展开 / 折叠的点击区。
+  ///
+  /// ## 为什么整行可点
+  ///
+  /// 用户原话：「点击可展开」「空白处可以展开」。标题行右侧有大量空白，把它也做成
+  /// 点击区比只点箭头自然；[InkWell] 包住 40dp 的 SizedBox，水波纹覆盖整行。
+  ///
+  /// ## 为什么行内的表里站切换不会被连带触发展开
+  ///
+  /// `AnimatedSegmentedControl` 的每一档都是自己的 `GestureDetector`。Flutter 的
+  /// 手势竞技场里**内层识别器先胜出**，点表站 / 里站只切站，外层 [InkWell] 收不到
+  /// 这次 tap——这一点有专门的 widget 测试按住
+  /// （`accounts_page_eh_site_switch_test.dart` 的「点表里站切换不会连带展开」）。
+  Widget _buildTitleRow(
+    BuildContext context, {
+    required ComicSource source,
+    required bool loggedIn,
+    required bool busy,
+  }) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Semantics(
+      // 读屏能读出「已展开 / 已折叠」，与箭头表达同一件事。
+      expanded: widget.expanded,
+      child: InkWell(
+        key: AccountsPageKeys.title(source.key),
+        onTap: widget.onToggleExpanded,
+        child: SizedBox(
+          height: _kBuiltInRowTitleExtent,
+          child: Padding(
+            // 上下各 4dp：标题行主要给行内的 EH 表里站切换控件（32dp）留出
+            // 完整高度，4+32+4 = 40 恰好等于 [_kBuiltInRowTitleExtent]。
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Row(
+              children: [
+                // 「内置源」方形图标位：它与分组标题配合，让每一行自己说明"我属于
+                // 内置源组"，不必回头找标题；自定源行这里正好是空的（没有箭头、
+                // 没有缩进），两类行并排时更容易一眼分开。
+                const BuiltInSourceMark(),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    source.name,
+                    maxLines: 1,
+                    style: const TextStyle(fontSize: 20),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (loggedIn) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: colorScheme.primaryContainer,
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                  ],
-                  if (!loggedIn) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      '未登录'.tl,
+                    child: Text(
+                      '已登录'.tl,
                       maxLines: 1,
                       style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.outline,
+                        fontSize: 11,
+                        color: colorScheme.onPrimaryContainer,
                       ),
                     ),
-                  ],
+                  ),
                 ],
-              ),
+                if (loggedIn && source.key == 'ehentai') ...[
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    width: 96,
+                    child: AnimatedSegmentedControl<String>(
+                      height: 32,
+                      fontSize: 11,
+                      segments: [
+                        AnimatedSegment<String>(value: '0', label: '表站'.tl),
+                        AnimatedSegment<String>(value: '1', label: '里站'.tl),
+                      ],
+                      selected: ehPublicSiteSelected(
+                              appdata.settings.length > 20
+                                  ? appdata.settings[20]
+                                  : '0')
+                          ? '0'
+                          : '1',
+                      onChanged: (busy || _opening || _savingSite)
+                          ? null
+                          : _changeSite,
+                    ),
+                  ),
+                ],
+                if (!loggedIn) ...[
+                  const SizedBox(width: 8),
+                  Text(
+                    '未登录'.tl,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: colorScheme.outline,
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 4),
+                // 展开指示：折叠时朝下（`expand_more`），展开时旋转 180° 朝上。
+                //
+                // 放在内容簇**末尾**（标题行右侧），且自身定宽 20：要收缩的是
+                // `Flexible` 的源名，箭头在任何窄屏 / 大字号下都完整可见。
+                AnimatedRotation(
+                  key: AccountsPageKeys.expandIndicator(source.key),
+                  turns: widget.expanded ? 0.5 : 0,
+                  duration: _expandDuration(context),
+                  child: Icon(
+                    Icons.expand_more,
+                    size: 20,
+                    // 展开态用主题色、折叠态用次要色：箭头本身也能提示当前状态。
+                    color: widget.expanded
+                        ? colorScheme.primary
+                        : colorScheme.outline,
+                  ),
+                ),
+              ],
             ),
           ),
-          // 正文区：固定高度，内容超出就自己滚。
-          SizedBox(
-            key: AccountsPageKeys.body(source.key),
-            height: _kBuiltInRowBodyExtent,
-            width: double.infinity,
-            child: SingleChildScrollView(
-              primary: false,
-              padding:
-                  const EdgeInsets.symmetric(vertical: _kAccountBodyPadding),
-              child: _buildBody(
-                context,
-                source: source,
-                busy: busy,
-                error: error,
-                retryLogout: retryLogout,
-                loggedIn: loggedIn,
-              ),
-            ),
-          ),
-          // 分隔线必须是**固定**工作高度：贴边显示，不参与剩余高度的分配。
-          // 1px 若放在 Expanded 的计算里会被四舍五入成 0 或让某一行多 1px，
-          // 但更关键的是它必须永远存在——否则「最后一行后面少一条线」这种
-          // 视觉状态会和滚动位置纠缠在一起。
-          const Divider(height: 1),
-        ],
+        ),
       ),
     );
   }
 
   /// 源分组正文：登录入口 / 资料区 / 重登 / 退出。
   ///
-  /// 只被 [_AccountSourceTileState.build] 的正文区调用；这里**不管高度**，
-  /// 高度由外层固定、由正文区自己滚动。
+  /// 只被 [_AccountSourceTileState.build] 的正文区调用；这里**不管高度**——
+  /// 高度由内容自然决定（`Column(min)` + `ListTile`），外层只有 `AnimatedSize`
+  /// 做的尺寸过渡，没有"超出就滚动"的小窗。
   Widget _buildBody(
     BuildContext context, {
     required ComicSource source,
@@ -1194,15 +1342,16 @@ class BuiltInSourceMark extends StatelessWidget {
 
 /// 资料加载中的占位：**一条占位标题 + 细进度条**，尺寸对齐一条 `dense` 资料行。
 ///
-/// 旧实现的加载态是 `Padding(16) + LinearProgressIndicator()`（约 4dp 高），
-/// 加载完成后换成一条甚至多条资料行（每条约 48dp）——同一个源在加载完成那一刻
-/// 让列表内容整体变高，用户滑过的位置被重新夹回，表现为「往上滑又弹回原位」。
-/// 详见 92 号计划。
+/// ## 历史与现状
 ///
-/// 现在整行高度由列表的 `itemExtentBuilder` 固定，本占位不再是防跳动的**唯一**
-/// 防线；它保留两个作用：
-/// 1. 让「加载中 → 已加载」的视觉过渡不塌陷成一条空白；
-/// 2. 占位与一条真实资料行同尺，用户不会感到版面跳动（即使行高已经钉死）。
+/// 旧实现（92 号计划之前）的加载态是 `Padding(16) + LinearProgressIndicator()`
+/// （约 4dp 高），加载完成后换成一条甚至多条资料行（每条约 48dp）——同一个源在
+/// 加载完成那一刻让列表内容整体变高，用户滑过的位置被重新夹回，表现为「往上滑又
+/// 弹回原位」。当时靠"整行固定高度 + 占位与资料行同尺"压住版面跳动。
+///
+/// 2026-12-14 起内置源行默认**折叠**（展开态正文才渲染），折叠态根本不构建正文，
+/// 资料异步到达不可能改变行高；展开态正文自然高度、由 `AnimatedSize` 过渡。
+/// 本占位现在只负责一件事：**展开态下「加载中 → 已加载」的视觉过渡不塌陷成空白**。
 class _AccountBodyPlaceholder extends StatelessWidget {
   const _AccountBodyPlaceholder({super.key});
 

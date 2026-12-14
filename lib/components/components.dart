@@ -16,6 +16,7 @@ import 'operation_feedback.dart';
 
 part 'consts.dart';
 part 'message.dart';
+part 'ai_main_nav_bridge.dart';
 part 'navigation_bar.dart';
 part 'appbar.dart';
 

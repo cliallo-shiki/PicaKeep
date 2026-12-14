@@ -99,6 +99,23 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
     );
   }
 
+  /// 112 号计划：AI 工具与思考折叠显示（192）。
+  ///
+  /// ⚠️ 不复用 [_buildSwitch]：那个用 `settings[i] == '1'` 判断当前值，而 192 的
+  /// **空串按「开」**（老盘兼容，见 [readAiToolRunFold] 注释），直接比较会把升级
+  /// 用户显示成「关」。保存仍走 [_setSetting]（写 `'1'`/`'0'` + `updateSettings()`）。
+  Widget _buildToolRunFoldTile() {
+    return SwitchListTile(
+      key: const ValueKey('ai-tool-run-fold-setting'),
+      secondary: const Icon(Icons.unfold_less),
+      title: Text('折叠工具与思考步骤'.tl),
+      subtitle: Text('把连续的工具调用与思考过程合并成一条，点击展开；关闭则逐条显示'.tl),
+      value: readAiToolRunFold(),
+      onChanged: (enabled) =>
+          _setSetting(aiToolRunFoldSettingIndex, enabled ? '1' : '0'),
+    );
+  }
+
   Widget _buildMaxToolRoundsTile() {
     const options = <String, String>{
       '5': '5 轮（默认）',
@@ -310,6 +327,8 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
             settingIndex: aiShowReasoningSettingIndex,
             leading: const Icon(Icons.visibility_outlined),
           ),
+          // 112 号计划：与 188 同组（都把「思考在会话里怎么呈现」作为一个开关）。
+          _buildToolRunFoldTile(),
           SwitchListTile(
             key: const ValueKey('ai-chinese-reasoning-setting'),
             secondary: const Icon(Icons.translate),

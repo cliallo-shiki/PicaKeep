@@ -36,6 +36,7 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/pages/accounts/account_operation_scope.dart';
 import 'package:picakeep/pages/accounts/login_page.dart';
 
 /// 这个源的账号区是否该按「已登录」显示。
@@ -99,68 +100,51 @@ bool sourceHasLoginEntry(ComicSource source) {
   return capabilities.contains('account');
 }
 
-/// 账号区（登录行 / 退出登录行）该不该出现在页面上。
-///
-/// 与 [sourceHasLoginEntry] 的唯一差别：**已经登录的源一定显示**。
-/// 即使索引里已经没有账号能力声明（老索引丢了、源在新版本里删了 `account`），
-/// 用户也必须有一个能退出登录的地方——凭据留在源里、界面却假装没有账号区，
-/// 等于把人锁在外面。
-bool sourceShowsAccountEntry(ComicSource source) =>
-    sourceHasLoginEntry(source) || sourceAccountLoggedIn(source);
+/// 已保存但尚未确认身份的旧 Cookie 也需要保留清理入口。
+bool sourceHasUnverifiedCookies(ComicSource source) =>
+    source.data['unverifiedCookies'] == true && !sourceAccountLoggedIn(source);
 
-/// 退出某个源的登录（漫画源页与账号管理页共用的**唯一**实现）。
-///
-/// ## 语义与账号管理页内置源的「退出登录」保持一致
-///
-/// 1. 先调源自己的清理入口 `source.account.logout`（JS 源那一条会调源的
-///    `account.logout`，并**无论如何**清掉本地镜像的 `token` / `name` / `account`）；
-/// 2. 再清掉宿主代写进该源 CookieJar 的凭据（见下）；
-/// 3. `notifyAvailabilityChanged`：登录态变了，在线列表要重新取；
-/// 4. 清该源的探索快照（身份变了，磁盘上那份属于上一个身份）；
-/// 5. 同步签到状态（签到是按账号身份发起的）。
-///
-/// ## 为什么宿主还要清 CookieJar
-///
-/// 「网页登录」与「粘贴 Cookie」是**宿主**直接往 `cookieJarFor(jsKey)` 里写 Cookie
-/// （见 `login_page.dart` 的 `submitFreeCookieLogin`）。源自己的 `account.logout`
-/// 只认得源侧数据，不知道宿主写过凭据；不清 jar 的话，界面显示「未登录」、站点侧
-/// 却仍带着有效 Cookie——正是「明明退出了却还是登录态」的来源（绅士漫画这类只有
-/// 账密、没有 `logout` 声明的源尤其明显）。
-///
-/// 口径与内置源一致：nhentai / pixiv / jm 的 `logout` 第一件事就是清自己的
-/// CookieJar（见 `comic_source/built_in/*.dart`）。清理失败只记日志，不回滚已经
-/// 完成的退出。
-///
-/// 源侧 logout 抛错时原样抛给调用方：退出失败时用户需要知道登录态**可能还在**，
-/// 静默吞掉会让人以为已经退出了。
+/// 即使新版源不再提供登录方式，仍允许清除旧的账号数据。
+bool sourceShowsAccountEntry(ComicSource source) =>
+    sourceHasLoginEntry(source) ||
+    sourceAccountLoggedIn(source) ||
+    sourceHasUnverifiedCookies(source);
+
+/// 两页共用同一份协调器。操作跟随实际的提交和清理，离开页面不会提前解锁。
+final jsAccountOperations = AccountOperationController();
+
+/// 先等待源自己的退出，再清两套独立存储。即使源报错也尝试本地清理。
+/// 仅 JS 源使用共用门禁，不改变内置源的操作范围。
 Future<void> logoutSourceAccount(ComicSource source) async {
   final logout = source.account?.logout;
   if (logout == null) return;
-  await logout();
   final jsKey = jsKeyOfSourceKey(source.key);
-  if (jsKey != null) {
-    try {
-      await cookieJarFor(jsKey).deleteAll();
-    } catch (error) {
-      Log.warning('JS源', '$jsKey 退出登录时清空 Cookie 失败：$error');
-    }
-    // ⚠️ 还必须清 **WebView 自己的 cookie**——那是另一套存储。
-    //
-    // 真机实测（2026-12-12）：绅士漫画用「网页登录」登录后退出，再点网页登录，
-    // WebView 里仍是登录态直接进了已登录页面。原因：`cookieJarFor` 是 Dio 侧的
-    // `PersistCookieJar`（存在 `cookies/k_<key>/`），而 WebView 的 cookie 由系统
-    // `CookieManager` 单独维护，**两者完全不共享**。只清 jar 等于「源登出了、
-    // 浏览器还登着」，而下一句「网页登录」恰恰又用那个浏览器。
-    //
-    // 与 `pixiv_login_page.dart` 的 `_clearWebviewSessionCookie` 同一处置：
-    // 整体 `deleteAllCookies()`（登录窗口是专用 WebView，不影响用户其它浏览行为）。
-    // 失败不阻断登出：新登录会覆盖写入新 session。
-    await _clearWebviewCookies();
+  if (jsKey == null) {
+    await logout();
+    ComicSource.notifyAvailabilityChanged(source.key);
+    unawaited(_clearExploreSnapshots(source.key));
+    await ComicSourceCheckIn.instance.synchronize(sourceKey: source.key);
+    return;
   }
-  ComicSource.notifyAvailabilityChanged(source.key);
-  // 快照清理是磁盘卫生：失败没有业务后果（读取侧另有 contextDigest 判废兜底）。
-  unawaited(_clearExploreSnapshots(source.key));
-  await ComicSourceCheckIn.instance.synchronize(sourceKey: source.key);
+  await jsAccountOperations.execute<void>(source.key, () async {
+    try {
+      await logout();
+    } finally {
+      try {
+        // 源自己的 logout 不一定清除导入的 account，残留时重启又会显示已登录。
+        JsSources.dataOf(jsKey).remove('account');
+        final store = JsSources.store;
+        await Future.wait<void>([
+          cookieJarFor(jsKey).deleteAll(),
+          _clearWebviewCookies(),
+          if (store != null) store.deleteDataValue(jsKey, 'account'),
+        ]);
+      } finally {
+        ComicSource.notifyAvailabilityChanged(source.key);
+        unawaited(_clearExploreSnapshots(source.key));
+      }
+    }
+  }, operation: 'logout');
 }
 
 /// 清空 WebView 的 cookie（与 JS 源的 CookieJar 是两套独立存储，见
@@ -196,7 +180,12 @@ Future<bool> openSourceLoginPage(
 }) async {
   final ok = await Navigator.push<bool>(
     context,
-    MaterialPageRoute(builder: (_) => LoginPage(source: source)),
+    MaterialPageRoute(
+        builder: (_) => LoginPage(
+              source: source,
+              operations:
+                  isJsSourceKey(source.key) ? jsAccountOperations : null,
+            )),
   );
   ComicSource.notifyAvailabilityChanged(source.key);
   // 清探索快照：那是**磁盘清扫**，失败没有业务后果（快照读取侧另有 contextDigest
@@ -237,5 +226,8 @@ class JsSourceLoginPage extends StatelessWidget {
   final VoidCallback? onChanged;
 
   @override
-  Widget build(BuildContext context) => LoginPage(source: source);
+  Widget build(BuildContext context) => LoginPage(
+        source: source,
+        operations: isJsSourceKey(source.key) ? jsAccountOperations : null,
+      );
 }

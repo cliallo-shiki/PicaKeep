@@ -253,6 +253,7 @@ class ComicSource {
     Future<void> mirrorLoggedIn({required String name}) async {
       final source = ComicSource.find(prefixedKey);
       if (source == null) return;
+      source.data.remove('unverifiedCookies');
       source.data['name'] = name;
       source.data['token'] = 'logged_in';
       await source.saveData();
@@ -320,7 +321,11 @@ class ComicSource {
       },
       logout: () async {
         try {
-          await callAccount('logout');
+          // wnacg 1.0.6 的 logout 仅异步删除 Cookie，宿主会等整份 jar 清空。
+          // 为此冷启动引擎反而会在 init 中联网刷新域名。其它版本保留源回调。
+          final localOnly = jsKey == 'wnacg' &&
+              JsSources.index[jsKey]?.version == '1.0.6';
+          if (!localOnly) await callAccount('logout');
         } catch (error) {
           // 源的 logout 失败不能让本地登录态卡死：断网时必须仍能退出。
           LogManager.addLog(
@@ -335,6 +340,7 @@ class ComicSource {
             source.data.remove('token');
             source.data.remove('name');
             source.data.remove('account');
+            source.data.remove('unverifiedCookies');
             await source.saveData();
           }
         }
@@ -651,6 +657,17 @@ class ComicSource {
     );
   }
 
+  static void _restoreWnacgAccount(ComicSource source) {
+    final data = source.data;
+    if (data['token'] == 'logged_in' &&
+        data['account'] == null &&
+        (data['name']?.toString() ?? '').isEmpty &&
+        JsSources.dataOf('wnacg')['account'] == null) {
+      data.remove('token');
+      data['unverifiedCookies'] = true;
+    }
+  }
+
   /// 重新注册全部 JS 源（装/卸源后调用，免重启）；已存在 key 跳过、不重建运行时。
   static void refreshJsSourceRegistrations() {
     // 已占用的显示名：内置源 + 先注册的自定源。逐个注册时累加，保证
@@ -681,6 +698,9 @@ class ComicSource {
         // 就按不需要登录处理，登录与否交给 JS 源自身（isLogged/account 数据）判断。
         requiresLogin: false,
         account: _jsAccountConfig(jsKey),
+        // 旧版 wnacg 的自由粘贴/网页登录只检查首页可达，匿名标记没有身份依据。
+        // 只在读入时降级，不删 jar，不影响有账号记录的账密登录和其它源。
+        onDataLoaded: jsKey == 'wnacg' ? _restoreWnacgAccount : null,
         // 网络收藏：源声明了 `favorites` 就挂 [FavoriteData]，网络收藏页的
         // `favoriteData != null` 筛选会自动把它列出来（页面一行不用改）。
         favoriteData: jsFavoriteDataFor(jsKey, displayName),

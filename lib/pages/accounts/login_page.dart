@@ -113,8 +113,7 @@ const String kNoLoginMethodNotice = '该源没有提供登录方式，不需要�
 /// 里带上具体病因（如「该源设置声明与安装记录不一致……请重新安装该源」），登录页优先
 /// 显示那一句。保留本常量是为了两种情况仍有一句能读的话——探测层自己也没能归因，
 /// 或调用方构造能力时没带原因（测试夹具、将来的其它源类型）。
-const String kUnknownLoginCapabilityNotice =
-    '暂时读不到该源的登录方式，请稍后重试，或到账号管理页查看';
+const String kUnknownLoginCapabilityNotice = '暂时读不到该源的登录方式，请稍后重试，或到账号管理页查看';
 
 /// 探测失败时，「重试」按钮的文字。
 ///
@@ -219,7 +218,10 @@ class LoginFormPlan {
 
   /// 这一页是不是还有任何可操作的入口（表单 / 网页登录 / 注册 / 降级）。
   bool get hasAnyAction =>
-      hasForm || webviewUrl != null || registerWebsite != null || legacyAccounts;
+      hasForm ||
+      webviewUrl != null ||
+      registerWebsite != null ||
+      legacyAccounts;
 
   /// 是否给「网页登录」入口（WebView 打开站点、用户手动登录、宿主抓 Cookie）。
   ///
@@ -278,13 +280,12 @@ LoginFormPlan buildLoginFormPlan(AccountLoginCapability? capability) {
   final observed = capability.observed;
   final cookieFields = observed ? capability.cookieFields : const <String>[];
   // ⚠️ 不变量：Cookie 字段非空 → 不画账密框（venera 的 `cookieFields == null` 闸）。
-  final password = observed &&
-      capability.supportsPasswordLogin &&
-      cookieFields.isEmpty;
-  final webviewUrl = observed && capability.hasWebview
-      ? capability.webviewLoginUrl
-      : null;
-  final cookieEditable = cookieFields.isNotEmpty && capability.hasCookieValidate;
+  final password =
+      observed && capability.supportsPasswordLogin && cookieFields.isEmpty;
+  final webviewUrl =
+      observed && capability.hasWebview ? capability.webviewLoginUrl : null;
+  final cookieEditable =
+      cookieFields.isNotEmpty && capability.hasCookieValidate;
   final hasNativeRoute = password ||
       cookieFields.isNotEmpty ||
       cookieEditable ||
@@ -307,9 +308,8 @@ LoginFormPlan buildLoginFormPlan(AccountLoginCapability? capability) {
     notice: observed
         ? (hasNativeRoute ? null : LoginFormNotice.noneDeclared)
         : LoginFormNotice.unknown,
-    noticeMessage: observed
-        ? null
-        : (unavailableReason ?? kUnknownLoginCapabilityNotice),
+    noticeMessage:
+        observed ? null : (unavailableReason ?? kUnknownLoginCapabilityNotice),
     capabilityFailure: unavailableReason != null,
   );
 }
@@ -374,7 +374,7 @@ class _LoginPageState extends State<LoginPage> {
   final _freeCookieDomainController = TextEditingController();
   final _freeCookieController = TextEditingController();
 
-  /// 通用粘贴是否正在提交（只禁用这一块，不阻塞上方表单）。
+  /// 通用粘贴是否正在提交，提交期间与其它登录方式互斥。
   bool _freeCookieBusy = false;
 
   /// 通用粘贴的域名默认值来自四级推断的哪一级（决定要不要异步再补一次）。
@@ -434,8 +434,7 @@ class _LoginPageState extends State<LoginPage> {
     // 与运行时都拿不到）：用网页登录那条更强的推断再补一次，避免用户看到一个空
     // 域名输入框（与「包子漫画的没有网址」同一类问题）。
     final jsKey = jsKeyOfSourceKey(widget.source.key);
-    if (jsKey != null &&
-        _freeCookieDomainSource == CookieDomainSource.none) {
+    if (jsKey != null && _freeCookieDomainSource == CookieDomainSource.none) {
       unawaited(_fillFreeCookieDomain(jsKey, allowEngineBuild: true));
     }
   }
@@ -496,8 +495,7 @@ class _LoginPageState extends State<LoginPage> {
     _freeCookieBusy = false;
     // ①注册页已经是最可信的一级，没有更可信的级别可以再来覆盖它；其余情况异步
     // 再试 ②/④，异步补，不阻塞首帧。
-    if (jsKey != null &&
-        guess.source != CookieDomainSource.registerWebsite) {
+    if (jsKey != null && guess.source != CookieDomainSource.registerWebsite) {
       unawaited(_fillFreeCookieDomain(jsKey));
     }
   }
@@ -560,6 +558,7 @@ class _LoginPageState extends State<LoginPage> {
       await _submitPassword();
     }
   }
+
   Future<void> _submitPassword() async {
     final route = ModalRoute.of(context);
     final account = _accountController.text.trim();
@@ -647,7 +646,7 @@ class _LoginPageState extends State<LoginPage> {
     }
   }
 
-  /// 提交「粘贴 Cookie」：把一整段浏览器 Cookie 写进该源的 CookieJar 并标记登录。
+  /// 提交「粘贴 Cookie」：把一整段浏览器 Cookie 校验后写进该源的 CookieJar。
   ///
   /// ## 为什么这条入口不走 [submitCookieLogin]
   ///
@@ -659,8 +658,7 @@ class _LoginPageState extends State<LoginPage> {
   ///
   /// ## 成功后的动作
   ///
-  /// 与其它登录方式一致：`pop(true)` 让账号页刷新登录态。Cookie 是否真的有效，
-  /// 只能由下一次请求验证——所以成功提示只说「已写入」，不承诺「登录成功」。
+  /// 成功后通知账号页刷新，提示区分站点已确认和仅保存。
   Future<void> _submitFreeCookies() async {
     if (_freeCookieBusy) return;
     final jsKey = jsKeyOfSourceKey(widget.source.key);
@@ -671,11 +669,15 @@ class _LoginPageState extends State<LoginPage> {
       _freeCookieError = null;
     });
     try {
-      final result = await submitFreeCookieLogin(
-        widget.source,
-        jsKey,
-        host: _freeCookieDomainController.text,
-        cookieText: _freeCookieController.text,
+      final result = await _operations.execute(
+        widget.source.key,
+        () => submitFreeCookieLogin(
+          widget.source,
+          jsKey,
+          host: _freeCookieDomainController.text,
+          cookieText: _freeCookieController.text,
+        ),
+        operation: 'cookie-login',
       );
       if (!mounted) return;
       if (!result.ok) {
@@ -685,10 +687,8 @@ class _LoginPageState extends State<LoginPage> {
         });
         return;
       }
-      final skippedNote =
-          result.skipped > 0 ? '，跳过 ${result.skipped} 条格式不合法的条目' : '';
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-        content: Text('已保存 ${result.count} 条 Cookie；账号登录状态尚未验证$skippedNote'),
+        content: Text(result.confirmation),
         duration: const Duration(seconds: 3),
       ));
       if (route?.isCurrent == true) {
@@ -771,8 +771,7 @@ class _LoginPageState extends State<LoginPage> {
   /// ## Cookie 的验证与落盘
   ///
   /// 抓取与确认在 [GenericWebviewLoginPage] 里；拿到 Cookie 串后走
-  /// [submitFreeCookieLogin]——与「粘贴 Cookie 登录」同一套「先带 Cookie 请求站点
-  /// 根验证 → 通过才写 jar → 读回确认 → 镜像 token」逻辑（失败不落盘）。
+  /// [submitFreeCookieLogin]，与「粘贴 Cookie 登录」共用提交前验证和保存流程。
   Future<void> _openGenericWebviewLogin() async {
     final jsKey = jsKeyOfSourceKey(widget.source.key);
     if (jsKey == null) return;
@@ -802,31 +801,27 @@ class _LoginPageState extends State<LoginPage> {
         builder: (_) => GenericWebviewLoginPage(
           url: uri,
           sourceName: widget.source.name,
-          // 源声明了 `loginWithCookies.fields` 时用它精确判「抓到的 Cookie 算不算
-          // 登录态」（如 ehentai 的 ipb_member_id / ipb_pass_hash）；没声明则退回
-          // 会话类 Cookie 名的启发式。见 `hasLikelySessionCookie`。
-          //
-          // ⚠️ 为什么必须给判据：`getCookies` 拿的是该域**全部** Cookie，登出后的
-          // 站点仍留着 Cloudflare 的 cf_clearance 之类；只看「非空」会把「其实
-          // 没登录」误判成登录成功（2026-12-12 真机）。
+          // 字段和名称仅作初筛。访客也可能持有 PHPSESSID，提交层还需验证。
           requiredCookieNames: _capability?.cookieFields ?? const <String>[],
-          // Cookie 写到**用户确认的那个 host** 下：源自己的请求打哪个域名，用户
-          // 就该填哪个域名（对话框的说明里也写了这一点）。
-          onConfirm: (cookieText) => submitFreeCookieLogin(
-            widget.source,
-            jsKey,
-            host: uri.host,
-            cookieText: cookieText,
+          verifyWnacgPage: jsKey == 'wnacg',
+          onConfirm: (cookieText, page) => _operations.execute(
+            widget.source.key,
+            () => submitFreeCookieLogin(
+              widget.source,
+              jsKey,
+              host: page?.origin.host ?? uri.host,
+              cookieText: cookieText,
+              webviewPage: page,
+            ),
+            operation: 'cookie-login',
           ),
         ),
       ),
     );
     if (!mounted || result == null || !result.ok) return;
     // 与「粘贴 Cookie」同一套收尾：说明写了多少条，再关登录页让账号页刷新。
-    final skippedNote =
-        result.skipped > 0 ? '，跳过 ${result.skipped} 条格式不合法的条目' : '';
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-      content: Text('已保存 ${result.count} 条 Cookie；账号登录状态尚未验证$skippedNote'),
+      content: Text(result.confirmation),
       duration: const Duration(seconds: 3),
     ));
     if (route?.isCurrent == true) {
@@ -1228,7 +1223,7 @@ class _LoginPageState extends State<LoginPage> {
                       dimension: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Text('写入并标记登录'.tl),
+                  : Text('验证并保存 Cookie'.tl),
             ),
           ),
         ],

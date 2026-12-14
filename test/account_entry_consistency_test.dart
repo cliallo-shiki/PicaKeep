@@ -8,6 +8,8 @@ import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
+
+import 'accounts_page_test_support.dart';
 import 'package:picakeep/pages/me_page.dart';
 import 'package:picakeep/pages/online_search/online_search_logic.dart';
 
@@ -177,6 +179,8 @@ void main() {
       await tester.pumpWidget(const MaterialApp(home: AccountsPage()));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
+      // 内置源正文默认折叠（2026-12-14）：先展开，才有「登录」入口可点。
+      await expandAccountsBuiltInRow(tester, 'eh');
 
       expect(find.text('登录'), findsOneWidget);
       expect(infoLoads, 0, reason: '未登录时不读取资料');

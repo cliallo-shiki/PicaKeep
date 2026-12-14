@@ -43,6 +43,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart'
     show InAppWebViewController;
 import 'package:picakeep/comic_source/js_source/cookie_domain_inference.dart';
+import 'package:picakeep/comic_source/js_source/cookie_login_probe.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/pages/settings/source_cookie_login_dialog.dart';
 import 'package:picakeep/tools/translations.dart';
@@ -147,14 +148,13 @@ class GenericWebviewLoginOutcome {
 /// 所以「一次没抓到就报错」对用户不公平——他没做错任何事。改成短间隔重试：
 /// 五次覆盖约 2 秒，足够一次登录跳转 + 会话建立落地；仍拿不到才提示用户。
 ///
-/// ⚠️ 重试**只解决抓取时机**，不改变「谁有权判定登录成功」——那只能由用户点
-/// 「我已登录」表达（见 `_buildMobileBody` 的说明）。
+/// 重试只解决抓取时机。手动确认触发提交，Cookie 名只能初筛，身份由提交层检查。
 const int _kCookieHarvestAttempts = 5;
 
 /// 重试之间的等待：够一次短跳转落地，又不至于让用户觉得卡住。
 const Duration _kCookieHarvestRetryDelay = Duration(milliseconds: 400);
 
-/// 点「我已登录」后的完整收尾：抓 Cookie → 判有没有登录态 → 序列化 → 交给宿主验证并落盘。
+/// 点「我已登录」后的完整收尾：抓 Cookie → 初筛 → 序列化 → 交给宿主验证并落盘。
 ///
 /// 抽成顶层函数（不写在页面 State 里）是为了**不起 Widget 树**就能验证顺序语义：
 /// 抓取必须在前、空 Cookie 不提交、写入失败不 pop。真实 WebView 在单测环境不可用，
@@ -202,8 +202,7 @@ Future<GenericWebviewLoginOutcome> finishGenericWebviewLogin({
   }
 
   if (readError != null) {
-    final message =
-        readError is StateError ? readError.message : '$readError';
+    final message = readError is StateError ? readError.message : '$readError';
     return GenericWebviewLoginOutcome.failure('读取网页 Cookie 失败：$message');
   }
   if (cookies.isEmpty) {
@@ -211,13 +210,12 @@ Future<GenericWebviewLoginOutcome> finishGenericWebviewLogin({
         '没有读到任何 Cookie：请确认已经在该网页里完成登录，并且页面已加载完成');
   }
   if (!sawSessionCookie) {
-    return GenericWebviewLoginOutcome.failure(
-        requiredCookieNames.isEmpty
-            ? '没有检测到登录状态：网页里只留下 ${cookies.length} 条非登录用途的 Cookie'
-                '（如 Cloudflare 的缓存校验）。请确认已在该网页里**成功登录**'
-                '（而不是刚退出），并在登录完成后稍等页面跳转结束再点「我已登录」。'
-            : '没有检测到登录状态：该源需要 ${requiredCookieNames.join("、")} '
-                '这几项 Cookie，但网页里没有读到（可能还没登录成功，或登录跳转未结束）。');
+    return GenericWebviewLoginOutcome.failure(requiredCookieNames.isEmpty
+        ? '没有检测到登录状态：网页里只留下 ${cookies.length} 条非登录用途的 Cookie'
+            '（如 Cloudflare 的缓存校验）。请确认已在该网页里**成功登录**'
+            '（而不是刚退出），并在登录完成后稍等页面跳转结束再点「我已登录」。'
+        : '没有检测到登录状态：该源需要 ${requiredCookieNames.join("、")} '
+            '这几项 Cookie，但网页里没有读到（可能还没登录成功，或登录跳转未结束）。');
   }
   final cookieText = serializeWebviewCookies(cookies);
   if (cookieText.isEmpty) {
@@ -232,6 +230,54 @@ Future<GenericWebviewLoginOutcome> finishGenericWebviewLogin({
     final message = error is StateError ? error.message : '$error';
     return GenericWebviewLoginOutcome.failure('写入 Cookie 失败：$message');
   }
+}
+
+/// 同一次确认只使用同一站点的证据和 Cookie。读取期间若发生跳转，丢弃快照再试。
+Future<GenericWebviewLoginOutcome> finishWnacgWebviewLogin({
+  required Uri loginUrl,
+  required Future<Object?> Function() readPage,
+  required Future<Map<String, String>> Function(Uri origin) readCookies,
+  required Future<FreeCookieLoginResult> Function(
+          String cookieText, WnacgWebviewPage page)
+      persistCookies,
+  List<String> requiredCookieNames = const <String>[],
+}) {
+  WnacgWebviewPage? capturedPage;
+  return finishGenericWebviewLogin(
+    requiredCookieNames: requiredCookieNames,
+    readCookies: () async {
+      capturedPage = null;
+      Future<WnacgWebviewPage?> readSnapshot() async {
+        try {
+          return WnacgWebviewPage.decode(await readPage());
+        } catch (_) {
+          return null;
+        }
+      }
+
+      final before = await readSnapshot();
+      if (before == null) throw StateError('请等待网页加载完成后重试');
+      if (!before.matchesLoginUrl(loginUrl)) {
+        throw StateError('网页已跳转到另一个站点，请返回并确认实际登录域名');
+      }
+      final Map<String, String> cookies;
+      try {
+        cookies = await readCookies(before.origin);
+      } catch (_) {
+        throw StateError('暂时无法获取网页会话，请刷新网页后重试');
+      }
+      final after = await readSnapshot();
+      if (after == null ||
+          after.origin != before.origin ||
+          after.path != before.path ||
+          after.verified != before.verified) {
+        throw StateError('网页正在跳转，请等待页面加载完成后重试');
+      }
+      capturedPage = after;
+      return cookies;
+    },
+    persistCookies: (cookieText) => persistCookies(cookieText, capturedPage!),
+  );
 }
 
 /// Cookie 名里出现这些片段就认为「可能是登录态」。
@@ -475,6 +521,7 @@ class GenericWebviewLoginPage extends StatefulWidget {
     required this.sourceName,
     required this.onConfirm,
     this.requiredCookieNames = const <String>[],
+    this.verifyWnacgPage = false,
   });
 
   /// 要打开的完整地址（已由 [normalizeGenericWebviewLoginUrl] 校验）。
@@ -487,14 +534,15 @@ class GenericWebviewLoginPage extends StatefulWidget {
   ///
   /// 非空时「读到的 Cookie 算不算登录态」用这些字段**精确判**（如 ehentai 的
   /// `ipb_member_id` / `ipb_pass_hash`）；为空则退回会话类 Cookie 名的启发式。
-  /// 两条路都在 [finishGenericWebviewLogin] 与自动抓取里共用同一个判据。
+  /// 这里只做提交前初筛。即使命中，访客也可能持有同名 Cookie。
   final List<String> requiredCookieNames;
 
-  /// 拿到序列化后的 Cookie 串后，由调用方完成验证 + 落盘。
-  ///
-  /// 为什么是「字符串进、结果出」：宿主侧唯一现成且被测试覆盖的验证 / 落盘入口
-  /// 是 `submitFreeCookieLogin`（粘贴 Cookie 登录），它接受的正是 Cookie 串。
-  final Future<FreeCookieLoginResult> Function(String cookieText) onConfirm;
+  /// wnacg 额外验证当前网页，并将 Cookie 限定在实际站点。
+  final bool verifyWnacgPage;
+
+  /// 由调用方使用共用入口完成身份验证和 Cookie 落盘。
+  final Future<FreeCookieLoginResult> Function(
+      String cookieText, WnacgWebviewPage? page) onConfirm;
 
   @override
   State<GenericWebviewLoginPage> createState() =>
@@ -541,8 +589,7 @@ class _GenericWebviewLoginPageState extends State<GenericWebviewLoginPage> {
     try {
       if (!await DesktopWebview.isAvailable()) {
         if (!mounted) return;
-        setState(() =>
-            _error = '当前设备不支持 Webview 登录，请改用「粘贴 Cookie 登录」');
+        setState(() => _error = '当前设备不支持 Webview 登录，请改用「粘贴 Cookie 登录」');
         return;
       }
       if (!mounted) return;
@@ -567,8 +614,7 @@ class _GenericWebviewLoginPageState extends State<GenericWebviewLoginPage> {
   }
 
   /// 读当前站点根的全部 Cookie（见文件头「为什么走 CookieManager」）。
-  Future<Map<String, String>> _readCookies() async {
-    final origin = genericWebviewCookieOrigin(widget.url);
+  Future<Map<String, String>> _readCookies(Uri origin) async {
     if (App.isMobile) {
       final controller = _controller;
       if (controller == null) {
@@ -583,17 +629,49 @@ class _GenericWebviewLoginPageState extends State<GenericWebviewLoginPage> {
     return await window.getCookies(origin.toString());
   }
 
+  Future<Object?> _readWnacgPage() async {
+    if (App.isMobile) {
+      final controller = _controller;
+      if (controller == null) return null;
+      final raw = await controller.evaluateJavascript(
+          source: wnacgWebviewEvidenceScript);
+      final page = WnacgWebviewPage.decode(raw);
+      final currentUrl = await controller.getUrl();
+      if (page == null ||
+          currentUrl == null ||
+          !currentUrl.isValidUri ||
+          page.origin != genericWebviewCookieOrigin(currentUrl.uriValue) ||
+          page.path != (currentUrl.path.isEmpty ? '/' : currentUrl.path)) {
+        return null;
+      }
+      return raw;
+    }
+    final window = _desktopWindow;
+    return window == null
+        ? null
+        : await window.evaluateJavascript(wnacgWebviewEvidenceScript);
+  }
+
   Future<void> _confirm() async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
     });
-    final outcome = await finishGenericWebviewLogin(
-      readCookies: _readCookies,
-      persistCookies: widget.onConfirm,
-      requiredCookieNames: widget.requiredCookieNames,
-    );
+    final outcome = widget.verifyWnacgPage
+        ? await finishWnacgWebviewLogin(
+            loginUrl: widget.url,
+            readPage: _readWnacgPage,
+            readCookies: _readCookies,
+            persistCookies: widget.onConfirm,
+            requiredCookieNames: widget.requiredCookieNames,
+          )
+        : await finishGenericWebviewLogin(
+            readCookies: () =>
+                _readCookies(genericWebviewCookieOrigin(widget.url)),
+            persistCookies: (text) => widget.onConfirm(text, null),
+            requiredCookieNames: widget.requiredCookieNames,
+          );
     if (!mounted) return;
     final result = outcome.result;
     if (!outcome.ok || result == null) {
@@ -666,8 +744,7 @@ class _GenericWebviewLoginPageState extends State<GenericWebviewLoginPage> {
                 child: CircularProgressIndicator(),
               )
             else
-              Icon(Icons.open_in_browser,
-                  size: 48, color: colorScheme.primary),
+              Icon(Icons.open_in_browser, size: 48, color: colorScheme.primary),
             const SizedBox(height: 16),
             Text(
               opening
@@ -710,8 +787,10 @@ class _GenericWebviewLoginPageState extends State<GenericWebviewLoginPage> {
                 const SizedBox(height: 8),
               ],
               Text(
-                '在网页里完成登录后点右边按钮：App 会抓取该站点的 Cookie，'
-                '验证通过后写入 ${widget.url.host}。',
+                widget.verifyWnacgPage
+                    ? '在网页登录后点「我已登录」。若首页无法确认，请进入「我的空间」再试。'
+                    : '在网页里完成登录后点右边按钮：App 会抓取该站点的 Cookie，'
+                        '验证通过后写入 ${widget.url.host}。',
                 style: TextStyle(fontSize: 12, color: colorScheme.outline),
               ),
               const SizedBox(height: 8),

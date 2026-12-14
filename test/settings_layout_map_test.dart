@@ -7,15 +7,15 @@
 /// 2. 反向表 [kNewToOldSettingsSlot]：与正向表**严格互逆**（每个正向 pair
 ///    在反向表可逆，键集 = 值集），前缀 / 预留 / 226 不出现；
 /// 3. 前缀 0..94 冻结：映射表不含 <95 的值，前缀不经过映射表（不参与重排）；
-/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 **95**、预留合计 **36**、
-///    95 + 36 = 131；每段活槽区 = 收到的映射落点数 + 该段**按实际占用转正**
+/// 4. 14 段区划表：首尾相接覆盖 95..225；活槽合计 **96**、预留合计 **35**、
+///    96 + 35 = 131；每段活槽区 = 收到的映射落点数 + 该段**按实际占用转正**
 ///    的槽数（转正槽没有旧索引来源，见 [_promotedActiveSlots]）；
-/// 5. 36 个预留槽登记：14 段各一条预留登记（零预留段用空区间）、无重叠、贴段尾、
+/// 5. 35 个预留槽登记：14 段各一条预留登记（零预留段用空区间）、无重叠、贴段尾、
 ///    与段表算术一致，且只有原 177 空占位的落点（新 109）仍在预留区；预留槽
 ///    默认值一律为空哨兵；222（旧 167 落点）等已转正的槽单独断言；
 /// 6. 语义抽查（不靠数字直觉）：标签族 / 漫画源派生槽 / 阅读器图像组 / 封面
 ///    动效组 / 95、96 原位 / 167、177 转预留，逐项按语义名断言；
-/// 7. `base.dart` 默认数组：233 项、226 为 `''`、36 个预留位为 `''`、
+/// 7. `base.dart` 默认数组：233 项、226 为 `''`、35 个预留位为 `''`、
 ///    扩展槽 227..232 取默认值，并按映射
 ///    抽样验证「值随语义搬到新位置、旧位置不再保留旧值」；57 计划把布局从 227
 ///    扩到 231（版本章 `'2'`）、101 计划扩到 232（`'3'`）、108 计划扩到 233
@@ -43,6 +43,15 @@
 ///   预留槽；但额外补一条反向验证——**默认非空的槽绝不能还在预留表里**，
 ///   防止把业务槽误登记成预留。
 ///
+/// ## 2026-12-14：192 按实际占用转正（112 号计划）
+///
+/// 192 承载「AI 工具与思考折叠显示」（`aiToolRunFoldSettingIndex`，默认 `'1'`，
+/// **空串视同开**——老盘兼容，见 `foundation/ai/ai_settings.dart`），是 AI 段
+/// 从低索引起的第一个预留槽。转正后该段变成 160..192 在用 + 193..199 预留，
+/// 尾部 7 格预留仍连续；14 段内变成 **96 活 + 35 预留 = 131**，覆盖区间与合计
+/// 不变。⑤ 的「预留槽默认必须为空」循环派生自 `kSettingsLayoutReservedRanges`，
+/// 192 改 `startSlot: 193` 后自动离表，**不要**给它加例外。
+///
 ///
 /// ## 来源与维护
 ///
@@ -53,6 +62,8 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
+import 'package:picakeep/foundation/ai/ai_settings.dart'
+    show aiToolRunFoldSettingIndex, readAiToolRunFold;
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/image_pipeline/jm_recombine_schedule_policy.dart';
 import 'package:picakeep/foundation/jm_recombine_schedule.dart';
@@ -95,6 +106,7 @@ const Map<String, Set<int>> _promotedActiveSlots = <String, Set<int>>{
   '阅读器与图像': {132, 133}, // JM 图片重组调度策略 JSON / 阅读器图像管线策略新档
   '收藏与查询': {138}, // 本地收藏「源打开优先度」（sourceOpenPrioritySettingIndex）
   '其他/系统': {222, 223, 224, 225}, // 更新下载渠道 / 引导完成标记 / 漫画源「不再提示」/ 系统兜底
+  'AI': {192}, // AI 工具与思考折叠显示（aiToolRunFoldSettingIndex，112 计划 2026-12-14）
 };
 
 /// 旧 167/177 两个**空占位**的落点（新 222 / 109）。
@@ -179,7 +191,7 @@ void main() {
   });
 
   group('14 段区划表（设计稿 §2）', () {
-    test('④ 首尾相接覆盖 95..225；活 95 + 预留 36 = 131', () {
+    test('④ 首尾相接覆盖 95..225；活 96 + 预留 35 = 131', () {
       expect(kSettingsLayoutSegments, hasLength(14));
 
       var activeTotal = 0;
@@ -279,14 +291,16 @@ void main() {
 
       expect(nextStart, kSettingsLayoutVersionSlot,
           reason: '14 段必须正好覆盖 95..225，版本槽 226 不属于任何段');
-      expect(activeTotal, 95,
-          reason: '活槽合计 95 = 90 旧槽 - 167/177 两个空占位 + 132/133/222/223/'
+      expect(activeTotal, 96,
+          reason: '活槽合计 96 = 90 旧槽 - 167/177 两个空占位 + 132/133/222/223/'
               '224/225 六个按实际占用转正的槽 + 138（本地收藏源打开优先度，'
-              '2026-12-11 转正；其中 133/225 原本就在预留区前一位，'
+              '2026-12-11 转正）+ 192（AI 工具与思考折叠，2026-12-14 / 112 计划；'
+              '其中 133/225/192 原本就在本段预留区第一位，'
               '转正是段内连续重排的结果）；95/96 索引未变，仍计入第 1 段在用槽');
-      expect(reservedTotal, 36,
-          reason: '预留合计 36 = 原有 43 - 2026-12-09 转正的 6 个'
+      expect(reservedTotal, 35,
+          reason: '预留合计 35 = 原有 43 - 2026-12-09 转正的 6 个'
               '（132/133/222/223/224/225）- 2026-12-11 转正的 138'
+              ' - 2026-12-14 转正的 192'
               '（其他/系统段转正后零预留，那条预留登记是空区间）');
       expect(activeTotal + reservedTotal, 131,
           reason: '131 = 95..225 的槽数（226 - 95）；转正只改活/预留比例，'
@@ -303,8 +317,8 @@ void main() {
     });
   });
 
-  group('36 个预留槽登记（设计稿 §5）', () {
-    test('⑤ 14 段各一条预留登记：贴段尾、无重叠、合计 36、默认全是空哨兵', () {
+  group('35 个预留槽登记（设计稿 §5）', () {
+    test('⑤ 14 段各一条预留登记：贴段尾、无重叠、合计 35、默认全是空哨兵', () {
       expect(kSettingsLayoutReservedRanges, hasLength(14));
       expect(
         kSettingsLayoutReservedRanges.map((range) => range.segmentName).toSet(),
@@ -313,10 +327,10 @@ void main() {
       );
 
       final slots = _allReservedSlots();
-      expect(slots, hasLength(36),
-          reason: '预留区不得重叠，合计必须 36 槽'
+      expect(slots, hasLength(35),
+          reason: '预留区不得重叠，合计必须 35 槽'
               '（原有 43 - 2026-12-09 转正的 132/133/222/223/224/225'
-              ' - 2026-12-11 转正的 138）');
+              ' - 2026-12-11 转正的 138 - 2026-12-14 转正的 192）');
       expect(slots.contains(kSettingsLayoutVersionSlot), isFalse,
           reason: '版本槽 226 不属于任何模块预留');
 
@@ -388,7 +402,7 @@ void main() {
         }
         slotCount += range.slotCount;
       }
-      expect(slotCount, 36);
+      expect(slotCount, 35);
       expect(slots.intersection(activeSlotSet), isEmpty,
           reason: '同一槽不得既在用又预留');
 
@@ -538,6 +552,22 @@ void main() {
           sourceOpenPriorityFromSettings(Appdata.defaultSettingsValues),
           SourceOpenPriority.builtInFirst,
           reason: '默认数组必须解析为「内置源优先」');
+
+      // 192 = AI 工具与思考折叠显示（112 计划，2026-12-14 从 AI 段预留转正）。
+      // 与 222 同型：没有旧索引来源，转正后 `covers` 由 false 变 true，但
+      // **实际导入行为不变**——192 不在导入白名单 `{108,137,191,227..230}` 里。
+      expect(aiToolRunFoldSettingIndex, 192,
+          reason: '192 已转正给 AI 工具与思考折叠，段表须把它算作在用槽');
+      expect(defaults[192], '1',
+          reason: '默认折叠成一条（112 计划 D2）；老盘的空串由 getter 归一化为开');
+      expect(isSettingsLayoutReservedSlot(192), isFalse,
+          reason: '192 已按实际占用转正，不再是预留位');
+      expect(oldIndexOfNewSettingSlot(192), isNull,
+          reason: '192 没有旧布局来源（不随备份导入）');
+      expect(settingsPackageCoversNewSlot(192, kSettingsSlotCount), isTrue,
+          reason: '192 已转正：covers 按在用槽判定；实际导入仍受白名单保护');
+      expect(readAiToolRunFold(defaults), isTrue,
+          reason: '默认数组（新装机）读出来必须是「开」');
     });
   });
 

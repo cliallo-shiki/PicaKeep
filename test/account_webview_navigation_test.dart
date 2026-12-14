@@ -10,6 +10,8 @@ import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/accounts/accounts_page.dart';
+
+import 'accounts_page_test_support.dart';
 import 'package:picakeep/pages/online_comic/account_webview_login.dart';
 import 'package:picakeep/pages/online_comic/nhentai_login_page.dart';
 
@@ -133,6 +135,8 @@ void main() {
     await tester.tap(find.text('open-accounts'));
     await tester.pumpAndSettle();
     expect(find.byType(AccountPageHost), findsOneWidget);
+    // 内置源正文默认折叠（2026-12-14）：先展开 nhentai 行，才有「登录」入口。
+    await expandAccountsBuiltInRow(tester, 'nhentai');
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
     expect(find.byType(NhentaiLoginPage), findsOneWidget);
