@@ -53,11 +53,19 @@ class NhentaiReadingData extends ReadingData {
   Map<String, String>? get eps => null;
 
   /// nhentai 直接返回完整 URL 列表（区别于 eh 的空占位 + 逐页 showKey 解密）。
+  ///
+  /// 失败抛 [OnlineComicLoadException] 而不是裸 `Exception`：阅读器只有异常通道，
+  /// 该类型把 `errorCode`/`statusCode` 带到 UI 层，才能复用统一中文映射；
+  /// 原始错误文案仍原样保留在 [OnlineComicLoadException.message]。
   @override
   Future<List<String>> loadEpNetwork(int ep) async {
     final res = await NhentaiNetwork().getImages(comic.id);
     if (res.error) {
-      throw Exception(res.errorMessageWithoutNull);
+      throw OnlineComicLoadException(
+        message: res.errorMessageWithoutNull,
+        errorCode: res.errorCode,
+        statusCode: res.statusCode,
+      );
     }
     return res.data;
   }

@@ -43,6 +43,7 @@ import 'package:picakeep/foundation/history.dart';
 import 'package:picakeep/foundation/local_library_settings.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_page_source.dart';
 import 'package:picakeep/foundation/image_loader/reader_resolved_original.dart';
 import 'package:picakeep/foundation/image_pipeline/reader_failure_diagnostics.dart';
@@ -571,6 +572,7 @@ class ComicReadingPage extends StatelessWidget {
             alignment: Alignment.topCenter,
             child: Text(
               logic.errorMessage ?? "未知错误".tl,
+              textAlign: TextAlign.center,
               style: TextStyle(color: background.foreground),
             ),
           ),
@@ -680,7 +682,28 @@ class ComicReadingPage extends StatelessWidget {
           order != logic.order) {
         return;
       }
-      logic.errorMessage = e.toString().trim();
+      // 在线源失败走统一中文映射：标题 + 正文进错误视图，原始错误只进日志。
+      // 其它异常（本地文件、图片解密等）保留原文案，行为不变。
+      if (e is OnlineComicLoadException) {
+        final error = describeOnlineSourceError(
+          sourceKey: readingData.sourceKey,
+          context: OnlineSourceErrorContext.reader,
+          rawMessage: e.message,
+          errorCode: e.errorCode,
+          statusCode: e.statusCode,
+          itemId: readingData.id,
+        );
+        logic.errorMessage = '${error.title}\n${error.message}';
+        LogManager.addLog(
+          LogLevel.warning,
+          'Reader',
+          '在线源图片加载失败 source=${readingData.sourceKey} '
+              'id=${readingData.id} status=${e.statusCode} '
+              'kind=${error.kind.name} raw=${e.message}',
+        );
+      } else {
+        logic.errorMessage = e.toString().trim();
+      }
       logic.urls = [];
       logic.isLoading = false;
       logic.update();

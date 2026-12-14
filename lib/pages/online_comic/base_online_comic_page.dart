@@ -10,13 +10,16 @@ import 'package:picakeep/network/res.dart';
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
 
-import 'online_comic_page_components.dart';
-import 'online_comic_page_logic.dart';
 import 'package:picakeep/foundation/cover_identity.dart';
 import 'package:picakeep/foundation/cover_network_favorite_owners.dart';
 import 'package:picakeep/foundation/log.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/network/base_comic.dart';
 import '../online_common/online_comic_list_item.dart';
+
+import 'online_comic_page_components.dart';
+import 'online_comic_page_logic.dart';
+import 'online_source_diagnostics.dart';
 
 class FavoriteCancellationPartial implements Exception {
   const FavoriteCancellationPartial(this.message);
@@ -344,10 +347,7 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
                 else if (logic.error != null)
                   SliverFillRemaining(
                     hasScrollBody: false,
-                    child: OnlineComicErrorView(
-                      error: logic.error!,
-                      onRetry: logic.retry,
-                    ),
+                    child: _buildErrorView(context, logic),
                   )
                 else if (logic.data != null)
                   ..._buildContent(context, logic, logic.data as T),
@@ -356,6 +356,42 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+
+  /// 把请求层的原始错误映射成中文呈现并接线行动按钮。
+  ///
+  /// 这段逻辑被 8 个继承页共用（6 个真源 + 声明式源示例/示例页），因此**不能**
+  /// 出现源专属判断：诊断 URL 与登录能力分别来自映射层能力表和源注册表，
+  /// 未登记能力的源自然不显示对应按钮。
+  Widget _buildErrorView(
+    BuildContext context,
+    OnlineComicPageLogic<T> logic,
+  ) {
+    final error = describeOnlineSourceError(
+      sourceKey: sourceKey,
+      context: OnlineSourceErrorContext.detail,
+      rawMessage: logic.error ?? '',
+      errorCode: logic.errorCode,
+      statusCode: logic.statusCode,
+      itemId: id,
+    );
+    final canLogin = ComicSource.find(sourceKey)?.account != null;
+    final diagnosticUrl = error.diagnosticUrl;
+    return OnlineComicErrorView(
+      error: error,
+      onRetry: logic.retry,
+      onLogin: canLogin
+          ? () async {
+              await openOnlineSourceLogin(context, sourceKey);
+              // 登录页返回后重试一次：登录成功会刷新凭据，失败则维持错误态。
+              if (context.mounted) logic.retry();
+            }
+          : null,
+      onOpenWeb: diagnosticUrl == null
+          ? null
+          : () => openOnlineSourceWebDiagnostics(context, diagnosticUrl),
+      onCopyDiagnostics: () => copyOnlineSourceDiagnostics(context, error),
     );
   }
 

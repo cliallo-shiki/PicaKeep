@@ -142,12 +142,13 @@ class DownloadExportDirectorySource extends DownloadExportContentSource {
     final result = <DownloadExportSourceFile>[];
     final usedPaths = <String>{};
     final episodeKeys = episodeFiles.keys.toList()..sort();
-    for (final episodeKey in episodeKeys) {
+    for (var i = 0; i < episodeKeys.length; i++) {
       cancellation.throwIfCancelled();
-      final chapterName = episodeNames.length > 1 &&
-              episodeKey >= 0 &&
-              episodeKey < episodeNames.length
-          ? DownloadExportPathTools.sanitizeSegment(episodeNames[episodeKey])
+      final episodeKey = episodeKeys[i];
+      // 键只用于排序与取组内容，不作 episodeNames 的下标：章名一律按枚举位置
+      // 取，兼容单组 `{0}` 与多组 `{1..N}` 两种键。
+      final chapterName = episodeNames.length > 1 && i < episodeNames.length
+          ? DownloadExportPathTools.sanitizeSegment(episodeNames[i])
           : '';
       final sourcePaths = episodeFiles[episodeKey] ?? const <String>[];
       final sortedPaths = sourcePaths.toList()
@@ -289,7 +290,8 @@ class DownloadExportArchiveSource extends DownloadExportContentSource {
     final entries = <_ArchiveSelection>[];
     if (episodeFiles.isNotEmpty) {
       final keys = episodeFiles.keys.toList()..sort();
-      for (final key in keys) {
+      for (var i = 0; i < keys.length; i++) {
+        final key = keys[i];
         final paths = episodeFiles[key] ?? const <String>[];
         for (final uri in paths) {
           final parsed = parseArchiveUri(uri);
@@ -297,7 +299,8 @@ class DownloadExportArchiveSource extends DownloadExportContentSource {
             throw const DownloadExportSourceException('压缩包条目路径无效');
           }
           entries.add(_ArchiveSelection(
-            chapterIndex: key,
+            // 位置下标而非键：键可能是 `{0}` 或 `{1..N}`，章名按枚举位取。
+            chapterIndex: i,
             entryPath: parsed.entryPath,
           ));
         }
@@ -330,6 +333,7 @@ class DownloadExportArchiveSource extends DownloadExportContentSource {
       var outputPath = DownloadExportPathTools.sanitizeRelativePath(
         selection.entryPath,
       );
+      // chapterIndex 是章节在 episodeNames 中的 0-based 位置（非 Map 键）。
       if (episodeNames.length > 1 &&
           selection.chapterIndex >= 0 &&
           selection.chapterIndex < episodeNames.length) {

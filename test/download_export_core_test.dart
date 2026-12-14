@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
+import 'package:picakeep/foundation/archive/archive_models.dart';
 import 'package:picakeep/foundation/archive/archive_registry.dart';
 import 'package:picakeep/foundation/download_export/download_export_core.dart';
 import 'package:picakeep/foundation/download_export/download_export_formatter.dart';
@@ -372,6 +373,62 @@ void main() {
     }
   });
 
+  test('archive source maps chapter names by position for multi-episode keys',
+      () async {
+    final temp =
+        await Directory.systemTemp.createTemp('download_export_archive_ep_');
+    try {
+      final input = File(_join(temp.path, 'comic.cbz'));
+      final page = File(_join(temp.path, 'page.jpg'));
+      await page.writeAsBytes([7, 8, 9]);
+      final encoder = ZipFileEncoder()..create(input.path);
+      await encoder.addFile(page, 'chapter/page.jpg');
+      await encoder.addFile(page, 'chapter/page2.jpg');
+      await encoder.close();
+      ArchiveRegistry.initDefaults();
+
+      final sink = _CapturingSink();
+      final result = await const DownloadExportService().exportAndDeliver(
+        requests: [
+          DownloadExportRequest(
+            descriptor: DownloadExportDescriptor(title: 'Archive Comic'),
+            source: DownloadExportArchiveSource(
+              archivePath: input.path,
+              episodeFiles: {
+                1: [buildArchiveUri(input.path, 'chapter/page.jpg').toString()],
+                2: [
+                  buildArchiveUri(input.path, 'chapter/page2.jpg').toString(),
+                ],
+              },
+              episodeNames: const ['第1章', '第2章'],
+            ),
+          ),
+        ],
+        fields: DownloadExportFieldConfiguration.compact(),
+        includeContent: true,
+        sink: sink,
+      );
+
+      expect(result.status, DownloadExportResultStatus.success);
+      // 章名按枚举位置取：第 1 章不能被套成「第2章」，第 2 章不越界无名。
+      // 两个章节用不同条目名，避免同包重名被 uniqueRelativePath 去重干扰。
+      expect(
+        sink.names.any((name) => name.contains('第1章/chapter/page.jpg')),
+        isTrue,
+      );
+      expect(
+        sink.names.any((name) => name.contains('第2章/chapter/page2.jpg')),
+        isTrue,
+      );
+      expect(
+        sink.names.any((name) => name.contains('第2章/chapter/page.jpg')),
+        isFalse,
+      );
+    } finally {
+      await temp.delete(recursive: true);
+    }
+  });
+
   group('导出清单样式与 ZIP 内嵌清单（F2）', () {
     // F2② 验收点：样式二精确字符串 —— 记录头 = kStyle2Separator（引用常量、
     // 不写死 16 个 `=`）、无标题横幅、字段仍是「字段名: 值」与「字段名:」+
@@ -550,7 +607,8 @@ void main() {
     test('不传 style 时输出与显式样式一逐字节相同', () {
       final records = _styleSampleRecords();
       final configuration = DownloadExportFieldConfiguration.compact();
-      final defaultStyle = DownloadExportFormatter.format(records, configuration);
+      final defaultStyle =
+          DownloadExportFormatter.format(records, configuration);
       final explicitStyle1 = DownloadExportFormatter.format(
         records,
         configuration,
@@ -573,8 +631,7 @@ void main() {
 
     // F2⑤-① 验收点：includeContent ZIP 内嵌「漫画清单.txt」在 style2 下 ==
     // compact() + omitEmptyOptionalFields: true + style2 的 format 输出，逐字节。
-    test('ZIP 内嵌清单（样式二）逐字节等于 compact+omitEmpty 的 format 输出',
-        () async {
+    test('ZIP 内嵌清单（样式二）逐字节等于 compact+omitEmpty 的 format 输出', () async {
       final manifest = await _exportZipManifestText(DownloadExportStyle.style2);
       final expected = _expectedZipManifestText(DownloadExportStyle.style2);
 
@@ -588,8 +645,7 @@ void main() {
     });
 
     // F2⑤-② 验收点：同一 ZIP 契约在 style1 下记录头恢复为 `=== 标题 ===`。
-    test('ZIP 内嵌清单（样式一）逐字节等于 compact+omitEmpty 的 format 输出',
-        () async {
+    test('ZIP 内嵌清单（样式一）逐字节等于 compact+omitEmpty 的 format 输出', () async {
       final manifest = await _exportZipManifestText(DownloadExportStyle.style1);
       final expected = _expectedZipManifestText(DownloadExportStyle.style1);
 

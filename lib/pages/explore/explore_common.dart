@@ -4,41 +4,114 @@
 /// 分散实现会出现"某个页面忘了更新屏蔽词"这类静默不一致。
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/accounts/account_page_route.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart';
+import 'package:picakeep/pages/online_comic/online_source_diagnostics.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/tools/translations.dart';
 
 const blockingTranslationPending = '__tag_translation_pending__';
 
 /// 通用错误视图。
+///
+/// [title] 与 [onOpenWeb] 都是可选的**纯增量**：不传时外观与改动前完全一致
+/// （其它源/其它调用点不应被本次 NH 接入影响）；传了 [onOpenWeb] 才渲染
+/// 「网页排查」按钮。
 Widget exploreErrorView({
   required String error,
   required Future<void> Function() onRetry,
+  VoidCallback? onOpenWeb,
+  String? title,
 }) {
   return Center(
-    child: Padding(
+    child: SingleChildScrollView(
       padding: const EdgeInsets.all(24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const Icon(Icons.error_outline, size: 40),
           const SizedBox(height: 12),
+          if (title != null) ...[
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+          ],
           Text(error, textAlign: TextAlign.center),
           const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: () => onRetry(),
-            icon: const Icon(Icons.refresh),
-            label: const Text('重试'),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                onPressed: () => onRetry(),
+                icon: const Icon(Icons.refresh),
+                label: const Text('重试'),
+              ),
+              if (onOpenWeb != null)
+                OutlinedButton.icon(
+                  onPressed: onOpenWeb,
+                  icon: const Icon(Icons.open_in_browser),
+                  label: const Text('网页排查'),
+                ),
+            ],
           ),
         ],
       ),
     ),
+  );
+}
+
+/// 探索**列表加载失败**的生产错误视图（首页概览 / 结果页 / 分页）。
+///
+/// - 登记了诊断能力的源（nhentai / pixiv / ehentai）：`ExploreError` → 中文
+///   title/message，并按能力表给出「网页排查」（URL 只来自 `onlineSourceDiagnosticUrl`）。
+/// - 未登记能力的源：**原样**走 [exploreErrorView]，不换文案、不加按钮，
+///   保证其它源行为与改动前一致（计划 §P0-6 的防回归契约）。
+Widget exploreListErrorView({
+  required String sourceKey,
+  required ExploreError error,
+  required Future<void> Function() onRetry,
+  String? itemId,
+  BuildContext? context,
+}) {
+  if (!hasOnlineSourceDiagnostics(sourceKey)) {
+    return exploreErrorView(error: error.message, onRetry: onRetry);
+  }
+  final mapped = onlineSourceErrorFromExplore(
+    sourceKey: sourceKey,
+    // 列表/分页场景：404 一律按「接口不可用」而不是「作品不存在」。
+    context: OnlineSourceErrorContext.list,
+    error: error,
+    itemId: itemId,
+  );
+  final diagnosticUrl = mapped.diagnosticUrl;
+  // 按钮只按行动集合渲染：`continuationExpired`（仅重试）等错误虽然能力表
+  // 有列表首页 URL，也不应冒出「网页排查」（否则与详情页/文案表口径不一致）。
+  final canOpenWeb = diagnosticUrl != null &&
+      mapped.actions.contains(OnlineSourceErrorAction.openWebDiagnostics);
+  return exploreErrorView(
+    title: mapped.title,
+    error: mapped.message,
+    onRetry: onRetry,
+    onOpenWeb: !canOpenWeb
+        ? null
+        : () {
+            final target = context ?? exploreGlobalContext();
+            if (target == null) return;
+            unawaited(openOnlineSourceWebDiagnostics(target, diagnosticUrl));
+          },
   );
 }
 

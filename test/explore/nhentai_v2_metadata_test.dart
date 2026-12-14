@@ -90,9 +90,9 @@ void main() {
           '/api/v2/cdn' => Res(jsonEncode({
               'thumb_servers': ['https://thumb.example.test'],
             })),
-          '/api/v2/popular' => Res(jsonEncode({
-              'result': [_gallery(101, 12227)],
-            })),
+          '/api/v2/galleries/popular' => Res(jsonEncode([
+              _gallery(101, 12227),
+            ])),
           '/api/v2/galleries' => Res(jsonEncode({
               'result': [
                 _gallery(uri.queryParameters['page'] == '2' ? 202 : 201, 29963),
@@ -124,9 +124,11 @@ void main() {
           requests.map((e) => e.path),
           unorderedEquals([
             '/api/v2/cdn',
-            '/api/v2/popular',
+            '/api/v2/galleries/popular',
             '/api/v2/galleries',
           ]));
+      // 端点修正回归：首页热门**永不**请求不存在的 `/api/v2/popular`。
+      expect(requests.map((e) => e.path), isNot(contains('/api/v2/popular')));
     });
 
     test('next page reuses CDN and never repeats Popular', () async {
@@ -153,32 +155,35 @@ void main() {
     });
   });
 
-  test('home popular alias is only requested on 404/405, not on 429', () async {
-    for (final status in [404, 429]) {
-      final paths = <String>[];
-      final network = NhentaiNetwork.forTesting(get: (url) async {
-        final path = Uri.parse(url).path;
-        paths.add(path);
-        if (path == '/api/v2/cdn') {
-          return Res(jsonEncode({
-            'servers': ['https://thumb.example.test']
-          }));
-        }
-        if (path == '/api/v2/popular') {
-          return Res.error('Unavailable', statusCode: status);
-        }
-        return Res(jsonEncode([_gallery(401, 12227)]));
-      });
-      final response = await network.getHomePageData(1);
-      expect(response.error, isFalse);
-      expect(paths.contains('/api/v2/galleries/popular'), status == 404);
-      if (status == 429) expect(response.data.popularError?.statusCode, 429);
-    }
+  test('home never probes the removed /api/v2/popular endpoint', () async {
+    // 夹具对任何未显式登记的路径都不返回（setUp 的 switch 会抛 StateError），
+    // 因此只要代码还在首探 `/api/v2/popular`，这里会直接失败。
+    final paths = <String>[];
+    final network = NhentaiNetwork.forTesting(get: (url) async {
+      final path = Uri.parse(url).path;
+      paths.add(path);
+      return switch (path) {
+        '/api/v2/cdn' => Res(jsonEncode({
+            'thumb_servers': ['https://thumb.example.test'],
+          })),
+        '/api/v2/galleries/popular' => Res(jsonEncode([_gallery(401, 12227)])),
+        '/api/v2/galleries' => Res(jsonEncode({
+            'result': [_gallery(402, 29963)],
+          })),
+        _ => throw StateError('Unexpected request: $url'),
+      };
+    });
+    final response = await network.getHomePageData(1);
+    expect(response.error, isFalse);
+    expect(paths, contains('/api/v2/galleries/popular'));
+    expect(paths, isNot(contains('/api/v2/popular')));
+    expect(response.data.popular.single.id, '401');
+    expect(response.data.latest.single.id, '402');
   });
 
   test('NH overview keeps a successful section when the other request fails',
       () async {
-    for (final failedPath in ['/api/v2/popular', '/api/v2/galleries']) {
+    for (final failedPath in ['/api/v2/galleries/popular', '/api/v2/galleries']) {
       final network = NhentaiNetwork.forTesting(get: (url) async {
         final path = Uri.parse(url).path;
         if (path == failedPath) {

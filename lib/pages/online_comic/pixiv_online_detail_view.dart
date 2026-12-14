@@ -10,6 +10,7 @@ import 'package:picakeep/components/pixiv_bookmark_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
 import 'package:picakeep/foundation/online_download_manager.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/foundation/pixiv_detail_feeds.dart';
 import 'package:picakeep/foundation/query_collections.dart';
 import 'package:picakeep/tools/tags_translation.dart';
@@ -29,6 +30,8 @@ import 'pixiv_author_page_v2.dart';
 import 'pixiv_comments_section.dart';
 import 'pixiv_detail_shell.dart';
 import 'pixiv_follow_recommendations_sheet.dart';
+import 'online_comic_page_components.dart';
+import 'online_source_diagnostics.dart';
 
 typedef PixivDetailBookmarkWriter = Future<Res<bool>> Function(String id,
     {required bool isAdding, required bool isPrivate});
@@ -100,6 +103,10 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
   List<PixivPage> _pages = const [];
   List<PixivDetailImage> _images = const [];
   String? _error;
+
+  /// 详情加载失败的**中文呈现**（Pixiv 走自己的详情壳，不经基类错误视图，
+  /// 这里用同一映射补上，避免英文栈直接显示给用户）。
+  OnlineSourceError? _errorPresentation;
   String? _imageError;
   bool _loading = true;
   bool _imagesLoading = false;
@@ -344,6 +351,7 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
       _galleryExpanded = true;
       _bookmarkEvent = null;
       _error = null;
+      _errorPresentation = null;
       _author = null;
       _authorLoading = false;
       _authorAttempted = false;
@@ -365,7 +373,14 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
               isReusable: (value) => !value.error,
             ));
       if (!mounted || generation != _generation || account != _account) return;
-      if (result.error) throw StateError(result.errorMessageWithoutNull);
+      if (result.error) {
+        _applyDetailError(
+          rawMessage: result.errorMessageWithoutNull,
+          errorCode: result.errorCode,
+          statusCode: result.statusCode,
+        );
+        return;
+      }
       setState(() {
         _data = result.data;
         _createFeeds(result.data, generation, account);
@@ -378,12 +393,31 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
       await _loadPages();
     } catch (error) {
       if (mounted && generation == _generation && account == _account) {
-        setState(() {
-          _loading = false;
-          _error = error.toString();
-        });
+        _applyDetailError(rawMessage: error.toString());
       }
     }
+  }
+
+  /// 详情失败统一走 foundation 的中文映射（与 8 个基类详情页同一套文案与行动）。
+  ///
+  /// 原始英文栈只进「诊断详情」；主文案保持中文。
+  void _applyDetailError({
+    required String rawMessage,
+    ResErrorCode? errorCode,
+    int? statusCode,
+  }) {
+    setState(() {
+      _loading = false;
+      _error = rawMessage;
+      _errorPresentation = describeOnlineSourceError(
+        sourceKey: 'pixiv',
+        context: OnlineSourceErrorContext.detail,
+        rawMessage: rawMessage,
+        errorCode: errorCode,
+        statusCode: statusCode,
+        itemId: widget.comicId,
+      );
+    });
   }
 
   Future<void> _loadPages() async {
@@ -1244,18 +1278,37 @@ class _PixivOnlineDetailViewState extends State<PixivOnlineDetailView> {
       if (preview != null) {
         return _loadingPreview(context, preview);
       }
+      final detailError = _errorPresentation;
+      if (detailError != null) {
+        // 与基类详情页同一套错误视图：中文标题/正文 + 折叠诊断详情 + 行动按钮。
+        return Scaffold(
+          appBar: AppBar(),
+          body: OnlineComicErrorView(
+            error: detailError,
+            onRetry: () => unawaited(_load()),
+            // 401/loginRequired 的「去登录」：pixiv 有自带登录页（account.onLogin）。
+            onLogin: ComicSource.find('pixiv')?.account == null
+                ? null
+                : () async {
+                    await openOnlineSourceLogin(context, 'pixiv');
+                    if (mounted) await _load();
+                  },
+            // P1-4 登记 pixiv 诊断 URL 后，作品类错误可打开对应作品网页；
+            // URL 仍只来自映射层能力表（`diagnosticUrl`），这里不自行拼接。
+            onOpenWeb: detailError.diagnosticUrl == null
+                ? null
+                : () => openOnlineSourceWebDiagnostics(
+                      context,
+                      detailError.diagnosticUrl!,
+                    ),
+            onCopyDiagnostics: () =>
+                unawaited(copyOnlineSourceDiagnostics(context, detailError)),
+          ),
+        );
+      }
       return Scaffold(
           appBar: AppBar(),
-          body: Center(
-              child: _error == null
-                  ? const CircularProgressIndicator()
-                  : Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(_error!),
-                      IconButton(
-                          tooltip: '重试',
-                          onPressed: _load,
-                          icon: const Icon(Icons.refresh)),
-                    ])));
+          body: const Center(child: CircularProgressIndicator()));
     }
     final data = _data!;
     final source = ComicSource.find('pixiv');

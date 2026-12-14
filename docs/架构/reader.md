@@ -111,7 +111,7 @@
 | 六档 | `ReadingMethod { leftToRight, rightToLeft, topToBottom, topToBottomContinuously, twoPage, twoPageReversed }`；方向编码在模式值内（`'2'`/`'6'` 反向） | `reading_type.dart` |
 | 读取入口 | 统一走 `ComicReadingPageLogic.readingMethod`：`ReadingMethod.values[int.parse(sessionPageMode ?? appdata.settings[9]) - 1]` | `reading_logic.dart` |
 | 会话派生 | 构造 `ComicReadingPage` 时用 `readerSessionPageModeFor(...)` 派生；返回 `null`＝沿用全局，返回 `'1'`＝本次按单页左→右呈现。**只派生、不写 `appdata.settings`** | `reading_type.dart`、`comic_reading_page.dart` |
-| 判别口径 | `readerSourcePrefersSinglePage` 复用 `readerReadingIsComic(sourceKey)`（`reader_image_quality.dart:196-227`）＋ `custom_` 前缀＋`hasEp && eps.length>1` 兜底；**禁止**用 `ComicType` / `DownloadType` 粗判 | `reading_type.dart` |
-| 保留单页默认的来源 | 在线 Pixiv、无章节本地图集/图集类扫描包（单章）；其余有章节漫画（Komiic、copy_manga、`custom_*`、具名漫画源、多话远程库/收藏/图集）尊重用户全局设置 | 41 §3.4 |
+| 判别口径 | `readerSourcePrefersSinglePage` 复用 `readerReadingIsComic(sourceKey)`（`reader_image_quality.dart:196-227`）＋ `custom_` 前缀＋`local_album` 早退＋`hasEp && eps.length>1` 兜底；**禁止**用 `ComicType` / `DownloadType` 粗判 | `reading_type.dart` |
+| 保留单页默认的来源 | 在线 Pixiv、远程库单话/图集、`sourceKey` 为空或非 `local_album` 的图片收藏（41 §3.4）；**本地图集与本地压缩包（含单章）自 2026-12-05 起尊重全局**（41 §10）；其余有章节漫画（Komiic、copy_manga、`custom_*`、具名漫画源、多话远程库/收藏/图集）同样尊重用户全局设置 | 41 §3.4、41 §10 |
 | 铁律 | 页面层**禁止**再直接改写全局 `settings[9]`；会话内有效模式只放在 `ComicReadingPageLogic.sessionPageMode`，用户显式选择时先写全局并 `writeData()`，再 `clearSessionPageMode()` | `reading_logic.dart`、`reading_settings.dart` |
 | P2 落盘 | 「首页显示单张图片」写 `implicitData[1]` 后必须调 `writeImplicitData()`（`writeData()` 不写 implicitData） | `reading_settings.dart`、`base.dart:354-357` |

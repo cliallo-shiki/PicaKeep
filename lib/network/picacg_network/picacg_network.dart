@@ -251,7 +251,8 @@ class PicacgNetwork {
         'PicacgNetwork',
         'Failed to parse comic detail: $error\n$stackTrace',
       );
-      return Res.error(error.toString());
+      // 详情响应已到达但字段/结构不符：归 parse（页面结构变化），不落网络兜底。
+      return Res.error(error.toString(), errorCode: ResErrorCode.parse);
     }
   }
 

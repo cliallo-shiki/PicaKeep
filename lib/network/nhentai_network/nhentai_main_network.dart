@@ -9,14 +9,17 @@ import 'package:html/dom.dart';
 import 'package:picakeep/foundation/explore/providers/nhentai_explore_options.dart';
 import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/comic_preview.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error_hints.dart';
 import 'package:picakeep/network/cloudflare.dart';
 import 'package:picakeep/network/cookie_jar.dart';
 import 'package:picakeep/network/nhentai_network/tags.dart';
+import 'package:picakeep/network/network_error_text.dart';
 import 'package:picakeep/network/res.dart';
 import 'package:picakeep/tools/extensions.dart';
 import 'package:picakeep/tools/translations.dart';
 import '../app_dio.dart';
 import 'models.dart';
+import 'nhentai_page_classifier.dart';
 import 'package:html/parser.dart';
 
 export 'models.dart';
@@ -200,6 +203,82 @@ NhentaiComicBrief? parseNhentaiHomeComic(Element comicDom) {
   } catch (_) {
     return null;
   }
+}
+
+/// 分类结果 → 写入 `Res.errorMessage` 的中文 hint 常量（与映射层精确匹配）。
+String _nhHintForPageKind(NhentaiHtmlPageKind kind) => switch (kind) {
+      NhentaiHtmlPageKind.ageGate => OnlineSourceErrorHints.nhentaiAgeGate,
+      NhentaiHtmlPageKind.challenge =>
+        OnlineSourceErrorHints.nhentaiChallenge,
+      _ => OnlineSourceErrorHints.nhentaiStructureChanged,
+    };
+
+String _nhBodyHead(String body, [int max = 200]) =>
+    body.length <= max ? body : body.substring(0, max);
+
+/// 非目标页日志：path（不含 query）/ status / len / kind / body 前 200。
+///
+/// 日志是事后判断「年龄门 / 挑战 / 改版」的唯一证据（真机 T3），字段名固定
+/// `kind=` 与 `head=`，不要改成自由文本。
+void _logNhPageMismatch({
+  required String scope,
+  required String path,
+  required String body,
+  required String kind,
+  int? status,
+}) {
+  LogManager.addLog(
+    LogLevel.warning,
+    scope,
+    'path=$path status=${status ?? 'unknown'} len=${body.length} '
+        'kind=$kind head=${_nhBodyHead(body)}',
+  );
+}
+
+/// 200 但页面不是目标页：中文 hint + `parse` 码 + 真实状态码。
+Res<T> _nhPageMismatch<T>({
+  required String scope,
+  required String path,
+  required String body,
+  required NhentaiHtmlPageKind kind,
+  int? status,
+}) {
+  _logNhPageMismatch(
+    scope: scope,
+    path: path,
+    body: body,
+    kind: kind.name,
+    status: status,
+  );
+  return Res<T>(
+    null,
+    errorMessage: _nhHintForPageKind(kind),
+    errorCode: ResErrorCode.parse,
+    statusCode: status,
+  );
+}
+
+/// 目标页缺少关键字段/结构异常：与「页面结构无法识别」同一 hint 与错误码。
+Res<T> _nhStructureError<T>({
+  required String scope,
+  required String path,
+  required String body,
+  required String reason,
+  int? status,
+}) {
+  _logNhPageMismatch(
+    scope: scope,
+    path: path,
+    body: body,
+    kind: 'structureChanged:$reason',
+    status: status,
+  );
+  return Res<T>(
+    null,
+    errorMessage: OnlineSourceErrorHints.nhentaiStructureChanged,
+    errorCode: ResErrorCode.parse,
+    statusCode: status,
+  );
 }
 
 class NhentaiNetwork {
@@ -417,11 +496,50 @@ class NhentaiNetwork {
             location.startsWith('http') ? location : '$origin$location';
         return get(target, extraHeaders);
       }
-      return Res(res.data);
+      // 成功响应也带上状态码：调用方（详情/图片解析）要在日志里写真实 status。
+      return Res(res.data, statusCode: res.statusCode);
     } catch (e) {
-      // NH 的传输失败无法从文案可靠区分类别，一律归 network（不猜登录）。
+      // 先看响应本身是否能给出确定结论，再退回通用网络文案。
+      if (e is DioException) {
+        final response = e.response;
+        final status = response?.statusCode;
+        // 站点下线旧接口：403 + 纯文本「Use new API …」。这不是权限问题，
+        // 必须归为「接口已升级」，否则用户会被引导去换节点/重登。
+        if (status == 403 && '${response?.data}'.contains('Use new API')) {
+          return const Res.error(
+            OnlineSourceErrorHints.nhentaiLegacyEndpoint,
+            errorCode: ResErrorCode.unsupported,
+            statusCode: 403,
+          );
+        }
+        // 429 的 Retry-After 只做日志（接口文档未证实该头，不承诺等待秒数）。
+        if (status == 429) {
+          final retryAfter = response?.headers.value('retry-after');
+          if (retryAfter != null && retryAfter.trim().isNotEmpty) {
+            LogManager.addLog(
+              LogLevel.info,
+              'NH RateLimit',
+              'path=${Uri.tryParse(url)?.path} status=429 '
+                  'retryAfter=${retryAfter.trim()}',
+            );
+          }
+        }
+        // 拦截器用 `error: '漫画源已停用'` 这类**中文业务拒绝**（不是传输失败）：
+        // 原样保留它，不能让 describeNetworkError 拼出一段英文兜底。
+        final inner = e.error;
+        if (inner is String &&
+            inner.trim().isNotEmpty &&
+            inner.contains(RegExp(r'[\u4e00-\u9fff]'))) {
+          return Res(null,
+              errorMessage: inner,
+              errorCode: ResErrorCode.network,
+              statusCode: status);
+        }
+      }
+      // 传输层失败复用统一中文映射（保留 errorCode network / statusCode），
+      // 原始异常仍由 MyLogInterceptor 进日志。
       return Res(null,
-          errorMessage: e.toString(),
+          errorMessage: describeNetworkError(e, host: 'nhentai.net'),
           errorCode: ResErrorCode.network,
           statusCode: e is DioException ? e.response?.statusCode : null);
     }
@@ -441,10 +559,20 @@ class NhentaiNetwork {
     }
   }
 
-  NhentaiComicBrief parseComic(Element comicDom) {
-    var img = comicDom.querySelector("a > img")!.attributes["src"]!;
-    var name = comicDom.querySelector("div.caption")!.text;
-    var id = comicDom.querySelector("a")!.attributes["href"]!.nums;
+  /// 详情页推荐位 `div.gallery` → [NhentaiComicBrief]（**容错解析**）。
+  ///
+  /// 与首页/分类的 `parseNhentaiHomeComic` 字段口径一致（`a > img` 封面、
+  /// `div.caption` 标题、`a[href]` 数字 id、`data-tags` 标签），区别只在这份
+  /// 详情页 DOM 的容错策略：**任一必需字段缺失时返回 null**，由调用方跳过该
+  /// 推荐项，绝不因为一个坏推荐块让整页详情失败（旧实现是 4 处裸 `!`）。
+  NhentaiComicBrief? parseComic(Element comicDom) {
+    final img = comicDom.querySelector("a > img");
+    final cover = img?.attributes["src"] ?? '';
+    final caption = comicDom.querySelector("div.caption");
+    final id = comicDom.querySelector("a")?.attributes["href"]?.nums ?? '';
+    // 推荐项没有可用 id 时无法跳转/下载，直接判坏；封面或标题缺失同样跳过。
+    if (id.isEmpty || cover.isEmpty || caption == null) return null;
+    final name = caption.text.trim();
     var lang = "Unknown";
     var tags = comicDom.attributes["data-tags"] ?? "";
     if (tags.contains("12227")) {
@@ -460,7 +588,7 @@ class NhentaiNetwork {
         tagsRes.add(nhentaiTags[tag]!);
       }
     }
-    return NhentaiComicBrief(name, img, id, lang, tagsRes);
+    return NhentaiComicBrief(name.isEmpty ? id : name, cover, id, lang, tagsRes);
   }
 
   List<T> removeNullValue<T extends Object>(List<T?> list) {
@@ -601,12 +729,11 @@ class NhentaiNetwork {
   }
 
   Future<Res<List<NhentaiComicBrief>>> _getHomePopular() async {
-    final response = await _getV2List('$baseUrl/api/v2/popular');
-    // 仅兼容不存在的端点别名；429 / 登录 / 网络失败不额外重试。
-    if (response.statusCode == 404 || response.statusCode == 405) {
-      return _getV2List('$baseUrl/api/v2/galleries/popular');
-    }
-    return response;
+    // 站点 v2 的热门端点是 `/api/v2/galleries/popular`（返回裸数组）；
+    // `/api/v2/popular` 路由不存在，曾经的首探+404/405 回退会让每次首页加载
+    // 多一条必失败的请求与 error 日志。直接打正确端点；
+    // 429 / 登录 / 网络失败不额外重试（沿用原有语义）。
+    return _getV2List('$baseUrl/api/v2/galleries/popular');
   }
 
   /// 单本随机推荐。
@@ -632,17 +759,28 @@ class NhentaiNetwork {
   }
 
   Future<Res<NhentaiComic>> getComicInfo(String id) async {
+    final path = id == "" ? '/random' : '/g/$id/';
     Res<String> res;
     if (id == "") {
       res = await get("$baseUrl/random");
-      if (res.error) {
-        return Res.fromErrorRes(res);
-      }
     } else {
       res = await get("$baseUrl/g/$id/");
     }
     if (res.error) {
       return Res.fromErrorRes(res);
+    }
+    final html = res.data;
+    final status = res.statusCode;
+    // 200 也可能是年龄门/挑战页/改版页：先分类，非目标页**绝不继续解析**。
+    final kind = classifyNhentaiDetailHtml(html);
+    if (kind != NhentaiHtmlPageKind.gallery) {
+      return _nhPageMismatch<NhentaiComic>(
+        scope: 'NH Detail',
+        path: path,
+        body: html,
+        kind: kind,
+        status: status,
+      );
     }
     try {
       String combineSpans(Element? title) {
@@ -653,21 +791,66 @@ class NhentaiNetwork {
         return res;
       }
 
-      var document = parse(res.data);
+      var document = parse(html);
 
-      id = id == "" ? document.querySelector("h3#gallery_id")!.text.nums : id;
+      // 空 id（/random）分支依赖页面里的真实 gallery id；缺失即结构错误。
+      if (id == "") {
+        final galleryId =
+            document.querySelector("h3#gallery_id")?.text.nums ?? '';
+        if (galleryId.isEmpty) {
+          return _nhStructureError<NhentaiComic>(
+            scope: 'NH Detail',
+            path: path,
+            body: html,
+            reason: 'missing h3#gallery_id',
+            status: status,
+          );
+        }
+        id = galleryId;
+      }
 
-      var cover =
-          document.querySelector("div#cover > a > img")!.attributes["src"]!;
+      final coverImage = document.querySelector("div#cover > a > img");
+      final cover = coverImage?.attributes["src"] ?? '';
+      if (cover.isEmpty) {
+        return _nhStructureError<NhentaiComic>(
+          scope: 'NH Detail',
+          path: path,
+          body: html,
+          reason: 'missing div#cover > a > img[src]',
+          status: status,
+        );
+      }
 
-      var title = combineSpans(document.querySelector("h1.title")!);
+      final titleElement = document.querySelector("h1.title");
+      if (titleElement == null) {
+        return _nhStructureError<NhentaiComic>(
+          scope: 'NH Detail',
+          path: path,
+          body: html,
+          reason: 'missing h1.title',
+          status: status,
+        );
+      }
+      var title = combineSpans(titleElement);
+      if (title.trim().isEmpty) title = titleElement.text.trim();
+      if (title.isEmpty) {
+        return _nhStructureError<NhentaiComic>(
+          scope: 'NH Detail',
+          path: path,
+          body: html,
+          reason: 'empty h1.title',
+          status: status,
+        );
+      }
 
       var subTitle = combineSpans(document.querySelector("h2.title"));
 
       Map<String, List<String>> tags = {};
       for (var field in document.querySelectorAll("div.tag-container")) {
-        var fieldName =
-            field.firstChild!.text!.removeAllBlank.replaceLast(":", "");
+        final fieldName =
+            field.firstChild?.text?.removeAllBlank.replaceLast(":", "") ?? "";
+        // 分组名取不到时只跳过该组，不整页失败（标签属于附加信息）。
+        if (fieldName.isEmpty) continue;
         if (fieldName == "Uploaded") {
           var timeStr = document.querySelector("time")?.attributes["datetime"];
           if (timeStr != null) {
@@ -687,14 +870,15 @@ class NhentaiNetwork {
               logged;
 
       final previews =
-          parseNhentaiPreviews(res.data, Uri.parse('$baseUrl/g/$id/'));
+          parseNhentaiPreviews(html, Uri.parse('$baseUrl/g/$id/'));
       final thumbnails =
           previews.entries.map((e) => e.thumbnail?.toString() ?? '').toList();
 
-      var recommendations = <NhentaiComicBrief>[];
+      // 推荐区结构异常只跳过坏条目（旧实现一个坏块就让整页失败）。
+      final recommendations = <NhentaiComicBrief>[];
       for (var comic in document.querySelectorAll("div.gallery")) {
-        var c = parseComic(comic);
-        recommendations.add(c);
+        final parsed = parseComic(comic);
+        if (parsed != null) recommendations.add(parsed);
       }
       String token = "";
       try {
@@ -714,10 +898,16 @@ class NhentaiNetwork {
           thumbnails, recommendations, token)
         ..previews = previews);
     } catch (e, s) {
-      LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");
+      LogManager.addLog(
+        LogLevel.error,
+        'NH Detail',
+        'parse failed path=$path status=${status ?? 'unknown'} '
+            'len=${html.length} head=${_nhBodyHead(html)}\n$e\n$s',
+      );
       return Res(null,
-          errorMessage: "Failed to Parse Data: $e",
-          errorCode: ResErrorCode.parse);
+          errorMessage: OnlineSourceErrorHints.nhentaiStructureChanged,
+          errorCode: ResErrorCode.parse,
+          statusCode: status);
     }
   }
 
@@ -755,37 +945,112 @@ class NhentaiNetwork {
   }
 
   Future<Res<List<String>>> getImages(String id) async {
-    var res = await get("$baseUrl/g/$id/1/");
+    final path = '/g/$id/1/';
+    var res = await get("$baseUrl$path");
     if (res.error) {
       return Res.fromErrorRes(res);
     }
+    final html = res.data;
+    final status = res.statusCode;
+    // 读图页同样可能落到年龄门/挑战页；先分类，非目标页不解析。
+    final kind = classifyNhentaiReaderHtml(html);
+    if (kind != NhentaiHtmlPageKind.gallery) {
+      return _nhPageMismatch<List<String>>(
+        scope: 'NH Reader',
+        path: path,
+        body: html,
+        kind: kind,
+        status: status,
+      );
+    }
     try {
-      var document = parse(res.data);
-      var scripts = document.querySelectorAll("script");
+      var document = parse(html);
 
-      var script = scripts
-          .firstWhere((element) => element.text.contains("media_id"))
-          .text;
+      // 安全查找带 media_id 的读图脚本；找不到即结构变化（旧实现会抛 StateError）。
+      String? script;
+      for (var element in document.querySelectorAll("script")) {
+        if (element.text.contains("media_id")) {
+          script = element.text;
+          break;
+        }
+      }
+      if (script == null) {
+        return _nhStructureError<List<String>>(
+          scope: 'NH Reader',
+          path: path,
+          body: html,
+          reason: 'missing media_id script',
+          status: status,
+        );
+      }
 
-      var galleryData = json.decode(json.decode(script)["body"]);
+      final dynamic decoded;
+      try {
+        decoded = json.decode(json.decode(script)["body"]);
+      } catch (error) {
+        // 脚本内容不是预期 JSON：归解析失败（页面结构变化），不是网络问题。
+        return _nhStructureError<List<String>>(
+          scope: 'NH Reader',
+          path: path,
+          body: html,
+          reason: 'invalid gallery script json: $error',
+          status: status,
+        );
+      }
 
-      var url = document
-          .querySelector("#image-container > a > img")!
-          .attributes["src"]!;
+      var image = document.querySelector("#image-container > a > img");
+      var url = image?.attributes["src"] ?? '';
+      if (url.isEmpty) {
+        return _nhStructureError<List<String>>(
+          scope: 'NH Reader',
+          path: path,
+          body: html,
+          reason: 'missing #image-container > a > img[src]',
+          status: status,
+        );
+      }
+
+      final pages = decoded is Map ? decoded["pages"] : null;
+      if (pages is! List) {
+        return _nhStructureError<List<String>>(
+          scope: 'NH Reader',
+          path: path,
+          body: html,
+          reason: 'missing pages array',
+          status: status,
+        );
+      }
 
       String baseUrl = url.split('/galleries')[0];
 
       var images = <String>[];
-      for (var image in galleryData["pages"]) {
-        images.add("$baseUrl/${image["path"]}");
+      for (var page in pages) {
+        final pagePath = page is Map ? page["path"]?.toString() ?? '' : '';
+        if (pagePath.isEmpty) continue;
+        images.add("$baseUrl/$pagePath");
+      }
+      if (images.isEmpty) {
+        return _nhStructureError<List<String>>(
+          scope: 'NH Reader',
+          path: path,
+          body: html,
+          reason: 'no usable page paths',
+          status: status,
+        );
       }
 
       return Res(images);
     } catch (e, s) {
-      LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");
+      LogManager.addLog(
+        LogLevel.error,
+        'NH Reader',
+        'parse failed path=$path status=${status ?? 'unknown'} '
+            'len=${html.length} head=${_nhBodyHead(html)}\n$e\n$s',
+      );
       return Res(null,
-          errorMessage: "Failed to Parse Data: $e",
-          errorCode: ResErrorCode.parse);
+          errorMessage: OnlineSourceErrorHints.nhentaiStructureChanged,
+          errorCode: ResErrorCode.parse,
+          statusCode: status);
     }
   }
 
@@ -919,9 +1184,13 @@ class NhentaiNetwork {
         return const Res([], subData: 0);
       }
 
-      return Res(
-          removeNullValue(List.generate(
-              comicDoms.length, (index) => parseComic(comicDoms[index]))),
+      // `parseComic` 返回可空：过滤 null 与空 id（removeNullValue 只去 null）。
+      final comics = <NhentaiComicBrief>[];
+      for (final comicDom in comicDoms) {
+        final parsed = parseComic(comicDom);
+        if (parsed != null && parsed.id.isNotEmpty) comics.add(parsed);
+      }
+      return Res(comics,
           subData: lastPagination == null ? 1 : int.parse(lastPagination));
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, "Data Analyse", "$e\n$s");

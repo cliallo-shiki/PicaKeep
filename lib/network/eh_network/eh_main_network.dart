@@ -819,7 +819,10 @@ class EhNetwork {
       )..previews = parseEhPreviews(res.data, responseUri));
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, 'Data Analysis', '$e\n$s');
-      return Res(null, errorMessage: e.toString());
+      // 请求层已定性过的错误在上面直接返回；走到这里说明响应已到达但详情页
+      // 字段/结构不符 → parse（页面结构变化），不再落网络兜底误导用户换节点。
+      return Res(null,
+          errorMessage: e.toString(), errorCode: ResErrorCode.parse);
     }
   }
 

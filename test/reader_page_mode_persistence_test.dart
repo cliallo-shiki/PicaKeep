@@ -8,7 +8,8 @@
 // 修复后：
 //  - 不再写全局 `settings[9]`；
 //  - 由 `readerSessionPageModeFor` 派生「会话内有效模式」（null=沿用全局）；
-//  - Pixiv / 无章节图集保持单页默认，有章节漫画尊重用户设置；
+//  - Pixiv / 远程单话图集 / 无源图片收藏保持单页默认，有章节漫画尊重用户设置；
+//  - 本地图集与本地压缩包尊重全局（41 §10，2026-12-05 起）；
 //  - 面板无 logic 时用 `findOrNull` 回退全局，不崩。
 
 import 'package:flutter/material.dart';
@@ -180,16 +181,55 @@ void main() {
       }
     });
 
-    test('无章节本地图集保持单页', () {
+    test('无章节本地图集尊重全局（全局 3 时不再派生）', () {
+      for (final global in ['3', '5', '6']) {
+        expect(
+            reader.readerSessionPageModeFor(
+              comicType: ComicType.other,
+              sourceKey: 'local_album',
+              hasEp: false,
+              eps: null,
+              globalPageMode: global,
+            ),
+            isNull,
+            reason: global);
+      }
+    });
+
+    test('本地图集/本地压缩包判据：不单页，全局 5/6 不派生会话模式', () {
+      // 本地图集与单章本地压缩包的 sourceKey 同为 'local_album'（41 §10）。
+      for (final key in ['local_album', ' Local_Album ']) {
+        expect(
+            reader.readerSourcePrefersSinglePage(
+              comicType: ComicType.other,
+              sourceKey: key,
+              hasEp: false,
+              eps: null,
+            ),
+            isFalse,
+            reason: key);
+        for (final global in ['5', '6']) {
+          expect(
+              reader.readerSessionPageModeFor(
+                comicType: ComicType.other,
+                sourceKey: key,
+                hasEp: false,
+                eps: null,
+                globalPageMode: global,
+              ),
+              isNull,
+              reason: '$key/$global');
+        }
+      }
+      // 1 话合集图集（首键为 1、eps 长度 1）也随本地图集尊重全局（41 §10.6-6）。
       expect(
-          reader.readerSessionPageModeFor(
+          reader.readerSourcePrefersSinglePage(
             comicType: ComicType.other,
             sourceKey: 'local_album',
-            hasEp: false,
-            eps: null,
-            globalPageMode: '3',
+            hasEp: true,
+            eps: const {'1': '全部'},
           ),
-          '1');
+          isFalse);
     });
 
     test('多话远程库不单页；无 eps 的远程库单页', () {
@@ -262,7 +302,7 @@ void main() {
       expect(logic.pageController.initialPage, 4);
     });
 
-    test('无章节本地图集设 3：settings 仍 3，readingMethod 单页', () {
+    test('无章节本地图集设 3：settings 仍 3，readingMethod 尊重全局（topToBottom）', () {
       appdata.settings[9] = '3';
       reader.ComicReadingPage(
         _FixtureReadingData(
@@ -276,7 +316,26 @@ void main() {
       );
       final logic = StateController.find<reader.ComicReadingPageLogic>();
       expect(appdata.settings[9], '3');
-      expect(logic.readingMethod, reader.ReadingMethod.leftToRight);
+      expect(logic.sessionPageMode, isNull, reason: '本地图集不再派生会话单页模式');
+      expect(logic.readingMethod, reader.ReadingMethod.topToBottom);
+    });
+
+    test('无章节本地图集设 5：sessionPageMode 为 null，沿用全局双页', () {
+      appdata.settings[9] = '5';
+      reader.ComicReadingPage(
+        _FixtureReadingData(
+          sourceKey: 'local_album',
+          comicType: ComicType.other,
+          hasEp: false,
+          eps: null,
+        ),
+        1,
+        1,
+      );
+      final logic = StateController.find<reader.ComicReadingPageLogic>();
+      expect(appdata.settings[9], '5');
+      expect(logic.sessionPageMode, isNull, reason: '全局双页不得被派生单页覆盖');
+      expect(logic.readingMethod, reader.ReadingMethod.twoPage);
     });
 
     test('custom_* 设 6：settings 仍 6，readingMethod 等于全局（双页反向）', () {

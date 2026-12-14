@@ -21,9 +21,11 @@ import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/pages/online_common/blocked_comic_placeholder.dart';
 import 'package:picakeep/foundation/explore/explore_bindings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
 import 'package:picakeep/pages/explore/explore_list_controller.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
+import 'package:picakeep/pages/online_comic/online_source_diagnostics.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
@@ -371,8 +373,15 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     }
     final error = state.error;
     if (error != null) {
+      // 列表加载失败（断网/限流/接口失效）走统一中文映射 + 网页排查；
+      // 未登记诊断能力的源由 helper 原样回退，外观不变。
       return _buildStatusList(
-        exploreErrorView(error: error.message, onRetry: _refresh),
+        exploreListErrorView(
+          sourceKey: widget.sourceKey,
+          error: error,
+          onRetry: _refresh,
+          context: context,
+        ),
       );
     }
     if (!state.hasVisibleItems && !state.hasMore) {
@@ -679,6 +688,16 @@ class _ExploreResultPageState extends State<ExploreResultPage>
     );
   }
 
+  /// 分页/列表错误的中文映射；未登记诊断能力的源返回 null（保持原文案）。
+  OnlineSourceError? _mappedListError(ExploreError error) {
+    if (!hasOnlineSourceDiagnostics(widget.sourceKey)) return null;
+    return onlineSourceErrorFromExplore(
+      sourceKey: widget.sourceKey,
+      context: OnlineSourceErrorContext.list,
+      error: error,
+    );
+  }
+
   Widget _buildFooter(
     BuildContext context,
     ExploreListController controller,
@@ -686,6 +705,9 @@ class _ExploreResultPageState extends State<ExploreResultPage>
   ) {
     final moreError = state.moreError;
     if (moreError != null) {
+      // `expiredContinuation` 的「从头刷新」语义在下方 restart 判定里，映射只换文案。
+      final mapped = _mappedListError(moreError);
+      final diagnosticUrl = mapped?.diagnosticUrl;
       final restart = moreError.code == ExploreErrorCode.expiredContinuation ||
           controller.nextToken == null;
       return Padding(
@@ -693,18 +715,26 @@ class _ExploreResultPageState extends State<ExploreResultPage>
         child: Column(
           children: [
             Text(
-              moreError.message,
+              mapped?.message ?? moreError.message,
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
             const SizedBox(height: 8),
             // 网络错误重试原 token；过期或已停止的分页必须从头刷新。
-            OutlinedButton.icon(
-              onPressed: () => unawaited(
-                restart ? _refresh() : controller.loadMore(),
+            Wrap(spacing: 8, runSpacing: 4, children: [
+              OutlinedButton.icon(
+                onPressed: () => unawaited(
+                  restart ? _refresh() : controller.loadMore(),
+                ),
+                icon: const Icon(Icons.refresh),
+                label: Text(restart ? '从头刷新' : '重试'),
               ),
-              icon: const Icon(Icons.refresh),
-              label: Text(restart ? '从头刷新' : '重试'),
-            ),
+              if (diagnosticUrl != null)
+                TextButton(
+                  onPressed: () => unawaited(
+                      openOnlineSourceWebDiagnostics(context, diagnosticUrl)),
+                  child: const Text('网页排查'),
+                ),
+            ]),
           ],
         ),
       );

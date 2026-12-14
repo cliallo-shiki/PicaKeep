@@ -30,8 +30,10 @@ import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/foundation/local_library_illust_view.dart'
     show illustFallbackAspectRatio;
 import 'package:picakeep/foundation/pixiv_detail_session.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/foundation/untranslated_tags/untranslated_tag_coordinator.dart';
 import 'package:picakeep/network/base_comic.dart';
+import 'package:picakeep/network/res.dart';
 import 'package:picakeep/network/eh_network/eh_models.dart'
     show EhGalleryBrief; // eh_models.dart 已 export brief 模型
 import 'package:picakeep/network/nhentai_network/models.dart'
@@ -44,6 +46,7 @@ import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart'
     show prepareOnlineBatchDownloadPlan, readyBatchDownloadPlan;
 import 'package:picakeep/network/pixiv_network/pixiv_parsing.dart'
     show pixivProportionalThumbUrl, pixivWaterfallThumbUrls;
+import 'package:picakeep/pages/online_comic/online_source_diagnostics.dart';
 import 'package:picakeep/pages/online_common/online_card_tag_labels.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_waterfall_card.dart';
@@ -175,6 +178,35 @@ class _PixivCoverSizeProbe {
   }
 }
 
+/// 服务端失败里「需要登录」的中文呈现；其它失败返回 `null`（保留原文案）。
+///
+/// 只给服务端失败的实际落点用：夹列表 `_foldersError`、漫画列表 `_error`、
+/// 手动刷新汇总。页面自己的登录前置判断（`source.isLoggedIn` 为假时的
+/// `'请先登录该在线源'`）是另一条语义，**不**走这里、也不改文案（计划 64 §P1-2）。
+///
+/// 登录入口由 [openOnlineSourceLogin] 统一解析（源自带 `onLogin` 或账号容器），
+/// 页面只负责在登录返回后重试。
+@visibleForTesting
+OnlineSourceError? networkFavoriteLoginFailure({
+  required String sourceKey,
+  required Res<dynamic> res,
+}) {
+  final loginRequired =
+      res.errorCode == ResErrorCode.loginRequired || res.statusCode == 401;
+  if (!loginRequired) return null;
+  return describeOnlineSourceError(
+    sourceKey: sourceKey,
+    context: OnlineSourceErrorContext.list,
+    rawMessage: res.errorMessageWithoutNull,
+    errorCode: res.errorCode,
+    statusCode: res.statusCode,
+  );
+}
+
+/// 失败的实际展示文案：只有「需要登录」映射带标题，其余沿用服务端原文。
+String _failureDisplayText(String rawMessage, OnlineSourceError? failure) =>
+    failure == null ? rawMessage : '${failure.title}\n${failure.message}';
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  NetworkFavoriteWidget — 可内嵌的网络收藏内容（无 Scaffold）
 // ─────────────────────────────────────────────────────────────────────────────
@@ -213,6 +245,10 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   Map<String, String>? _folders;
   bool _loadingFolders = false;
   String? _foldersError;
+
+  /// 服务端 401 / `loginRequired` 的结构化呈现；非登录失败保持 `null`。
+  /// 只为在错误视图里显示「去登录」按钮，文案本身已写进 `_foldersError`。
+  OnlineSourceError? _foldersFailure;
   String? _currentFolderId; // null = 文件夹列表; 非null = 漫画列表
 
   // ── 漫画层 ──────────────────────────────────────────────────────────────────
@@ -221,6 +257,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   int? _maxPage;
   bool _loading = false;
   String? _error;
+
+  /// 漫画列表的「需要登录」结构化呈现（渲染层据此显示「去登录」）。
+  OnlineSourceError? _comicFailure;
   int _generation = 0;
   int _presentationRevision = 0;
   int _pixivWaterfallRevision = 0;
@@ -567,6 +606,16 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         kind: OperationFeedbackKind.localFavorite, status: status);
   }
 
+  bool _hasLoginAction(OnlineSourceError? failure) =>
+      failure?.actions.contains(OnlineSourceErrorAction.login) ?? false;
+
+  /// 错误视图的「去登录」：打开该源登录入口（含账号容器兜底），返回后重试。
+  Future<void> _openLoginThenRetry(Future<void> Function() retry) async {
+    await openOnlineSourceLogin(context, widget.source.key);
+    if (!mounted) return;
+    await retry();
+  }
+
   void _showComicMenu(BaseComic comic, bool canRemove) {
     final key = _batchEntryKey(comic);
     final selected = _batchDownloadSession.contains(key);
@@ -790,12 +839,14 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _folders = null;
       _currentFolderId = null;
       _foldersError = null;
+      _foldersFailure = null;
       _items.clear();
       _page = 0;
       _maxPage = null;
       _loading = false;
       _totalCount = null;
       _error = null;
+      _comicFailure = null;
       if (_multiFolder) {
         _loadFolders();
       } else {
@@ -809,16 +860,24 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
   Future<void> _loadFolders() async {
     if (_loadingFolders) return;
     if (!widget.source.isEnabled) {
-      setState(() => _foldersError = '漫画源已停用');
+      setState(() {
+        _foldersError = '漫画源已停用';
+        _foldersFailure = null;
+      });
       return;
     }
     if (!widget.source.isLoggedIn) {
-      setState(() => _foldersError = '请先登录该在线源');
+      // 本地前置判断，文案保持原文（不参与 401 统一映射）。
+      setState(() {
+        _foldersError = '请先登录该在线源';
+        _foldersFailure = null;
+      });
       return;
     }
     setState(() {
       _loadingFolders = true;
       _foldersError = null;
+      _foldersFailure = null;
     });
     final loader = _favoriteData.loadFolders;
     if (loader == null) {
@@ -838,9 +897,15 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       return;
     }
     if (res.error) {
+      // 服务端 401/loginRequired → 中文「需要登录」+「去登录」；其它失败保持原文案。
+      final failure = networkFavoriteLoginFailure(
+        sourceKey: widget.source.key,
+        res: res,
+      );
       setState(() {
         _loadingFolders = false;
-        _foldersError = res.errorMessageWithoutNull;
+        _foldersFailure = failure;
+        _foldersError = _failureDisplayText(res.errorMessageWithoutNull, failure);
       });
       return;
     }
@@ -864,11 +929,18 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     }
     if (_loading) return;
     if (!widget.source.isEnabled) {
-      setState(() => _error = '漫画源已停用');
+      setState(() {
+        _error = '漫画源已停用';
+        _comicFailure = null;
+      });
       return;
     }
     if (!widget.source.isLoggedIn) {
-      setState(() => _error = '请先登录该在线源');
+      // 本地前置判断，文案保持原文（不参与 401 统一映射）。
+      setState(() {
+        _error = '请先登录该在线源';
+        _comicFailure = null;
+      });
       return;
     }
     final nextPage = reset ? 1 : _page + 1;
@@ -882,6 +954,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     setState(() {
       _loading = true;
       _error = null;
+      _comicFailure = null;
       if (reset && !manualRefresh) {
         _resetCoverRenditions();
         _items.clear();
@@ -910,17 +983,26 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     // 作用域，声明在里面就在闭包外拿不到，只能在那儿投递 —— 而闭包是 build 前的
     // 同步上下文，不该夹异步落盘。
     final added = <BaseComic>[];
+    // 服务端 401/loginRequired → 中文「需要登录」+「去登录」；其它失败保持原文案。
+    final failure = networkFavoriteLoginFailure(
+      sourceKey: widget.source.key,
+      res: res,
+    );
     var manualRefreshFailed = false;
+    OnlineSourceError? manualRefreshFailure;
     setState(() {
       _loading = false;
       if (res.error) {
         if (manualRefresh && reset && _items.isNotEmpty) {
           manualRefreshFailed = true;
+          manualRefreshFailure = failure;
         } else {
-          _error = res.errorMessageWithoutNull;
+          _comicFailure = failure;
+          _error = _failureDisplayText(res.errorMessageWithoutNull, failure);
         }
         return;
       }
+      _comicFailure = null;
       if (manualRefresh && reset) {
         _resetCoverRenditions();
         _items.clear();
@@ -940,8 +1022,13 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       if (res.data.isEmpty) _maxPage = _page;
     });
     if (manualRefreshFailed) {
-      _showBatchMessage('刷新失败：${res.errorMessageWithoutNull}',
-          status: OperationFeedbackStatus.failed);
+      final refreshFailure = manualRefreshFailure;
+      _showBatchMessage(
+        refreshFailure == null
+            ? '刷新失败：${res.errorMessageWithoutNull}'
+            : '刷新失败：${refreshFailure.title}。${refreshFailure.message}',
+        status: OperationFeedbackStatus.failed,
+      );
       return;
     }
     // 只投递**本次新增**的条目：传整个 `_items` 会让第 1 页每个标签在第 2、3 页
@@ -985,6 +1072,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _loading = false;
       _totalCount = null;
       _error = null;
+      _comicFailure = null;
     });
     _load(reset: true);
   }
@@ -1002,6 +1090,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
       _loading = false;
       _totalCount = null;
       _error = null;
+      _comicFailure = null;
     });
     // 如果文件夹列表需要刷新（如首次进入时 loader 返回错误）可在此重新调用
   }
@@ -1301,19 +1390,40 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
 
   Widget _buildFolderList() {
     if (_foldersError != null) {
+      final failure = _foldersFailure;
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(_foldersError!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error)),
-            const SizedBox(height: 12),
-            FilledButton.icon(
-              onPressed: _loadFolders,
-              icon: const Icon(Icons.refresh),
-              label: Text('重试'.tl),
-            ),
-          ],
+        // 服务端 401 的正文比原文案长，窄屏/大字号下要能滚动，不能挤出屏幕。
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(_foldersError!,
+                  textAlign: TextAlign.center,
+                  style:
+                      TextStyle(color: Theme.of(context).colorScheme.error)),
+              const SizedBox(height: 12),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    key: const ValueKey('network-favorites-folders-retry'),
+                    onPressed: _loadFolders,
+                    icon: const Icon(Icons.refresh),
+                    label: Text('重试'.tl),
+                  ),
+                  if (_hasLoginAction(failure))
+                    OutlinedButton(
+                      key: const ValueKey('network-favorites-folders-login'),
+                      onPressed: () => _openLoginThenRetry(_loadFolders),
+                      child: Text('去登录'.tl),
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -1382,19 +1492,39 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
             ),
           Expanded(
             child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(_error!,
-                      style: TextStyle(
-                          color: Theme.of(context).colorScheme.error)),
-                  const SizedBox(height: 12),
-                  FilledButton.icon(
-                    onPressed: () => _load(reset: true),
-                    icon: const Icon(Icons.refresh),
-                    label: Text('重试'.tl),
-                  ),
-                ],
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_error!,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error)),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          key: const ValueKey('network-favorites-comics-retry'),
+                          onPressed: () => _load(reset: true),
+                          icon: const Icon(Icons.refresh),
+                          label: Text('重试'.tl),
+                        ),
+                        if (_hasLoginAction(_comicFailure))
+                          OutlinedButton(
+                            key: const ValueKey(
+                                'network-favorites-comics-login'),
+                            onPressed: () => _openLoginThenRetry(
+                                () => _load(reset: true)),
+                            child: Text('去登录'.tl),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

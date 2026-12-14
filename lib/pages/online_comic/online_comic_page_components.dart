@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:picakeep/foundation/cover_identity.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import '../online_common/online_comic_list_item.dart' show onlineCoverProvider;
 import 'package:shimmer_animation/shimmer_animation.dart';
 import 'package:picakeep/components/favorite_fill_glyph.dart';
@@ -93,35 +94,130 @@ class OnlineComicCover extends StatelessWidget {
 // 加载态 / 错误态 / 空态
 // ============================================================
 
-/// 统一错误视图（取代两处私有 _ErrorView）。
+/// 统一错误视图：中文标题/正文 + 可展开的诊断详情 + 按错误类型分流的行动按钮。
+///
+/// 信息层级（参照 `DirectoryReadErrorCard`）：
+/// 图标 → 标题 → 正文 → 双通道说明（仅可网页排查时）→ 诊断详情（默认折叠）→ 行动按钮。
+///
+/// 原始错误（可能是英文异常栈）只出现在「诊断详情」里，主文案区必须是中文，
+/// 否则用户再次看不懂到底发生了什么。
+///
+/// 按钮是否出现由 [OnlineSourceError.actions] 与对应回调是否为空**共同**决定：
+/// 映射层负责「该错误类型该给哪些行动」，页面层负责「当前环境是否有对应入口」
+/// （例如没有 `onOpenWeb` 时不显示网页排查）。
 class OnlineComicErrorView extends StatelessWidget {
   const OnlineComicErrorView({
     super.key,
     required this.error,
     required this.onRetry,
+    this.onLogin,
+    this.onOpenWeb,
+    this.onCopyDiagnostics,
   });
 
-  final String error;
+  /// 双通道说明：WebView 的 cookie/profile 与 App 的 CookieJar 相互独立。
+  /// 「网页能打开」只能证明站点在浏览器里可达，不能证明 App 的接口/凭据可用。
+  static const channelNote = '网页与接口是两条通道：网页能打开不代表接口可用；'
+      '内嵌浏览器使用独立 Cookie，与 App 登录状态不共享。';
+
+  final OnlineSourceError error;
   final VoidCallback onRetry;
+  final VoidCallback? onLogin;
+  final VoidCallback? onOpenWeb;
+  final VoidCallback? onCopyDiagnostics;
+
+  bool get _hasWebAction =>
+      error.actions.contains(OnlineSourceErrorAction.openWebDiagnostics);
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final textTheme = theme.textTheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
+        // 窄屏/大字号下让内容整体可滚动，按钮用 Wrap 换行，避免 Column 溢出。
         padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.error_outline, size: 48),
-            const SizedBox(height: 12),
-            Text(error, textAlign: TextAlign.center),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: onRetry,
-              icon: const Icon(Icons.refresh),
-              label: const Text('重试'),
-            ),
-          ],
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, size: 48, color: colorScheme.error),
+              const SizedBox(height: 12),
+              Text(
+                error.title,
+                textAlign: TextAlign.center,
+                style: textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                error.message,
+                textAlign: TextAlign.center,
+                style: textTheme.bodyMedium,
+              ),
+              if (_hasWebAction) ...[
+                const SizedBox(height: 10),
+                Text(
+                  channelNote,
+                  textAlign: TextAlign.center,
+                  style: textTheme.bodySmall
+                      ?.copyWith(color: colorScheme.onSurfaceVariant),
+                ),
+              ],
+              ExpansionTile(
+                key: const ValueKey('online-comic-error-detail'),
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: 8),
+                title: Text('诊断详情', style: textTheme.titleSmall),
+                children: [
+                  SelectableText(
+                    error.detail,
+                    style: textTheme.bodySmall
+                        ?.copyWith(color: colorScheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (error.actions.contains(OnlineSourceErrorAction.retry))
+                    FilledButton.icon(
+                      key: const ValueKey('online-comic-error-retry'),
+                      onPressed: onRetry,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('重试'),
+                    ),
+                  if (error.actions.contains(OnlineSourceErrorAction.login) &&
+                      onLogin != null)
+                    OutlinedButton(
+                      key: const ValueKey('online-comic-error-login'),
+                      onPressed: onLogin,
+                      child: const Text('去登录'),
+                    ),
+                  if (_hasWebAction && onOpenWeb != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey('online-comic-error-open-web'),
+                      onPressed: onOpenWeb,
+                      icon: const Icon(Icons.open_in_browser, size: 18),
+                      label: const Text('网页排查'),
+                    ),
+                  if (error.actions
+                          .contains(OnlineSourceErrorAction.copyDiagnostics) &&
+                      onCopyDiagnostics != null)
+                    TextButton.icon(
+                      key: const ValueKey('online-comic-error-copy-diagnostics'),
+                      onPressed: onCopyDiagnostics,
+                      icon: const Icon(Icons.copy, size: 18),
+                      label: const Text('复制诊断信息'),
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -29,6 +29,7 @@ import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/explore_selection_state.dart';
 import 'package:picakeep/foundation/cover_lifecycle_store.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
+import 'package:picakeep/foundation/online_source_error/online_source_error.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/pages/explore/explore_category_panel.dart';
 import 'package:picakeep/pages/explore/explore_common.dart';
@@ -37,6 +38,7 @@ import 'package:picakeep/pages/explore/explore_keep_alive_switcher.dart';
 import 'package:picakeep/pages/explore/explore_result_page.dart';
 import 'package:picakeep/pages/explore/explore_route_scope.dart';
 import 'package:picakeep/pages/explore/explore_source_pager.dart';
+import 'package:picakeep/pages/online_comic/online_source_diagnostics.dart';
 import 'package:picakeep/pages/online_common/batch_download_entry_resolver.dart';
 import 'package:picakeep/pages/online_common/online_comic_list_item.dart';
 import 'package:picakeep/pages/online_common/online_recommendation_card.dart';
@@ -2038,7 +2040,12 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     if (_loading && _overview == null && _retainedRecommendationState == null) {
       body = _message(const Center(child: CircularProgressIndicator()));
     } else if (error != null) {
-      body = _message(exploreErrorView(error: error.message, onRetry: _load));
+      body = _message(exploreListErrorView(
+        sourceKey: widget.descriptor.sourceKey,
+        error: error,
+        onRetry: _load,
+        context: context,
+      ));
     } else if (source == null) {
       body = _message(const Center(child: Text('源未注册')));
     } else if (_overview != null) {
@@ -2461,16 +2468,41 @@ class _ExploreFeedState extends State<_ExploreFeed> {
         ]));
   }
 
+  /// 分区/页脚的列表错误：登记了诊断能力的源换成中文 title/message 并给出
+  /// 「网页排查」；未登记源返回 null，调用方保持原文案（不换文案是防回归契约）。
+  OnlineSourceError? _mappedListError(ExploreError error) {
+    final sourceKey = widget.descriptor.sourceKey;
+    if (!hasOnlineSourceDiagnostics(sourceKey)) return null;
+    return onlineSourceErrorFromExplore(
+      sourceKey: sourceKey,
+      context: OnlineSourceErrorContext.list,
+      error: error,
+    );
+  }
+
+  void _openErrorDiagnostics(OnlineSourceError error) {
+    final url = error.diagnosticUrl;
+    if (url == null) return;
+    unawaited(openOnlineSourceWebDiagnostics(context, url));
+  }
+
   Widget _sectionMessage(ExploreSection section) {
-    if (section.error != null) {
-      return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(children: [
-            Expanded(child: Text(section.error!.message)),
-            TextButton(onPressed: _load, child: const Text('重试'))
-          ]));
+    final error = section.error;
+    if (error == null) {
+      return const Padding(padding: EdgeInsets.all(16), child: Text('暂无内容'));
     }
-    return const Padding(padding: EdgeInsets.all(16), child: Text('暂无内容'));
+    final mapped = _mappedListError(error);
+    final diagnosticUrl = mapped?.diagnosticUrl;
+    return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(children: [
+          Expanded(child: Text(mapped?.message ?? error.message)),
+          if (diagnosticUrl != null)
+            TextButton(
+                onPressed: () => _openErrorDiagnostics(mapped!),
+                child: const Text('网页排查')),
+          TextButton(onPressed: _load, child: const Text('重试'))
+        ]));
   }
 
   Widget _footer(ExploreListState state) {
@@ -2482,6 +2514,8 @@ class _ExploreFeedState extends State<_ExploreFeed> {
     final error = _retainedRecommendationState == null
         ? state.moreError
         : _controller?.state.error ?? _controller?.state.moreError;
+    final mapped = error == null ? null : _mappedListError(error);
+    final diagnosticUrl = mapped?.diagnosticUrl;
     if (error != null || state.hasMore) {
       final restart = _retainedRecommendationState != null ||
           error?.code == ExploreErrorCode.expiredContinuation ||
@@ -2489,22 +2523,28 @@ class _ExploreFeedState extends State<_ExploreFeed> {
       return Padding(
           padding: const EdgeInsets.all(12),
           child: Column(children: [
-            if (error != null) Text(error.message),
-            OutlinedButton(
-                onPressed: _loading
-                    ? null
-                    : restart
-                        ? () => _load(
-                              preserveContent:
-                                  _retainedRecommendationState != null,
-                              manualRefresh: true,
-                            )
-                        : _controller!.loadMore,
-                child: Text(restart
-                    ? '从头刷新'
-                    : error != null
-                        ? '重试'
-                        : '加载更多')),
+            if (error != null) Text(mapped?.message ?? error.message),
+            Wrap(spacing: 8, runSpacing: 4, children: [
+              OutlinedButton(
+                  onPressed: _loading
+                      ? null
+                      : restart
+                          ? () => _load(
+                                preserveContent:
+                                    _retainedRecommendationState != null,
+                                manualRefresh: true,
+                              )
+                          : _controller!.loadMore,
+                  child: Text(restart
+                      ? '从头刷新'
+                      : error != null
+                          ? '重试'
+                          : '加载更多')),
+              if (diagnosticUrl != null)
+                TextButton(
+                    onPressed: () => _openErrorDiagnostics(mapped!),
+                    child: const Text('网页排查')),
+            ]),
           ]));
     }
     return const SizedBox(height: 16);

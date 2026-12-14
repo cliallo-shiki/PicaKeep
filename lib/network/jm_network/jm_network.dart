@@ -1150,7 +1150,8 @@ class JmNetwork {
       ));
     } catch (e, s) {
       LogManager.addLog(LogLevel.error, 'JmNetwork', 'getComicInfo: $e\n$s');
-      return Res.error(e.toString());
+      // 响应已到达但字段/结构不符：归 parse（页面结构变化），不再落网络兜底。
+      return Res.error(e.toString(), errorCode: ResErrorCode.parse);
     }
   }
 
