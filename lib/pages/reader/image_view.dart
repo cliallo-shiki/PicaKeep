@@ -34,6 +34,9 @@ extension ImageExt on ComicReadingPage {
   Widget buildComicView(
       ComicReadingPageLogic logic, BuildContext context, String target) {
     ScrollExtension.futurePosition = null;
+    // 每页的取消句柄：页控件按 resourceKey 登记，请求门淘汰该页排队项时
+    // 通过它把"淘汰"变成静默取消。build 每次重建只是覆盖写，不留累积。
+    final pageKeys = ReaderPageAbortRegistry();
     // 059：背景色只换来源，同一个 BoxDecoration 仍复用到 5 处
     // （single 外层 / double 外层 / double gallery / continuous / 每页）。
     final background = _readerBackgroundThemeOf(context);
@@ -76,13 +79,25 @@ extension ImageExt on ComicReadingPage {
       }
 
       return ReaderOriginalPageImage(
+          // 页控件按 resourceKey 登记，供该页自己的排队项被淘汰时静默取消。
+          // key 与这里同一个字符串：被回收时不改 map，被复用时会覆盖，
+          // 两种情况的取消都只会落到"当前真正在屏上的那个页控件"。
           key: ValueKey('original:$resourceKey'),
           resourceKey: resourceKey,
           abortSignal: logic.imageAbortSignal,
+          pageAbortHandle: pageKeys,
           loadProvider: (abort) {
             verify();
+            // 可见页一律最高优先级（priority 0 / distance 0）。预载窗口另有
+            // 自己的入口（`_precacheOriginalWindow`），不经过这里。
+            // `onEvicted` 把"本页排队项被按距离淘汰"直接变成该页的静默取消：
+            // 页面回落占位（不是"加载失败 + 重试"），滚回来会重新请求。
             return data.createOriginalImageProvider(episode, imageIndex, url,
-                abortSignal: abort);
+                abortSignal: abort,
+                priority: 0,
+                distance: 0,
+                epochKey: logic.readerEpochKey,
+                onEvicted: () => pageKeys.current[resourceKey]?.cancelPage());
           },
           onInvalidate: invalidate,
           sizeHint: continuousWidth == null
@@ -135,6 +150,11 @@ extension ImageExt on ComicReadingPage {
                 itemPositionsListener: logic.itemScrollListener,
                 itemCount: logic.urls.length,
                 addSemanticIndexes: false,
+                // 首挂直接落在会话目标页：否则首帧 target=0，会先构建并请求
+                // 第 1 页（及其后邻页），只能等下一帧再由 microtask 追到目标。
+                // `readerInitialPage` 是 1-based；换章/切模式时已被同步置 1。
+                initialScrollIndex:
+                    math.max(0, logic.readerInitialPage - 1),
                 minCacheExtent: MediaQuery.of(context).size.height,
                 scrollController: logic.scrollController,
                 scrollBehavior: const MaterialScrollBehavior().copyWith(
@@ -195,6 +215,8 @@ extension ImageExt on ComicReadingPage {
                       } else {
                         logic.index = i;
                         logic.update();
+                        // 翻页到位即立即通知焦点（此后不会再有机会推进防抖）。
+                        logic.publishReaderFocus(i);
                       }
                     },
                   ),
@@ -272,6 +294,8 @@ extension ImageExt on ComicReadingPage {
                             ? (i * 2 - 2).clamp(1, logic.urls.length)
                             : i * 2 - 1;
                         logic.update();
+                        // 双页：焦点落在本跨页的第一张（单页首屏时才对）。
+                        logic.publishReaderFocus(logic.index);
                       }
                     },
                   ),
@@ -420,3 +444,4 @@ extension ImageExt on ComicReadingPage {
   }
 
 }
+

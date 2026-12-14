@@ -71,6 +71,24 @@ android {
                     signingConfigs.getByName("debug")
                 }
         }
+        // profile 也绑定同一把 release keystore。
+        //
+        // 目的：设备上装的是 release 包（CN=cliallo-shiki），而 debug/profile 默认用
+        // Android Debug 证书，覆盖安装会 INSTALL_FAILED_UPDATE_INCOMPATIBLE；卸载又会
+        // 丢用户数据（项目规范禁止）。让 profile 与 release 同签名即可直接 `install -r`
+        // 覆盖安装并保留数据。**只改签名，不改 profile 的调试/性能特性。**
+        //
+        // 时机：Flutter Gradle 插件在 apply 阶段就 `create("profile") { initWith(debug) }`，
+        // 所以这里 `getByName("profile")` 一定拿得到；不用延后到 projectsEvaluated
+        // （实测那里拿不到、会静默保留 debug 签名）。
+        getByName("profile") {
+            signingConfig =
+                if (hasReleaseKeystore) {
+                    signingConfigs.getByName("release")
+                } else {
+                    signingConfigs.getByName("debug")
+                }
+        }
     }
 }
 

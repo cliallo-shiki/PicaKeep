@@ -13,6 +13,10 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/declarative/bindings.dart';
 import 'package:picakeep/comic_source/declarative/adapter.dart';
+import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/models.dart';
+import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/comic_source/js_source/storage_handlers.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/foundation/comic_source_settings.dart';
 import 'package:picakeep/foundation/explore/explore_models.dart';
@@ -20,6 +24,7 @@ import 'package:picakeep/foundation/explore/explore_registry.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/foundation/explore/providers/eh_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/jm_explore_provider.dart';
+import 'package:picakeep/foundation/explore/providers/js_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/komiic_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/nhentai_explore_provider.dart';
 import 'package:picakeep/foundation/explore/providers/picacg_explore_provider.dart';
@@ -78,10 +83,27 @@ class ExploreBindings {
     final descriptorCache = <String, (String, ExploreSourceDescriptor)>{};
     target.transformDescriptor = (descriptor) {
       final config = ComicSourceSettings.fromSettings(appdata.settings);
+      // 缓存键除了 settings，还必须带上**描述符自身的形态**：
+      // `registry.register()` 可以替换同一个 sourceKey 的 Provider（JS 源在运行期
+      // 补探出真实探索页结构后就会换），此时 settings 完全没变。只按 settings
+      // 命中缓存会让页面永远看到注册时的旧入口（例如占位入口变不回真实分页）。
       final identity = jsonEncode([
         config.pageOrder,
         config.pageVisibility,
-        descriptor.sourceKey == 'picacg' ? config.picacgDefaultSort : null
+        descriptor.sourceKey == 'picacg' ? config.picacgDefaultSort : null,
+        [
+          for (final entry in descriptor.entries)
+            [
+              entry.id,
+              entry.label,
+              entry.kind.name,
+              entry.singlePage,
+              entry.availableAsTab,
+              entry.directoryAsTab,
+              entry.options.length,
+              entry.defaultOptionId,
+            ],
+        ],
       ]);
       final cached = descriptorCache[descriptor.sourceKey];
       if (cached?.$1 == identity) return cached!.$2;
@@ -157,16 +179,113 @@ class ExploreBindings {
         target.register(DeclarativeExploreProvider(runtime));
       }
     }
+    // JS 自定义源：声明了 explore 的源也进探索页（与内置源/声明式源并列）。
+    // 只读安装索引，不建引擎：结构由装源时写进索引，老索引走「占位 + 首次补探」。
+    syncJsSources(target);
     final bindings = ExploreBindings._(target, target.contextFingerprints());
     _instance = bindings;
     return bindings;
+  }
+
+  /// 把 JS 源同步进注册表：新增的补注册、卸载的摘掉、结构没变的**保持原实例**。
+  ///
+  /// 单独抽出来是为了可测：`install()` 会构造 EH 的 `CookieJarSql`（依赖
+  /// `sqlite3` 动态库），在 `flutter test` 里跑不起来，而「JS 源注册后描述符是否
+  /// 正确」必须能被测试直接覆盖。本方法**只读索引、不发网络、不建引擎**。
+  ///
+  /// 索引状态的语义（见 `JsSourceRecord.explorePages` / `category`）：
+  /// - 探索页：非空 → 直接建多入口描述符；`[]` → 明确没有，不因探索页注册；
+  ///   `null` → 老索引未知，**必须**由能力位确认源声明了 explore 才占位注册；
+  ///   占位入口首次打开时由 Provider 用引擎补探并写回索引。
+  /// - 分类目录：`category` 声明只要有入口（分组/榜单/待补探）就注册；老索引没有
+  ///   该字段时同样看能力位，先给占位「分类」页签，首次打开补探并写回。
+  ///   这两条是**并列**的：只有分类、没有 explore 的源也要进探索页。
+  ///
+  /// 为什么 `null` 时要看能力位、而不是一律占位：能力位是安装期就写进索引的，
+  /// 没有对应能力的 JS 源不该在探索页多出一个打开就报错的空页签。
+  ///
+  /// ## 为什么是「同步」而不是只在 install() 里注册一次
+  ///
+  /// 用户在 App 运行期间导入/卸载 JS 源（备份导入是最常见的一次装几十个）时，
+  /// `install()` 早已跑完。不增量同步的话新源必须重启才出现在探索页。这里挂在
+  /// [refreshContext] 的入口上：导入/卸载会 bump `ComicSource.availabilityChanges`，
+  /// 页面收到后调 `refreshContext`，于是注册表跟着索引一起更新。
+  @visibleForTesting
+  static void syncJsSources(ExploreRegistry registry) {
+    final desired = <String, JsExploreProvider>{};
+    for (final entry in JsSources.index.entries) {
+      final jsKey = entry.key;
+      final record = entry.value;
+      final pages = record.explorePages;
+      final exploreCapability = record.declaredCapabilities.contains('explore');
+      // 探索页的三种状态（见 JsSourceRecord.explorePages）。
+      final hasExplore = pages != null ? pages.isNotEmpty : exploreCapability;
+      // 分类声明的三种状态：索引有值就用；缺字段但能力位声明了 → 未知占位；
+      // 都没有 → 不参与（null，Provider 不建分类页签）。
+      final category = record.category ??
+          (record.declaredCapabilities.contains('category')
+              ? JsCategoryDeclaration.unknown
+              : null);
+      final hasCategory = category != null && category.producesEntries;
+      // 两个能力都没有的源不必进探索页（与内置源「没有入口不出现」一致）。
+      if (!hasExplore && !hasCategory) continue;
+      final prefixedKey = jsSourceKeyOf(jsKey);
+      desired[prefixedKey] = JsExploreProvider(
+        jsKey: jsKey,
+        sourceKey: prefixedKey,
+        // 展示名与来源列表**同源**：JS 源与内置源撞名时来源列表会加 `(JS)`
+        // 后缀（`resolveCustomSourceDisplayName`），探索页签沿用同一个名字，
+        // 否则「探索里的 nhentai」和「来源列表里的 nhentai(JS)」对不上。
+        sourceName: ComicSource.find(prefixedKey)?.name ?? record.name,
+        pages: pages ?? const <JsExplorePageRecord>[],
+        // 只有「能力位说支持、但索引里还没有结构」才是未知占位；`[]` 是明确没有。
+        exploreStructureUnknown: pages == null && exploreCapability,
+        category: category,
+        isLoggedInGetter: () =>
+            ComicSource.find(prefixedKey)?.isLoggedIn ?? false,
+        contextFingerprintGetter: () => _jsFingerprint(jsKey),
+      );
+    }
+    // 先摘掉已经不该出现的（源被卸载 / 探明没有 explore 页）。
+    for (final key in registry.providerKeys) {
+      if (!key.startsWith(jsSourceKeyPrefix)) continue;
+      if (!desired.containsKey(key)) registry.unregister(key);
+    }
+    // 再补上缺的；**形态未变的保持原实例**，避免进行中的请求被判「上下文变化」。
+    for (final entry in desired.entries) {
+      final current = registry.providerOf(entry.key);
+      if (current is JsExploreProvider &&
+          current.registrationSignature == entry.value.registrationSignature) {
+        continue;
+      }
+      registry.register(entry.value);
+    }
+  }
+
+  /// JS 源的上下文指纹：源版本 + 安装时间 + 启用态 + 登录态。
+  ///
+  /// - 版本/安装时间：重装或升级同一 key 的源后，旧会话与快照必须失效；
+  /// - 启用态：源被停用后不再复用旧数据；
+  /// - 登录态：JS 源登录后数据可能不同（收藏/推荐），换账号要失效会话。
+  ///
+  /// **不含凭据**：登录态只取布尔，与其它源「token 只进摘要」的口径一致。
+  static String _jsFingerprint(String jsKey) {
+    final record = JsSources.index[jsKey];
+    if (record == null) return 'missing';
+    final source = ComicSource.find(jsSourceKeyOf(jsKey));
+    return 'js|${record.version}|${record.installedAt.millisecondsSinceEpoch}'
+        '|${source?.isEnabled}|${source?.isLoggedIn}';
   }
 
   /// 重新核对上下文：身份/站点变化时使对应源的会话失效。
   ///
   /// 返回发生变化的源 key 列表（空表示没变化）。**只有**身份或站点变化才失效
   /// 数据会话；卡片、屏蔽、翻译显示策略的变化由页面重算现有条目，不影响会话。
+  ///
+  /// 入口处先做一次 JS 源增量同步（见 [syncJsSources]）：App 运行期间导入/卸载
+  /// JS 源不会重跑 `install()`，这里是唯一能跟着索引更新的时机。
   List<String> refreshContext() {
+    syncJsSources(registry);
     final current = registry.contextFingerprints();
     final changed = <String>[];
     for (final entry in current.entries) {
@@ -254,6 +373,16 @@ class ExploreBindings {
         parts.addAll([
           'komiic.token=${_tokenDigest(data['token'])}',
           'komiic.name=${data['name']}',
+        ]);
+      } else if (jsKeyOfSourceKey(sourceKey) != null) {
+        // JS 源：落盘源版本 + 安装时间（重装/升级后快照判废）+ token 摘要。
+        // 与声明式分支同口径：只读索引与已落盘数据，不建引擎、不构造网络对象。
+        final jsKey = jsKeyOfSourceKey(sourceKey)!;
+        final record = JsSources.index[jsKey];
+        parts.addAll([
+          'js.version=${record?.version ?? 'unknown'}',
+          'js.installedAt=${record?.installedAt.millisecondsSinceEpoch ?? 0}',
+          'js.token=${_tokenDigest(data['token'])}',
         ]);
       } else {
         // 声明式源：落盘源定义的 revision（源被移除/更新时变化）+ token 摘要。

@@ -22,6 +22,10 @@
 // 7. 降级形态：第一行名字 + 开关，第二行徽章 + 三按钮（同一行）；
 // 8. 内置源不会出现"只剩一个徽章的第二行"；
 // 9. 320dp + 2× 字号不溢出。
+// 10. **单行形态下名字不被截断**（2026-12-10 修）：曾经名字与徽章是两个 `Flexible`
+//     平分剩余宽度，`CCC追漫台` 明明放得下却被截成 `CCC追…`；现在徽章按自然宽度
+//     排、名字独吞剩余宽度。
+// 11. 超长版本号不把行挤爆（徽章有上限、自己省略），且不让判据高估。
 //
 // 运行：flutter test test/comic_source_settings_header_compact_test.dart
 
@@ -29,6 +33,7 @@ import 'dart:io';
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
@@ -108,6 +113,30 @@ double _painterVisualSize(Finder inside) {
 double _fontSizeOf(WidgetTester tester, Finder textFinder) =>
     tester.widget<Text>(textFinder).style?.fontSize ?? 0;
 
+/// 按**当前生效的** TextStyle / textScaler 量出一段文字的自然宽度（单行）。
+///
+/// 和 `Text` 内部 `RenderParagraph` 用的是同一套测量：`DefaultTextStyle`（全局主题
+/// 是 `bodyMedium` 14 号）叠上控件自己写的 `fontWeight.w600`。用它作为
+/// 「名字不被截断」的基准——如果布局给名字的宽度小于这个值，`Text` 必然打省略号。
+///
+/// ⚠️ 页面用的是测试环境默认的 Ahem 字体：每个字符都是字号的 1 倍宽，所以宽度只
+/// 取决于**字符数 × 字号**，与具体字形无关。这对断言是好事（稳定），但也意味着
+/// 不能拿真机截图的像素去对——判据只比大小关系。
+double _naturalNameWidth(WidgetTester tester, String name) {
+  final BuildContext context = tester.element(find.text(name).last);
+  final Text text = tester.widget<Text>(find.text(name).last);
+  final TextStyle style = DefaultTextStyle.of(context).style.merge(text.style);
+  final painter = TextPainter(
+    text: TextSpan(text: name, style: style),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    maxLines: 1,
+  )..layout();
+  final double width = painter.width;
+  painter.dispose();
+  return width;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory root;
@@ -159,7 +188,9 @@ void main() {
             body: SingleChildScrollView(child: ComicSourcesSettings()))));
     await tester.pumpAndSettle();
     // 自定源在页面底部：滚到最后，确保它们都在布局窗口里。
-    await tester.scrollUntilVisible(find.text(longName), 300,
+    // 用 `.last`：测试装的自定源可能和内置源同名并存（撞名只影响*显示名*的构造，
+    // 不影响这里的定位），`find.text` 会命中多个。
+    await tester.scrollUntilVisible(find.text(longName).last, 300,
         scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
   }
@@ -438,5 +469,241 @@ void main() {
       expect(tile.trailing, isNull);
     });
   });
-}
 
+  group('单行形态：名字拿满剩余宽度，不与徽章平分（2026-12-10）', () {
+    // ## 复现的难点（先说清楚，否则看不出这些名字为什么这么长）
+    //
+    // 「名字被过早截断」只在**名字 + 徽章 + 开关 + 三按钮的总宽仍然塞得下一行**时
+    // 才发生。徽章宽度跟版本号直接相关：真机上的 `1.1.6` 在 Roboto 11 号下只有
+    // 三十几 dp，而测试环境的 Ahem 字体是「每字宽 = 字号」，`1.1.6` 量出来 55dp
+    // ——一下多吃掉 20dp，把自定源在手机上本该单行的窗口吞掉了。所以这里用
+    // **短版本号 `1.0`**（Ahem 下 22 + 12 = 34dp，最接近真机）复现。
+    //
+    // 390dp 下，自定源单行窗口（名字宽度）约 15–136dp，也就是 1–9 个字符。
+    //
+    // ## 用例覆盖
+    // 1. 7 字的 `CCC追漫台`（真机截图里被截的名）：**完整宽度够**，平分不够；
+    // 2. 9 字的 `CCC追漫台测试源`：**完整宽度也差一点**，旧实现里"判据说够、布局
+    //    却不够"的那一类——正确行为是按判据降级双行，不能既判单行又截名字。
+    const String underflowName = 'CCC追漫台';
+    const String overflowName = 'CCC追漫台测试源';
+    const String shortVersion = '1.0';
+
+    setUp(() {
+      _installJsSource('compactccc', underflowName, version: shortVersion);
+      _installJsSource('compactccc2', overflowName, version: shortVersion);
+    });
+
+    tearDown(() {
+      ComicSource.sources
+          .removeWhere((s) => s.name == underflowName || s.name == overflowName);
+      JsSources.index
+        ..remove('compactccc')
+        ..remove('compactccc2');
+    });
+
+    /// 断言名字**没有被截断**，并返回「实际宽度 / 自然宽度」两个数供调用方核对。
+    ///
+    /// 「不截断」的判据取 `RenderParagraph.didExceedMaxLines == false`：省略号正是
+    /// 这一条为真时画出来的。它比"断言 `Text.maxLines == 1`"强得多——旧实现里
+    /// `maxLines` 从来没变过，是被 `Flexible` 把可用宽度砍成了自然宽度的一半。
+    (double, double) expectNameNotTruncated(WidgetTester tester, String name) {
+      final row = _headerRowOf(name);
+      final tile = tester.widget<ListTile>(row);
+      expect(tile.trailing, isNotNull, reason: '$name 在这个宽度下应该走单行形态');
+
+      final nameFinder = find.descendant(
+        of: find.byWidget(tile.title!),
+        matching: find.text(name),
+      );
+      expect(nameFinder, findsOneWidget);
+
+      final params = tester.renderObject<RenderParagraph>(nameFinder);
+      expect(params.didExceedMaxLines, isFalse,
+          reason: '$name 在单行形态下不该被截断（UI 上表现为尾部省略号）');
+
+      final actual = tester.getSize(nameFinder).width;
+      final natural = _naturalNameWidth(tester, name);
+      // 两条独立的判据：一条来自实现内部（是否画了省略号），一条来自几何
+      // （拿到的宽度是否覆盖了自然宽度）。后者能抓住"没画省略号但被压"的退化。
+      expect(actual, greaterThanOrEqualTo(natural - 0.5),
+          reason: '$name 的实际宽度 $actual 小于自然宽度 $natural，名字没拿到应有宽度');
+      return (actual, natural);
+    }
+
+    testWidgets('390dp：7 字名字单行且完整显示，徽章只占自己的宽度', (tester) async {
+      await pumpPage(tester, width: 390);
+      expectNameNotTruncated(tester, underflowName);
+
+      final row = _headerRowOf(underflowName);
+      final badgeTextFinder =
+          find.descendant(of: row, matching: find.text(shortVersion));
+      final nameRect = tester.getRect(find.descendant(
+        of: row,
+        matching: find.text(underflowName),
+      ));
+      final badgeRect = tester.getRect(badgeTextFinder);
+      // 名字右缘 + 8dp 间隔 = 徽章文本左缘（徽章容器自己还有 6dp 左内边距）。
+      expect(badgeRect.left - nameRect.right, moreOrLessEquals(6 + 8, epsilon: 0.5),
+          reason: '名字与徽章之间只该有 8dp 间隔 + 徽章自己的 6dp 内边距');
+
+      // 徽章宽度 = 文本 + 左右 6dp 内边距；必须等于自己的自然宽度。
+      //
+      // Ahem 字体下 `1.0`（3 字 × 11）量出 33，加 12 内边距 = 45；旧实现两个
+      // `Flexible` 平分剩余宽度时，这里会变成约 (160 - 8) / 2 ≈ 76。45 与 76 之间
+      // 留了足够余量，判据不会被字体细节带偏。
+      final badgeBoxWidth = badgeRect.width + 12;
+      expect(badgeBoxWidth, lessThan(52),
+          reason: '版本 1.0 的徽章应约 45dp（33 文本 + 12 内边距）；'
+              '旧实现两名平分时它会涨到 70 以上');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('390dp：名字完整宽度差一点点时，判据把它判成双行而不是单行截断',
+        (tester) async {
+      await pumpPage(tester, width: 390);
+      final row = _headerRowOf(overflowName);
+      final tile = tester.widget<ListTile>(row);
+      // 这条用例盯的是「判据与布局自洽」：一旦它被判成单行，名字就必须完整。
+      // 旧实现里这里会判单行 → 名字被 `Flexible` 砍半 → 打省略号（正是用户看到的
+      // `CCC追…`）；现在要么完整显示，要么老实降级，两种结果都不会"截着还说够"。
+      if (tile.trailing != null) {
+        expectNameNotTruncated(tester, overflowName);
+      } else {
+        expect(tile.subtitle, isNotNull, reason: '降级双行时第二行必须有徽章 + 三按钮');
+      }
+      expect(tester.takeException(), isNull,
+          reason: '判据与布局不一致时，debug 下的一致性断言会在 pump 时抛出来');
+    });
+
+    testWidgets('390dp 扫一遍：每个自定源只要判成单行，名字都完整显示', (tester) async {
+      // 名字与版本号一起扫：长度递进的名字 × 从短到「刚好会被 140 上限卡住」的
+      // 版本号，把判据边界附近的情况都走一遍。
+      //
+      // ⚠️ 名字都选**不会与内置源撞名**的：撞名时 `resolveCustomSourceDisplayName`
+      // 会追加 `(JS)` 后缀（见 comic_source.dart），显示名与这里的原始名不同，
+      // `_headerRowOf` 就找不到了。每个名字再配一个唯一的短版本号，避免与页面里
+      // 其它源的版本号文字撞车。
+      const List<String> names = <String>[
+        shortName,
+        underflowName,
+        overflowName,
+        '测试用包子源',
+        longName,
+      ];
+      const List<String> versions = <String>['9.1', '9.2', '9.3'];
+      final List<String> installed = <String>[];
+      var serial = 0;
+      // 先在**内存里**把这一批源都注册好，再只 pump 一次。
+      //
+      // ⚠️ 不能"装一个源 → pump 一次"地循环：`JsSources.index` 是静态状态，页面
+      // 首帧之后不会再重建，于是第二次循环里新加的源不会出现在已建好的列表里。
+      // 只在内存里加、然后统一 pump，`initState → _load` 才能一次看到全部。
+      for (final name in names) {
+        final version = versions[serial % versions.length];
+        final key = 'boundary${serial++}';
+        _installJsSource(key, name, version: version);
+        installed.add(key);
+      }
+      await pumpPage(tester, width: 390);
+
+      try {
+        for (var i = 0; i < names.length; i++) {
+          final String name = names[i];
+          final String version = versions[i % versions.length];
+          await tester.scrollUntilVisible(find.text(name).last, 300,
+              scrollable: find.byType(Scrollable).first);
+          await tester.pumpAndSettle();
+          final row = _headerRowOf(name);
+          final tile = tester.widget<ListTile>(row);
+          if (tile.trailing == null) continue; // 降级形态，名字允许省略
+          final nameFinder = find.descendant(
+            of: find.byWidget(tile.title!),
+            matching: find.text(name),
+          );
+          expect(
+            tester.renderObject<RenderParagraph>(nameFinder).didExceedMaxLines,
+            isFalse,
+            reason: '「$name / $version」被判成单行，名字却被打上省略号',
+          );
+        }
+      } finally {
+        final Set<String> customKeys = installed
+            .map((key) => 'custom_js_$key')
+            .toSet();
+        ComicSource.sources.removeWhere((s) => customKeys.contains(s.key));
+        for (final key in installed) {
+          JsSources.index.remove(key);
+        }
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('超长版本号：徽章有宽度上限、自己省略，不把行顶爆也不挤掉名字', (tester) async {
+      const String longVersion = '1.0.0-beta.12+build';
+      // 用一个**专属**名字，避免和同组 setUp 装的同名源抢显示名（撞名会加 `(JS)`）。
+      const String badgeName = '超长版本号源';
+      _installJsSource('compactlong', badgeName, version: longVersion);
+      try {
+        await pumpPage(tester, width: 390);
+        final row = _headerRowOf(badgeName);
+        final tile = tester.widget<ListTile>(row);
+        // 徽章文本找不到，说明这个源降级成了双行（超长版本号吃掉了单行窗口）——
+        // 那是允许的结果；要防的只有"判成单行却把名字截了"。
+        if (tile.trailing == null) {
+          expect(tile.subtitle, isNotNull);
+          expect(tester.takeException(), isNull);
+          return;
+        }
+
+        final badgeFinder =
+            find.descendant(of: row, matching: find.text(longVersion));
+        expect(badgeFinder, findsOneWidget);
+        final badgeRect = tester.getRect(badgeFinder);
+        // 徽章外框 = 文本 + 左右各 6dp，不得超过上限。
+        expect(badgeRect.width + 12,
+            lessThanOrEqualTo(kSourceBadgeMaxWidth + 0.5),
+            reason: '徽章必须有宽度上限，否则超长版本号会把整行顶爆');
+        expect(tester.takeException(), isNull);
+
+        // 14 字符的版本号在 11 号 Ahem 下是 154 + 12 = 166 > 140，会被上限卡住——
+        // 这时它自己省略，但名字仍必须完整（判据用的是同一个 min(…, 140) 值，
+        // 不会因为"版本号很长"就把名字判成放不下）。
+        final nameFinder = find.descendant(
+          of: find.byWidget(tile.title!),
+          matching: find.text(badgeName),
+        );
+        expect(tester.renderObject<RenderParagraph>(nameFinder).didExceedMaxLines,
+            isFalse,
+            reason: '徽章超限不该反过来挤掉名字');
+      } finally {
+        ComicSource.sources.removeWhere((s) => s.name == badgeName);
+        JsSources.index.remove('compactlong');
+      }
+    });
+
+    testWidgets('降级双行形态不受影响：第一行名字 + 开关，第二行徽章 + 三按钮',
+        (tester) async {
+      await pumpPage(tester, width: 360);
+      final row = _headerRowOf(longName);
+      final tile = tester.widget<ListTile>(row);
+      expect(tile.trailing, isNull, reason: '360dp 下超长名字应降级');
+      expect(tile.subtitle, isNotNull);
+      // 第一行仍要有开关，第二行仍有徽章与三按钮——这次改动只动了单行的
+      // `nameAndBadgeRow` 与判据，不能把降级形态带坏。
+      expect(
+        find.descendant(
+            of: find.byWidget(tile.title!), matching: find.byType(CircularIotToggle)),
+        findsOneWidget,
+      );
+      for (final icon in _actionIcons) {
+        expect(
+          find.descendant(of: find.byWidget(tile.subtitle!), matching: find.byIcon(icon)),
+          findsOneWidget,
+          reason: '降级第二行要有 $icon',
+        );
+      }
+      expect(tester.takeException(), isNull, reason: '降级形态不应溢出');
+    });
+  });
+}

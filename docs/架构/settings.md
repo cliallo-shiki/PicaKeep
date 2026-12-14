@@ -119,11 +119,11 @@
 |---|---|---|
 | 页面结构 | `添加自定源`（顶部）→ `默认搜索源` → `关联页面可见性与顺序` → `内置源`分组 → `自定源（N）`分组 | `comic_sources_settings.dart` 的 `build` |
 | 添加入口内容 | **只有一条**「添加自定源 ›」→ 既有 `JsSourcesPage`。venera 那排按钮（URL 输入 / 漫画源列表 / 使用配置文件 / 帮助 / 检查更新）**一个都没做**：源仓库导入在本仓仍是 P1 占位、没有源开发文档、批量更新没有可批量的版本表 | 同左 `_addSourceTile` |
-| 源标题行 | 名字 + **版本徽章** + **圆形启用开关** + **编辑/更新/删除**三个图标按钮（**三按钮只属于自定源**）；点名字展开内容。开关**不配**「已启用 / 已停用」文字（2026-12-09 用户要求去掉，状态由 `Semantics(toggled)` + `Tooltip` 承担） | `_SourceHeaderRow` |
+| 源标题行 | 名字 + **版本徽章** + **圆形启用开关** + **编辑/更新/删除**三个图标按钮（**三按钮只属于自定源**）；点名字展开内容。开关**不配**「已启用 / 已停用」文字（2026-12-09 用户要求去掉，状态由 `Semantics(toggled)` + `Tooltip` 承担） | `components/source_entry.dart` 的 `SourceEntryHeaderRow`（2026-12-10 从页面私有类上提为公共组件） |
 | 折叠策略 | **内容默认折叠**（自定源可达 30 个），标题行仍是 venera 形态。不用 `ExpansionTile`（trailing 只有一个位置），手写标题行 + 条件渲染 | 同左，`_expanded` 持有展开状态 |
 | 单行 / 双行（2026-12-09 改为**按源实测**） | 用 `TextPainter`（带当前 `textScaler`）量名字与徽章宽度，加固定开销（左 16 + 名字徽章间 8 + 徽章与 trailing 间 16 + 开关 48 + 间距 6 + 三按钮 120 + 余量 4）与 `constraints.maxWidth` 比，塞得下就单行。**没有固定屏宽阈值**：短名（カドコミ）360dp 即单行，长名（12 字）411dp 仍降级——同一列表行高不一致是**有意**的，用户已明确接受 | 同左 `build` 的 `LayoutBuilder` |
 | 降级双行结构 | 第一行：名字 + 开关；第二行：**版本徽章（左）+ 三个按钮（右）**，同一 `Row`。内置源没有三按钮，不会出现"只剩徽章的空第二行"（徽章收回第一行，`subtitle` 保持 null） | 同左 `stackedTitle` / `stackedBottomRow` |
-| 紧凑尺寸 | 三按钮 **40×40**（`tapTargetSize: shrinkWrap` + `padding: zero` + `constraints(min 40)` + 图标 20 + `visualDensity: standard`）；版本徽章字号 **11**（下限）、内边距 6/1、圆角 6；开关视觉 **36**（`compactSmall`）而热区仍 48 | `_SourceActionButton`、`switchCluster`、`CircularIotToggleSize.compactSmall` |
+| 紧凑尺寸 | 三按钮 **40×40**（`tapTargetSize: shrinkWrap` + `padding: zero` + `constraints(min 40)` + 图标 20 + `visualDensity: standard`）；版本徽章字号 **11**（下限）、内边距 6/1、圆角 6；开关视觉 **36**（`compactSmall`）而热区仍 48 | `SourceEntryActionButton`、`SourceHeaderLayoutMixin`、`CircularIotToggleSize.compactSmall` |
 | ~~窄屏（< 420dp）固定阈值~~ | **已废弃**（2026-12-09）：原「开关与三按钮从 trailing 降到 subtitle、徽章换第二行」的固定阈值判据被按源实测取代 | — |
 | 内置源版本徽章 | 内置源没有"源版本"，显示**应用自身版本**（`package_info_plus`，读不到时留空，绝不写 `0.0.0`） | `packageVersion` / `primePackageVersion` |
 | 登录入口 | 自定源展开区里**只有一行「登录 ›」**，点进去是独立页 `pages/accounts/js_source_login_page.dart`；三种登录方式在该页按 `resolveSourceAccountEntries` 列出 | 同左 `_loginTile`、`JsSourceLoginPage` |
@@ -143,6 +143,23 @@
 空区间（`226..225`，0 槽）。`test/settings_layout_map_test.dart` 的 ⑤ 已改为
 「默认非空的槽不得留在预留表」，不再是「预留槽默认必须为空」。
 
+## 账号管理页复用漫画源页的源入口（2026-12-10，99 号计划）
+
+账号页自此与漫画源页**共用同一套源入口组件与同一份动作实现**。仍需记住的事实：
+
+| 事实 | 值 | 证据 |
+|---|---|---|
+| 分组 | 分段控件 → 「内置源」组（账号块）→ 「自定源（N）」组（完整源块）。分组标题是 `SourceSectionHeader`（**不是** `SettingsGroupHeader`，后者已不存在） | `accounts_page.dart` `_buildRows` |
+| 内置 / 自定判据 | **以 `custom_js_` 前缀为准**：非 JS 源一律按内置源（账号块）处理。原因是测试与宿主会塞匿名源（`ComicSource.named`），它们不在 `ComicSource.builtIn` 白名单里也不是 JS 源 | `accounts_page.dart` `_isBuiltInSource` |
+| 自定源呈现 | 标题行（`SourceEntryCompactHeaderRow`，开关经 `switchBuilder` 由账号页提供）+ 「登录 >」（`SourceActions.loginTile`）+ `SourceSettingsList` + 尾分隔线；与漫画源页唯一差别是开关的持有者 | 同左 `_CustomSourceTile` |
+| 三按钮归属 | 编辑 / 更新 / 删除 / 启用 全部走 `SourceActions`（与漫画源页同一份），确认文案、「不再提示」、更新前 key 校验都不可能有第二套 | `components/source_actions.dart` |
+| 滚动弹回 | **不再靠固定行高**：列表不传 `itemExtentBuilder`，改为 `ScrollMetricsNotification` 上按"当前视口第一行 + 行内偏移"重新定位。内置源行仍定高（40+72+1） | `accounts_page.dart` `didChangeScrollMetrics` |
+| ⚠️ 监听位置 | `NotificationListener<ScrollMetricsNotification>` 必须包在 `Scaffold` **外面**；直接顶着 `ListView` 会让列表「向下滑能滚、向上滑无响应」 | 同左 `build` |
+| ⚠️ 上下文 | 页面 State 取不到列表的 `Scrollable`（`Scrollable.maybeOf(context)` 返回 null），要用 `notification.context.findAncestorStateOfType<ScrollableState>()` | 同左 |
+
+待验证 / 前提变化时须回看：**若引入非 JS 的第三方源（如声明式源的账号区）必须把
+`_isBuiltInSource` 改成显式白名单**，否则它会落进内置源块、拿不到版本徽章与设置项。
+
 ### 已知边界 / 未做
 
 - **真机未验**：窄屏 360dp × 2× 字号是测试环境实测无溢出；深色主题与桌面分栏未做
@@ -159,6 +176,10 @@
   等常数是按 M3 `_LisTileDefaultsM3` 实测反推的。**如果将来给这一行自定义
   `contentPadding` 或改主题的 `listTileTheme`，必须同步改公式**，否则判据会偏保守或偏激进
   （表现为"明明放得下却降级"或"降级了没生效、名字被截断"）。
+- **账号页自定源的行高是估算**（99 号）：`_rowExtent` 给自定源一个固定上界，
+  `didChangeScrollMetrics` 按它反查"视口第一行"，所以内容变化后的锚点可能偏一行——
+  阅读位置仍保持，只是锚点不是视觉最正的那行。要精确就得给列表加行高登记表
+  （布局后回报实测高度），收益不足以抵消复杂度。
 
 ## 测试
 
@@ -171,6 +192,7 @@
 | 操作队列通知四槽 | `test/operation_queue_notification_settings_test.dart`、`test/settings_operation_queue_notification_page_test.dart` |
 | 非内置源设置面板 | `test/source_settings_list_test.dart`（组件与回退链）、`test/source_settings_wiring_test.dart`（落盘 / `load_setting` / 设置页分流 / 账号页判据） |
 | 漫画源分区与能力入口 | `test/source_account_entries_test.dart`（判定规则）、`test/comic_source_settings_capability_test.dart`（分区标题 / 独立登录页的能力组合与降级 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
+| 账号页复用源入口（2026-12-10，99 号） | `test/accounts_page_source_groups_test.dart`（分组顺序 / 自定源元素齐全 / 三按钮真可用 / 两页几何一致 / 内置源零变化 / 混合列表上滑 / 登录态翻转不移动位置）、`test/accounts_page_scroll_stability_test.dart`（防弹回） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
 | 标题行紧凑化（2026-12-09） | `test/comic_source_settings_header_compact_test.dart`（内置源无三按钮 / 三按钮 40dp / 徽章字号 11 / 开关视觉 36 热区 48 / 无「已启用」文字但 Semantics+Tooltip 仍在 / 单行双行按源名实测分流 / 降级形态徽章与三按钮同行 / 320dp×2× 不溢出） |
 | 生产级停用→持久化→重启 | `test/round19_source_management_ui_workflow_test.dart`（真实 `App.init`；标题行开关 + 确认框） |

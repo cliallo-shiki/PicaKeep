@@ -137,3 +137,6 @@ design/*/dart-preview/
 
 # 批量重构的临时基线快照与进度标记（工具产物，不入库）
 .tmp_registry_baseline/
+
+# 一次性诊断探针测试（验证完即删，不入库）
+test/_probe*

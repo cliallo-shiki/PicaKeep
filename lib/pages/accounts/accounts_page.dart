@@ -1,16 +1,22 @@
-import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
 import 'package:picakeep/base.dart';
-import 'package:picakeep/components/animated_segmented_control.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/comic_source/js_source/lookup.dart';
+import 'package:picakeep/comic_source/js_source/settings_bridge.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
+import 'package:picakeep/components/animated_segmented_control.dart';
+import 'package:picakeep/components/circular_iot_toggle.dart';
+import 'package:picakeep/components/source_actions.dart';
+import 'package:picakeep/components/source_entry.dart';
+import 'package:picakeep/components/source_settings_list.dart';
 import 'package:picakeep/foundation/app_page_route.dart';
+import 'package:picakeep/foundation/comic_source_preferences.dart';
 import 'package:picakeep/foundation/explore/explore_snapshot_store.dart';
 import 'package:picakeep/network/eh_network/eh_site.dart';
+import 'package:picakeep/pages/settings/comic_sources_settings.dart';
 import 'package:picakeep/tools/translations.dart';
 
 import 'account_mode_controller.dart';
@@ -41,78 +47,166 @@ bool _accountLoggedIn(ComicSource source) {
   return JsSources.dataOf(jsKey)['account'] != null;
 }
 
-/// 账号页每一行（源分组）在滚动方向上的**固定高度**，由
-/// [_AccountsPageState._rowExtent] 统一给出、由列表的 `itemExtentBuilder` 强制。
+/// 这个源是不是**内置源**（账号页的分组判据）。
 ///
-/// ## 为什么必须固定，而不是让每行自己决定高度
+/// ## 判据是「不是自定源」，而不是「在 builtIn 清单里」
 ///
-/// 旧实现是普通 `ListView` + 每个源一个变高分组，标题行的「已登录」徽标、
-/// EH 表里站切换控件、资料区、错误行、进度条各占不同高度。只要**任何**
-/// 一行在滚动中被重建（最典型的是资料异步加载完成、`isBusy` 变化）而高度变了，
-/// 列表就会沿滚动方向收缩或变长：收缩且用户已经滑过它时（往上滚到已读区），
-/// 位置被夹回新上限，观感就是「一往上滑就弹回原位」。见
-/// `docs/计划/round-01/92-修复-账号管理页上滑弹回.md`。
+/// 产品语义上「内置 / 自定」确实互斥，但落到代码上要挑一个**能覆盖全部真实数据**的
+/// 判据：
 ///
-/// 固定高度把「内容会变」与「高度会变」彻底解耦：内容增减只影响行内留白，
-/// 不改变任何一行的 extent，也就不可能推动滚动位置。
+/// - `ComicSource.builtIn` 只列出 6 个内置源。它作为"是不是内置源"的白名单是对的，
+///   但作为"是不是自定源"的黑名单就**不全**：测试与部分宿主会往 `ComicSource.sources`
+///   里塞匿名源（`ComicSource.named(...)`，key 随便起），这些源既不在白名单里、
+///   也不是 JS 源，按"不在白名单 = 自定源"分就会进入自定源组——而它们既没有安装
+///   索引（版本徽章显示「未装载」）、也没有 JS 设置协议，形状与真正的自定源不一样。
+/// - JS 源有唯一可靠的标记：key 前缀 `custom_js_`（[jsKeyOfSourceKey] 就是按它判的）。
 ///
-/// ## 三个数值的来历（改动任意一个都必须同步另外两个）
+/// 所以这里反过来判：**以 `custom_js_` 开头的才是自定源，其余一律按内置源（账号块）
+/// 处理**。这个口径下：
 ///
-/// 行高 = 标题行 [_kAccountRowTitleExtent] + 正文区 [_kAccountRowBodyExtent]
-/// + 分隔线 1dp。
+/// - 6 个真内置源 → 账号块（正确）；
+/// - JS 自定源 → 完整源块（正确，这是用户 2026-12-10 要求的）；
+/// - 匿名/测试源 → 账号块（等于改动前的行为，既有测试与调试入口都不受影响）。
 ///
-/// - 标题行 36：EH 表里站切换控件高 32dp，上下各 2dp 恰好包住它；20sp 源名
-///   （≈27.5 行高）在其中垂直居中。
-/// - 正文区 69：够放下**一条** `dense` 资料行（≈48dp）、一条 `ListTile` 副标题
-///   行（≈56dp）或一条错误行（≈72dp，超出的 3dp 由正文区内部滚动吸收）。
-///   登录页段、重登、退出登录这些更长的内容同样由正文区内部滚动呈现。
-///
-/// 所以单源整体约 106dp（旧实现约 64dp）。这是 2026-12-09 用户明确拍板的取舍：
-/// 「宁可更高，也绝不弹回」——固定行高是消除弹回的必要条件，而 40dp 的行高
-/// 既放不下资料行、又让这些行无法通过点击命中测试，只能给到这个量级。
-const double _kAccountRowExtent = _kAccountRowTitleExtent +
-    _kAccountRowBodyExtent +
-    1;
-const double _kAccountRowTitleExtent = 36;
-const double _kAccountRowBodyExtent = 69;
+/// ⚠️ 以后如果引入"非 JS 的第三方源"（声明式源的账号区就要进账号页），必须回来把
+/// 这里改成显式白名单，否则它会落进账号块、拿不到版本徽章与设置项。
+bool _isBuiltInSource(ComicSource source) => jsKeyOfSourceKey(source.key) == null;
 
-/// 账号页第 0 行（本地 / NAS 分段控件 + 下方 8dp 间距）的高度。
+/// 账号页里每一行（列表项）的种类。
 ///
-/// 分段控件自身高度 34dp，下边距 8dp；外层 `ListView` 的上下 `padding`
-/// （见 [_AccountsPageState._listPadding]）由列表自己处理，不计入这里。
-const double _kAccountHeaderExtent = 34 + 8;
+/// ## 为什么要有这张"行清单"
+///
+/// 账号页现在有三块内容：本地/NAS 分段控件、**内置源**分组、**自定源**分组。列表
+/// 是懒加载的，而 `itemExtentBuilder` / `itemBuilder` 只按**下标**取值——它们不知道
+/// 第 5 行是什么。所以页面先把"这一帧要画哪几行"算成一维清单，下标与清单下标一一
+/// 对应：行高、行 widget、`findChildIndexCallback` 三处都只看这张清单，不可能错位。
+sealed class _AccountRow {
+  const _AccountRow();
+}
 
-/// 账号页的「无可用源」提示行高度：`top: 80` 留白 + 一行常规字高的居中文字。
-///
-/// 高度只需固定、不必精确等于文字固有高度（文字在行内居中即可），
-/// 所以这里给一个不会被系统字体度量打破的整值。
-const double _kAccountEmptyRowExtent = 80 + 20;
+/// 本地 / NAS 分段控件。
+final class _ModeRow extends _AccountRow {
+  const _ModeRow();
+}
 
-/// 源分组正文区内部的上下留白。
+/// 分组标题（「内置源」/「自定源（N）」）。
+final class _GroupRow extends _AccountRow {
+  const _GroupRow({required this.label, this.count});
+
+  final String label;
+  final int? count;
+}
+
+/// 一个内置源（[_AccountSourceTile]：账号块）。
+final class _BuiltInRow extends _AccountRow {
+  const _BuiltInRow(this.source);
+
+  final ComicSource source;
+}
+
+/// 一个自定源（[_CustomSourceTile]：完整套用漫画源页样式）。
+final class _CustomRow extends _AccountRow {
+  const _CustomRow(this.source);
+
+  final ComicSource source;
+}
+
+/// 空态提示（一个可登录的源都没有时占一行）。
+final class _EmptyRow extends _AccountRow {
+  const _EmptyRow();
+}
+
+/// 自定源一行的**估算**高度。
 ///
-/// 固定高度本身就紧，两者相减才是「第一条内容行可见的净高度」：
-/// `_kAccountRowBodyExtent - 2 × 本值` 就是正文区在任何时刻至少能看到的高度。
+/// ## 为什么自定源要用"估算"而不是"固定"
+///
+/// 自定源这一块是「漫画源页完整样式」：标题行在不同宽度 / 字号下可能是单行 56，
+/// 也可能是降级双行 96–104（判据与漫画源页**完全共用**），下面还要展开「登录」一行
+/// 与源自己声明的若干设置项——数量由源决定，不可能事先算准。
+///
+/// 上一版为了彻底消除「上滑弹回」把每行钉死为 106dp，代价是内容被压在行内滚动框里。
+/// 用户现在要的是"完整样式 + 设置项直接展开"，行高只能跟随内容。所以这里换了一条
+/// **不依赖行高**的防弹回手段（见 `_AccountsPageState.didChangeScrollMetrics`：
+/// 内容尺寸变化时按「当前锚定行 + 行内偏移」重新定位，总高度变多少都不推走用户的
+/// 位置）。`itemExtentBuilder` 只承担**估算**：它让惰性列表在"还没布局到的行"
+/// 上有一个合理长度，滚动条长度与 `maxScrollExtent` 从一开始就接近真实值。
+///
+/// ⚠️ 这个数**不参与任何内容裁剪**：行里没有"超出就滚动"的容器（上一版的
+/// `SingleChildScrollView` 正是把设置项压进 69dp 小窗的元凶）。估少了只会让第一帧
+/// 的总长度稍短，第二帧起就被实测值纠正。
+///
+/// 56 = 单行标题行高度；144 = 保守估计的"登录一行（约 56）+ 两三条设置项"。
+const double _kCustomRowExtentEstimate = 56 + 144 + 1;
+/// 内置源一行的标题行高度。
+///
+/// 标题行里最高的是 EH 的表里站切换（32dp），上下各 4dp 即 40dp；20sp 源名在其中
+/// 垂直居中。旧实现是 36（上下各 2dp）——多出来的 4dp 给了左侧新增的
+/// 「内置源」方形图标位（[BuiltInSourceMark]），它比一行小字更需要垂直呼吸。
+const double _kBuiltInRowTitleExtent = 40;
+
+/// 内置源一行的正文区高度。
+///
+/// 正文区的可见高度按「一条 `dense` 资料行 / 一条带副标题的 `ListTile`」设计，
+/// 默认 24dp 的图标会让一条行更靠近 56dp，给内部滚动增加不必要的行程；20dp
+/// 在视觉上与 20sp 源名同级，也留出更多可见内容。
+const double _kBuiltInRowBodyExtent = 72;
+
+/// 内置源一行的总高度：标题行 + 正文区 + 分隔线 1dp。
+const double _kBuiltInRowExtent =
+    _kBuiltInRowTitleExtent + _kBuiltInRowBodyExtent + 1;
+
+/// 正文区内部的上下留白。
 const double _kAccountBodyPadding = 4;
+
+/// 账号页正文区的图标尺寸。
+const double _kAccountBodyIconSize = 20;
+
+/// 本地 / NAS 分段控件一行的高度（控件 34 + 下方 8dp 间距）。
+const double _kModeRowExtent = 34 + 8;
+
+/// 分组标题一行的高度。
+///
+/// `SourceSectionHeader` 自带 `fromLTRB(16, 20, 16, 4)` 的留白，13 号正文行高约
+/// 18，合计约 42；取 44 留 2dp 余量（文字在行内贴顶放置，多出来的 2dp 落在下方）。
+const double _kGroupHeaderExtent = 44;
+
+/// 空态提示一行的高度（`top: 80` 留白 + 一行常规字高）。
+const double _kEmptyRowExtent = 80 + 20;
 
 /// 账号页可被测试与外部稳定定位的几个 Key。
 ///
-/// 为什么用 Key 而不是暴露私有类型：本文件的行分组、加载占位都是私有类，
-/// 测试无法按类型查找；而滚动位置是否稳定必须逐帧断言，需要一个**稳定**的
-/// 锚点。Key 挂在真正决定高度的盒子上，量到的就是用户看到的那块区域。
+/// 为什么用 Key 而不是暴露私有类型：本文件的行分组、加载占位都是私有类，测试无法
+/// 按类型查找；而滚动位置是否稳定必须逐帧断言，需要一个**稳定**的锚点。Key 挂在
+/// 真正决定高度的盒子上，量到的就是用户看到的那块区域。
 abstract final class AccountsPageKeys {
   /// 外层源列表。
   static const Key list = ValueKey<String>('accounts-source-list');
 
-  /// 单个源分组在列表里的行（整体，含标题行与正文区）。
+  /// 单个源分组在列表里的行（内置源：标题 + 正文；自定源：完整源块）。
   static Key row(String sourceKey) => ValueKey<String>('accounts-row-$sourceKey');
 
-  /// 源分组的正文区（固定高度、可内部滚动的部分）。
+  /// 内置源分组的正文区（固定高度、可内部滚动的部分）。
   static Key body(String sourceKey) =>
       ValueKey<String>('accounts-body-$sourceKey');
 
-  /// 资料加载中的占位块。
+  /// 内置源的资料加载占位块。
   static Key loading(String sourceKey) =>
       ValueKey<String>('accounts-loading-$sourceKey');
+
+  /// 自定源整块（标题行 + 登录行 + 设置项 + 尾部分隔线）。
+  ///
+  /// 与 [row] 的分工：[row] 是列表行级的稳定锚点，[block] 是"这一行到底多高"的
+  /// 实测对象——自定源行高随内容变化，滚动稳定性测试需要它。
+  static Key block(String sourceKey) =>
+      ValueKey<String>('accounts-custom-block-$sourceKey');
+
+  /// 「内置源」分组标题。
+  static const Key builtInGroupHeader =
+      ValueKey<String>('accounts-group-builtin');
+
+  /// 「自定源」分组标题。
+  static const Key customGroupHeader =
+      ValueKey<String>('accounts-group-custom');
 }
 
 class AccountsPage extends StatefulWidget {
@@ -131,8 +225,26 @@ class _AccountsPageState extends State<AccountsPage> {
   bool _loadingMode = true;
   bool _savingMode = false;
 
-  /// 账号页只列出当前应显示的源；R18 内置源开关关闭时，
-  /// 其账号入口与登录态一并隐藏（数据本身不删除）。
+  /// 自定源「编辑 / 更新 / 删除 / 启用」四个动作的实现。
+  ///
+  /// 与「设置 → 漫画源」页用的是**同一个类**（`components/source_actions.dart`），
+  /// 所以三按钮不是"画出来点不动的装饰"：确认文案、二次确认、「不再提示」的读写、
+  /// 更新前的 key 校验、删除后摘掉注册，全走那一份代码。本页只负责把它接回自己的
+  /// 提示与重画。
+  late final SourceActions _sourceActions = SourceActions(
+    // 账号页没有页面级忙碌态：每次动作只影响它自己那一块（开关有本块自己的
+    // `_togglePending`），删除 / 更新由动作层的确认框与 `perform` 兜住重复点击。
+    onBusyChanged: null,  // 见上：本页没有页面级忙碌态
+    onMessage: _showMessage,
+    // 自定源的动作会让列表内容变化（删除少一行、更新后版本号变了、开关状态变了），
+    // 重画一次即可——行清单在 `build` 里按最新的源集合重算。
+    onChanged: () {
+      if (mounted) setState(() {});
+    },
+  );
+
+  /// 账号页只列出**有账号能力**且应显示的源。
+  /// R18 内置源开关关闭时，其账号入口与登录态一并隐藏（数据本身不删除）。
   Iterable<ComicSource> get _accountSources => ComicSource.sources
       .where((source) => source.account != null && source.isListed);
 
@@ -140,10 +252,23 @@ class _AccountsPageState extends State<AccountsPage> {
   /// "标题 + 行 + 分隔线"的扁平结构。
   static const EdgeInsets _listPadding = EdgeInsets.symmetric(vertical: 16);
 
+  /// 当前这一帧的行清单（[build] 里算好，`itemExtentBuilder` / `itemBuilder` /
+  /// `findChildIndexCallback` 三处共用）。
+  List<_AccountRow> _rows = const <_AccountRow>[];
+
+  /// 上一帧的滚动指标，供 [didChangeScrollMetrics] 判断"内容尺寸是不是变了"。
+  ScrollMetrics? _lastMetrics;
+
   @override
   void initState() {
     super.initState();
+    _sourceActions.loadConfirmSkipped();
     _loadMode();
+    // 自定源入口行要显示版本徽章（与漫画源页同一来源）；内置源的徽章用应用版本，
+    // 读不到时留空（见 `comic_sources_settings.dart` 的 `packageVersion`）。
+    unawaited(primePackageVersion().then((_) {
+      if (mounted) setState(() {});
+    }));
   }
 
   Future<void> _loadMode() async {
@@ -154,6 +279,13 @@ class _AccountsPageState extends State<AccountsPage> {
     } finally {
       if (mounted) setState(() => _loadingMode = false);
     }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
 
   void _modeError(Object error) => ScaffoldMessenger.of(context).showSnackBar(
@@ -180,112 +312,302 @@ class _AccountsPageState extends State<AccountsPage> {
     }
   }
 
-  /// 第 [index] 行的固定高度（拖高列表的 `itemExtentBuilder`）。
+  /// 当前这一帧要画的行。
   ///
-  /// 行序：0 = 本地/NAS 分段控件；1..n = 源分组；源为空时 1 = 空态提示。
-  /// 三种行高度都来自上面那几个常量的中继，**不是**从内容量出来的——
-  /// 这正是「滚动中高度恒定」的保证来源。详见 [_kAccountRowExtent]。
-  double? _rowExtent(int index, int sourceCount) {
-    if (index == 0) return _kAccountHeaderExtent;
-    final row = index - 1;
-    if (sourceCount == 0) {
-      return row == 0 ? _kAccountEmptyRowExtent : null;
+  /// 顺序固定：分段控件 → 「内置源」标题 + 各内置源 → 「自定源（N）」标题 + 各自定源。
+  ///
+  /// ## 两类源是怎么"明确分隔"的（2026-12-10 用户要求）
+  ///
+  /// 靠两样东西，都在 [SourceSectionHeader] 里：
+  ///
+  /// 1. 上方的 20dp 留白 + 13 号浅色小字——它与源行里的「名字 + 版本徽章」一眼可分，
+  ///    用户不会把分组标题当成又一个源；
+  /// 2. 两类源的入口行**形态本身就不同**：内置源行是"名字 + 已登录状态 + 资料/动作"
+  ///    的账号块，自定源行是"名字 + 版本徽章 + 开关 + 三按钮"的源块，名字左边还有
+  ///    一个 [BuiltInSourceMark] 方形图标位——`列表中每一条属于哪一组`不需要回头看
+  ///    标题。
+  ///
+  /// 不再额外叠 `SettingsSectionDivider`：那是设置页里"分区与分区"之间的主分割线，
+  /// 叠在这里会让两个分组看起来像两个页面。
+  List<_AccountRow> _buildRows(List<ComicSource> sources) {
+    final builtIn = <ComicSource>[];
+    final custom = <ComicSource>[];
+    for (final source in sources) {
+      (_isBuiltInSource(source) ? builtIn : custom).add(source);
     }
-    return row < sourceCount ? _kAccountRowExtent : null;
+    final rows = <_AccountRow>[const _ModeRow()];
+    if (sources.isEmpty) {
+      rows.add(const _EmptyRow());
+      return rows;
+    }
+    // 内置源组：R18 源被隐藏时整组不画（标题也不画），不制造一个空标题。
+    if (builtIn.isNotEmpty) {
+      rows.add(const _GroupRow(label: '内置源'));
+      rows.addAll(builtIn.map(_BuiltInRow.new));
+    }
+    // 自定源组：标题带数量（"我装了多少个源"本身就是用户要的信息）。
+    if (custom.isNotEmpty) {
+      rows.add(_GroupRow(label: '自定源', count: custom.length));
+      rows.addAll(custom.map(_CustomRow.new));
+    }
+    return rows;
   }
 
-  /// 让列表在「源数量变化」时仍能把已有孩子认回同一行。
+  /// 第 [index] 行的**估算**高度（`didChangeScrollMetrics` 反查行位置时用）。
+  ///
+  /// ## 为什么需要估算，以及它为什么不必精确
+  ///
+  /// 列表不再用 `itemExtentBuilder`（那会把行高钉死、裁掉内容），于是每一行的真实
+  /// 高度只有布局完才知道。而"内容尺寸变了以后，用户看的是第几行、在行内滚了多少"
+  /// 这个问题必须在**布局之前**回答——所以按"行种类"给一个估算值来反查。
+  ///
+  /// 估算不准时影响的是：行锚定会落在相邻的某一行上（最多差一行），用户的阅读位置
+  /// 仍然被保持住，只是锚点可能不是视觉上最正的那一行。这比"整个视野平移一格"
+  /// 好得多，也是不做测量就无法避免的误差。
+  ///
+  /// 内置源与分段控件、分组标题是**固定高度**（正文定高、超出的部分在区内滚），
+  /// 所以只有自定源那一档是估算。
+  double? _rowExtent(int index, List<_AccountRow> rows) {
+    if (index < 0 || index >= rows.length) return null;
+    return switch (rows[index]) {
+      _ModeRow() => _kModeRowExtent,
+      _GroupRow() => _kGroupHeaderExtent,
+      _BuiltInRow() => _kBuiltInRowExtent,
+      _CustomRow() => _kCustomRowExtentEstimate,
+      _EmptyRow() => _kEmptyRowExtent,
+    };
+  }
+
+  /// 让列表在「行清单变化」时仍能把已有孩子认回同一行。
   ///
   /// 为什么需要：每行都带 `ValueKey(source.key)`，而懒加载列表在源集合变化后
   /// 必须靠它把老的 element 映射回新下标；不提供映射时 Flutter 只能按序号猜，
-  /// 一旦下标错位（例如第一个源被隐藏），行的 State（含在途的资料加载）会串到
-  /// 别的源上。返回的是**行下标**（第 0 行是分段控件，源从第 1 行开始）。
-  int? _findChildIndex(Key key, List<ComicSource> sources) {
+  /// 一旦下标错位（例如第一个源被隐藏、或新插入一个分组标题），行的 State（含在途
+  /// 的资料加载）就会串到别的源上。
+  int? _findChildIndex(Key key, List<_AccountRow> rows) {
     if (key is! ValueKey<String>) return null;
-    final index = sources.indexWhere((source) => source.key == key.value);
-    return index < 0 ? null : index + 1;
+    final sourceKey = key.value;
+    for (var i = 0; i < rows.length; i++) {
+      final source = switch (rows[i]) {
+        _BuiltInRow(:final source) => source,
+        _CustomRow(:final source) => source,
+        _ => null,
+      };
+      if (source != null && source.key == sourceKey) return i;
+    }
+    return null;
+  }
+
+  /// 内容尺寸因为异步变化而改变时，把用户**正在看的行**钉回原来的屏幕位置。
+  ///
+  /// ## 这是"上滑弹回"的最终防线（2026-12-10 重做）
+  ///
+  /// 旧实现（92 号计划）靠"每行固定高度"从根上消除弹回，代价是内容被压进行内
+  /// 滚动框。用户现在要求自定源按漫画源页样式**完整展开**，行高只能跟内容走，
+  /// 于是必须换一条不依赖行高的防线。
+  ///
+  /// ## 弹回的机制
+  ///
+  /// Flutter 默认的 `RangeMaintainingScrollPhysics.adjustPositionForNewDimensions`
+  /// 只在**总高度缩小**时把 `pixels` 夹回新的 `maxScrollExtent`（源码
+  /// `scroll_physics.dart` 的 `clampDouble` 分支）。账号页里有三类异步高度变化：
+  ///
+  /// - 内置源：资料加载完成后正文区内容变了（正文区定高，行高不变）；
+  /// - 自定源：登录态翻转让「登录 >」行换成资料行、设置项落盘后下拉框文本从
+  ///   "默认"变成具体值、`SourceSettingsList` 展开 callback 项；
+  /// - 自定源：删除 / 更新源后整个列表变短。
+  ///
+  /// 变化发生在**视口之上**时，`pixels` 不变 = 视野整体平移一格，观感正是
+  /// 用户描述过的「一往上滑就回到原位」。所以这里在"总高度真的变了"的那一帧，
+  /// 按行反查当前视口第一行、把它在行内的相对偏移与滚动偏移对齐，重设 `pixels`：
+  /// 行内容整体移动多少，`pixels` 就补多少，锚定的那一行仍停在屏幕同一位置。
+  ///
+  /// ## 为什么不用 `correctForNewDimensions` 自定义 physics
+  ///
+  /// 那需要在 `Scrollable` 里换一个 `StatefulWidget`（自定义 physics 的页面），
+  /// 而本回调拿到的 `ScrollMetricsNotification` 正好在同一帧的布局后触发，语义更
+  /// 直接、也不需要改 `Scrollable` 的构造；代价是"只处理一次"（`_lastMetrics`
+  /// 立即更新），用户自己的滚动永远不会被它拦截。
+  void didChangeScrollMetrics(ScrollMetricsNotification notification) {
+    // 只处理本列表自己的指标（嵌套滚动视图的通知会冒泡上来）。
+    if (notification.depth != 0) return;
+    final metrics = notification.metrics;
+    final previous = _lastMetrics;
+    _lastMetrics = metrics;
+    if (previous == null) return;
+    // 尺寸没变 = 普通滚动或什么都没发生，交给默认行为。
+    if ((previous.maxScrollExtent - metrics.maxScrollExtent).abs() < 0.5) return;
+    // 视口尺寸变化（旋转 / 分屏 / 键盘）交给系统处理，行锚定反而会打架。
+    if ((previous.viewportDimension - metrics.viewportDimension).abs() > 0.5) {
+      return;
+    }
+    // 贴底回弹中：让物理自己收尾，别打断动画。
+    if (metrics.pixels > metrics.maxScrollExtent - 0.5) return;
+    // ⚠️ 不能用 `Scrollable.maybeOf(context)`：本方法挂在**页面**的 State 上，而那个
+    // context 在 `ListView`/`Scrollable` **之上**，`Scrollable.of` 只向上找，永远拿不到。
+    // 也不需要它：`notification.context`（`ScrollMetricsNotification.context`）指向的
+    // 正是发出通知的 `Scrollable`，从它往下取 `ScrollableState` 就是本列表。
+    final position = notification.context
+        .findAncestorStateOfType<ScrollableState>()
+        ?.position;
+    if (position == null || !position.hasPixels) return;
+    // 视口第一行 + 它内部已经滚过多少。
+    var rowStart = 0.0;
+    _AccountRow? anchorRow;
+    var offsetInside = 0.0;
+    for (var i = 0; i < _rows.length; i++) {
+      final extent = _rowExtent(i, _rows);
+      if (extent == null) break;
+      if (metrics.pixels < rowStart + extent) {
+        anchorRow = _rows[i];
+        offsetInside = metrics.pixels - rowStart;
+        break;
+      }
+      rowStart += extent;
+    }
+    if (anchorRow == null) return;
+    // 锚定行在**新**布局里的起点：用同一个估算函数重算（行清单与拍平布局是同一
+    // 份数据源，两者可以逐行对上）。
+    var newRowStart = 0.0;
+    for (var i = 0; i < _rows.length; i++) {
+      if (identical(_rows[i], anchorRow)) break;
+      final extent = _rowExtent(i, _rows);
+      if (extent == null) return;
+      newRowStart += extent;
+    }
+    final target = newRowStart + offsetInside;
+    // 不能越过新的边界。
+    final clamped = target.clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((clamped - position.pixels).abs() < 0.5) return;
+    position.jumpTo(clamped.toDouble());
   }
 
   @override
   Widget build(BuildContext context) {
     final sources = _accountSources.toList(growable: false);
-    // 空态也占一行，所以 item 数至少是「表头 + 1」。
-    final itemCount = 1 + (sources.isEmpty ? 1 : sources.length);
-    return Scaffold(
-      appBar: AppBar(
-        leading: BackButton(
-          onPressed: () {
-            final onClose = widget.onClose;
-            if (onClose != null) {
-              // 账号容器根页面：返回关闭整个容器。
-              onClose();
-            } else {
-              Navigator.of(context).maybePop();
-            }
-          },
+    _rows = _buildRows(sources);
+    // 滚动位置兜底：内容尺寸变化时把用户"正在看的那一行"钉回原屏幕位置。
+    //
+    // ⚠️ 必须包在 **Scaffold 外面**，不能只包 `ListView`：`NotificationListener`
+    // 直接顶着列表时，列表的命中路径里少一级普通 RenderBox，实测会出现
+    // 「向下滑能滚、向上滑完全无响应」——那正是用户报的"一向上滑就弹回原位"。
+    // 包整个 Scaffold 之后命中路径与普通页面一致，手势与滚动都正常。
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (notification) {
+        didChangeScrollMetrics(notification);
+        // 只做副作用，不吞掉通知（其它监听者仍然收得到）。
+        return false;
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: BackButton(
+            onPressed: () {
+              final onClose = widget.onClose;
+              if (onClose != null) {
+                // 账号容器根页面：返回关闭整个容器。
+                onClose();
+              } else {
+                Navigator.of(context).maybePop();
+              }
+            },
+          ),
+          title: Text('账号管理'.tl),
         ),
-        title: Text('账号管理'.tl),
-      ),
-      body: ListView.builder(
-        key: AccountsPageKeys.list,
-        padding: _listPadding,
-        // 固定行高：内容怎么变都不会改变任何一行的 extent，从根上消除
-        // 「资料加载完成后把上方内容顶高、已滑过的位置被夹回」这类跳动。
-        //
-        // 注意这里**不传 `scrollOffsetCorrection`**：那是用来补偿估算高度的，
-        // 而本列表的高度全部由 builder 精确给出，传了反而引入跳变。
-        //
-        // 回调签名是 `(index, dimensions)`——第二个参数是视口尺寸（Flutter 3.38
-        // 的 `ItemExtentBuilder`），本页行高与视口尺寸无关，直接忽略。
-        itemExtentBuilder: (index, _) => _rowExtent(index, sources.length),
-        // 懒加载：一次只建视口附近的几行。旧实现一次性构造全部源分组，进页瞬间
-        // 每个源都在 initState 里发一次资料请求（装了 30+ 个源的机器上是 30 路
-        // 并发），也正是这些迟到结果造成的高度变化。
-        itemCount: itemCount,
-        findChildIndexCallback: (key) => _findChildIndex(key, sources),
-        itemBuilder: (context, index) {
-          if (index == 0) {
-            // 分段控件高度由 _kAccountHeaderExtent 固定为 34，这里垂直居中，
-            // 剩余 8dp 自然落到下方，等价于原来「控件 + SizedBox(8)」。
-            return Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: AnimatedSegmentedControl<AccountStorageMode>(
-                  segments: [
-                    AnimatedSegment(
-                      value: AccountStorageMode.local,
-                      label: '本地'.tl,
-                    ),
-                    const AnimatedSegment(
-                      value: AccountStorageMode.nas,
-                      label: 'NAS',
-                    ),
-                  ],
-                  selected: _modeController.mode,
-                  onChanged: _loadingMode || _savingMode ? null : _setMode,
-                  height: 34,
-                  fontSize: 12,
-                ),
-              ),
-            );
-          }
-          if (sources.isEmpty) {
-            return Center(child: Text('暂无可登录的在线源'.tl));
-          }
-          final source = sources[index - 1];
-          // key 必须稳定：滚出视口再滚回来时，行的 State（含在途请求与
-          // 「已展开」等交互状态）跟着同一个源走，而不是跟着行号走。
-          return _AccountSourceTile(
-            key: ValueKey(source.key),
-            source: source,
-          );
-        },
+        body: ListView.builder(
+          key: AccountsPageKeys.list,
+          padding: _listPadding,
+          // 懒加载：一次只建视口附近的几行。旧实现一次性构造全部源分组，进页
+          // 瞬间每个源都在 initState 里发一次资料请求（装了 30+ 个源的机器上是
+          // 30 路并发），也正是这些迟到结果造成的高度变化。
+          itemCount: _rows.length,
+          findChildIndexCallback: (key) => _findChildIndex(key, _rows),
+          // ⚠️ **不能**用 `itemExtentBuilder`：它给出的高度是**强制**约束
+          // （`constraints.asBoxConstraints(minExtent, maxExtent)`），行内容比它
+          // 高就会被裁掉、比它矮就会留下一段空白。上一版正是靠它把每行钉死为
+          // 106dp，才不得不把内容塞进行内滚动小窗。
+          //
+          // 现在行高由内容自己决定（自定源要"设置项直接展开"），防弹回交给
+          // `didChangeScrollMetrics` 的行锚定。代价是列表对"还没布局到的行"只能
+          // 按平均高度估算总长度——这正是弹回机制在意的那个量，所以内容一变
+          // 就必须立刻把用户的阅读位置钉回去，见该方法。
+          itemBuilder: (context, index) => _buildRow(context, _rows[index]),
+        ),
       ),
     );
   }
+
+  Widget _buildRow(BuildContext context, _AccountRow row) => switch (row) {
+        _ModeRow() => _buildModeRow(context),
+        _GroupRow() => SizedBox(
+            key: row.label == '内置源'
+                ? AccountsPageKeys.builtInGroupHeader
+                : AccountsPageKeys.customGroupHeader,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: SourceSectionHeader(row.label, count: row.count),
+            ),
+          ),
+        _BuiltInRow() => _AccountSourceTile(
+            // key 必须稳定：滚出视口再滚回来时，行的 State（含在途请求与
+            // 「已展开」等交互状态）跟着同一个源走，而不是跟着行号走。
+            key: AccountsPageKeys.row(row.source.key),
+            source: row.source,
+          ),
+        _CustomRow() => _CustomSourceTile(
+            key: AccountsPageKeys.row(row.source.key),
+            source: row.source,
+            actions: _sourceActions,
+            onChanged: () {
+              if (mounted) setState(() {});
+            },
+          ),
+        _EmptyRow() => Center(child: Text('暂无可登录的在线源'.tl)),
+      };
+
+  /// 本地 / NAS 分段控件（第 0 行）。
+  Widget _buildModeRow(BuildContext context) => Padding(
+        // 分段控件高度 34；行高 34+8，用 `topCenter` 让剩余 8dp 落到下方，
+        // 等价于原来「控件 + SizedBox(8)」。
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: AnimatedSegmentedControl<AccountStorageMode>(
+            segments: [
+              AnimatedSegment(
+                value: AccountStorageMode.local,
+                label: '本地'.tl,
+              ),
+              const AnimatedSegment(
+                value: AccountStorageMode.nas,
+                label: 'NAS',
+              ),
+            ],
+            selected: _modeController.mode,
+            onChanged: _loadingMode || _savingMode ? null : _setMode,
+            height: 34,
+            fontSize: 12,
+          ),
+        ),
+      );
 }
 
+/// 内置源一行的标题：`[■] 名字  [已登录] [表里站] …` + 正文区。
+///
+/// ## 与自定源行的区别（为什么内置源不套 [SourceEntryHeaderRow]）
+///
+/// 内置源在账号页要表达的是**账号状态**（已登录 / 未登录 / 用户名 / 表里站切换），
+/// 而 [SourceEntryHeaderRow] 表达的是**源本身**（版本徽章 / 开关 / 编辑更新删除）。
+/// 用户在账号页对内置源的诉求是"登录 / 退出 / 看资料"，给它塞一个启用开关与三个
+/// 源管理按钮既不是它要的，也会把 40dp 的标题行撑成两行。
+///
+/// ## 行高是固定的（[_kBuiltInRowExtent]）
+///
+/// 标题行 40dp 定高 + 正文区 72dp 定高 + 分隔线 1dp。正文区**内部**滚动：资料行、
+/// 重登、退出这些内容多少都不影响行高，于是"资料异步到达"这类变化不可能推动
+/// 滚动位置——这是 92 号计划那条防线在内置源上的延续。
 class _AccountSourceTile extends StatefulWidget {
   const _AccountSourceTile({super.key, required this.source});
 
@@ -301,10 +623,10 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
   /// 上一次 `build` 时该源是否处于登录态。
   ///
   /// 为什么存它：登录/退出的**【加载中】**过渡帧（`_openLogin` / `_logout` 已把
-  /// 门禁置忙、但磁盘上的登录标记还没变）不该让行内容整体换一套。旧实现每次
-  /// 都按实时登录态渲染，于是一次登录会让这一行「登录行 → 资料占位 → 资料行」
-  /// 连跳两次高度。现在整行高度已固定，这里保留它不再是为了防跳动，而是让
-  /// 过渡帧不闪烁、且与 [didUpdateWidget] 里跨源重建的语义保持一致。
+  /// 门禁置忙、但磁盘上的登录标记还没变）不该让行内容整体换一套。旧实现每次都按
+  /// 实时登录态渲染，于是一次登录会让这一行「登录行 → 资料占位 → 资料行」连跳两次。
+  /// 现在整行高度已固定，这里保留它是为了让过渡帧不闪烁、且与 [didUpdateWidget]
+  /// 里跨源重建的语义保持一致。
   bool _lastLoggedIn = false;
 
   /// 非账号容器入口（取不到 Scope）时的页内退路，保证不因缺 Scope 崩溃。
@@ -541,119 +863,132 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
     final error = _operations?.errorOf(source.key);
     final retryLogout =
         error != null && _operations?.failedOperationOf(source.key) == 'logout';
-    return Column(
+    // 内置源行是**固定高度**的：标题行定高 + 正文区定高 + 分隔线 1dp。
+    // 见 [_kBuiltInRowExtent] 与第 92 号计划——资料异步到达、忙碌态切换都只改
+    // 行内内容，不改这一行的 extent，所以不可能推动滚动位置。
+    return SizedBox(
       key: AccountsPageKeys.row(source.key),
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // 扁平源分组：20sp 源标题 + 资料/动作行 + 分隔线，不再套通用卡片与云图标。
-        //
-        // ⚠️ 整行高度被列表的 `itemExtentBuilder` **钉死**为 [_kAccountRowExtent]，
-        // 这是「滚动中高度恒定」的保证。固定高度让行内可用高度变成有限值，所以：
-        //   1. 标题行 `SizedBox(height: _kAccountRowTitleExtent)` 定高；
-        //   2. 正文区 `SizedBox(height: _kAccountRowBodyExtent)` 定高，内容超出自己滚；
-        //   3. 任何子元素都**不能**再按自然高度顺序堆叠——那只是把溢出从外层挪到内层。
-        // 行高 = 标题行 + 正文区 + 分隔线 1dp，由 [_kAccountRowExtent] 的文档说明，
-        // 改动任意一个必须同步另外两个（有编译期断言兜底）。
-        SizedBox(
-          height: _kAccountRowTitleExtent,
-          child: Padding(
-            // 上下各 2dp：标题行主要给行内的 EH 表里站切换控件（32dp）留出
-            // 完整高度，2+32+2 = 36 恰好等于 [_kAccountRowTitleExtent]。
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-            child: Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    source.name,
-                    maxLines: 1,
-                    style: const TextStyle(fontSize: 20),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (loggedIn) ...[
+      height: _kBuiltInRowExtent,
+      child: Column(
+        // ⚠️ 必须是 `min`：列表行给的是**松约束**（列表要自己量出这一行多高），
+        // `MainAxisSize.max`（默认）会让 Column 吃掉整段可用高度。无界高度下
+        // `Column` 也只允许 `min`——这不是风格选择。
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 标题行：方形图标位 + 20sp 源名 + 登录态徽标 + EH 表里站切换。
+          //
+          // 固定高度让行内可用高度变成有限值，所以：
+          //   1. 标题行定高 [_kBuiltInRowTitleExtent]；
+          //   2. 正文区定高 [_kBuiltInRowBodyExtent]，内容超出自己滚；
+          //   3. 任何子元素都**不能**再按自然高度顺序堆叠。
+          SizedBox(
+            height: _kBuiltInRowTitleExtent,
+            child: Padding(
+              // 上下各 4dp：标题行主要给行内的 EH 表里站切换控件（32dp）留出
+              // 完整高度，4+32+4 = 40 恰好等于 [_kBuiltInRowTitleExtent]。
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Row(
+                children: [
+                  // 「内置源」方形图标位：它与分组标题配合，让每一行自己说明"我属于
+                  // 内置源组"，不必回头找标题；自定源行这里正好是空的（没有箭头、
+                  // 没有缩进），两类行并排时更容易一眼分开。
+                  const BuiltInSourceMark(),
                   const SizedBox(width: 8),
-                  Builder(builder: (context) {
-                    final cs = Theme.of(context).colorScheme;
-                    return Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: cs.primaryContainer,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        '已登录'.tl,
-                        maxLines: 1,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: cs.onPrimaryContainer,
+                  Flexible(
+                    child: Text(
+                      source.name,
+                      maxLines: 1,
+                      style: const TextStyle(fontSize: 20),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (loggedIn) ...[
+                    const SizedBox(width: 8),
+                    Builder(builder: (context) {
+                      final cs = Theme.of(context).colorScheme;
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(10),
                         ),
+                        child: Text(
+                          '已登录'.tl,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onPrimaryContainer,
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                  if (loggedIn && source.key == 'ehentai') ...[
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 96,
+                      child: AnimatedSegmentedControl<String>(
+                        height: 32,
+                        fontSize: 11,
+                        segments: [
+                          AnimatedSegment<String>(value: '0', label: '表站'.tl),
+                          AnimatedSegment<String>(value: '1', label: '里站'.tl),
+                        ],
+                        selected: ehPublicSiteSelected(
+                                appdata.settings.length > 20
+                                    ? appdata.settings[20]
+                                    : '0')
+                            ? '0'
+                            : '1',
+                        onChanged: (busy || _opening || _savingSite)
+                            ? null
+                            : _changeSite,
                       ),
-                    );
-                  }),
-                ],
-                if (loggedIn && source.key == 'ehentai') ...[
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    width: 96,
-                    child: AnimatedSegmentedControl<String>(
-                      height: 32,
-                      fontSize: 11,
-                      segments: [
-                        AnimatedSegment<String>(value: '0', label: '表站'.tl),
-                        AnimatedSegment<String>(value: '1', label: '里站'.tl),
-                      ],
-                      selected: ehPublicSiteSelected(
-                              appdata.settings.length > 20
-                                  ? appdata.settings[20]
-                                  : '0')
-                          ? '0'
-                          : '1',
-                      onChanged: (busy || _opening || _savingSite)
-                          ? null
-                          : _changeSite,
                     ),
-                  ),
-                ],
-                if (!loggedIn) ...[
-                  const SizedBox(width: 8),
-                  Text(
-                    '未登录'.tl,
-                    maxLines: 1,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: Theme.of(context).colorScheme.outline,
+                  ],
+                  if (!loggedIn) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '未登录'.tl,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(context).colorScheme.outline,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
-        ),
-        // 正文区：固定高度，内容超出就自己滚（见上方 ⚠️ 与 [_kAccountRowBodyExtent]）。
-        SizedBox(
-          key: AccountsPageKeys.body(source.key),
-          height: _kAccountRowBodyExtent,
-          width: double.infinity,
-          child: SingleChildScrollView(
-            primary: false,
-            padding: const EdgeInsets.symmetric(vertical: _kAccountBodyPadding),
-            child: _buildBody(
-              context,
-              source: source,
-              busy: busy,
-              error: error,
-              retryLogout: retryLogout,
-              loggedIn: loggedIn,
+          // 正文区：固定高度，内容超出就自己滚。
+          SizedBox(
+            key: AccountsPageKeys.body(source.key),
+            height: _kBuiltInRowBodyExtent,
+            width: double.infinity,
+            child: SingleChildScrollView(
+              primary: false,
+              padding:
+                  const EdgeInsets.symmetric(vertical: _kAccountBodyPadding),
+              child: _buildBody(
+                context,
+                source: source,
+                busy: busy,
+                error: error,
+                retryLogout: retryLogout,
+                loggedIn: loggedIn,
+              ),
             ),
           ),
-        ),
-        // 分隔线必须是**固定**工作高度：贴边显示，不参与剩余高度的分配。
-        // 1px 若放在 Expanded 的计算里会被四舍五入成 0 或让某一行多 1px，
-        // 但更关键的是它必须永远存在——否则「最后一行后面少一条线」这种
-        // 视觉状态会和滚动位置纠缠在一起。
-        const Divider(height: 1),
-      ],
+          // 分隔线必须是**固定**工作高度：贴边显示，不参与剩余高度的分配。
+          // 1px 若放在 Expanded 的计算里会被四舍五入成 0 或让某一行多 1px，
+          // 但更关键的是它必须永远存在——否则「最后一行后面少一条线」这种
+          // 视觉状态会和滚动位置纠缠在一起。
+          const Divider(height: 1),
+        ],
+      ),
     );
   }
 
@@ -700,11 +1035,6 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
             builder: (context, snapshot) {
               if (snapshot.connectionState != ConnectionState.done) {
                 // 加载态：占位标题条 + 细进度条（见 [_AccountBodyPlaceholder]）。
-                //
-                // 旧实现在这里放 `Padding(16) + LinearProgressIndicator()`
-                // （约 4dp），加载完成后换成资料行（约 48dp/条），整行内容高度就会
-                // 突变——那是「上滑弹回」的触发器。现在行高已由列表固定，占位
-                // 再把高度对齐到「一条 dense 资料行」，视觉过渡也不塌陷。
                 return _AccountBodyPlaceholder(
                   key: AccountsPageKeys.loading(widget.source.key),
                 );
@@ -777,12 +1107,48 @@ class _AccountSourceTileState extends State<_AccountSourceTile> {
   }
 }
 
-/// 账号页正文区的图标尺寸。
+/// 「内置源」的方形图标位（22dp）：空心圆角方块 + 一个「内」字。
 ///
-/// 正文区的可见高度按「一条 `dense` 资料行 / 一条带副标题的 `ListTile`」设计，
-/// 默认 24dp 的图标会让一条行更靠近 56dp，给内部滚动增加不必要的行程；20dp
-/// 在视觉上与 20sp 源名同级，也留出更多可见内容。
-const double _kAccountBodyIconSize = 20;
+/// ## 为什么需要一个图标位
+///
+/// 分组标题是浅色小字，源行是 20sp 粗体名字。两者之间需要**第三种**形态来承担
+/// "这条属于内置源组"的归属信息，否则用户往下滚十几行之后还得回头找标题。
+///
+/// 圆形会被误读成头像 / 状态点；方块与自定源行的「版本徽章」同属"标签"语族，
+/// 但更方、更矮、只有边框没有底色，不会和徽章混淆。
+///
+/// ⚠️ 纯装饰：归属语义已由分组标题提供，这里 `ExcludeSemantics`，不额外朗读。
+class BuiltInSourceMark extends StatelessWidget {
+  const BuiltInSourceMark({super.key});
+
+  /// 方形边长（dp）。
+  static const double side = 22;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return ExcludeSemantics(
+      child: Container(
+        width: side,
+        height: side,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          border: Border.all(color: colorScheme.outlineVariant),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(
+          '内',
+          style: TextStyle(
+            fontSize: 12,
+            height: 1,
+            fontWeight: FontWeight.w600,
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 /// 资料加载中的占位：**一条占位标题 + 细进度条**，尺寸对齐一条 `dense` 资料行。
 ///
@@ -801,9 +1167,8 @@ class _AccountBodyPlaceholder extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    // 一条 `dense` 资料行的高度：上下各 4dp 留白 + 标题行 14 + 副标题行 14，
-    // 与本占位里的「占位标题条 + 细进度条」的相对关系保持一致。
-    return Padding(      padding: const EdgeInsets.symmetric(
+    return Padding(
+      padding: const EdgeInsets.symmetric(
         horizontal: 16,
         vertical: _kAccountBodyPadding,
       ),
@@ -829,5 +1194,160 @@ class _AccountBodyPlaceholder extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// **自定源**在账号页的一块：完整套用「设置 → 漫画源」页的自定源样式。
+///
+/// ## 用户要求（2026-12-10，原话）
+///
+/// > 「在账号管理页面，要加上明确的内置与 js 源的分隔线，并且 js 源直接换为
+/// >   设置-漫画源 页 的全部样式在这账号页面显示。」
+///
+/// 所以这一块不是"账号页自己的简化版"，而是**同一套组件**拼出来的：
+///
+/// ```text
+/// [名字] [版本徽章]                    [开关]  [✎][↻][🗑]   ← 与漫画源页同一份布局
+/// [登录 >]                                              ← 与漫画源页同一方法
+/// [简繁切换      ▾]                                     ← SourceSettingsList
+/// [主域名        …]
+/// [图片资源站域名 ▾]
+/// [图片质量      ▾]
+/// ─────────────────────────────────────────────────  ← 与漫画源页一致的分隔线
+/// ```
+///
+/// 与漫画源页的唯一差别是那个圆形开关由本块提供（用
+/// [SourceEntryCompactHeaderRow.switchBuilder] 填进标题行的开关位），位置与尺寸
+/// 逐像素相同。三个按钮的**动作**与漫画源页共用一份实现（[SourceActions]）。
+///
+/// ## 内容全部**直接展开**（不折叠、不滚小窗）
+///
+/// - 不折叠：漫画源页的自定源本来就恒展开（「干脆全展开吧……展开的图标就不用显示了」），
+///   账号页要"全部样式"，自然也不折；
+/// - 不滚小窗：上一版为了让行高恒定，把自定源内容压进一个 69dp 的
+///   `SingleChildScrollView`——设置项一多就只能看到一行，用户要的"设置项直接展开"
+///   根本做不到。现在这一块按内容自然撑开，防弹回改由页面级的行锚定负责
+///   （见 `_AccountsPageState.didChangeScrollMetrics`）。
+class _CustomSourceTile extends StatefulWidget {
+  const _CustomSourceTile({
+    super.key,
+    required this.source,
+    required this.actions,
+    required this.onChanged,
+  });
+
+  final ComicSource source;
+
+  /// 编辑 / 更新 / 删除 / 启用 / 登录行的实现（与漫画源页共用）。
+  final SourceActions actions;
+
+  /// 本块内部状态变化（如登录态翻转、开关落盘）需要页面重画时的回调。
+  final VoidCallback onChanged;
+
+  @override
+  State<_CustomSourceTile> createState() => _CustomSourceTileState();
+}
+
+class _CustomSourceTileState extends State<_CustomSourceTile> {
+  /// 正在保存启用状态：挡住连点。
+  ///
+  /// 与漫画源页的全局 `_busy` 同一语义，但粒度更细——账号页里一屏可能同时有
+  /// 三四个自定源，用户连着点两个开关不该被彼此的忙碌互相阻塞。
+  bool _togglePending = false;
+
+  ComicSource get _source => widget.source;
+
+  Future<void> _toggleEnabled(bool enabled) async {
+    if (_togglePending) return;
+    setState(() => _togglePending = true);
+    try {
+      await widget.actions.setSourceEnabled(context, _source, enabled);
+    } finally {
+      if (mounted) setState(() => _togglePending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final source = _source;
+    return Column(
+      key: AccountsPageKeys.block(source.key),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SourceEntryCompactHeaderRow(
+          source: source,
+          version: sourceVersionOf(source, builtInVersion: packageVersion),
+          enabled: source.isEnabled,
+          // 自定源恒展开、没有展开箭头（与漫画源页同一条判据）。
+          collapsible: false,
+          expanded: true,
+          busy: _togglePending,
+          onToggleExpanded: () {},
+          actions: SourceEntryActions(
+            // 开关不经过这里（行内开关由 switchBuilder 提供），留空即可。
+            onToggleEnabled: null,
+            onEdit: () => widget.actions.editSource(context, source),
+            onUpdate: () => widget.actions.updateSource(context, source),
+            onDelete: () => widget.actions.removeSource(context, source),
+          ),
+          // 行内开关：与漫画源页同一个组件、同一尺寸档；勾选值与回调住在本 State。
+          switchBuilder: (context) => CircularIotToggle(
+            value: source.isEnabled,
+            size: CircularIotToggleSize.compactSmall,
+            onChanged: _togglePending ? null : _toggleEnabled,
+          ),
+        ),
+        // 「登录 >」一行：与漫画源页同一个方法画。
+        widget.actions.loginTile(
+          context,
+          source,
+          onChanged: () {
+            // 登录态可能变了：本块重画一次（副标题要换成「已登录：xxx」）。
+            if (mounted) setState(() {});
+            widget.onChanged();
+          },
+        ),
+        // 源自己声明的设置项（select / switch / input / callback），直接展开。
+        ..._settings(context),
+        // 与漫画源页一致的块尾分隔线（那是 `_sourceBlock` 的最后一个元素）。
+        const Divider(height: 1),
+      ],
+    );
+  }
+
+  /// 源自己声明的设置项。
+  ///
+  /// ## 为什么照抄漫画源页 `_nonBuiltInSettings` 的三条分流
+  ///
+  /// 1. 不是 JS 源 host（声明式源）→ 协议还没有 `settings`，返回空列表，
+  ///    **不画**"没有设置"的假面板（那是把"协议没支持"说成"这个源没有设置"）；
+  /// 2. JS 源索引还没装载 → 如实说明"暂不可用"，同样不显示"没有设置"；
+  /// 3. 其余交给 [SourceSettingsList]（`emptyHint` 与漫画源页同一句）。
+  ///
+  /// ⚠️ 性能前提：这里只读内存（`JsSources.index` + 内存数据表），不建引擎。
+  /// 账号页一次只建视口附近的几行，成本与漫画源页同量级。
+  List<Widget> _settings(BuildContext context) {
+    final host = nonBuiltInSettingsHostFor(_source);
+    if (host is! JsSourceSettingsHost) return const [];
+    if (!host.isAvailable) {
+      return const [
+        ListTile(
+          title: Text('设置项暂不可用'),
+          subtitle: Text('该源的安装信息还没装载完成，请重启应用后再试'),
+        ),
+      ];
+    }
+    return [
+      SourceSettingsList(
+        // Key 带上源 key：同一列表里有几十个源的设置面板，没有 Key 时 Flutter 会按
+        // 位置复用 State，切换源后会残留上一项的值。
+        key: ValueKey<String>('custom-source-settings-${_source.key}'),
+        host: host,
+        emptyHint: '该源没有提供可调整的设置',
+        onSaveError: (error) =>
+            widget.actions.showMessageForPage('设置保存失败：$error'),
+      ),
+    ];
   }
 }

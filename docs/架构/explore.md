@@ -62,3 +62,54 @@
 ## 9. 手动刷新与封面展示周期（2026-11-27）
 
 Explore Overview 与列表下拉刷新、支持“从头刷新”的瀑布流入口均复用 `_load(manualRefresh: true)`；仅请求成功后推进 `presentationScopeKey`。这只让已显示封面的 ready overlay 重播 R1，host 的 `playedIds` 和数据集 `itemScopeKey` 保持不变，因此旧卡不重播整卡入场；新 ID 首次进入视口仍走正常入场。失败、错误重试、分页、收藏/下载通知与滚回不推进展示周期。当前仅有静态代码及测试断言核对，本轮页面回归等待共享文件编译修复，设备/profile 未验。详见 [16 号计划 §26](../计划/round-01/16-计划-封面显示动效落地.md)。
+
+## 10. JS 自定义源的探索接入（2026-12-10）
+
+> 核实日期：2026-12-10。范围：`foundation/explore/providers/js_explore_provider.dart`、`comic_source/js_source/explore_declaration.dart`、`JsSourceRecord.explorePages`、`ExploreBindings.syncJsSources`。真机未验。
+
+**能力边界**：探索页现在同时消费三类 Provider —— 6 个内置源、声明式源（`DeclarativeExploreProvider`）、**JS 自定义源**（`JsExploreProvider`）。页面侧零改动：JS 源只是注册进同一个 `ExploreRegistry`，沿用「按源分 tab + 推荐/榜单/分类三页签 + 概览分区/列表续页」那套既有渲染。
+
+**契约映射**（venera JS 侧 → 本仓）：
+
+| venera `type` | 入参 | 返回 | 本仓 |
+|---|---|---|---|
+| `multiPartPage` | `null` | `[{title, comics}]` | `loadOverview` → 每 part 一个 `ExploreSection` |
+| `singlePageWithMultiPart` | `null` | `{标题: comics[]}` | 同上（按返回形态解析，不一刀切） |
+| `multiPageComicList` | 页码 / `loadNext` 令牌 | `{comics, maxPage?}` | `loadComics` + 续页 |
+| `mixed` | 页码（首页 null） | `{data: [...], maxPage?}` | 首页概览；裸列表分区「查看更多」→ 同入口 page 2 起 |
+
+**三个不变量（改这段代码时不得放宽）**：
+
+1. **索引里只存 `{title, type}`**，绝不读 `load` / `loadNext` 函数本体：读到 Dart 侧是 `_JSFunction`，`jsonEncode` 会把整个源装不上（账号能力元信息踩过同一坑）。
+2. **`explorePages` 三态**（`null` 未知 / `[]` 明确没有 / 非空已知）不可合并。`null` 时若能力位声明了 `explore` 就占位注册，首次打开补探并写回索引；写回成 `[]` 会把「解析不了」永久判成「没有」。
+3. **`explore` 是数组**，调用必须走带下标的 eval（`globalThis.__jsSource.explore[i].load.call(globalThis.__jsSource, arg)`），不能用 `JsEngineHost.callPath` 的点号拼接。
+
+**注册与失效**：冷启动在 `ExploreBindings.install()` 里同步注册（只读索引、不建引擎）；运行期导入/卸载由 `syncJsSources()` 在 `refreshContext()` 入口增量同步 —— 形态未变的 Provider **保持原实例**（`ExploreRegistry._loadForContext` 用 `identical` 判上下文变化），否则每次刷新都会把在途请求判成「账号或站点已变化」。`transformDescriptor` 的缓存键包含描述符形态，Provider 被替换（补探出真实页）后页面能看到新入口。
+
+**未接**：分区 `viewMore` 不显示「查看更多」。venera 的 `category` / `categoryComics` 已由 [100 号计划](../计划/round-01/100-计划-JS源分类页接入.md) 接入（见 §11），JS 源现在有「分类」页签。详见 [98 号计划](../计划/round-01/98-计划-JS源探索页接入.md)。
+
+## 11. JS 自定义源的分类页签（2026-12-10）
+
+> 核实日期：2026-12-10。范围：`comic_source/js_source/category_declaration.dart`、`JsCategoryDeclaration` 系列模型、`JsSourceRecord.category`、`JsExploreProvider.loadDirectory/loadComics`、`ExploreBindings.syncJsSources`。真机未验。详见 [100 号计划](../计划/round-01/100-计划-JS源分类页接入.md)。
+
+**页签怎么来的**：页面画「分类」页签只看 `descriptor.entriesOf(ExploreSectionKind.category).isNotEmpty`。`JsExploreProvider` 按 venera `category` 声明报三个入口 —— `js_category`（原生分类，`parts` 里非 search 分组）、`js_category_search`（`itemType:"search"` 分组，点开走 `search.load`）、`js_category_ranking`（`kind: ranking`，`categoryComics.ranking`）；面板按 kind 汇总所有 category 入口的目录，所以用户看到的是一个「分类」页签。**页面层一行未改**。
+
+**契约映射**（venera `category` → 本仓）：
+
+| venera | 本仓 |
+|---|---|
+| `category.parts[i]`（`fixed` / `random` / `dynamic`，`itemType: category \| search`） | `loadDirectory` 的 `ExploreCategoryGroup`；`random` 每次重新抽样，`dynamic` 用运行期条目 |
+| 条目 `{label, category, param}` | `ExploreCategoryItem.route`：`value = category`、**`optionId = param`**（借这个槽透传，Registry/页面本来就原样透传） |
+| `categoryComics.load(category, param, options, page)` | `loadComics`；`options` 按 `optionList` 组顺序编码，第一组吃用户选中、其余用默认值 |
+| `categoryComics.ranking.load(option, page)` | `js_category_ranking` 入口的 `loadComics` |
+| 返回 `{comics, maxPage}`（`maxPage: null` = 末页） | 统一对象解包；无 `maxPage` 时按「本页非空即继续」推断 |
+
+**三个不变量（同 §10 的性质，不得放宽）**：
+
+1. **安装期只读结构、不读函数、不调 `loader`**：`typeof part.loader === "function"` 只用来登记「这组是动态的」；函数值回到 Dart 会让索引 `jsonEncode` 抛错，`loader` 在安装期没有可信用户数据。
+2. **`JsSourceRecord.category` 三态**（`null` 未知 / `none` 明确没有 / 非空已知）不可合并；`unknown` 或 `needsProbe` 时由运行期补探一次并写回索引，**动态分组条目落盘清空、保留 `dynamic` 标记**。
+3. **静态解析必须跳过正则字面量**：真实源 `load` 里有带引号的正则，不跳过会让花括号配平提前收尾、整段 `optionList` 丢失（`ykmh` 实测），结果页会给源发空 args 而源里 `options[1].split()` 会直接抛错。
+
+**已知边界**：结果页选项条是单值契约，多组 `optionList` 只有第一组可切（其余组用源默认值，多选组不暴露选项条）；`ehentai` 只有 ranking 没有 parts，所以只有「榜单」页签。真机未验。
+
+

@@ -550,6 +550,8 @@ class _ReadingSettingsState extends State<ReadingSettings> {
     readerLogic.tools = false;
     readerLogic.showSettings = false;
     readerLogic.index = 1;
+    // 切模式会重建列表：首挂目标必须同步归 1，否则连续模式会打开到旧页码。
+    readerLogic.readerInitialPage = 1;
     readerLogic.pageController = PageController(initialPage: 1);
     readerLogic.clearPhotoViewControllers();
     readerLogic.update();

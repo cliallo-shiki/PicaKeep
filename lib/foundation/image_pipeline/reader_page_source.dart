@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show VoidCallback;
+
 import 'derived_image_store.dart';
 
 /// Immutable identity of the page selected by the reader.
@@ -212,6 +214,7 @@ class DeferredReaderPageSource implements ReaderPageSource {
     this.height,
     this.byteLength,
     this.onDispose,
+    this.onEvicted,
   }) : _opener = opener;
 
   @override
@@ -219,6 +222,20 @@ class DeferredReaderPageSource implements ReaderPageSource {
   final Future<File> Function(ReaderPageCancellation cancellation) _opener;
   final bool ownsFile;
   final FutureOr<void> Function()? onDispose;
+
+  /// 本页的排队项被按距离淘汰时的回调。
+  ///
+  /// 由阅读器页控件注册，用来把"淘汰"变成**静默取消**（显示占位、不显示
+  /// 重试）。本地文件 / 压缩包页源不经过请求门，留空即可。
+  ///
+  /// 可变：`createOriginalImageProvider` 在 `resolvePageSource` 返回**之后**
+  /// 才知道调用方注册的页控件句柄（那时才能把"淘汰"折成本页取消），因此
+  /// 构造后再补设一次；不存在并发写（resolve 与设置都在同一条 await 链上）。
+  ///
+  /// 排队用的 priority / distance / epochKey **不在这里**：它们在
+  /// `networkPageSource` 的 opener 闭包里直接捕获并传给 `getImageFile`，
+  /// 页源对象本身不需要持有它们。
+  VoidCallback? onEvicted;
   @override
   final bool isAuthoritativeOriginal;
   @override

@@ -33,6 +33,7 @@ import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/foundation/reader_image_quality.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart';
 import 'package:picakeep/pages/reader/comic_reading_page.dart' as reader;
+import 'package:picakeep/tools/translations.dart';
 
 import 'support/image_disk_quota_fixture.dart';
 
@@ -179,6 +180,56 @@ class _TrackingPageController extends PageController {
   }
 }
 
+/// 首次 resolve 后**挂起**，直到测试放行才以取消错误结束的 provider。
+///
+/// 用来精确制造"取消先发生、失败回调后到"的真实顺序：`Image` 的
+/// `errorBuilder` 只有在 error 真的到达之后才会执行，所以取消必须发生在
+/// 这个窗口里，才能验证"取消不是失败"的静默契约。
+class _CancelThenFailProvider
+    extends ImageProvider<_CancelThenFailProvider> {
+  _CancelThenFailProvider(this.release);
+
+  final Completer<void> release;
+
+  @override
+  Future<_CancelThenFailProvider> obtainKey(ImageConfiguration configuration) =>
+      Future<_CancelThenFailProvider>.value(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+      _CancelThenFailProvider key, ImageDecoderCallback decode) {
+    return MultiFrameImageStreamCompleter(
+      codec: () async {
+        await release.future;
+        // 与 `DioExceptionType.cancel` 同族的取消哨兵：终态、不自动重试。
+        throw StateError('Image load aborted');
+      }(),
+      scale: 1.0,
+      debugLabel: 'cancel-then-fail',
+    );
+  }
+}
+
+/// 立即以终态错误结束的 provider：用来证明"真实失败仍然显示重试"。
+class _AlwaysFailingProvider extends ImageProvider<_AlwaysFailingProvider> {
+  @override
+  Future<_AlwaysFailingProvider> obtainKey(
+          ImageConfiguration configuration) =>
+      Future<_AlwaysFailingProvider>.value(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+      _AlwaysFailingProvider key, ImageDecoderCallback decode) {
+    return MultiFrameImageStreamCompleter(
+      codec: Future<ui.Codec>.error(
+          StateError('deterministic terminal failure'),
+          StackTrace.current),
+      scale: 1.0,
+      debugLabel: 'always-failing',
+    );
+  }
+}
+
 class _ScrubReadingData extends ReadingData {
   _ScrubReadingData(this.root, this.fixtureId, this.pages, this.type,
       {this.chapters = 1}) {
@@ -199,6 +250,13 @@ class _ScrubReadingData extends ReadingData {
 
   final workByPage = <(int, int), _PageWork>{};
   final decodeGates = <int, Completer<void>>{};
+
+  /// 每次 `createOriginalImageProvider` 都按 **1-based** 页号追加一次。
+  ///
+  /// `workByPage` 用 `putIfAbsent` 只保留首次，看不到"同一窗口被重新登记"；
+  /// 95 的用例靠这张追加表区分「provider 是否被创建」与「被创建了几次」——
+  /// 预载窗口的登记与清理都只能通过"是否重新创建"观察。
+  final createdPages = <int>[];
 
   /// 已发起、但还没有收敛结局（出图或报错）的加载，1-based 页号。
   ///
@@ -223,12 +281,28 @@ class _ScrubReadingData extends ReadingData {
 
   @override
   ImageProvider createOriginalImageProvider(int ep, int page, String url,
-      {StreamImageAbortSignal? abortSignal}) {
+      {StreamImageAbortSignal? abortSignal,
+      int priority = 0,
+      int distance = 0,
+      String? epochKey,
+      VoidCallback? onEvicted}) {
+    createdPages.add(page + 1);
+    // 96：把排队优先级/距离/纪元键与"淘汰即静默取消"原样交给生产实现，
+    // 夹具只观察页号；新参数带默认值，旧用例不传也不会改变行为。
+    readerPriorityCalls.add((page: page, priority: priority, distance: distance));
     final original = super.createOriginalImageProvider(ep, page, url,
-        abortSignal: abortSignal) as OriginalReaderImageProvider;
+        abortSignal: abortSignal,
+        priority: priority,
+        distance: distance,
+        epochKey: epochKey,
+        onEvicted: onEvicted) as OriginalReaderImageProvider;
     final work = workByPage.putIfAbsent((ep, page), () => _PageWork(original));
     return _ObservedOriginalProvider(original, work, decodeGates[page]);
   }
+
+  /// 96：生产代码每次创建 provider 时带来的排队参数（0-based 页号）。
+  final readerPriorityCalls =
+      <({int page, int priority, int distance})>[];
 
   List<String> get urls => List.generate(pages, (i) => '$i');
 
@@ -302,13 +376,19 @@ void main() {
   late ComicReadingPageLogic logic;
   var logicDisposed = false;
 
+  /// 本用例是否真的通过 [mount] 建过阅读器。未 mount 的用例（96 的 V0
+  /// 直接 pump 单个页控件）在 tearDown 里没有 logic 可清理。
+  var mountedReader = false;
+
   setUpAll(() async {
     taskRoot = await Directory.systemTemp.createTemp('reader-scrub-06-');
     App.dataPath = taskRoot.path;
     App.cachePath = '${taskRoot.path}/cache';
     await Directory(App.cachePath).create(recursive: true);
     quota = installTaskDiskQuota(() => [App.cachePath]);
-    for (var page = 0; page < 12; page++) {
+    // 95 的用例 A/C 需要第 50 页量级的目标页，故预制 64 页；前 12 页的
+    // 键与高度不变，既有 21 项用例拿到的仍是同一批真实 PNG。
+    for (var page = 0; page < 64; page++) {
       final height = _pngHeight(page);
       pngByHeight[height] = img.encodePng(img.Image(width: 40, height: height)
         ..clear(img.ColorRgb8(20 + page * 8, 90, 200 - page * 6)));
@@ -346,7 +426,9 @@ void main() {
     TapController.lastScrollTime = DateTime(2023);
   });
   void disposeLogic() {
-    if (logicDisposed) return;
+    // 不是每个用例都 mount 过阅读器（96 的 V0 直接 pump 单个页控件），
+    // 所以未初始化时直接视为"无事可做"，避免 tearDown 抛 LateInitializationError。
+    if (logicDisposed || !mountedReader) return;
     logicDisposed = true;
     logic.abortActiveImageLoads();
     logic.restoreReaderCacheLimits();
@@ -361,6 +443,7 @@ void main() {
 
   tearDown(() {
     disposeLogic();
+    mountedReader = false;
     appdata.settings = savedSettings;
     appdata.implicitData = savedImplicit;
     appdata.pixivReaderPageMode = savedPixiv;
@@ -555,11 +638,16 @@ void main() {
     int pages = 8,
     int chapters = 1,
     int initialChapter = 1,
+    // 打开时的目标页码（1-based）与 mount 结束时必须等到像素的页。默认值保持
+    // 既有 21 项用例的行为完全不变。
+    int initialPage = 1,
+    int settlePage = 1,
     Size viewportSize = const Size(720, 900),
     PageController? controller,
     ComicType type = ComicType.jm,
   }) async {
     logicDisposed = false;
+    mountedReader = true;
     appdata.settings[9] = mode;
     appdata.implicitData[1] = firstSingle ? '1' : '0';
     data = _ScrubReadingData(taskRoot, 'scrub-${fixtureSerial++}', pages, type,
@@ -569,7 +657,7 @@ void main() {
         await data.fileFor(index).writeAsBytes(pngByHeight[_pngHeight(index)]!);
       }
     });
-    page = ComicReadingPage(data, 1, initialChapter);
+    page = ComicReadingPage(data, initialPage, initialChapter);
     logic = StateController.find<ComicReadingPageLogic>();
     if (controller != null) {
       logic.pageController.dispose();
@@ -632,7 +720,7 @@ void main() {
     // 打开工具栏会启动 150ms 的 SlideTransition。这里不能 pumpAndSettle：
     // 页内加载态有自己的 CircularProgressIndicator，无限动画会让 settle 挂死。
     // 用有界 pump 推进动画，再用真实解码循环等像素就绪。
-    await settlePixels(tester, 1);
+    await settlePixels(tester, settlePage);
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 16));
     }
@@ -1319,4 +1407,212 @@ void main() {
       await tester.pump();
     }
   });
+
+  // ---- 95 计划（P0-1 / P0-2 / P0-3）-------------------------------------
+  //
+  // 三个用例都要求 `settings[28] = '2'` 真的开出预载窗口。注意本文件只用
+  // `runAsync` 推进真实 IO：不调 runAsync 的 `pump` 里，预载的加载不可能
+  // 收敛，因此"已提交但未收敛"既等于"登记仍在表里"，也让后续断言可复跑。
+
+  testWidgets('连续模式：带历史进度打开时首挂直接落在目标项，不构建第 1 页', (tester) async {
+    // P0-1（G1）。本用例刻意不走 comic_reading_page 里"首挂后用 microtask
+    // 追 initialPage"的兜底，整个树由 buildComicView 直接搭出，所以"首帧
+    // 不构建第 1 页"只可能来自 initialScrollIndex 本身。
+    appdata.settings[28] = '2';
+    await mount(tester,
+        mode: '4',
+        pages: 60,
+        chapters: 2,
+        initialPage: 50,
+        settlePage: 50);
+    expect(logic.readingMethod, ReadingMethod.topToBottomContinuously);
+    expect(logic.readerInitialPage, 50, reason: '字段存 1-based 目标页码，不做 -1');
+    expect(logic.index, 50);
+
+    final created = data.createdPages;
+    expect(created, contains(50), reason: '目标页必须由首挂构建，且已真的出像素');
+    expect(created, isNot(contains(1)),
+        reason: '连续模式首挂不得先构建第 1 页（这正是"从第 1 页开始请求"的来源）；'
+            '实际创建过的页：$created');
+    expect(created.where((page) => page <= 30), isEmpty,
+        reason: '首挂只应铺开目标项附近的视口邻项，不能从列表头一路铺过来；'
+            '实际创建过的页：$created');
+
+    // 换章会重建列表：首挂目标必须同步归 1，否则新章节会打开到旧页码。
+    logic.jumpToNextChapter();
+    expect(logic.readerInitialPage, 1,
+        reason: '换章/刷新/切模式都必须把首挂目标同步归 1');
+  });
+
+  testWidgets('拖条连续 move：静止后只提交一个 count 窗口，不沿经过的页累积', (tester) async {
+    // P0-2（G2）。拖条的连续 onChanged 每个 move 都写一次 index；若每次都
+    // 追加后向窗口，经过的 2..9 页会全部进入 8 连接 FIFO。防抖后只保留
+    // 最后一份窗口，且到期时**直接提交**——静止后没有下一帧，post-frame
+    // 永远不会执行（旧实现的红就在这里）。
+    appdata.settings[28] = '2';
+    await mount(tester, mode: '1', pages: 12);
+    expect(logic.readingMethod, ReadingMethod.leftToRight);
+
+    for (var page = 1; page <= 10; page++) {
+      logic.scrubToPage(page);
+      expect(logic.index, page, reason: '每个 move 仍必须立即定位到第 $page 页');
+    }
+
+    // 关键前提：先跑一帧把可见页 10 建出来，再以一次真实的 move 结束拖动。
+    // 此后用例再也不跑帧——静止的阅读器不会自己产生下一帧，所以"提交"只能
+    // 由防抖计时器自己完成；只靠 post-frame 的实现在这里必然一个窗口都提交
+    // 不了（这正是本次修复要消除的"静止时不提交"）。
+    await tester.pump();
+    expect(logic.index, 10);
+    final beforeLastMove = data.createdPages.length;
+    logic.scrubToPage(11);
+    expect(logic.index, 11);
+    final lastMoveBaseline = data.createdPages.length;
+    expect(lastMoveBaseline, beforeLastMove,
+        reason: '最后一次 move 不得在调用内同步创建 provider（否则不构成静止提交）');
+
+    // 用一条真实计时器把假时钟推进（`pump` 只在 Zone 里还存在计时器时才真的
+    // 花费时间），期间**没有任何帧**。该计时器只属于本用例的时钟推进手段。
+    final clockTick = Timer(const Duration(milliseconds: 400), () {});
+    try {
+      await tester.pump(const Duration(milliseconds: 160));
+    } finally {
+      clockTick.cancel();
+    }
+    expect(logic.index, 11);
+    final created = data.createdPages.sublist(lastMoveBaseline);
+    final preload = List<int>.of(
+        created.where((page) => page != logic.index))
+      ..sort();
+    // 预载窗口只包含 11（第 12 页不存在：本 fixture 只有 12 页），因此这里
+    // 断言的"恰好 2"是计划里的窗口大小；窗口被页长截断时按实际可达页断言。
+    final expectedPreload = [
+      for (var page = logic.index + 1; page <= logic.index + 2; page++)
+        if (page <= 12) page
+    ];
+    expect(preload, isNotEmpty, reason: 'A 静止后窗口必须提交（不能是 0）。实际：$created');
+    expect(preload, expectedPreload,
+        reason: 'A count=2：静止后只允许提交当前页之后的窗口，且不能沿路径累积。'
+            '本次新增创建：$created，逻辑页码 ${logic.index}');
+
+    // 再跑一帧：窗口不得被重复创建或继续累积。
+    await tester.pump(const Duration(milliseconds: 200));
+    final after = data.createdPages.sublist(lastMoveBaseline);
+    final preloadAfter = List<int>.of(
+        after.where((page) => page != logic.index))
+      ..sort();
+    expect(preloadAfter, expectedPreload,
+        reason: 'B 再跑一帧也不得重复创建或累积窗口。实际：$after');
+  });
+
+  testWidgets('预载窗口离开再回来必须重新登记：旧窗口登记已被清理', (tester) async {
+    // P0-3（G3）。登记表 `_originalPreloads` 是私有实现细节，不能直接读；
+    // 这里用它唯一可观察的行为等价物：旧 key 若仍在表里，回到同一窗口会被
+    // containsKey 跳过、不再创建 provider；只有旧 key 真被移除，同一窗口
+    // 才会重新创建（detach 只摘监听，不取消传输）。
+    appdata.settings[28] = '2';
+    await mount(tester, mode: '1', pages: 60);
+    expect(logic.readingMethod, ReadingMethod.leftToRight);
+    int creations(int page) =>
+        data.createdPages.where((created) => created == page).length;
+
+    logic.scrubToPage(10);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(logic.index, 10);
+    // 先证明旧登记确实建立且此刻仍挂着，否则后面是空表假绿。
+    expect(creations(11), 1, reason: '第 10 页之后的后向窗口（11、12）必须提交');
+    expect(creations(12), 1);
+    final page11 = data.workByPage[(logic.order, 10)];
+    expect(page11, isNotNull, reason: '第 11 页的预载 provider 必须已创建');
+    expect(page11!.loads, greaterThan(0), reason: '预载必须真的发起加载');
+    expect(page11.loads, greaterThan(page11.settled),
+        reason: '加载仍在进行中，所以登记不可能已经自行摘除（否则后面是空表假绿）');
+
+    logic.scrubToPage(50);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(logic.index, 50);
+    expect(creations(51), 1, reason: '新窗口（51、52）必须提交');
+    expect(creations(52), 1);
+
+    logic.scrubToPage(10);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(logic.index, 10);
+    expect(creations(11), 2,
+        reason: '回到同一窗口必须重新登记；仍为 1 说明旧 key 还留在登记表里没被清理');
+    expect(creations(12), 2);
+  });
+
+  // ---- 96 计划：取消静默化（V0，硬门槛）--------------------------------
+  //
+  // 契约：**取消不是失败**。被取消 / 被按距离淘汰的页必须回落到与加载中
+  // 同款的占位，绝不出现「图片暂时无法打开，请重试」+ 重试按钮；真实失败
+  // 仍然要显示重试（否则等于把错误吞掉）。
+  //
+  // 这里用真实的 `ReaderOriginalPageImage`，只把 `loadProvider` 换成一个
+  // "永远不出图"的 provider，让页面稳定停在加载中，再对它执行取消。
+
+testWidgets('V0 取消后失败到达：显示占位、不显示重试', (tester) async {
+    final routeAbort = StreamImageAbortSignal();
+    final releaseFail = Completer<void>();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: reader.ReaderOriginalPageImage(
+        resourceKey: 'v0-resource',
+        abortSignal: routeAbort,
+        loadProvider: (abort) => _CancelThenFailProvider(releaseFail),
+      )),
+    ));
+    // provider 在 `_start` 里同步安装，但首帧 `_configuration` 仍为 null，
+    // 要等 `didChangeDependencies` 才会真正 resolve；多跑两帧 + 一个事件轮，
+    // 保证已进入"加载中"而不是停在未开始状态。
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('重试'.tl), findsNothing, reason: '取消前不得处于失败态');
+
+    // **先取消**：模拟本页被按距离淘汰。此时失败回调尚未到达。
+    final state = tester.state(find.byType(reader.ReaderOriginalPageImage));
+    expect(state, isA<reader.ReaderPageAbortHandle>(),
+        reason: '页控件 State 必须实现 ReaderPageAbortHandle（淘汰链依赖它）');
+    (state as reader.ReaderPageAbortHandle).cancelPage();
+    await tester.pump();
+
+    // 再让失败回调到达——这正是旧实现把它渲染成「加载失败 + 重试」的时刻。
+    releaseFail.complete();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+
+    expect(find.text('重试'.tl), findsNothing,
+        reason: '取消不是失败：不得出现重试按钮');
+    expect(find.text('图片暂时无法打开，请重试'.tl), findsNothing,
+        reason: '取消不是失败：不得出现失败文案');
+    expect(find.byType(CircularProgressIndicator), findsWidgets,
+        reason: '取消后必须回落到与加载中同款的占位（不是永久空白）');
+    expect(routeAbort.isAborted, isFalse,
+        reason: '单页取消只动本页专职信号，不能波及共享路由信号');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('V0b 真实失败仍显示重试（取消静默化没有吞掉错误）', (tester) async {
+    final routeAbort = StreamImageAbortSignal();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: reader.ReaderOriginalPageImage(
+        resourceKey: 'v0b-resource',
+        abortSignal: routeAbort,
+        // 终态错误（不会被自动重试）→ 必须进入失败态。
+        loadProvider: (abort) => _AlwaysFailingProvider(),
+      )),
+    ));
+    for (var i = 0; i < 8; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    }
+    expect(find.text('重试'.tl), findsWidgets,
+        reason: '真实失败不能被"取消静默化"洗成占位');
+  });
 }
+

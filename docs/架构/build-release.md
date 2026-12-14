@@ -22,6 +22,9 @@
 ## 3. 构建模式与命令
 
 - 本地开发 / AI：只允许 debug/profile（`flutter build windows --debug`、`flutter build linux --debug`、`flutter build apk --debug`）。
+- **profile 与 release 同签名（2026-12-10 起）**：`android/app/build.gradle.kts` 的 `buildTypes` 内给 `profile` 绑定了 `signingConfigs.release`（有 `key.properties` 时）。目的：设备上装的 release 包（`CN=cliallo-shiki`）可被 profile 包**直接 `install -r` 覆盖**，保留用户数据、避免卸载（项目规范禁止卸载）。默认的 `CN=Android Debug` 会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
+  - 必须写在 `android { buildTypes { getByName("profile") { … } } }` 内：Flutter 插件在 **apply 阶段**就 `create("profile") { initWith(debug) }`，`android{}` 时它已存在；写在 `gradle.projectsEvaluated{}` 里**拿不到**、会静默保留 debug 签名（实测）。
+  - 影响面：仅 app 模块的 profile 产物签名，不改 release、不改 debug、不改 plugin 子项目。
 - CI / 发布者：`flutter build linux --release`、`flutter build windows --release`、`flutter build apk --release --target-platform android-arm64`（非 split 单 ABI，避免 versionCode +2000）。
 
 ## 4. 打包

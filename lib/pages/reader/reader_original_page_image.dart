@@ -1,5 +1,22 @@
 part of pica_reader;
 
+/// 页控件对外暴露的取消句柄：请求门淘汰本页排队项时经它静默取消。
+///
+/// 只在**取消**时使用（显示占位、不显示重试）；`dispose` 与换章仍走各自的
+/// `abortSignal` 语义，两者互不替代。
+abstract interface class ReaderPageAbortHandle {
+  /// 立即让本页进入取消态：中止本页传输并回落到加载占位。
+  void cancelPage();
+}
+
+/// 按 resourceKey 登记的页控件取消句柄表。
+///
+/// 每次 `buildComicView` 换一张新表：旧页的迟到回调持有旧表，不会误取消
+/// 新建的同名页。只有阅读器视图（`image_view.dart`）会构造它。
+class ReaderPageAbortRegistry {
+  final Map<String, ReaderPageAbortHandle> current = {};
+}
+
 /// Original full-size SDK ImageProvider/ImageCache display. The file provider
 /// uses ImmutableBuffer.fromFilePath; this renderer adds no display admission,
 /// raster materialization, target decode size, or alternate image cache.
@@ -9,6 +26,7 @@ class ReaderOriginalPageImage extends StatefulWidget {
     required this.resourceKey,
     required this.loadProvider,
     this.abortSignal,
+    this.pageAbortHandle,
     this.onInvalidate,
     this.controller,
     this.continuousWidth,
@@ -24,6 +42,9 @@ class ReaderOriginalPageImage extends StatefulWidget {
   final String resourceKey;
   final FutureOr<ImageProvider> Function(StreamImageAbortSignal) loadProvider;
   final StreamImageAbortSignal? abortSignal;
+
+  /// 本页的取消句柄登记表；选中淘汰路径需要时用它把"淘汰"变成静默取消。
+  final ReaderPageAbortRegistry? pageAbortHandle;
   final Future<void> Function()? onInvalidate;
   final PhotoViewController? controller;
   final double? continuousWidth;
@@ -40,8 +61,13 @@ class ReaderOriginalPageImage extends StatefulWidget {
       _ReaderOriginalPageImageState();
 }
 
-class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
+class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage>
+    implements ReaderPageAbortHandle {
   late StreamImageAbortSignal _abort;
+  // 专职信号：只用于「本页被淘汰 / 单页取消」。路由级取消仍走外部
+  // `widget.abortSignal`（`_abort` 指向它的语义不变），因此两者互不覆盖：
+  // 淘汰一页不能取消整条路由，关掉路由也不能让别的页以为自己是本轮取消。
+  final _pageAbort = StreamImageAbortSignal();
   ImageProvider? _provider;
   ImageStream? _stream;
   ImageStreamListener? _listener;
@@ -114,14 +140,44 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
   void initState() {
     super.initState();
     _abort = widget.abortSignal ?? StreamImageAbortSignal();
+    widget.pageAbortHandle?.current[widget.resourceKey] = this;
     _size = widget.sizeHint;
     unawaited(_start());
   }
 
   bool _current(int generation) => mounted && generation == _generation;
 
-  /// 安装本次 [generation] 的 provider 并立即开始观察它的图像流。
+  /// 本页是否处于「取消」而不是「失败」。
   ///
+  /// 两个来源：外部路由信号（关页/换章）与专职 [_pageAbort]（本页被淘汰）。
+  /// 取消是**静默**的：不写 `_error`、不显示重试，页面回落到与加载中同款的
+  /// 占位（见 [_failed] 与 `errorBuilder`）。
+  bool get _cancelled =>
+      _pageAbort.isAborted || (widget.abortSignal?.isAborted ?? false);
+
+  /// 本页是否**没有外部上游**（`_abort` 因此指向本页自己创建的那个信号）。
+  ///
+  /// dispose / 换 widget 时只有这时 abort 它才安全；有外部上游时 abort 会
+  /// 波及共享该 signal 的其他页。
+  bool get _ownsAbortSignal => widget.abortSignal == null;
+
+  /// 立即使本页进入取消态：先 abort 本页信号，再清掉 provider 让 build
+  /// 立刻回落到占位。**不写 `_error`**（取消不是失败）。
+  ///
+  /// 只由「本页被淘汰」这条路径调用；dispose 与换章仍走原有 `_abort`
+  /// 语义（见 [dispose]），不在这里扩大取消范围。
+  ///
+  /// **故意不清 `_provider`、也不 detach**：清掉 provider 就再也不会收到
+  /// 底层那条失败回调，[errorBuilder] 与 [_failed] 的取消判定也就永远走不到，
+  /// "取消静默化"会变成"看起来对但从未被执行"。保留监听让真实失败照常到达，
+  /// 由 [_failed] 判 `_cancelled` 后清 provider 并回落到占位。
+  @override
+  void cancelPage() {
+    if (_pageAbort.isAborted) return;
+    _pageAbort.abort();
+  }
+
+  /// 安装本次 [generation] 的 provider 并立即开始观察它的图像流。  ///
   /// 同步与异步工厂都走这里，唯一区别是异步分支先等了一个真正的 Future。
   /// 已被新 scope 取代的迟到结果绝不能写进控件树，因此 generation 守卫必须
   /// 在写任何状态之前执行。
@@ -283,6 +339,18 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
     final snapshot = _attemptSnapshot(error: error);
     final reasonHint = (_observation?.factsFor(error))?.reasonHint;
     final delay = readerImageRetryDelay(error, _attempt + 1);
+    // 取消不是失败：cancel 类错误在 `readerImageRetryDelay` 里返回 null，
+    // 若不在这里分流，就会落到下面的终态分支 → 显示「加载失败 + 重试」。
+    // 正确做法是清掉 provider，让 build 回落到占位：**不能**只 return，
+    // 否则 `_provider` 非空且 `_error` 为空，`Image` 会复读同一条 error 流，
+    // 每帧重复进入这里，页面既不是占位也不是重试按钮，而是永久空白。
+    if (delay == null && _cancelled) {
+      _provider = null;
+      _error = null;
+      _retrying = false;
+      if (mounted) setState(() {});
+      return;
+    }
     if (delay != null && !_abort.isAborted) {
       // Nonterminal: keep the page out of the error state and retry in the
       // reader layer, which owns the classified backoff (2/4/8s). The page
@@ -356,6 +424,8 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
     if (oldWidget.resourceKey != widget.resourceKey ||
         oldWidget.abortSignal != widget.abortSignal) {
       _detach();
+      // 判据与 dispose 相同：只有「旧 widget 无外部上游」时 _abort 才是本页
+      // 自己创建的那个对象，abort 它不会波及共享同一 signal 的其他页。
       if (oldWidget.abortSignal == null) _abort.abort();
       _abort = widget.abortSignal ?? StreamImageAbortSignal();
       _size = widget.sizeHint;
@@ -457,7 +527,9 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
                 event == null ? child : _pending(background, event),
             errorBuilder: (_, error, stack) {
               _failed(error, stack, generation);
-              return _failure(background);
+              // 取消（本页被淘汰 / 路由关闭）不是失败：显示与加载中同款的
+              // 占位，绝不显示重试按钮。
+              return _cancelled ? _pending(background) : _failure(background);
             });
       }
       final dynamic initial = size == null
@@ -487,7 +559,7 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
               loadingBuilder: (_, event) => _pending(background, event),
               errorBuilder: (_, error, stack, legacyRetry) {
                 _failed(error, stack, generation);
-                return _failure(background);
+                return _cancelled ? _pending(background) : _failure(background);
               }));
     });
   }
@@ -498,8 +570,20 @@ class _ReaderOriginalPageImageState extends State<ReaderOriginalPageImage> {
     _detach();
     // SDK cache/precache consumers share the route abort, so recycling one page
     // must not cancel the next consumer of that cached full-size image.
-    if (widget.abortSignal == null) _abort.abort();
+    //
+    // P0-3：判据是「本页是否无外部上游」（[_ownsAbortSignal]），而不是
+    // 「本次调用是否由淘汰触发」——[cancelPage] 的取消走专职 [_pageAbort]，
+    // 与这里的 `_abort` 无关；因此淘汰页不会误伤共享路由信号的其他页，
+    // 而滚出视口被回收的页也照旧按原语义收敛自己的加载。
+    if (_ownsAbortSignal) _abort.abort();
     _diagnostics?.close();
     super.dispose();
   }
 }
+
+
+
+
+
+
+

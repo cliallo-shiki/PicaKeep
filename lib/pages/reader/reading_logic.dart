@@ -56,14 +56,176 @@ class ComicReadingPageLogic extends StateController {
 
   final _originalPreloads = <String, VoidCallback>{};
 
+  /// 拖条连续 move 期间窗口提交的合并窗口。只作用于 [scrubToPage] 专路。
+  static const _preloadWindowDebounce = Duration(milliseconds: 150);
+
+  Timer? _preloadWindowTimer;
+
+  /// 只在 [scrubToPage] 的方法体内为真：让 `set index` 改用防抖提交。
+  bool _scrubPreloadDebounce = false;
+
+  /// 后向预载窗口的页数，即 `settings[28]`（默认 `'2'`）。0 表示关掉窗口。
+  int get _originalPreloadCount =>
+      math.max(0, int.tryParse(appdata.settings[28]) ?? 0);
+
+  /// 当前阅读纪元的序号。**每一条切章/刷新入口都要自增**，否则"同一章再次
+  /// 进入"与"上一次进入"会共用同一个 `epochKey`，旧请求会被当成新请求复用。
+  ///
+  /// 挂在 `jumpToNextChapter` / `jumpToChapter` / `jumpToLastChapter` /
+  /// `refresh_` 上；`reload()` 全库无调用点是死代码，故意不挂。
+  int _orderEpoch = 0;
+
+  /// 上一次生效的纪元键，切章时用它丢掉旧章全部传输。
+  String? _lastReaderEpochKey;
+
+  /// 当前阅读纪元键：`sourceKey|downloadId|id|ep|orderEpoch`。
+  ///
+  /// 故意**不含 URL**：同一页的直链会随签名刷新，但"这是哪一章的哪一组请求"
+  /// 不变，把 URL 串进来只会让切章清理对不上旧键。
+  String get readerEpochKey =>
+      '${data.sourceKey}|${data.downloadId}|${data.id}|$order|$_orderEpoch';
+
+  /// 切章/刷新前调用：丢弃旧纪元的所有传输，再推进纪元序号。
+  ///
+  /// **必须在改 `order` 之前调用**，否则新键已经生效、旧键找不回来。
+  /// 页控件侧的取消仍由各自 `abortSignal` 的既有语义负责（换章会重建视图，
+  /// 旧页自然 dispose）；这里只管传输层，且**不** `_inFlight.remove`，
+  /// 原因见 `OnlineImageManager.dropReaderEpoch`。
+  void _rotateReaderEpoch() {
+    final previous = _lastReaderEpochKey;
+    if (previous != null) {
+      OnlineImageManager.instance.dropReaderEpoch(previous);
+    }
+    _orderEpoch++;
+    _lastReaderEpochKey = readerEpochKey;
+    _cancelReaderFocusTimer();
+    _publishedReaderFocusKey = null;
+    _publishedReaderFocusPage = null;
+  }
+
+  /// 焦点通知的独立防抖计时器。
+  ///
+  /// **故意不与 `_preloadWindowTimer` 共用**：预载窗口每次 `set index` 都会
+  /// 重置它，若共用，滚动手势一快就会把焦点通知一直往后推，门的距离始终按
+  /// 旧页算 → 按距离淘汰可能踢掉用户正想看的那页。
+  Timer? _readerFocusTimer;
+
+  /// 滚动状态监听：由「滚动中」变「静止」时立即补发一次焦点通知。
+  ///
+  /// 持续滚动时 [reading_logic.dart] 的防抖会被反复重置（正确），但松手后若
+  /// 不再补发，焦点会停在旧页上，距离全按旧页算。
+  ValueNotifier<bool>? _readerScrollState;
+
+  void Function()? _readerScrollStateListener;
+
+  String? _publishedReaderFocusKey;
+  int? _publishedReaderFocusPage;
+
+  /// 最近一次观测到的焦点页（1-based），由滚动回调与翻页回调共同维护。
+  int? _latestReaderFocusPage;
+
+  /// 把观测到的最新焦点页**立即**发给门（无变化不重复发）。
+  ///
+  /// [pageIndex] 为 **1-based** 页码。连续滚动时每一项位置变化都会走这里：
+  /// 距离必须跟着页走，否则按距离淘汰可能踢掉用户正在看的那一页。
+  ///
+  /// 这里**故意不排 Timer**：焦点通知常在最后几帧触发，多留一个挂起计时器
+  /// 就是一条"退出后仍有人在工作"的失败（widget 测试直接判错）；停稳补发
+  /// 已由 `_bindReaderScrollState` 的 真→假 回调覆盖。
+  void _publishReaderFocus(int pageIndex) {
+    if (pageIndex <= 0) return;
+    _latestReaderFocusPage = pageIndex;
+    _sendReaderFocus(pageIndex - 1);
+  }
+
+  void _sendReaderFocus(int page) {
+    if (page < 0) return;
+    final key = readerEpochKey;
+    if (_publishedReaderFocusKey == key && _publishedReaderFocusPage == page) {
+      return;
+    }
+    _publishedReaderFocusKey = key;
+    _publishedReaderFocusPage = page;
+    OnlineImageManager.instance.setReaderFocus(key, page);
+  }
+
+  void _cancelReaderFocusTimer() {
+    _readerFocusTimer?.cancel();
+    _readerFocusTimer = null;
+  }
+
+  /// 翻页/双页模式的公开焦点入口：页码 **1-based**，翻页到位即立即发出。
+  ///
+  /// 只通知请求门重算距离，不改 `index`、不排预载窗口，因此可以安全地在
+  /// `onPageChanged` 里紧跟 `index` 赋值之后调用。
+  void publishReaderFocus(int pageIndex) => _publishReaderFocus(pageIndex);
+
+  /// 绑定连续模式的滚动状态变化：真→假（停稳）时立即补发焦点。
+  void _bindReaderScrollState() {
+    final position =
+        scrollController.hasClients ? scrollController.position : null;
+    final notifier = position?.isScrollingNotifier;
+    if (notifier == null || identical(_readerScrollState, notifier)) return;
+    _unbindReaderScrollState();
+    _readerScrollState = notifier;
+    void listener() {
+      if (notifier.value) return;
+      // 停稳补发：无视"同页已发过"的去重，再发一次是幂等的（门内部按页号
+      // 重算距离），但能保证最后一次可见项变化即使被丢弃也已收敛。
+      final latest = _latestReaderFocusPage;
+      if (latest == null) return;
+      _publishedReaderFocusPage = null;
+      _sendReaderFocus(latest - 1);
+    }
+
+    _readerScrollStateListener = listener;
+    notifier.addListener(listener);
+  }
+
+  void _unbindReaderScrollState() {
+    final notifier = _readerScrollState;
+    final listener = _readerScrollStateListener;
+    if (notifier != null && listener != null) {
+      notifier.removeListener(listener);
+    }
+    _readerScrollState = null;
+    _readerScrollStateListener = null;
+  }
+
   /// Primes the following pages after a page turn. Runs post-frame so the
   /// viewport is laid out and its image configuration is available.
-  void _scheduleOriginalPreloadWindow() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+  ///
+  /// [debounce] 只由拖条期间的 `set index` 打开：每个 move 都会写一次 index，
+  /// 后向窗口若每次追加，会把"经过的页"全排进 8 连接 FIFO 且旧登记永不清理。
+  /// 防抖到期时**直接提交**，不再套 post-frame——松手静止后不会再有下一帧，
+  /// post-frame 回调会一直挂着不执行。定位本身仍由每个 move 立即执行。
+  ///
+  /// 窗口页数为 0 时不排计时器：那种提交既不会创建 provider，也没有登记要
+  /// 清理，排一个 150ms 的计时器只是留下一个没人消费的挂起 Timer（阅读器
+  /// 在防抖窗口内退出时尤其明显）。此时退回原来的 post-frame 路径，
+  /// 可观察结果完全相同。
+  void _scheduleOriginalPreloadWindow({bool debounce = false}) {
+    if (!debounce || _originalPreloadCount <= 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (readerViewportKey.currentContext == null) return;
+        _precacheOriginalWindow(
+            data, order, List<String>.unmodifiable(urls), index - 1);
+      });
+      return;
+    }
+    _preloadWindowTimer?.cancel();
+    _preloadWindowTimer = Timer(_preloadWindowDebounce, () {
+      _preloadWindowTimer = null;
       if (readerViewportKey.currentContext == null) return;
       _precacheOriginalWindow(
           data, order, List<String>.unmodifiable(urls), index - 1);
     });
+  }
+
+  /// 取消尚未到点的窗口提交。dispose 与 abort 都要调：abort 可能早于 dispose。
+  void _cancelOriginalPreloadWindow() {
+    _preloadWindowTimer?.cancel();
+    _preloadWindowTimer = null;
   }
 
   void _clearOriginalPreloads() {
@@ -81,15 +243,35 @@ class ComicReadingPageLogic extends StateController {
     // unconditional +3 full-resolution decodes on every scroll. Reinstating the
     // bonus needs a real cross-source busy/idle observation (in-flight decodes,
     // transfer pressure); until such a signal exists, the window stays at base.
-    final count = math.max(0, int.tryParse(appdata.settings[28]) ?? 0);
+    final count = _originalPreloadCount;
+    final windowPages = <int>[];
+    final windowKeys = <String>{};
     for (var page = math.max(0, current + 1);
         page < pages.length && page <= current + count;
         page++) {
+      windowPages.add(page);
+      windowKeys.add(_readerResourceKey(source, episode, page, pages[page]));
+    }
+    // 先摘掉不属于新窗口的旧登记：拖条跳远之后旧窗口若一直留着，
+    // 登记表会随经过的路径无限增长，而这些页的传输优先级早已过期。
+    // 必须 toList() 再遍历调用——detach 会就地改写这张表。
+    for (final staleKey in _originalPreloads.keys
+        .where((key) => !windowKeys.contains(key))
+        .toList()) {
+      // detach 只摘监听、不取消底层传输：可见页仍持有自己的 listener。
+      _originalPreloads[staleKey]?.call();
+    }
+    for (final page in windowPages) {
       final key = _readerResourceKey(source, episode, page, pages[page]);
       if (_originalPreloads.containsKey(key)) continue;
+      // 预载页的优先级是"窗口内预载"（1），距离是它到当前页的真实页数差；
+      // 这两个值是门的排序依据，不能用可见页的 0/0 代替。
       final provider = source.createOriginalImageProvider(
           episode, page, pages[page],
-          abortSignal: imageAbortSignal);
+          abortSignal: imageAbortSignal,
+          priority: 1,
+          distance: page - current,
+          epochKey: readerEpochKey);
       _startOriginalPreload(key, provider);
     }
   }
@@ -143,6 +325,9 @@ class ComicReadingPageLogic extends StateController {
 
   @override
   void dispose() {
+    _cancelOriginalPreloadWindow();
+    _cancelReaderFocusTimer();
+    _unbindReaderScrollState();
     _clearOriginalPreloads();
     failureDiagnosticsSession.dispose();
     super.dispose();
@@ -246,6 +431,8 @@ class ComicReadingPageLogic extends StateController {
   }
 
   void abortActiveImageLoads() {
+    _cancelOriginalPreloadWindow();
+    _cancelReaderFocusTimer();
     imageAbortSignal.abort();
     _clearOriginalPreloads();
     chapterLoadRequestId++;
@@ -461,6 +648,16 @@ class ComicReadingPageLogic extends StateController {
 
   bool haveUsedInitialPage = false;
 
+  /// 本次会话打开阅读器时的目标页码（**1-based**）。
+  ///
+  /// 只在连续模式的首挂处使用：`ScrollablePositionedList` 的
+  /// `initialScrollIndex` 取 `readerInitialPage - 1`，让首帧直接构建目标项，
+  /// 而不是先构建 index 0（第 1 页）再靠 microtask 追过去。
+  ///
+  /// **必须是非 final**：换章、刷新、切换阅读模式都会重建列表，若不把它们
+  /// 同步改回 1，新章节/新模式会错误地打开到上一份留下的旧页码。
+  int readerInitialPage = 1;
+
   /// 双页模式下是否在第一页时显示单页
   bool get singlePageForFirstScreen => appdata.implicitData[1] == '1';
 
@@ -493,6 +690,8 @@ class ComicReadingPageLogic extends StateController {
     if (initialPage <= 0) {
       initialPage = 1;
     }
+    // 首次打开：字段是（已归一的）历史页，连续模式首挂落在该页即正确。
+    readerInitialPage = initialPage;
     final effectiveMode = _effectivePageMode;
     pageController =
         PageController(initialPage: _getPage(initialPage, effectiveMode));
@@ -505,6 +704,11 @@ class ComicReadingPageLogic extends StateController {
         ..sort((a, b) => a.index.compareTo(b.index));
       if (visible.isEmpty) return;
       var newIndex = visible.first.index + 1;
+      _latestReaderFocusPage = newIndex;
+      _bindReaderScrollState();
+      // 焦点通知用**真实页号**（首个可见项），不用 `set index`：`set index`
+      // 每次都会同步排预载窗口，在里面再通知焦点会互相触发（可重入）。
+      _publishReaderFocus(newIndex);
       if (newIndex != index) {
         index = newIndex;
         update(["ToolBar"]);
@@ -552,13 +756,12 @@ class ComicReadingPageLogic extends StateController {
   ///当前的页面, 0和最后一个为空白页, 用于进行章节跳转
   set index(int value) {
     _index = value;
-    _scheduleOriginalPreloadWindow();
+    _scheduleOriginalPreloadWindow(debounce: _scrubPreloadDebounce);
     for (var element in _indexChangeCallbacks) {
       element(value);
     }
     updateHistory();
   }
-
   final _indexChangeCallbacks = <void Function(int)>[];
 
   void addIndexChangeCallback(void Function(int) callback) {
@@ -584,6 +787,9 @@ class ComicReadingPageLogic extends StateController {
   void reload() {
     invalidateContinuousChapterGesture();
     index = 1;
+    // 与 PageController(initialPage: 1) 同步：列表重建后首挂必须回到第 1 页，
+    // 不能沿用上次会话留下的历史页（`readerInitialPage` 注释里那条不变量）。
+    readerInitialPage = 1;
     pageController = PageController(initialPage: 1);
     isLoading = true;
     update();
@@ -695,45 +901,52 @@ class ComicReadingPageLogic extends StateController {
   /// 同槽位的另一页码仍须更新 index。通用 jumpToPage/jumpByDeviceType
   /// 及章节入口的预跳、动画和微任务时序保持原样。
   void scrubToPage(int page) {
-    if (length <= 0) return;
-    // 父 Listener 会先为 footer down 建立章节手势；即使是同目标 move，
-    // 也必须先取消它，避免章尾上拖积累 release 进度后误进下一章。
-    invalidateContinuousChapterGesture();
-    final target = page.clamp(1, length);
-    final continuous = readingMethod == ReadingMethod.topToBottomContinuously;
-    final slot = continuous ? target : _pageViewSlot(target);
-    final controller = continuous ? itemScrollController : pageController;
-    final sameView = _scrubSlot == slot &&
-        _scrubOrder == order &&
-        identical(_scrubController, controller) &&
-        identical(_scrubData, data);
-    final onTarget = continuous
-        ? _continuousIsAtScrubPage(target)
-        : _pageViewIsAtScrubSlot(slot);
-    if (!sameView || !onTarget) {
-      // 先清记录：未挂载或 jump 抛错时，下次相同目标仍可重试。
-      _scrubSlot = null;
-      _scrubOrder = null;
-      _scrubController = null;
-      _scrubData = null;
-      var moved = false;
-      if (continuous) {
-        if (itemScrollController.isAttached) {
-          itemScrollController.jumpTo(index: target - 1);
+    // try 必须包住 `length <= 0` 的早退：否则早退会跳过 finally，标志永久为真，
+    // 之后的普通翻页也会被防抖，预载提交时机会被莫名推迟。
+    _scrubPreloadDebounce = true;
+    try {
+      if (length <= 0) return;
+      // 父 Listener 会先为 footer down 建立章节手势；即使是同目标 move，
+      // 也必须先取消它，避免章尾上拖积累 release 进度后误进下一章。
+      invalidateContinuousChapterGesture();
+      final target = page.clamp(1, length);
+      final continuous = readingMethod == ReadingMethod.topToBottomContinuously;
+      final slot = continuous ? target : _pageViewSlot(target);
+      final controller = continuous ? itemScrollController : pageController;
+      final sameView = _scrubSlot == slot &&
+          _scrubOrder == order &&
+          identical(_scrubController, controller) &&
+          identical(_scrubData, data);
+      final onTarget = continuous
+          ? _continuousIsAtScrubPage(target)
+          : _pageViewIsAtScrubSlot(slot);
+      if (!sameView || !onTarget) {
+        // 先清记录：未挂载或 jump 抛错时，下次相同目标仍可重试。
+        _scrubSlot = null;
+        _scrubOrder = null;
+        _scrubController = null;
+        _scrubData = null;
+        var moved = false;
+        if (continuous) {
+          if (itemScrollController.isAttached) {
+            itemScrollController.jumpTo(index: target - 1);
+            moved = true;
+          }
+        } else if (pageController.hasClients) {
+          pageController.jumpToPage(slot);
           moved = true;
         }
-      } else if (pageController.hasClients) {
-        pageController.jumpToPage(slot);
-        moved = true;
+        if (moved) {
+          _scrubSlot = slot;
+          _scrubOrder = order;
+          _scrubController = controller;
+          _scrubData = data;
+        }
       }
-      if (moved) {
-        _scrubSlot = slot;
-        _scrubOrder = order;
-        _scrubController = controller;
-        _scrubData = data;
-      }
+      if (index != target) index = target;
+    } finally {
+      _scrubPreloadDebounce = false;
     }
-    if (index != target) index = target;
   }
 
   void jumpToPage(int i, [bool updateWidget = false]) {
@@ -780,11 +993,14 @@ class ComicReadingPageLogic extends StateController {
     }
     invalidateContinuousChapterGesture();
     showFloatingButtonValue = 0;
+    // 切章：先丢掉旧纪元的排队/在途传输，再改 order（纪元键含 order）。
+    _rotateReaderEpoch();
     order += 1;
     urls = [];
     isLoading = true;
     tools = false;
     index = 1;
+    readerInitialPage = 1;
     pageController = PageController(initialPage: 1);
     clearPhotoViewControllers();
     update();
@@ -792,11 +1008,13 @@ class ComicReadingPageLogic extends StateController {
 
   void jumpToChapter(int index) {
     invalidateContinuousChapterGesture();
+    _rotateReaderEpoch();
     order = index;
     urls = [];
     isLoading = true;
     tools = false;
     this.index = 1;
+    readerInitialPage = 1;
     pageController = PageController(initialPage: 1);
     clearPhotoViewControllers();
     update();
@@ -813,12 +1031,14 @@ class ComicReadingPageLogic extends StateController {
 
     invalidateContinuousChapterGesture();
     showFloatingButtonValue = 0;
+    _rotateReaderEpoch();
     order -= 1;
     urls = [];
     isLoading = true;
     tools = false;
     pageController = PageController(initialPage: 1);
     index = 1;
+    readerInitialPage = 1;
     clearPhotoViewControllers();
     update();
   }
@@ -849,6 +1069,9 @@ class ComicReadingPageLogic extends StateController {
 
   void refresh_() {
     invalidateContinuousChapterGesture();
+    // 设置触发的大刷新同样换纪元：否则改完设置后旧窗口的排队项还占着队列。
+    _rotateReaderEpoch();
+    readerInitialPage = 1;
     pageController = PageController(initialPage: 1);
     itemScrollController = ItemScrollController();
     itemScrollListener = ItemPositionsListener.create();

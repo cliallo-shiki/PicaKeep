@@ -19,11 +19,38 @@
 
 **铁律**：拖条专用入口不改动通用 `jumpToPage` / `jumpByDeviceType` 的语义；初始定位、普通翻页、章节跳转的预跳/动画/微任务时序保持原样（`scrubToPage` 文档注释亦如此声明，`reading_logic.dart:661-666`）。
 
+**首挂目标（2026-12-10 补，95 计划）**：连续模式首挂由 `ScrollablePositionedList.initialScrollIndex` 直接落到目标项，**不再先构建 index 0（第 1 页）**。此前首帧 target=0，会先构建并请求第 1 页及其后邻页，下一帧才由 `comic_reading_page.dart` 的 `Future.microtask` 追到历史页——这就是"打开后从第 1 页开始请求"的来源。`comic_reading_page.dart:446-453` 的微任务**一行未改**，它现在与首挂落到同一项，属幂等冗余（见 §5 授权）。
+
 ## 二、页码映射与连续模式
 
 - 页码是 **1-based**，对外 `clamp(1, length)`；`length <= 0` 直接返回（`reading_logic.dart:668`、`:672`）。
 - `PageView` 槽位由 `_pageViewSlot` 统一映射（`reading_logic.dart:630-633`）：`!readingMethod.isTwoPage` 时 `slot = page`；双页时 `singlePageForFirstScreen ? page ~/ 2 + 1 : (page + 1) ~/ 2`。**反向（`isReversed`）不参与该映射**，它只作用于滑条的视觉方向（`tool_bar.dart:291`）。continuous 是**另一条分支**，不走 `_pageViewSlot`，直接 `index = page - 1`。
 - 连续模式改用 `itemScrollController.jumpTo(index: page - 1)`（`reading_logic.dart:690-694`），与 `PageView` 分支互斥。
+
+### `readerInitialPage`（2026-12-10 补，95 计划）
+
+| 项 | 事实 | 锚点 |
+|---|---|---|
+| 语义 | **1-based** 页码，本次会话"打开到哪一页"；**不做 `-1`**（双页/连续共用该字段，`-1` 只在连续模式传参时做） | `reading_logic.dart` `readerInitialPage` 字段 |
+| 初值 | 构造时等于已归一的 `initialPage`（`<=0` 先归 1） | `reading_logic.dart` 构造函数 |
+| 唯一读取点 | continuous 分支 `initialScrollIndex: math.max(0, readerInitialPage - 1)` | `image_view.dart` continuous |
+| **生效前提** | `ScrollablePositionedList.initState` **先读 `PageStorage`、再回落到 `initialScrollIndex`**（vendored `:281-282`）。当前 route 内没有 `PageStorageKey`，所以本字段生效；若日后在 route 根部包 `PageStorage` 或加 `PageStorageKey`，旧位置会**静默覆盖**本字段——届时必须一并检查这里 | `scrollable_positioned_list.dart:281-282` |
+| **不变量** | **必须非 final**，且**每一处"重置到第 1 页"的路径都要同步置 1**：`reload`、`jumpToNextChapter`、`jumpToChapter`、`jumpToLastChapter`、`refresh_`（各在重建 `PageController(initialPage: 1)` 的同一函数内，**先置 1 还是先建 controller 不限**），以及 `reading_settings.dart` 切换阅读模式处 | 上列 6 处 |
+| 为什么 | 换章/刷新/切模式会让 `image_view` 重建、`ScrollablePositionedList` 重新 `initState`（continuous body 的 `ValueKey('continuous:${order}')` 也随章节变化）；若仍留旧页码，新章节会错误地打开到历史页 | — |
+
+> 新增"重置到第 1 页"的路径时**必须**同时写 `readerInitialPage = 1;`，否则连续模式会在该路径后跳回旧页码。这是本字段唯一的防回归约束。
+
+### 拖条期间的预载窗口（2026-12-10 补，95 计划）
+
+| 项 | 现状 | 锚点 |
+|---|---|---|
+| 普通翻页 | `set index` → `_scheduleOriginalPreloadWindow()` → **post-frame** 提交，原样未改 | `reading_logic.dart` `_scheduleOriginalPreloadWindow` |
+| 拖条专路 | `scrubToPage` 的 try（**包住 `length <= 0` 早退**）期间 `_scrubPreloadDebounce = true`，`set index` 改为 150ms 防抖；**到期直接提交，不再套 post-frame**（静止后没有下一帧，post-frame 永不执行） | 同上；常量 `_preloadWindowDebounce` |
+| 定位不受影响 | 防抖只推迟**预载提交**，`jumpToPage` / `itemScrollController.jumpTo` 仍在每个 move 立即执行 | `scrubToPage` |
+| 窗口为 0 时 | `_originalPreloadCount <= 0` 不排计时器、退回 post-frame（**不创建 provider 这一点与原行为相同**；差异仅在"跳过旧登记清理"——只有会话中途把 `settings[28]` 改成 0 时才可观察。这样也避免退出阅读器时留下无人消费的挂起 Timer） | 同上 |
+| Timer 取消 | `dispose()` **与** `abortActiveImageLoads()` **两处**都必须 cancel（abort 可能早于 dispose） | `_cancelOriginalPreloadWindow` |
+| 旧登记清理 | 每次提交前先 `toList()` 再对所有"不属于新窗口"的 key 调 `detach`；`detach` 只摘监听、**不取消传输**（可见页仍有自己的 listener） | `_precacheOriginalWindow` |
+| 不改的部分 | 窗口公式（只向后 `count = settings[28]` 页）、`settings[28]` 语义、8 连接上限、`resolvePageSource` | — |
 
 ## 三、去重条件是"身份一致且实际到位"
 
@@ -82,6 +109,7 @@
 - 静态：`dart analyze` 四个冻结文件（`reading_logic.dart`、`tool_bar.dart`、`reader_scrub_workflow_06_test.dart`、`reader_continuous_boundary_test.dart`）在 round2 为 **0 error / 0 warning / 3 info，exit 0**；最终 2 文件为 **0 issue，exit 0**。R/R2 各自获得 **Sol + DS 两路独立静态接受**。
 - **未执行**：真实 `flutter test`（本轮 Flutter 动态整体未跑）、设备验证、3×30s profile 与 10 轮资源收敛。
 - 因此本页**只是已核契约的记录**，不代表拖条手感或首帧表现已达标；用户可见效果仍需真机验收。
+- 2026-12-10（95 计划）：`flutter test test/reader_scrub_workflow_06_test.dart` 实测 **24 passed / 0 failed**（原 21 项 + 95 新增 3 项）；`dart analyze lib/pages/reader` **No issues**。三个新增用例均先确认过红（分别关掉 `initialScrollIndex`、`_scrubPreloadDebounce`、旧登记清理），再转绿。**真机请求顺序（计划 V6）仍未采**，本页首挂/预载两条契约目前只有自动化证据。
 
 ## 十、屏幕方向（2026-11-29 补）
 
@@ -124,3 +152,78 @@
 - **面板写入**：`ReadingSettings.setValue` 按 `comicType == ComicType.pixiv` 分流——Pixiv 调 `setPixivReaderPageMode`，其余写 `settings[9]`；两条路径都执行同一套控制器重置（`clearSessionPageMode`/关面板/`index=1`/`PageController(initialPage:1)`/清 PhotoView 控制器/`update`）。
 - **面板显示**：有 `ComicReadingPageLogic` 时副标题与选中项由 `logic.readingMethod` 派生，Pixiv 自动显示独立值；无 logic 的独立 pump 无法感知 prefs，回退 `settings[9]` 属可接受降级。
 - **不随导出**：`pixiv_reader_page_mode` 不进入 `.picadata`（与 `implicitData`/`localTagClickMode` 同类设备级偏好），换机/恢复备份后回落 `'1'` 为既定取舍。
+
+## 十三、请求优先级与并发（2026-12-10 补，96 计划）
+
+> 依据 [96 号计划](../计划/round-01/96-计划-阅读器请求优先级与并发治理.md)。**只覆盖经 `OnlineImageManager` 下载的源**（picacg/EH/NH/komiic/Pixiv/JM）；declarative 内置源走自己的 `HttpClient`、JS 源丢弃 `abortSignal`，两者**不在本门内**。
+
+### 13.1 两个上限，分工不同
+
+| 层 | 值 | 作用 | 锚点 |
+|---|---|---|---|
+| socket 连接池 | `maxConnectionsPerHost = 16`（常量 `_maxConnectionsPerHost`） | **只是安全阀**，与门默认并发一致；`logDio` 同时承载封面/列表/搜索，设更高只会把无关 HTTP 的连接数也放大 | `network/app_dio.dart` |
+| 应用层请求门 | `maxConcurrent = 16`、`maxQueued = 21` | 真正决定"同时在传多少页、谁先传" | `network/online_image/online_image_manager.dart` `ReaderImageRequestGate` |
+
+`maxQueued` 公式：可见页上限 8 + `max(预载窗口 5, settings[28])` + 滚动余量 8 = 21。`sharedDownloadDio` 是**另一个** `HttpClient`，下载侧并发由它自己的信号量管，本门不动它。
+
+### 13.2 门只挂在传输层
+
+- 挂载点：`_download` 内、`_dio.get` **之前**；槽位在 `finally`（与 `_dio.get` 同一个 try）归还，覆盖"等头 + 读体"整段。
+- **不进门的请求**：缓存命中、`_inFlight` 复用消费者（非 owner 永不进 `_download`）、本地文件/压缩包页源。所以封面、预览等调用方不传优先级参数时行为与改造前完全一致。
+- 排序键 `(priority, distance, 入队序号)`：`priority` 0=可见 / 1=窗口内预载 / 2=滚出；`distance = |page - 当前焦点页|`。
+- **`acquire` 的 drain 是延迟到当前微任务**的：若在 `acquire` 里同步 drain，槽位空着时第一个入队者立刻被授予，随后入队的可见页只能排在它后面——"可见优先"永远不成立。`release()` 与 `ticket.update()` 仍然**立即** drain。
+
+### 13.3 三档优先级与"降级不取消"
+
+| 行为 | 触发 | 做什么 |
+|---|---|---|
+| 提权 | `_acquire` 命中 `_inFlight`（滚回同一页） | 改 `priority/distance` 并**必须**调 `gateTicket.update(...)`，否则排队项永不提权 |
+| 降级 | `setReaderFocus(epochKey, page)`：滚出视口 | **只改字段 + `update`**；`distance==0`→0、`≤ 5`→1、其余→2 |
+| 淘汰 | 排队数 > `maxQueued` | 淘汰 `distance` **最大**的排队项（同距离则后来者先走），`onEvicted` → 取消传输 → 该页 `cancelPage()` |
+
+**铁律**：降级**绝不** `cancelToken.cancel`。滚回来时"已完成→立刻显示、在传→等它跑完、排队→提回队头"都依赖它。
+
+### 13.4 淘汰/切章都不得自己 `_inFlight.remove`
+
+淘汰与 `dropReaderEpoch` 只做两件事：`ticket.evict()` / `cancelToken.cancel` + 页控件 `cancelPage()`。`_inFlight` 的移除**统一交 `_download` 的 `finally`**（带 `identical` 守卫）。若清理侧自行移除，随后 `_acquire` 的"已取消则等旧 future 收敛再递归重入"会新开一个传输，与未收敛的旧写者并发写同一个 `.part` → `cacheLeaseConflict` → 页面报"加载失败"。
+
+### 13.5 切章纪元
+
+- `epochKey = sourceKey|downloadId|id|ep|orderEpoch`，**不含 URL**（直链会随签名刷新）。
+- `orderEpoch` 在 `jumpToNextChapter` / `jumpToChapter` / `jumpToLastChapter` / `refresh_` 自增，且**必须在改 `order` 之前**调 `dropReaderEpoch(old)`（新键已含 `order`）。`reload()` 全库无调用点是死代码，刻意不挂。
+- 增加新的"切章/刷新"入口时**必须**同样走 `_rotateReaderEpoch()`，否则旧章排队项会一直占着 `maxQueued`。
+
+### 13.6 焦点来源
+
+| 模式 | 焦点来源 | 说明 |
+|---|---|---|
+| 连续 | `itemScrollListener.itemPositions` 的首个可见项 | **不用 `set index`**（它每次都会同步排预载窗口，可重入）；滚动中即时发，滚动 `真→假` 时再补发一次 |
+| 单页/双页 | `onPageChanged` → `logic.publishReaderFocus(i)` | 紧跟 `index` 赋值之后 |
+
+焦点通知**不排 Timer**：滚动静止补发已由 `isScrollingNotifier` 覆盖，留挂起计时器只会在 widget 测试里变成"退出后仍有人在工作"的失败。
+
+## 十四、取消静默化契约（2026-12-10 补，96 计划 P0）
+
+**契约：取消不是失败。** 被取消 / 被淘汰 / 切章清理的页必须回落到与加载中同款的**占位**，绝不出现「图片暂时无法打开，请重试」；真实失败仍必须显示重试。
+
+| 项 | 事实 | 锚点 |
+|---|---|---|
+| 两个信号 | `_abort`（路由级，沿用 `widget.abortSignal`）与 `_pageAbort`（本页专职，淘汰用）互不覆盖 | `reader_original_page_image.dart` |
+| 判据 | `_cancelled = _pageAbort.isAborted \|\| widget.abortSignal?.isAborted` | 同上 |
+| `_failed` | `delay == null && _cancelled` 时**清 `_provider`** 并回落占位，不写 `_error` | 同上 |
+| `errorBuilder` | 两处都按 `_cancelled ? _pending : _failure` 返回 | 同上 |
+| `cancelPage()` | **只 abort `_pageAbort`，不清 `_provider`、不 detach** | 同上 |
+| dispose 判据 | 仍按"本页是否无外部上游"决定是否 abort `_abort` | 同上 |
+
+**两条必须记住的坑**：
+
+1. **`_failed` 首行不能直接 `if (_abort.isAborted) return;`**。`errorBuilder` 会无条件渲染；一 return 就变成"`_provider` 非空、`_error` 为空"，`Image` 每帧复读同一条 error 流 → 永久空白 + 每帧重试。正确做法是**清掉 provider 让 build 回落占位**。
+2. **`cancelPage()` 不能自己清 `_provider`**。清了就再也收不到底层那条失败回调，`errorBuilder`/`_failed` 的取消分支永远走不到——测试会"通过"，但静默化从未执行。保留 provider，让真实失败照常到达再由 `_failed` 判 `_cancelled`。
+
+> 验证：`test/reader_scrub_workflow_06_test.dart` 的 V0 用例做过红-绿（把 `_failed` 的 `_cancelled` 判定临时关掉后，该用例会报"出现了重试按钮"）。
+
+## 十五、页源侧只保留 `onEvicted`（2026-12-10 补，96 计划修复轮）
+
+`DeferredReaderPageSource` 上**只有**一个与请求门相关的可选字段 `onEvicted`（可变，构造后可补设）。排队用的 `priority` / `distance` / `epochKey` **不落在页源对象上**：它们在 `networkPageSource` 的 opener 闭包里直接捕获并传给 `getImageFile`。
+
+> 曾经有一版加了 `ReaderPagePriorityAware` 接口 + 5 个 `reader*` 字段 + `withReaderPriority()` 复制构造，但那些字段**全库从未被读取**（页源不调用它，闭包已经带了参），属于死抽象，已删除。新增排队参数时请走闭包，不要再往页源上挂字段。

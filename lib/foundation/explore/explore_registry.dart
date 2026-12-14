@@ -121,6 +121,14 @@ class ExploreRegistry {
   ExploreProvider? providerOf(String sourceKey) =>
       _providers[sourceKey.trim().toLowerCase()];
 
+  /// 已注册源的 key 快照（**不**经过启用/可见性过滤）。
+  ///
+  /// 与 [listSources] 的区别：那个是「UI 可见的源」，这个是「注册表里有什么」。
+  /// 绑定层用它做增量同步（新装的 JS 源要补注册、卸载的要摘掉），
+  /// 不能拿可见列表来算差集 —— 被用户隐藏的源仍然注册着，不该被误删。
+  List<String> get providerKeys =>
+      List<String>.unmodifiable(_providers.keys.toList(growable: false));
+
   /// 当前上下文指纹（`sourceKey -> fingerprint`）。
   ///
   /// 绑定层用它比较"身份/站点是否变了"，变了就 release 对应源上的会话。

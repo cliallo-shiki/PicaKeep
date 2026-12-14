@@ -145,8 +145,13 @@ void main() {
       .position;
 
   /// 某个源分组整行的高度。
-  double rowHeight(WidgetTester tester, String sourceKey) =>
-      tester.getSize(find.byKey(AccountsPageKeys.row(sourceKey))).height;
+  ///
+  /// ⚠️ 用 `.first`：`AccountsPageKeys.row(key)` 同时挂在 `_AccountSourceTile` 本身
+  /// （列表行级稳定锚点）和它内部的定高 `SizedBox` 上，`find.byKey` 会命中两个。
+  /// 两者尺寸相同（外层紧贴内层），取第一个即可。
+  double rowHeight(WidgetTester tester, String sourceKey) => tester
+      .getSize(find.byKey(AccountsPageKeys.row(sourceKey)).first)
+      .height;
 
   testWidgets('资料加载完成前后，每一行的高度都不变（核心判据）', (tester) async {
     final gate = Completer<Res<List<AccountInfoItem>>>();
@@ -233,14 +238,28 @@ void main() {
     final position = listPosition(tester);
     expect(position.maxScrollExtent, greaterThan(0));
 
-    await tester.drag(find.byType(ListView), const Offset(0, -800));
+    // ⚠️ 必须用**带起手点**的 `dragFrom`：`tester.drag(widget, …)` 从被测 widget 的
+    // 中心起手，而账号页里一屏有多个 `Scrollable`（内置源正文区各有一个），列表中心
+    // 恰好落在某一行**正文区**上，手势会被那个行内滚动视图吃掉——列表纹丝不动，
+    // 断言于是"看着在跑、其实没滑过"。显式从列表顶部的分组标题行起手，落点只可能
+    // 命中外层列表。
+    //
+    // 另一个不能用 `fling` 的理由：`fling` 只下压再抬指、**没有手指位移**。
+    await tester.dragFrom(
+      tester.getTopLeft(find.byKey(AccountsPageKeys.list)) + const Offset(60, 20),
+      const Offset(0, -200),
+    );
     await tester.pump();
     expect(position.pixels, greaterThan(0), reason: '先滑到下面');
 
     // 慢速往上拖：每一步要么不动、要么继续减小；出现增大就是「弹回」。
     var previous = position.pixels;
     for (var step = 0; step < 10; step++) {
-      await tester.drag(find.byType(ListView), const Offset(0, 40));
+      await tester.dragFrom(
+        tester.getTopLeft(find.byKey(AccountsPageKeys.list)) +
+            const Offset(60, 20),
+        const Offset(0, 20),
+      );
       await tester.pump(const Duration(milliseconds: 16));
       final current = position.pixels;
       expect(

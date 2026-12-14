@@ -210,11 +210,20 @@ abstract class ReadingData {
   /// The original full-size Flutter reader path. Source adapters continue to
   /// own downloads, credentials, cancellation and staging; this provider only
   /// replaces the display decode with the SDK's file-backed image provider.
+  ///
+  /// [priority]/[distance]/[page]/[epochKey]/[onEvicted] 只描述"这一页此刻
+  /// 有多想被加载"，一路透传到 `OnlineImageManager.getImageFile` 的请求门；
+  /// 不参与缓存键，不传时与改造前完全一致（封面/预览等非阅读器调用方都不传）。
+  /// [onEvicted] 让"本页排队项被按距离淘汰"直接变成该页的静默取消。
   ImageProvider createOriginalImageProvider(
     int ep,
     int page,
     String url, {
     StreamImageAbortSignal? abortSignal,
+    int priority = 0,
+    int distance = 0,
+    String? epochKey,
+    VoidCallback? onEvicted,
   }) {
     // Every page, online included, resolves through resolvePageSource and is
     // decoded from a real file. Online no longer detours into the stream
@@ -256,7 +265,14 @@ abstract class ReadingData {
         }
         // Virtual resolution preserves archive/privileged staging and local
         // JM's shared missing-page repair queue without reading a Dart byte list.
+        //
+        // 排队信息**不在这里落地**：各源的 `resolvePageSource` 已经把它们
+        // 通过闭包传进 `networkPageSource` → `getImageFile`；页源对象上唯一
+        // 需要补的是 `onEvicted`（淘汰 → 本页静默取消）。
         final source = await resolvePageSource(ep, page, url);
+        if (onEvicted != null && source is DeferredReaderPageSource) {
+          source.onEvicted = onEvicted;
+        }
         try {
           verify();
           if (abort.isAborted) {
@@ -547,6 +563,10 @@ abstract class ReadingData {
     int? width,
     int? height,
     String sourceTier = 'original',
+    int priority = 0,
+    int distance = 0,
+    String? epochKey,
+    VoidCallback? onEvicted,
   }) {
     final identity =
         _pageIdentity(ep, page, url, sourceVersion: '$sourceTier:$url');
@@ -559,6 +579,7 @@ abstract class ReadingData {
       mimeType: _mimeFromPath(url),
       width: width,
       height: height,
+      onEvicted: onEvicted,
       opener: (cancellation) async {
         final abort = StreamImageAbortSignal();
         unawaited(cancellation.cancelled.then((_) => abort.abort()));
@@ -574,6 +595,11 @@ abstract class ReadingData {
           headers: headers,
           abortSignal: abort,
           cacheIdentity: cacheIdentity ?? identity.stableKey,
+          priority: priority,
+          distance: distance,
+          page: page,
+          epochKey: epochKey,
+          onEvicted: onEvicted,
         );
         release = OnlineImageCache.instance.lease(file);
         return file;
@@ -714,3 +740,4 @@ class LocalReadingData extends ReadingData {
     yield [];
   }
 }
+

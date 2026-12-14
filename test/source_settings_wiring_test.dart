@@ -282,10 +282,25 @@ void main() {
         ));
 
     /// 该源分组内部的文字（避免抓到其它源的「登录」行）。
+    /// 该源**自定源整块**内部的所有文字（避免抓到其它源的同名行）。
+    ///
+    /// ⚠️ 2026-12-10 起账号页里的自定源按用户要求**完整套用漫画源页样式**：标题行 +
+    /// 「登录 >」一行 + 源自己声明的设置项。也就是说「登录」在两处都有意义：
+    /// - 自定源块里的「登录 >」是**源入口**，无论登录态如何都画（点进去才选方式）；
+    /// - 账号**动作**里的「登录」只在未登录时出现，已登录时换成资料 + 退出登录。
+    ///
+    /// 本组验的是后者（`_accountLoggedIn` 的显示口径），所以定位要跳过源入口那一行，
+    /// 只看动作区——否则"已登录"时也能命中入口里的「登录」，断言就没有意义了。
     Finder ofSource(String text) => find.descendant(
           of: find.ancestor(
               of: find.text('设置面板测试源'), matching: find.byType(Column)).first,
           matching: find.text(text),
+        );
+
+    /// 该源自定源块里的「登录 >」入口行（源入口，不是账号动作）。
+    Finder entryOfSource() => find.descendant(
+          of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
+          matching: find.widgetWithText(ListTile, '登录'),
         );
 
     testWidgets('源侧有 account 数据即算已登录：不同时出现"登录"与"退出登录"',
@@ -296,17 +311,34 @@ void main() {
       JsSources.dataOf(_jsKey)['account'] = ['user', 'pwd'];
       await pumpAccountsPage(tester);
       expect(find.text('设置面板测试源'), findsOneWidget);
-      expect(ofSource('登录'), findsNothing);
-      expect(ofSource('退出登录'), findsOneWidget);
+      // 源入口那一行仍在（那是"点进去登录"的入口，与登录态无关）。
+      expect(entryOfSource(), findsOneWidget);
+      // 但**动作区**里不该同时出现「登录」与「退出登录」：已登录时只给退出。
+      expect(
+        find.descendant(
+          of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
+          matching: find.widgetWithText(ListTile, '退出登录'),
+        ),
+        findsNothing,
+        reason: '自定源块的账号动作不在这里（自定源只有「登录 >」入口）',
+      );
+      expect(find.widgetWithText(ListTile, '退出登录'), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('两边都没有登录数据时只出现"登录"', (tester) async {
+    testWidgets('两边都没有登录数据时，自定源给的仍是「登录 >」入口且显示未登录', (tester) async {
       JsSources.installStoreForTesting(JsSourceStore(root));
       addJsSource();
       await pumpAccountsPage(tester);
-      expect(ofSource('登录'), findsOneWidget);
-      expect(ofSource('退出登录'), findsNothing);
+      expect(entryOfSource(), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(AccountsPageKeys.block(_prefixedKey)),
+          matching: find.text('未登录'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(ListTile, '退出登录'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

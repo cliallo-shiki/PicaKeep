@@ -154,10 +154,18 @@ class RetryHttpClientAdapter extends IOHttpClientAdapter {
       _proxyFingerprint != null &&
       _proxyFingerprint != appdata.settings[8].trim();
 
+  /// 单 host 并发连接的**安全阀**，不是并发上限。
+  ///
+  /// 真实图片并发由 `ReaderImageRequestGate`（`online_image_manager.dart`）
+  /// 控制，这里与门的默认并发**保持一致**（16）：本 adapter 服务于共用的
+  /// `logDio`，同时承载封面/列表/搜索等 HTTP，设得更高只会把无关流量的
+  /// 连接数也一起放大，而并不会让图片更快。
+  static const int _maxConnectionsPerHost = 16;
+
   HttpClient _buildHttpClient() {
     final client = HttpClient();
     // 连接池：允许同 host 多条并发 keep-alive 连接，避免每次请求都重新握手。
-    client.maxConnectionsPerHost = 8;
+    client.maxConnectionsPerHost = _maxConnectionsPerHost;
     client.idleTimeout = const Duration(seconds: 100);
     final manualProxy = appdata.settings[8].trim();
     _proxyFingerprint = manualProxy;

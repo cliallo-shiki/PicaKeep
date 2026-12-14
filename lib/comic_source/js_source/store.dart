@@ -14,7 +14,8 @@ class JsSourceRecord {
     required this.key, required this.name, required this.version,
     required this.minAppVersion, required this.url, required this.installedAt,
     this.sourceUrl, this.declaredSettings = const {}, this.declaredCapabilities = const [],
-    this.account, this.declaredSearchOptions = const [],
+    this.account, this.declaredSearchOptions = const [], this.explorePages,
+    this.category,
   });
   final String key; // 源内部 key，如 'jm'；索引与磁盘文件都按它定位
   final String name, version, minAppVersion, url;
@@ -47,6 +48,35 @@ class JsSourceRecord {
   /// 不崩也不阻塞搜索（只是少一排按钮）。
   final List<SearchOptionDeclaration> declaredSearchOptions;
 
+  /// 源声明的探索页结构（`{title, type}`，见 [JsExplorePageRecord]）。
+  ///
+  /// ## 三态语义（这是「老源也能出现在探索页」的关键）
+  ///
+  /// - `null`：**老版本装的源**，索引里没有这个字段，结构未知。探索注册时
+  ///   先按「源名占位」注册一个入口，首次打开时用引擎现探并写回索引；
+  /// - `[]`：明确解析/探测过，源没有可用的 `explore` 页（不注册探索入口）；
+  /// - 非空：安装期从 `explore` 数组读到的静态结构，注册时直接建描述符。
+  ///
+  /// 为什么必须持久化：`ExploreBindings.install()` 在启动路径上**同步**组装
+  /// Provider，不能为几十个源各建一个 JS 引擎去读结构。装源时读一次、落进索引，
+  /// 之后每次冷启动都是纯内存读取。
+  final List<JsExplorePageRecord>? explorePages;
+
+  /// 源声明的分类目录结构（venera `category` + `categoryComics` 的静态部分）。
+  ///
+  /// ## 三态语义（与 [explorePages] 一致）
+  ///
+  /// - `null`：老版本装的源（索引里没有这个字段）或安装期探测失败 → 结构未知。
+  ///   能力位声明了 `category` 的源会给一个占位「分类」页签，首次打开时用引擎
+  ///   补探并写回索引；
+  /// - `JsCategoryDeclaration.none`：明确没有分类目录（不建页签）；
+  /// - 其它：安装期/静态解析到的结构；`needsProbe == true` 表示只拿到一部分
+  ///   （`Object.values(...)` 表达式、动态 loader），打开时再补。
+  ///
+  /// 为什么必须持久化：分类页签要在**启动路径**上同步装配描述符；为几十个源各建
+  /// 一个 JS 引擎去读结构会把启动拖垮。装源/升级时读一次，之后纯内存。
+  final JsCategoryDeclaration? category;
+
   Map<String, dynamic> toJson() => {
         'key': key, 'name': name, 'version': version, 'minAppVersion': minAppVersion, 'url': url,
         'installedAt': installedAt.toUtc().toIso8601String(), 'sourceUrl': sourceUrl,
@@ -56,6 +86,12 @@ class JsSourceRecord {
         // 读侧缺省成空列表，语义完全一致。
         if (declaredSearchOptions.isNotEmpty)
           'searchOptions': [for (final d in declaredSearchOptions) d.toJson()],
+        // 空数组照写（与 searchOptions 相反）：`[]` 与「字段缺失（null）」在
+        // 探索注册路径上语义不同，必须能区分「明确没有 explore」与「老索引未知」。
+        if (explorePages != null)
+          'explorePages': [for (final p in explorePages!) p.toJson()],
+        // 分类声明同理：`none` 也照写，才能区分「明确没有分类」与「老索引未知」。
+        if (category != null) 'category': category!.toJson(),
       };
   /// 解析索引里的一条：`key` 非法返回 null（调用方隔离该条），其余字段缺省成空值。
   static JsSourceRecord? tryParse(Object? raw) {
@@ -70,15 +106,27 @@ class JsSourceRecord {
         declaredSettings: _declaredSettings(raw['declaredSettings']),
         declaredCapabilities: _caps(raw['declaredCapabilities']),
         account: JsAccountCapability.tryParse(raw['account']),
-        declaredSearchOptions: _declaredSearchOptions(raw['searchOptions']));
+        declaredSearchOptions: _declaredSearchOptions(raw['searchOptions']),
+        // 区分「字段缺失」与「空数组」：前者是老索引（结构未知），后者是明确没有。
+        explorePages: raw.containsKey('explorePages')
+            ? JsExplorePageRecord.tryParseList(raw['explorePages'])
+            : null,
+        // 分类声明同理：字段存在（哪怕只有 `parts: []`）才是「明确结论」。
+        category: raw.containsKey('category')
+            ? JsCategoryDeclaration.tryParse(raw['category'])
+            : null);
   }
 
-  /// 复制并替换部分字段；只给「后补元信息」这类场景用（目前只有搜索选项声明）。
+  /// 复制并替换部分字段；只给「后补元信息」这类场景用（搜索选项 / 探索页结构）。
   ///
   /// 为什么不写全套参数的 copyWith：本类字段只增不减，整套 copyWith 每加字段
-  /// 都要同步改一遍、漏一个就是静默丢数据。这里用 `Object?` 哨兵只处理需要
-  /// 替换的那几个键，其余原样带过去。
-  JsSourceRecord copyWith({List<SearchOptionDeclaration>? searchOptions}) =>
+  /// 都要同步改一遍、漏一个就是静默丢数据。这里只处理需要替换的那几个键，
+  /// 其余原样带过去。
+  JsSourceRecord copyWith({
+    List<SearchOptionDeclaration>? searchOptions,
+    List<JsExplorePageRecord>? explorePages,
+    JsCategoryDeclaration? category,
+  }) =>
       JsSourceRecord(
         key: key,
         name: name,
@@ -91,6 +139,8 @@ class JsSourceRecord {
         declaredCapabilities: declaredCapabilities,
         account: account,
         declaredSearchOptions: searchOptions ?? declaredSearchOptions,
+        explorePages: explorePages ?? this.explorePages,
+        category: category ?? this.category,
       );
 
   /// 解析 `searchOptions` 数组；坏条目单独丢弃，不让一条声明毁掉整个索引。
