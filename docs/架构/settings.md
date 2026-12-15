@@ -208,7 +208,7 @@
 | 降级 | 能力读不到（`observed == false`）→ 一句「暂时读不到该源的登录方式」+「前往账号管理」；**一条表单都不画**（不按保守的 `hasLogin` 猜账密表单） | `LoginFormPlan.legacyAccounts` |
 | `loginWithCookies` 提交 | 宿主**不写 Cookie**：按 `fields` 顺序整理 `values` 交给源的 `validate`（域名由源自己指定、自己跨域复制） | `pages/settings/source_cookie_login_dialog.dart` 的 `submitCookieLogin` |
 | 登录成功镜像 | 源声明的校验成功后写登录标记，不写假账号名。wnacg 通过 Cookie 验证的新标记为 `verified_cookie` | `submitCookieLogin` / `submitFreeCookieLogin` |
-| 兜底网页登录与粘贴 | 两条路径共用 `checkFreeCookies`。wnacg 点「我已登录」时先识别当前网页的同站退出链接或「我的空间」账号区与退出控件。取 Cookie 前后核对网页快照，按实际站点归档。没有当前页身份证据时，仍请求收藏夹表单，跳转、访客页和未知页面均无法确认。粘贴 Cookie 只走收藏夹表单检查。其他源沿用站点可达检查与兼容标记，不保证身份已验证 | `comic_source/js_source/cookie_login_probe.dart` |
+| 兜底网页登录与粘贴 | 两条路径共用 `checkFreeCookies`。wnacg 点「我已登录」时先识别当前网页的同站退出链接或「我的空间」账号区与退出控件。取 Cookie 前后核对网页快照，按实际站点归档。**wnacg 官方域（`wnacg.com` / `www.wnacg.com` / `m.wnacg.com`）的 Cookie 写父域 `.wnacg.com` 并清理三域旧 host-only 副本**（2026-12-15，107 §11：登录在 www、源 `baseUrl` 默认请求裸域，host-only 在裸域请求上丢失）；非官方镜像与其它源仍 host-only。没有当前页身份证据时，仍请求收藏夹表单，跳转、访客页和未知页面均无法确认。粘贴 Cookie 只走收藏夹表单检查。其他源沿用站点可达检查与兼容标记，不保证身份已验证 | `comic_source/js_source/cookie_login_probe.dart`、`pages/settings/source_cookie_login_dialog.dart` |
 | wnacg 旧数据 | 读入只有 `logged_in` 且无账号或名字依据的旧记录时，改为 `unverifiedCookies`，保留 jar，显示「登录状态未验证」和「清除 Cookie」。重新验证或退出后清除该标志 | `ComicSource._restoreWnacgAccount` / `SourceActions.loginTile` |
 
 「没声明」与「不知道」必须分开：`const JsAccountCapability()` 的 `observed` 默认 `true`
@@ -326,6 +326,7 @@
 | 漫画源分区与能力入口 | `test/js_source_login_form_plan_test.dart`（`buildLoginFormPlan` 的组合规则：三种能力的任意组合 / `observed == false` 不画表单 / Cookie 非空不画账密框）、`test/comic_source_settings_capability_test.dart`（分区标题 / 登录页一步直达 / 各组合的界面结果 / 内置源零变化）、`test/js_cookie_login_test.dart`（Cookie 字段顺序与 `validate` 协议） |
 | 账号页复用源入口（2026-12-10，99 号） | `test/accounts_page_source_groups_test.dart`（分组顺序 / 自定源元素齐全 / 三按钮真可用 / 两页几何一致 / 内置源零变化 / 混合列表上滑 / 登录态翻转不移动位置）、`test/accounts_page_scroll_stability_test.dart`（防弹回） |
 | wnacg 访客、旧标记与网页登录确认（77 §23–24） | `test/js_wnacg_account_test.dart` 覆盖访客、会员快照、站内切页重试、域名校验、跳转提示、异常、重载、清理与同源防重 |
+| wnacg 官方域 Cookie 父域（2026-12-15，107 §11） | `test/js_wnacg_cookie_domain_test.dart`（三官方域互读 / `domain == '.wnacg.com'` / 网页登录与粘贴两条入口 / 自定义镜像与其它子域及非 wnacg 源保持 host-only / 旧 host-only 三域清理 / `PersistCookieJar` 重启重载）；`js_wnacg_account_test.dart` 的 `m.wnacg.com` 登录断言已按父域行为更新 |
 | 登录入口判据 / 退出登录（2026-12-12，77 §21） | `test/js_source_login_entry_test.dart`（判据六形态 / 已登录必显示 / 退出登录调 logout + 清 jar / 漫画源页界面 / 登录页空能力说明 + 返回）、`test/js_webview_login_domain_acquire_test.dart`（网页登录地址四级全空时现建引擎读 baseUrl） |
 | 对齐 venera 的标题行 | `test/comic_source_settings_venera_test.dart`（添加入口位置 / 版本徽章 / 开关 / 三按钮 / 删除确认文案 / 不再提示 / 版本比较与 key 解析） |
 | 源仓库与检查更新（2026-12-11，101 号） | `test/source_repository_test.dart`（协议解析 / 拼接边界 / 版本比较 / 检查更新三态 / 条目状态 / 231 槽落盘） |
@@ -342,6 +343,6 @@
   `cookieJarFor(jsKey)` 里宿主写入的 Cookie——这两条都只有真机才能确认真实盘形态与
   站点侧登录态是否真的解除。ehentai 的 Cookie 登录需真机点一次（`validate` 会发
   `forums.e-hentai.org` 请求，测试环境无法覆盖）；`loginWithCookies` 的域名由源自己
-  决定。通用兜底入口使用用户确认的域名。wnacg 网页确认可接受原站点、同主机的 HTTPS 升级及 `wnacg.com`、`www.wnacg.com`、`m.wnacg.com` 间的 HTTPS 别名，Cookie 仅归档到实际采集的主机。真机仍需验证移动版账号页控件、源配置域名与收藏请求是否能使用该会话，以及空收藏夹和退出。移动端仍沿用 `deleteAllCookies()`，可能影响同一 WebView 存储内的其他站点。
+  决定。通用兜底入口使用用户确认的域名；wnacg 网页确认可接受原站点、同主机的 HTTPS 升级及 `wnacg.com`、`www.wnacg.com`、`m.wnacg.com` 间的 HTTPS 别名。wnacg 官方域的 Cookie 统一写父域 `.wnacg.com`（2026-12-15，107 §11），写入后清理三域旧 host-only 副本；非官方镜像仍按实际采集主机 host-only。真机验证（2026-12-15，107 §11.5/§12.6）：重登后 wnacg 收藏夹列表可列出、点进「萝莉」夹可见条目与封面；移动版账号页控件、源配置域名、空收藏夹与退出登录、其它收藏夹与翻页仍待真机验证（源 1.0.6 的 `loadComics` 模板 404 在「萝莉」夹未复现，其它 URL 未逐项核对，宿主仍不兼容）。移动端仍沿用 `deleteAllCookies()`，可能影响同一 WebView 存储内的其他站点。
 - 漫画源页对齐 venera 后：**真机未验**（窄屏只到测试环境的 360dp × 2× 字号无溢出断言）；「不再提示」占用 224 槽使
   `test/settings_layout_map_test.dart` 的预留槽默认值断言变红，需把 224 从"必须为空"里排除——**该测试由设置槽位模块维护，本任务未改它**。

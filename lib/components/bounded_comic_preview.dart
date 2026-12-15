@@ -9,12 +9,12 @@ import 'package:picakeep/network/online_image/online_image_manager.dart';
 
 /// 预览网格在「给定可用宽度」下的几何：列数、格宽/格高、一页格子数与网格高度。
 ///
-/// 列数用与 `SliverGridDelegateWithMaxCrossAxisExtent` **完全相同**的公式
-/// （`ceil(可用宽 / maxCrossAxisExtent)`，轴间距为 0）算，所以 [columns] 恒等于
-/// 网格实际列数，[pageSize] 才真的等于「一屏放得下的格子数」——这是旧实现
-/// 「一页固定 12 个、但手机一屏只放得下 4 个」那类矛盾的根治点：分页单位必须
-/// 跟着布局走，不能写死。现状：动态列数、[BoundedComicPreview.pageRows] = 3、
-/// [BoundedComicPreview.maxCrossAxisExtent] = 130，整块高度随行数自适应。
+/// 宽屏列数按 `ceil(可用宽 / maxCrossAxisExtent)` 计算；手机宽度
+/// （`< changePoint(600)`）封顶 [BoundedComicPreview.phoneColumns] = 3 列，
+/// 保证 411/432dp 这类贴边后超过 390dp 的屏幕仍保持 3 列。网格用
+/// [SliverGridDelegateWithFixedCrossAxisCount] 直接取 [columns]，避免布局与
+/// 网格各算一次导致列数不一致。现状：[BoundedComicPreview.pageRows] = 3，
+/// 整块高度随行数自适应。
 ///
 /// 纯计算、无副作用：[of] 的入参就是组件自身可用宽度（[LayoutBuilder] 的
 /// `constraints.maxWidth`），因此也能被单测直接断言。
@@ -34,8 +34,13 @@ class ComicPreviewLayout {
         availableWidth.isFinite && availableWidth > 0 ? availableWidth : 0.0;
     final usable =
         math.max(0.0, width - BoundedComicPreview.gridPadding.horizontal);
-    final columns =
-        math.max(1, (usable / BoundedComicPreview.maxCrossAxisExtent).ceil());
+    var columns = math.max(
+        1, (usable / BoundedComicPreview.maxCrossAxisExtent).ceil());
+    // 手机宽度下固定最多 3 列：贴边后 411/432dp 的屏幕按 maxCrossAxisExtent=130
+    // 会被算成 4 列，用户要的是与 venera 一致的 3 列。宽屏仍按宽度自然多列。
+    if (width < changePoint) {
+      columns = math.min(columns, BoundedComicPreview.phoneColumns);
+    }
     final cellWidth = usable / columns;
     return ComicPreviewLayout._(
       columns: columns,
@@ -75,8 +80,8 @@ class ComicPreviewLayout {
 ///
 /// 横向 [PageView]：**一页 = 一屏的网格**，左右滑动翻页，底部另有
 /// 「上一页 / 下一页」按钮（滑动之外的第二条路径，也方便精确操作与读屏）。
-/// 网格几何是 venera 的：单元最大宽 [maxCrossAxisExtent]（本仓按用户要求取
-/// 130、手机 3 列；venera 原值 200）、比例 [childAspectRatio]（含图下页码行），
+/// 网格几何是 venera 的：手机固定在 [phoneColumns]（3）列、宽屏按
+/// [maxCrossAxisExtent]（130）自然增列；比例 [childAspectRatio]（含图下页码行），
 /// 圆角 8 + `colorScheme.outline` 描边；缩略图按 [previewImageFit]（contain）
 /// 居中放进去、不裁切不变形，图下是**默认正文样式**的页码数字；区块标题「预览」
 /// 是 venera `ListTile(title: Text("Preview".tl))` 的中文文案，左对齐。
@@ -84,12 +89,12 @@ class ComicPreviewLayout {
 ///
 /// ## 一页的格子数 = 当前布局真正放得下的格子数
 ///
-/// [ComicPreviewLayout] 按可用宽度算列数（与网格 delegate 用同一条公式），行数固定
-/// [pageRows]（3），于是 `pageSize = 列数 × 3`：手机竖屏详情页可用宽约 374dp 时
-/// `ceil(374 / 130) = 3` 列 = 3 × 3 = **9 个**；更宽屏幕自然变成更多列（不写死
-/// 列数）。网格高度恰好 3 行且 [NeverScrollableScrollPhysics]——一页刚好填满、
-/// 页内不滚动。旋转/分屏改变列数时一页格子数随之变，当前页会夹紧到新的最后一页，
-/// 不会停在空白页上。
+/// [ComicPreviewLayout] 按可用宽度算列数（手机封顶 3 列、宽屏按 130 上限自然增列），
+/// 行数固定 [pageRows]（3），于是 `pageSize = 列数 × 3`：手机为 3 × 3 = **9 个**；
+/// 更宽屏幕自然变成更多列（不写死列数）。网格用定列数 delegate 直接取布局结果，
+/// 高度恰好 3 行且 [NeverScrollableScrollPhysics]——一页刚好填满、页内不滚动。
+/// 旋转/分屏改变列数时一页格子数随之变，当前页会夹紧到新的最后一页，不会停在
+/// 空白页上。
 ///
 /// 为什么是 box 形态（而不是 sliver）：`PageView` 有确定高度、自己管横向滚动，
 /// 塞进详情页基类的 box 插槽（`base_online_comic_page.dart` 的
@@ -145,11 +150,16 @@ class BoundedComicPreview extends StatefulWidget {
   final Future<ComicPreviewDocument> Function(
       Uri next, StreamImageAbortSignal abort)? loadDocumentWithAbort;
 
-  /// 单元最大宽（与 venera 一致），也是列数的唯一决定因素。
+  /// 宽屏列数计算用的单元最大宽（手机另有 3 列封顶，见 [phoneColumns]）。
   ///
-  /// 手机竖屏详情页可用宽约 374dp 时 `ceil(374 / 130) = 3` 列；更宽的窗口自然
-  /// 变成更多列——列数**不写死**，见 [ComicPreviewLayout]。
+  /// 手机竖屏详情页贴边可用宽约 390–432dp 时仍由 [phoneColumns] 固定 3 列；
+  /// 达到 [changePoint] 的窗口按 `ceil(可用宽 / 130)` 自然变成更多列。
   static const maxCrossAxisExtent = 130.0;
+
+  /// 手机宽度（`< changePoint`）下预览网格的固定列数。
+  ///
+  /// 贴边后曾出现 411/432dp 手机按 130 算出 4 列，与 venera 的 3 列不一致。
+  static const phoneColumns = 3;
 
   /// 单元宽高比（含图下页码行，与 venera 一致）。
   static const childAspectRatio = 0.68;
@@ -437,6 +447,8 @@ class _BoundedComicPreviewState extends State<BoundedComicPreview> {
   ///
   /// 高度由外层 [SizedBox] 定死（恰好 [BoundedComicPreview.pageRows] 行），并且
   /// [NeverScrollableScrollPhysics]——一页就是一屏，页内不允许出现第二条滚动轴。
+  /// 列数直接取 [ComicPreviewLayout.columns] 的定列数结果：手机 3 列、宽屏按宽度
+  /// 自然增列，避免布局与网格各算一次导致列数错位。
   Widget _gridPage(int page, ComicPreviewLayout layout) {
     final count = _entriesOf(page, layout);
     // 末页预取触发点放在这里（而不是单元里）：空页没有任何单元可挂触发点，
@@ -453,8 +465,8 @@ class _BoundedComicPreviewState extends State<BoundedComicPreview> {
     return GridView.builder(
         padding: BoundedComicPreview.gridPadding,
         physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: BoundedComicPreview.maxCrossAxisExtent,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: layout.columns,
             childAspectRatio: BoundedComicPreview.childAspectRatio),
         itemCount: count,
         itemBuilder: (context, index) =>

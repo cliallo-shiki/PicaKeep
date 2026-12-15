@@ -60,6 +60,9 @@ docs/verification/**
 !docs/verification/*/artifact.json
 !docs/verification/*/apk-metadata.json
 
+# 外部源 API 文档快照（用户本地参考资料：nhentai / pixiv / jm 等；整目录不入库）
+docs/API/
+
 # Symbolication related
 app.*.symbols
 

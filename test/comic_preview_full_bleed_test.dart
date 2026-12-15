@@ -93,8 +93,9 @@ Finder _cardFrame() => find.byWidgetPredicate((widget) {
           border.top.width > 0;
     });
 
-Future<void> _pump(WidgetTester tester, {required bool fullBleed}) async {
-  tester.view.physicalSize = const Size(390, 1300);
+Future<void> _pump(WidgetTester tester,
+    {required bool fullBleed, double width = 390}) async {
+  tester.view.physicalSize = Size(width, 1300);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
@@ -123,6 +124,31 @@ void main() {
     final card = tester.getRect(_cardFrame().first);
     expect(card.left, 4, reason: '网格 padding 为 0，只留单元内边距 4dp');
     expect(card.width, 122);
+  });
+
+  testWidgets('411 / 432 宽贴边后仍固定 3 列（回归：贴边曾变 4 列）',
+      (tester) async {
+    for (final width in [411.0, 432.0]) {
+      await _pump(tester, fullBleed: true, width: width);
+      expect(tester.takeException(), isNull);
+
+      final preview = tester.getRect(find.byType(BoundedComicPreview));
+      expect(preview.width, width);
+
+      final cellWidth = width / 3;
+      final first = tester.getRect(_tile(1));
+      expect(first.left, 0);
+      expect(first.width, closeTo(cellWidth, 0.01));
+      expect(tester.getRect(_tile(3)).left, closeTo(cellWidth * 2, 0.01));
+      // 第 4 个必须在第二行行首，不能出现在第一行第 4 列。
+      expect(tester.getRect(_tile(4)).left, 0);
+      expect(tester.getRect(_tile(4)).top,
+          greaterThan(tester.getRect(_tile(1)).top));
+
+      final card = tester.getRect(_cardFrame().first);
+      expect(card.left, 4);
+      expect(card.width, closeTo(cellWidth - 8, 0.01));
+    }
   });
 
   testWidgets('未开启贴边：保持基类 16dp 内边距，卡片不会贴边', (tester) async {

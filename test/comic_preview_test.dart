@@ -243,7 +243,7 @@ void main() {
 // - 横向 `PageView`，**一页 = 一屏**：手机竖屏 3 列 × 3 行 = 9 个单元；更宽屏幕
 //   列数自然变多、行数仍是 3（`pageSize = 列数 × 3`，不写死）；
 // - 底部「上一页 / 下一页」按钮 + 「第 x / y 页」指示，首/末页禁用；
-// - 每页仍是 venera 网格几何（单元最大 130、比例 0.68、圆角 8 + `outline` 描边、
+// - 每页仍是 venera 网格几何（手机固定 3 列、比例 0.68、圆角 8 + `outline` 描边、
 //   图 `BoxFit.contain` 居中、图下默认正文页码；标题是 ListTile 形态的「预览」），
 //   网格高度恰好 3 行且 `NeverScrollableScrollPhysics`（页内不滚动）；
 // - 停在最后一页自动预取下一批；预取失败给错误 + 重试，不无限转圈；
@@ -263,7 +263,7 @@ ComicPreviewDocument _pages(int count, {int from = 1, Uri? next}) =>
 const _phoneSize = Size(390, 844);
 
 /// 手机详情页里预览区的可用宽：预览区贴满屏幕（网格左右 padding 为 0），
-/// 390 → `ceil(390 / 130) = 3` 列，单元宽 130。
+/// 手机封顶 3 列，390 → 单元宽 130。
 const _phoneWidth = 390.0;
 
 /// 把预览区放进详情页真实的位置：`Column`（基类 `afterDescription` 是 box 插槽）。
@@ -311,6 +311,14 @@ void _previewPagingTests() {
     expect(phone.cellWidth, closeTo(390 / 3, 0.001));
     expect(phone.cellHeight, closeTo(390 / 3 / 0.68, 0.001));
     expect(phone.gridHeight, closeTo(phone.cellHeight * 3, 0.001));
+
+    // 手机宽度封顶 3 列：贴边后 411/432dp 的屏幕不会因可用宽 >390 变成 4 列。
+    for (final width in [393.0, 411.0, 432.0]) {
+      final layout = ComicPreviewLayout.of(width);
+      expect(layout.columns, 3, reason: '$width 宽仍为 3 列');
+      expect(layout.cellWidth, closeTo(width / 3, 0.001));
+      expect(layout.pageSize, 9);
+    }
 
     // 更宽屏幕只增列、不增行：列数随宽度自然变化，没有写死。
     expect(ComicPreviewLayout.of(600).columns, 5);
@@ -405,14 +413,14 @@ void _previewPagingTests() {
     expect(pageView.scrollDirection, Axis.horizontal);
     expect(pageView.controller!.initialPage, 0);
 
-    // venera 网格几何：单元最大宽 130（手机 3 列的关键）、比例 0.68；
-    // 页内不滚动（一页就是一屏）。
+    // venera 网格几何：手机固定 3 列、比例 0.68；网格列数直接取布局结果。
     final grid = _grid(tester);
-    expect(grid.gridDelegate, isA<SliverGridDelegateWithMaxCrossAxisExtent>());
+    expect(grid.gridDelegate,
+        isA<SliverGridDelegateWithFixedCrossAxisCount>());
     final delegate =
-        grid.gridDelegate as SliverGridDelegateWithMaxCrossAxisExtent;
-    expect(delegate.maxCrossAxisExtent, BoundedComicPreview.maxCrossAxisExtent);
-    expect(delegate.maxCrossAxisExtent, 130);
+        grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(delegate.crossAxisCount, 3);
+    expect(delegate.crossAxisCount, BoundedComicPreview.phoneColumns);
     expect(delegate.childAspectRatio, BoundedComicPreview.childAspectRatio);
     expect(delegate.childAspectRatio, 0.68);
     expect(grid.physics, isA<NeverScrollableScrollPhysics>(),
@@ -738,7 +746,7 @@ void _previewPagingTests() {
         size: const Size(320, 640));
     await tester.pump();
 
-    // 320 宽：网格左右 padding 为 0 → ceil(320 / 130) = 3 列。
+    // 320 宽：网格左右 padding 为 0，手机封顶 3 列。
     final layout = ComicPreviewLayout.of(320);
     expect(layout.columns, 3);
     expect(layout.pageSize, 9);

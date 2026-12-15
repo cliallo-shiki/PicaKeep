@@ -1,4 +1,4 @@
-// venera 风格网格：单元最大 130（用户要的 3 列；venera 原值 200）、比例 0.68、
+// venera 风格网格：手机固定 3 列（宽屏按单元最大 130 自然增列）、比例 0.68、
 // 圆角 8 + outline 实色描边、图 contain 居中、图下默认正文页码；
 // 单元内边距照 venera：可用宽 < 600 时 4dp，否则 8dp。
 //
@@ -85,7 +85,7 @@ class _Harness {
 
 void main() {
   testWidgets(
-      'grid geometry: max 130 wide, 0.68 ratio, radius 8 outline border and default page labels',
+      'grid geometry: fixed columns from layout, 0.68 ratio, radius 8 outline border and default page labels',
       (tester) async {
     final harness = _Harness(tester, count: 6);
     await harness.pump();
@@ -93,10 +93,12 @@ void main() {
 
     final grid = tester.widget<SliverGrid>(find.descendant(
         of: harness.preview, matching: find.byType(SliverGrid)));
-    expect(grid.gridDelegate, isA<SliverGridDelegateWithMaxCrossAxisExtent>());
+    expect(grid.gridDelegate,
+        isA<SliverGridDelegateWithFixedCrossAxisCount>());
     final delegate =
-        grid.gridDelegate as SliverGridDelegateWithMaxCrossAxisExtent;
-    expect(delegate.maxCrossAxisExtent, 130);
+        grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(delegate.crossAxisCount, ComicPreviewLayout.of(800).columns);
+    expect(delegate.crossAxisCount, 7, reason: '800 宽按 130 上限自然排 7 列');
     expect(delegate.childAspectRatio, 0.68);
 
     // 单元矩形 = 网格项矩形（cell 由 SliverGrid 的 delegate 直接给出）。
@@ -116,7 +118,7 @@ void main() {
             (element.renderObject as RenderBox).size)
         .toList();
     for (final rect in rects) {
-      expect(rect.width, lessThanOrEqualTo(130.0), reason: '单元最大宽 130');
+      expect(rect.width, lessThanOrEqualTo(130.0), reason: '宽屏单元最大宽 130');
       expect(rect.width / rect.height, closeTo(0.68, 0.01), reason: '单元比例 0.68');
     }
 
