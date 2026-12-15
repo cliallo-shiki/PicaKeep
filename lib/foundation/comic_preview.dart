@@ -153,8 +153,13 @@ ComicPreviewDocument parseEhPreviews(String html, Uri base) {
         thumbnail = resolved;
         url = resolved.toString();
         source = _EhPreviewSource.background;
+        // 真实 EH 雪碧图写法是 `background:transparent url(...) -200px 0 no-repeat`：
+        // 纵向 0 不带单位。旧正则强制 x/y 都带 `px`，会把所有共享雪碧图判成
+        // 「无裁切几何」→ 每格都显示「预览裁切不可用」。
         final position = RegExp(
-                r'(?:background-position\s*:\s*|\)\s*)(-?[\d.]+)px\s+(-?[\d.]+)px')
+                r'(?:background-position\s*:\s*|\)\s*)'
+                r'(-?(?:\d+(?:\.\d+)?))(?:px)?\s+'
+                r'(-?(?:\d+(?:\.\d+)?))(?:px)?(?=\s|;|$)')
             .firstMatch(style);
         final parentStyle = node.parent?.attributes['style'] ?? '';
         final width = _px(style, 'width') ?? _px(parentStyle, 'width');

@@ -361,6 +361,9 @@ class JsComicPage extends BaseOnlineComicPage<JsComicDetail> {
   /// [ComicPreviewDocument.next]（[JsPreviewCursor]），由组件当作 opaque 游标
   /// 携带：本页每次只做无状态解码，抗重建。
   @override
+  bool get fullBleedAfterDescription => true;
+
+  @override
   Widget? buildSectionAfterDescription(
       BuildContext context, JsComicDetail data) {
     final canPage = _canLoadThumbnails();

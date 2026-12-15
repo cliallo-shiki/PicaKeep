@@ -258,6 +258,10 @@ class EhentaiComicPageV2 extends BaseOnlineComicPage<Gallery> {
         .toString();
   }
 
+  // 预览跟随 venera：标题保留 16dp 对齐，网格只留单元内边距，卡片更大。
+  @override
+  bool get fullBleedAfterDescription => true;
+
   @override
   Widget? buildSectionAfterDescription(BuildContext context, Gallery data) {
     final scope = _previewScope(data);

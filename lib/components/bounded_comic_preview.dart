@@ -184,9 +184,9 @@ class BoundedComicPreview extends StatefulWidget {
     );
   }
 
-  /// 网格左右内边距（单元格自身另有内边距：手机 4dp / 宽屏 8dp，见
-  /// [_PreviewTile]）。
-  static const gridPadding = EdgeInsets.symmetric(horizontal: 8);
+  /// 网格左右内边距：0，预览区由详情页基类贴满屏幕（venera 同款）；两侧只留
+  /// 单元自身的内边距（手机 4dp / 宽屏 8dp，见 [_PreviewTile]）。
+  static const gridPadding = EdgeInsets.zero;
 
   /// 翻页条进入「纯文字按钮」形态的可用宽阈值（见 [_BoundedComicPreviewState._pager]）。
   ///

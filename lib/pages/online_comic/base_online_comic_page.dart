@@ -354,6 +354,13 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
   /// 默认返回 null，对既有源零行为变化。
   Widget? buildSectionAfterDescription(BuildContext context, T data) => null;
 
+  /// [buildSectionAfterDescription] 返回的区块是否贴满屏幕左右边缘。
+  ///
+  /// 默认 false：和其它详情内容一样保留 16dp 左右内边距。预览网格（venera
+  /// 风格）需要为 true——由区块自己用 ListTile 的 16dp 对齐标题、网格只留
+  /// 单元内边距，否则外层 16dp + 网格 8dp + 单元 4dp 会让两侧显得很空、卡片偏小。
+  bool get fullBleedAfterDescription => false;
+
   /// 替换默认 [OnlineComicTagsSection] 的自定义标签区（可选）。
   ///
   /// 返回非 null 时，完全替代默认渲染；返回 null 则走默认逻辑。
@@ -732,6 +739,113 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
     final episodes = extractEpisodes(data);
     final recommendation = extractRecommendation(data);
 
+    final before = <Widget>[
+      _buildInfoSection(context, data),
+      const SizedBox(height: 20),
+      _buildActions(context, logic, data),
+      const SizedBox(height: 20),
+      const Divider(),
+      if (tags != null && tags.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        Text('信息', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        buildTagsSectionOverride(context, data, tags) ??
+            OnlineComicTagsSection(
+              sourceKey: sourceKey,
+              tags: tags,
+              onTagTap: (t, c) => onTagTap(context, t, c),
+              enableTagTranslation: enableTagTranslation,
+            ),
+        const SizedBox(height: 16),
+        const Divider(),
+      ],
+      if (custom != null) ...[
+        const SizedBox(height: 12),
+        custom,
+        const SizedBox(height: 16),
+        const Divider(),
+      ],
+      if (description != null && description.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        Text('简介', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Text(description, style: Theme.of(context).textTheme.bodyMedium),
+        const SizedBox(height: 16),
+        const Divider(),
+      ],
+    ];
+    final after = <Widget>[
+      if (episodes != null && episodes.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        // 章节区优先给子类的完整接管（分组渲染）；返回 null 才走默认平铺。
+        // 为什么不在基类里内建分组：分组结构（组名 → 章节）只有部分源的
+        // 数据模型才有，基类泛型 T 拿不到，硬塞进来的结果就是一串
+        // `dynamic` 转换。真正通用的部分（点击序号 → onRead）仍由基类传入。
+        buildEpisodesSectionOverride(
+              context,
+              data,
+              episodes: episodes,
+              onEpisodeTap: (ep) => onRead(context, data, ep: ep),
+            ) ??
+            OnlineComicEpisodesList(
+              episodes: episodes,
+              subtitle: episodesSubtitle,
+              groupLabels: episodeGroupLabels(data),
+              visibleIndexes: visibleEpisodeIndexes(data),
+              onEpisodeTap: (ep) => onRead(context, data, ep: ep),
+              onEpisodeLongPress: onEpisodeLongPress == null
+                  ? null
+                  : (ep) => onEpisodeLongPress!(context, data, ep),
+            ),
+      ],
+      if (recommendation != null && recommendation.isNotEmpty) ...[
+        const SizedBox(height: 16),
+        const Divider(),
+        const SizedBox(height: 12),
+        Text('相关推荐', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        OnlineComicRecommendationGrid(
+          sourceKey: sourceKey,
+          comics: recommendation,
+          headers: imageHeaders,
+          onComicTap: (i) => onRecommendationTap(context, data, i),
+        ),
+      ],
+      SizedBox(height: MediaQuery.of(context).padding.bottom + 16),
+    ];
+
+    if (fullBleedAfterDescription && afterDescription != null) {
+      // 预览等需要贴边的区块夹在两段带 16dp 内边距的内容之间；分隔线仍与
+      // 其它区块对齐，避免全宽横线显得突兀。
+      return [
+        SliverList(
+          delegate: SliverChildListDelegate([
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: before,
+              ),
+            ),
+            const SizedBox(height: 12),
+            afterDescription,
+            const SizedBox(height: 16),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Divider(),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: after,
+              ),
+            ),
+          ]),
+        ),
+      ];
+    }
+
     return [
       SliverList(
         delegate: SliverChildListDelegate([
@@ -740,83 +854,14 @@ abstract class BaseOnlineComicPage<T> extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildInfoSection(context, data),
-                const SizedBox(height: 20),
-                _buildActions(context, logic, data),
-                const SizedBox(height: 20),
-                const Divider(),
-                if (tags != null && tags.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('信息', style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 8),
-                  buildTagsSectionOverride(context, data, tags) ??
-                      OnlineComicTagsSection(
-                        sourceKey: sourceKey,
-                        tags: tags,
-                        onTagTap: (t, c) => onTagTap(context, t, c),
-                        enableTagTranslation: enableTagTranslation,
-                      ),
-                  const SizedBox(height: 16),
-                  const Divider(),
-                ],
-                if (custom != null) ...[
-                  const SizedBox(height: 12),
-                  custom,
-                  const SizedBox(height: 16),
-                  const Divider(),
-                ],
-                if (description != null && description.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('简介', style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 8),
-                  Text(description,
-                      style: Theme.of(context).textTheme.bodyMedium),
-                  const SizedBox(height: 16),
-                  const Divider(),
-                ],
+                ...before,
                 if (afterDescription != null) ...[
                   const SizedBox(height: 12),
                   afterDescription,
                   const SizedBox(height: 16),
                   const Divider(),
                 ],
-                if (episodes != null && episodes.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  // 章节区优先给子类的完整接管（分组渲染）；返回 null 才走默认平铺。
-                  // 为什么不在基类里内建分组：分组结构（组名 → 章节）只有部分源的
-                  // 数据模型才有，基类泛型 T 拿不到，硬塞进来的结果就是一串
-                  // `dynamic` 转换。真正通用的部分（点击序号 → onRead）仍由基类传入。
-                  buildEpisodesSectionOverride(
-                        context,
-                        data,
-                        episodes: episodes,
-                        onEpisodeTap: (ep) => onRead(context, data, ep: ep),
-                      ) ??
-                      OnlineComicEpisodesList(
-                        episodes: episodes,
-                        subtitle: episodesSubtitle,
-                        groupLabels: episodeGroupLabels(data),
-                        visibleIndexes: visibleEpisodeIndexes(data),
-                        onEpisodeTap: (ep) => onRead(context, data, ep: ep),
-                        onEpisodeLongPress: onEpisodeLongPress == null
-                            ? null
-                            : (ep) => onEpisodeLongPress!(context, data, ep),
-                      ),
-                ],
-                if (recommendation != null && recommendation.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  const Divider(),
-                  const SizedBox(height: 12),
-                  Text('相关推荐', style: Theme.of(context).textTheme.titleSmall),
-                  const SizedBox(height: 8),
-                  OnlineComicRecommendationGrid(
-                    sourceKey: sourceKey,
-                    comics: recommendation,
-                    headers: imageHeaders,
-                    onComicTap: (i) => onRecommendationTap(context, data, i),
-                  ),
-                ],
-                SizedBox(height: MediaQuery.of(context).padding.bottom + 16),
+                ...after,
               ],
             ),
           ),

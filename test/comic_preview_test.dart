@@ -25,6 +25,45 @@ void main() {
     expect(result.entries[3].thumbnail, isNull);
     expect(result.next.toString(), 'https://exhentai.org/g/42/token/?nw=1&p=1');
   });
+  test('EH 真实雪碧图格式：纵向偏移 0 不带 px 时仍能裁切（回归截图全格不可用）',
+      () {
+    // 2026-12-15 真实 EH 画廊页（63 页 / 每页 20 格）的实际片段：
+    // `background:... url(...) -200px 0 no-repeat`，y 偏移是没有 px 的 0；
+    // 同一张雪碧图被 20 个 <a> 共用，必须靠 background-position 裁切。
+    final result = parseEhPreviews('''
+      <div id="gdt" class="gt200">
+      <a href="https://e-hentai.org/s/aaa/42-1"><div title="Page 1: 001.webp" style="width:197px;height:300px;background:transparent url(https://img.invalid/42-0.webp) -0px 0 no-repeat"></div></a>
+      <a href="https://e-hentai.org/s/bbb/42-2"><div title="Page 2: 002.webp" style="width:197px;height:300px;background:transparent url(https://img.invalid/42-0.webp) -200px 0 no-repeat"></div></a>
+      <a href="https://e-hentai.org/s/ccc/42-3"><div title="Page 3: 003.webp" style="width:197px;height:300px;background:transparent url(https://img.invalid/42-0.webp) -400px 0 no-repeat"></div></a>
+      </div>
+      <table class="ptt"><tr>
+        <td class="ptds"><a href="https://e-hentai.org/g/42/token/" onclick="return false">1</a></td>
+        <td onclick="document.location=this.firstChild.href"><a href="https://e-hentai.org/g/42/token/?p=1" onclick="return false">2</a></td>
+        <td onclick="document.location=this.firstChild.href"><a href="https://e-hentai.org/g/42/token/?p=1" onclick="return false">&gt;</a></td>
+      </tr></table>''', Uri.parse('https://e-hentai.org/g/42/token/'));
+    expect(result.entries.map((e) => e.pageNumber), [1, 2, 3]);
+    expect(result.entries.every((e) => e.thumbnail != null), isTrue,
+        reason: '共享雪碧图有裁切几何时必须出图，不能退化成「预览裁切不可用」');
+    expect(result.entries.every((e) => e.sharedSheet), isTrue);
+    for (var i = 0; i < result.entries.length; i++) {
+      final crop = result.entries[i].crop!;
+      expect(crop.x, 200.0 * i);
+      expect(crop.y, 0);
+      expect(crop.width, 197);
+      expect(crop.height, 300);
+    }
+    expect(result.next.toString(), 'https://e-hentai.org/g/42/token/?p=1');
+  });
+  test('EH background-position 声明中的无单位 0 同样可解析', () {
+    final result = parseEhPreviews('''
+      <div id="gdt" class="gt200">
+      <a href="/s/a/42-1"><div style="width:197px;height:300px;background-image:url(/sheet.webp);background-position:-0px 0;background-size:394px 300px"></div></a>
+      <a href="/s/b/42-2"><div style="width:197px;height:300px;background-image:url(/sheet.webp);background-position:-197px 0;background-size:394px 300px"></div></a>
+      </div>''', Uri.parse('https://e-hentai.org/g/42/token/'));
+    expect(result.entries.every((e) => e.thumbnail != null), isTrue);
+    expect(result.entries.first.crop!.x, 0);
+    expect(result.entries.last.crop!.x, 197);
+  });
   test('EH 200px sprite, independent CSS and final page never guess slots', () {
     final result = parseEhPreviews('''<div id="gdt" class="gt200">
       <a href="/s/a/42-41"><div style="width:200px;height:280px;background:transparent url(/s.jpg) -3800px 0px"></div></a>
@@ -223,8 +262,8 @@ ComicPreviewDocument _pages(int count, {int from = 1, Uri? next}) =>
 /// 手机竖屏视口（iPhone 14 尺寸）。
 const _phoneSize = Size(390, 844);
 
-/// 手机详情页里预览区的可用宽：390 屏宽（本文件 host 不加页面左右 padding），
-/// 预览区自己再减网格左右各 8 → 374 → `ceil(374 / 130) = 3` 列。
+/// 手机详情页里预览区的可用宽：预览区贴满屏幕（网格左右 padding 为 0），
+/// 390 → `ceil(390 / 130) = 3` 列，单元宽 130。
 const _phoneWidth = 390.0;
 
 /// 把预览区放进详情页真实的位置：`Column`（基类 `afterDescription` 是 box 插槽）。
@@ -269,8 +308,8 @@ void _previewPagingTests() {
     final phone = ComicPreviewLayout.of(_phoneWidth);
     expect(phone.columns, 3);
     expect(phone.pageSize, 9);
-    expect(phone.cellWidth, closeTo(374 / 3, 0.001));
-    expect(phone.cellHeight, closeTo(374 / 3 / 0.68, 0.001));
+    expect(phone.cellWidth, closeTo(390 / 3, 0.001));
+    expect(phone.cellHeight, closeTo(390 / 3 / 0.68, 0.001));
     expect(phone.gridHeight, closeTo(phone.cellHeight * 3, 0.001));
 
     // 更宽屏幕只增列、不增行：列数随宽度自然变化，没有写死。
@@ -699,7 +738,7 @@ void _previewPagingTests() {
         size: const Size(320, 640));
     await tester.pump();
 
-    // 320 宽：可用宽 320 − 网格左右各 8 = 304 → ceil(304 / 130) = 3 列。
+    // 320 宽：网格左右 padding 为 0 → ceil(320 / 130) = 3 列。
     final layout = ComicPreviewLayout.of(320);
     expect(layout.columns, 3);
     expect(layout.pageSize, 9);
@@ -737,7 +776,7 @@ void _previewPagingTests() {
     expect(find.text('第 5 / 5 页'), findsOneWidget);
     expect(_tile(37), findsOneWidget);
 
-    // 变宽到 1200：ceil((1200 − 16) / 130) = 10 列 → 30 个一页，45 条只剩 2 页。
+    // 变宽到 1200：ceil(1200 / 130) = 10 列 → 30 个一页，45 条只剩 2 页。
     tester.view.physicalSize = const Size(1200, 900);
     await tester.pumpAndSettle();
     expect(find.text('第 2 / 2 页'), findsOneWidget,
