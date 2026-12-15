@@ -301,6 +301,9 @@ class NhentaiComicPageV2 extends BaseOnlineComicPage<NhentaiComic> {
       .toString();
 
   @override
+  bool get fullBleedAfterDescription => true;
+
+  @override
   Widget? buildSectionAfterDescription(
       BuildContext context, NhentaiComic data) {
     final scope = _previewScope(data);
