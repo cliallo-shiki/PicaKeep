@@ -675,13 +675,24 @@ extension JsFavoritesRuntime on JsSourceRuntime {
   }
 
   /// `favorites.loadFolders(comicId?)`；只取 `folders` 表，`favorited` 本项目暂不用。
+  ///
+  /// 成功 / 空表各打一条日志（2026-12-15 诊断加固）：此前只有失败才落日志，
+  /// 「源返回 200 但解析出 0 个夹」与「根本没请求」在日志里长得一样。空表给
+  /// WARNING，并配合 `host_network` 的 `JS网络` 行（URL / 302 / options 数）定位。
   Future<Res<Map<String, String>>> loadFavoriteFolders({String? comicId}) async {
     final res = await _callFavorites('loadFolders', <Object?>[comicId]);
     if (res.error) {
       return Res<Map<String, String>>.error(res.errorMessageWithoutNull,
           errorCode: res.errorCode, statusCode: res.statusCode);
     }
-    return Res<Map<String, String>>(jsFavoriteFoldersFromRaw(res.dataOrNull));
+    final folders = jsFavoriteFoldersFromRaw(res.dataOrNull);
+    if (folders.isEmpty) {
+      Log.warning('JS源',
+          '$jsKey 的 favorites.loadFolders 返回 0 个收藏夹（页面未登录、被重定向到登录页或站点结构已变）');
+    } else {
+      Log.info('JS源', '$jsKey 的 favorites.loadFolders 返回 ${folders.length} 个收藏夹');
+    }
+    return Res<Map<String, String>>(folders);
   }
 
   /// `favorites.loadFolders(comicId)` 的**详情页形态**：同时拿夹表与「已收藏在哪些夹」。

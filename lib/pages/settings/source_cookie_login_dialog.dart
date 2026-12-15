@@ -398,6 +398,36 @@ class FreeCookieLoginResult {
   final int skipped;
 }
 
+/// wnacg 官方域统一写入的父域。
+///
+/// ## 为什么不能写 host-only（2026-12-14 真机反馈「登录成功但暂无收藏夹」）
+///
+/// 站点登录页 / 登录后的「我的空间」都在 `www.wnacg.com`（输入裸域也会 302 到 www），
+/// 用户实际是在 `www.wnacg.com` 下登录的。但源 `wnacg.js` 的 `baseUrl` 默认是裸域
+/// `https://wnacg.com`（`domain0` 默认值就是 `wnacg.com`），`favorites.loadFolders`
+/// 与 `loadComics` 都把请求发到裸域。cookie_jar 对没有 `domain` 的 Cookie 按
+/// `origin.host` 归档成 host-only（只匹配 `www.wnacg.com`），于是裸域请求
+/// `https://wnacg.com/users-addfav-id-210814.html` 不带 Cookie → 站点返回登录页 / 空
+/// 页面（HTTP 200）→ 源解析不到 `<option>` → 空收藏夹 → 网络收藏页显示「暂无收藏夹」。
+///
+/// 写父域 `.wnacg.com` 后，裸域、`www`、`m` 三个官方域都会携带该 Cookie。非官方域
+/// （用户自定义的镜像）**不**扩大作用域，仍按用户确认的 host 写 host-only。
+const String _wnacgSharedCookieDomain = '.wnacg.com';
+
+/// 清掉 wnacg 官方域上旧的 host-only Cookie。
+///
+/// 修复前登录过的用户，jar 里还留着 `www.wnacg.com`（或 `m` / 裸域）的 host-only
+/// 副本。改成父域后，`loadForRequest(www.wnacg.com)` 会同时命中旧 host-only 与新父域
+/// 两份同名 Cookie，请求头里出现重复项、服务端取哪份不确定。cookie_jar 4.0.9 没有
+/// 「按名字删除」的接口，但 `delete(uri)`（默认 `withDomainSharedCookie: false`）正好
+/// 只清该 host 的 host-only 条目、不碰父域 Cookie；三个官方域都清一遍，覆盖旧版可能
+/// 登录过的任一域名。
+Future<void> _clearLegacyHostOnlyCookies(CookieJar jar) async {
+  for (final host in wnacgOfficialHosts) {
+    await jar.delete(Uri(scheme: 'https', host: host));
+  }
+}
+
 /// 两个兜底入口共用。先用独立临时容器检查本次提交，失败时保留原账号和 jar。
 /// [probe] 只替换 HTTP 收发，[jarOverride] 用于离线验证写入边界。
 Future<FreeCookieLoginResult> submitFreeCookieLogin(
@@ -419,11 +449,22 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
     return const FreeCookieLoginResult.failure(
         '没有解析出任何 Cookie。格式应为 name=value; name2=value2');
   }
+  // 实际采集站点：网页登录取快照 origin（可能是 www / m），粘贴入口取用户确认的
+  // host。父域判据看的是**实际采集站点**，而不是输入框里手填的字符串。
+  final origin = webviewPage?.origin ?? Uri.parse('https://$normalizedHost/');
+  // wnacg 官方域统一写父域（见 [_wnacgSharedCookieDomain]）：登录在 www、源请求裸域，
+  // host-only 在裸域请求上会丢失。别的源、以及 wnacg 的非官方镜像保持 host-only。
+  final sharedDomain =
+      jsKey == 'wnacg' && wnacgOfficialHosts.contains(origin.host)
+          ? _wnacgSharedCookieDomain
+          : null;
   final cookies = <Cookie>[];
   final rejected = <String>[];
   for (final entry in parsed.entries) {
     try {
-      cookies.add(Cookie(entry.key, entry.value));
+      final cookie = Cookie(entry.key, entry.value);
+      if (sharedDomain != null) cookie.domain = sharedDomain;
+      cookies.add(cookie);
     } catch (_) {
       // 名字不是合法 token，或值里有控制字符：单条丢弃，不影响其它条目。
       rejected.add(entry.key);
@@ -438,7 +479,6 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
     return const FreeCookieLoginResult.failure(
         '登录页面和 Cookie 的站点地址不一致，请重新打开网页登录');
   }
-  final origin = webviewPage?.origin ?? Uri.parse('https://$normalizedHost/');
   // 先验证再落盘：验证失败时不在 jar 里留半套凭据，用户重试也不会撞上旧数据。
   final probeError = await checkFreeCookies(jsKey, origin, cookies,
       probe: probe, webviewPage: webviewPage);
@@ -447,8 +487,19 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
   }
   final jar = jarOverride ?? cookieJarFor(jsKey);
   try {
-    // Cookie 写到实际采集站点。无 path 的条目默认归档到「/」。
+    // Cookie 写到实际采集站点。无 path 的条目默认归档到「/」；wnacg 官方域写父域，
+    // 其余仍为 host-only。
     await jar.saveFromResponse(origin, cookies);
+    if (sharedDomain != null) {
+      // 新父域 Cookie 已落盘后再清旧 host-only 副本，避免同名 Cookie 并存。
+      // 清理失败不阻断登录：父域凭据已写入，残留的旧副本只会造成重复项。
+      try {
+        await _clearLegacyHostOnlyCookies(jar);
+      } catch (error) {
+        Log.warning(
+            'JS源', '$jsKey 清理旧 host-only Cookie 失败：${error.runtimeType}');
+      }
+    }
     // 写后读回：确认 cookie_jar 真的按 host 归档了（domain / path 规则都参与匹配）。
     // 读不回来说明这个 jar 实现下写入没生效，不能当成成功。
     final loaded = await jar.loadForRequest(origin);
@@ -479,7 +530,13 @@ Future<FreeCookieLoginResult> submitFreeCookieLogin(
     Log.warning('JS源', '$jsKey 的本地登录状态保存失败');
     return const FreeCookieLoginResult.failure('Cookie 已写入，但账号状态保存失败，请重试');
   }
-  Log.info('JS源', '$jsKey 已写入 ${cookies.length} 条 Cookie，账号验证：$verified');
+  // 认证日志补上 Cookie 作用域：父域 / host-only 与采集站点是排查「登录成功却
+  // 未带 Cookie」的第一现场。只打域名，**不打 Cookie 值**。
+  final cookieScope = sharedDomain == null ? 'host-only' : '父域 $sharedDomain';
+  Log.info(
+      'JS源',
+      '$jsKey 已写入 ${cookies.length} 条 Cookie，账号验证：$verified，'
+      'Cookie 域：$cookieScope（采集站点 ${origin.host}）');
   return FreeCookieLoginResult.success(
       count: cookies.length, skipped: rejected.length, verified: verified);
 }

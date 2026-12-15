@@ -40,6 +40,7 @@ import 'package:picakeep/comic_source/js_source/engine.dart';
 import 'package:picakeep/comic_source/js_source/models.dart';
 import 'package:picakeep/comic_source/js_source/sources.dart';
 import 'package:picakeep/comic_source/js_source/store.dart';
+import 'package:picakeep/foundation/log.dart';
 import 'package:picakeep/network/base_comic.dart';
 import 'package:picakeep/network/res.dart';
 
@@ -239,6 +240,97 @@ class Eh extends ComicSource {
   }
 ''')!;
       expect(parsed.hasLoadComics, isTrue);
+    });
+
+    test('wnacg 1.0.6 真实形态：multiFolder + loadComics + loadFolders（含模板串 / 注释 / 正则字符串）',
+        () {
+      // 逐段照 `build/venera_pack_probe/comic_source/wnacg.js` L503-620 的 favorites
+      // 对象（省略纯解析细节，保留嵌套花括号、模板串、注释与 `(?<=-aid-)` 字符串），
+      // 用来钉住老索引升级对 wnacg 这种写法的识别：认得出来才挂 loadFolders，
+      // 否则收藏页只会走「该源未提供收藏夹列表」而不是真实夹表。
+      // 用 raw string：源里有 `${this.baseUrl}`，普通字符串会被 Dart 当插值。
+      final parsed = parseFavoritesDeclarationFromSource(r'''
+class Wnacg extends ComicSource {
+    // favorite related
+    favorites = {
+        // whether support multi folders
+        multiFolder: true,
+        isOldToNewSort: true,
+        addOrDelFavorite: async (comicId, folderId, isAdding, favoriteId) => {
+            if (!isAdding) {
+                let res = await Network.get(`${this.baseUrl}/users-fav_del-id-${favoriteId}.html?ajax=true&_t=${randomDouble(0, 1)}`, {})
+                if (res.status !== 200) {
+                    throw 'Delete failed'
+                }
+            } else {
+                let res = await Network.post(`${this.baseUrl}/users-save_fav-id-${comicId}.html`, {
+                    'content-type': 'application/x-www-form-urlencoded'
+                }, `favc_id=${folderId}`)
+                if (res.status !== 200) {
+                    throw 'Delete failed'
+                }
+            }
+            return 'ok'
+        },
+        loadFolders: async (comicId) => {
+            let res = await Network.get(`${this.baseUrl}/users-addfav-id-210814.html`, {})
+            if (res.status !== 200) {
+                throw 'Load failed'
+            }
+            let document = new HtmlDocument(res.body)
+            let data = {}
+            document.querySelectorAll("option").forEach((option => {
+                if (option.attributes["value"] === "") return
+                data[option.attributes["value"]] = option.text
+            }))
+            return {
+                folders: data,
+                favorited: []
+            }
+        },
+        addFolder: async (name) => {
+            let res = await Network.post(`${this.baseUrl}/users-favc_save-id.html`, {
+                'content-type': 'application/x-www-form-urlencoded'
+            }, `favc_name=${encodeURIComponent(name)}`)
+            if (res.status !== 200) {
+                throw 'Add failed'
+            }
+            return 'ok'
+        },
+        deleteFolder: async (folderId) => {
+            let res = await Network.get(`${this.baseUrl}/users-favclass_del-id-${folderId}.html?ajax=true&_t=${randomDouble()}`, {})
+            if (res.status !== 200) {
+                throw 'Delete failed'
+            }
+            return 'ok'
+        },
+        loadComics: async (page, folder) => {
+            let url = `${this.baseUrl}/users-users_fav-page-${page}-c-${folder}.html.html`
+            let res = await Network.get(url, {})
+            if (res.status !== 200) {
+                throw `Invalid Status Code ${res.status}`
+            }
+            let document = new HtmlDocument(res.body)
+            let comicBlocks = document.querySelectorAll("div.asTB")
+            let comics = comicBlocks.map((comic) => {
+                let link = comic.querySelector("div.box_cel.u_listcon > p.l_title > a").attributes["href"];
+                let id = RegExp("(?<=-aid-)[0-9]+").exec(link)[0];
+                return new Comic({ id: id, title: link });
+            })
+            return { comics: comics, maxPage: 1 }
+        }
+    }
+}
+''')!;
+      expect(parsed.multiFolder, isTrue);
+      expect(parsed.hasLoadComics, isTrue);
+      expect(parsed.hasLoadFolders, isTrue,
+          reason: 'wnacg 的 loadFolders 必须被认出来，否则收藏夹列表永远空转');
+      expect(parsed.hasAddOrDelFavorite, isTrue);
+      expect(parsed.hasAddFolder, isTrue);
+      expect(parsed.hasDeleteFolder, isTrue);
+      expect(parsed.hasLoadNext, isFalse);
+      expect(parsed.canList, isTrue);
     });
   });
 
@@ -563,6 +655,59 @@ class Eh extends ComicSource {
         detectAllFavoritesFolderId(res.data),
         '-1',
         reason: '名称含 All 的那项就是源声明的「全部」',
+      );
+    });
+
+    test('loadFolders 成功 / 空表都落日志：空表 WARNING 带 jsKey，区分「没请求」与「没选项」',
+        () async {
+      // 2026-12-15 真机排查：loadFolders 成功返回 0 个夹时此前一条日志都没有，
+      // 与「根本没调 loadFolders」不可区分。这里钉住两条日志口径。
+      LogManager.clear();
+      final host = _FakeFavoritesHost(sourceKey: 'wnacg');
+      installRuntime(host, jsKey: 'wnacg');
+      host.methods
+        ..remove('favorites.loadNext')
+        ..add('favorites.loadComics');
+      host.results['favorites.loadFolders'] = <Object? Function()>[
+        () => <String, Object?>{
+              'folders': <Object?, Object?>{'7': '收藏架', '8': 'cos'},
+              'favorited': <Object?>[],
+            },
+        () => <String, Object?>{
+              'folders': <Object?, Object?>{},
+              'favorited': <Object?>[],
+            },
+      ];
+      final favorite = buildJsFavoriteData(const JsFavoriteDataSpec(
+        jsKey: 'wnacg',
+        title: '绅士漫画',
+        declaration: JsFavoritesDeclaration(
+            multiFolder: true, hasLoadComics: true, hasLoadFolders: true),
+      ))!;
+
+      final ok = await favorite.loadFolders!();
+      expect(ok.error, isFalse);
+      expect(ok.data.length, 2);
+      expect(
+        LogManager.logs.any((log) =>
+            log.title == 'JS源' &&
+            log.level == LogLevel.info &&
+            log.content.contains('wnacg 的 favorites.loadFolders 返回 2 个收藏夹')),
+        isTrue,
+        reason: '成功也要留一条，日志才能证明 loadFolders 真的被调过',
+      );
+
+      LogManager.clear();
+      final empty = await favorite.loadFolders!();
+      expect(empty.error, isFalse);
+      expect(empty.data, isEmpty);
+      expect(
+        LogManager.logs.any((log) =>
+            log.title == 'JS源' &&
+            log.level == LogLevel.warning &&
+            log.content.contains('wnacg 的 favorites.loadFolders 返回 0 个收藏夹')),
+        isTrue,
+        reason: '空表是用户看到「暂无收藏夹」的直接原因，必须 WARNING',
       );
     });
 

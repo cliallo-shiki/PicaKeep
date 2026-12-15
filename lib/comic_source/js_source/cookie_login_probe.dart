@@ -43,6 +43,19 @@ const wnacgWebviewEvidenceScript = r'''(() => {
   return JSON.stringify({origin: location.origin, path: location.pathname, verified});
 })()''';
 
+/// wnacg 的官方域名集合（裸域 / www / 移动版）。
+///
+/// 登录页与登录后页面可能落在其中任意一个：站点会把裸域 302 到 `www.wnacg.com`，
+/// 移动端是 `m.wnacg.com`；而源 `wnacg.js` 的 `baseUrl` 默认是裸域（`domain0` 默认
+/// 值 `wnacg.com`），收藏等请求都发往裸域。因此登录地址校验与 Cookie 落盘（官方域
+/// 统一写父域 `.wnacg.com`，见 `pages/settings/source_cookie_login_dialog.dart`）
+/// 必须共用同一份名单，不能在别处再写一份字面量。
+const Set<String> wnacgOfficialHosts = <String>{
+  'wnacg.com',
+  'www.wnacg.com',
+  'm.wnacg.com',
+};
+
 /// 确认按钮采集的一次站点身份快照，后续读 Cookie 与验证使用同一个 origin。
 class WnacgWebviewPage {
   const WnacgWebviewPage._(this.origin, this.path, this.verified);
@@ -94,9 +107,8 @@ class WnacgWebviewPage {
               origin.scheme == 'https' &&
               origin.port == 443);
     }
-    const officialHosts = {'wnacg.com', 'www.wnacg.com', 'm.wnacg.com'};
-    return officialHosts.contains(url.host) &&
-        officialHosts.contains(origin.host) &&
+    return wnacgOfficialHosts.contains(url.host) &&
+        wnacgOfficialHosts.contains(origin.host) &&
         ((url.scheme == 'https' && url.port == 443) ||
             (url.scheme == 'http' && url.port == 80)) &&
         origin.scheme == 'https' &&

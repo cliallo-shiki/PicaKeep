@@ -99,7 +99,13 @@ void main() {
     expect(outcome.result?.verified, isTrue);
     expect(requested, [Uri.parse('https://m.wnacg.com/')]);
     expect((await jar.loadForRequest(mobile)).single.value, 'member');
-    expect(await jar.loadForRequest(Uri.parse('https://wnacg.com/')), isEmpty);
+    // wnacg 官方域写父域 `.wnacg.com`：登录在 m.wnacg.com，但源默认请求裸域
+    // （baseUrl = https://wnacg.com），所以裸域 / www 也必须能读回这份登录态。
+    // 旧行为是 host-only（裸域读不到），那正是「登录成功却暂无收藏夹」的根因。
+    for (final host in ['wnacg.com', 'www.wnacg.com', 'm.wnacg.com']) {
+      final loaded = await jar.loadForRequest(Uri.parse('https://$host/'));
+      expect(loaded.map((c) => c.value), ['member'], reason: host);
+    }
     expect(saves, 1);
   });
 
