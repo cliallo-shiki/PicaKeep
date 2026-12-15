@@ -20,6 +20,8 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/open.dart' as sqlite_open;
 import 'package:sqlite3/sqlite3.dart';
 
+import 'cover_url_normalizer.dart';
+
 /// venera 收藏夹里的一个条目。
 class VeneraFavoriteItem {
   final String id;
@@ -429,7 +431,9 @@ void _readHistories(
           id: _asString(row['id']),
           title: _asString(row['title']),
           subtitle: _asString(row['subtitle']),
-          cover: _asString(row['cover']),
+          // 归一：venera 包内 nhentai 历史封面同样带双后缀（实测 463 条），
+          // 与收藏同源同因，见 cover_url_normalizer.dart 文件头。
+          cover: normalizeNhentaiCoverUrl(_asString(row['cover'])),
           time: _asInt(row['time']),
           type: _asInt(row['type']),
           ep: _asInt(row['ep']),
@@ -654,7 +658,10 @@ List<VeneraFavoriteItem> _readFolderItems(
           id: _asString(row['id']),
           name: _asString(row['name']),
           author: _asString(row['author']),
-          coverPath: _asString(row['cover_path']),
+          // 归一：venera 包内 nhentai 收藏封面带双后缀（cover.webp.webp /
+          // cover.jpg.webp，实测 773 条）与协议相对前缀，直接取会 404 / 被当
+          // 本地路径；规则与边界见 cover_url_normalizer.dart 文件头。
+          coverPath: normalizeNhentaiCoverUrl(_asString(row['cover_path'])),
           type: _asInt(row['type']),
           tags: _parseTags(row['tags']),
         ),

@@ -101,16 +101,20 @@ void main() {
       expect(request.source, isA<DownloadExportUnsupportedSource>());
     });
 
-    test('coverPath 是 URL 时置空，像本地文件路径的值保留', () async {
+    test('coverPath 是 URL 时置空（含 nhentai 协议相对 + 双后缀），像本地文件路径的值保留',
+        () async {
       final requests = await buildLocalFavoriteExportRequests([
         _localItem(coverPath: 'https://img.example.com/cover.jpg'),
         _localItem(coverPath: r'D:\covers\cover.jpg'),
         _localItem(coverPath: ''),
+        // 归一后是 https URL（不再是被当成「含 / 的本地路径」的协议相对串）→ 同样置空。
+        _localItem(coverPath: '//t1.nhentai.net/galleries/1/cover.webp.webp'),
       ]);
 
       expect(requests[0].descriptor.coverPath, '');
       expect(requests[1].descriptor.coverPath, r'D:\covers\cover.jpg');
       expect(requests[2].descriptor.coverPath, '');
+      expect(requests[3].descriptor.coverPath, '');
     });
 
     test('收藏时间不映射为下载时间', () async {

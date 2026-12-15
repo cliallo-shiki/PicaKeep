@@ -184,7 +184,12 @@ Future<LocalFavoritesManager> _initFavorites(String dataPath) async {
 }
 
 /// 造一个 local_favorite.db：固定一个收藏夹「我的收藏」+ 逐行 (id, name, type)。
-Uint8List _buildFavoriteDb(List<(String, String, int)> rows) {
+///
+/// [coverPath] 可按条目 id 指定封面地址；不传时沿用 `cover/<id>.jpg`。
+Uint8List _buildFavoriteDb(
+  List<(String, String, int)> rows, {
+  String Function(String id)? coverPath,
+}) {
   return _buildSqliteDb((db) {
     db.execute(
       'CREATE TABLE folder_order (folder_name TEXT, order_value INTEGER)',
@@ -206,7 +211,15 @@ Uint8List _buildFavoriteDb(List<(String, String, int)> rows) {
       db.execute(
         'INSERT INTO "我的收藏" (id, name, author, cover_path, type, tags, '
         'display_order) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        <Object?>[id, name, '', 'cover/$id.jpg', type, '[]', order++],
+        <Object?>[
+          id,
+          name,
+          '',
+          coverPath?.call(id) ?? 'cover/$id.jpg',
+          type,
+          '[]',
+          order++,
+        ],
       );
     }
   });
@@ -922,6 +935,141 @@ void main() {
       '紳士漫畫',
     );
     expect(SourceTypeIndex.isLoaded, isTrue);
+  });
+
+  // ── 封面地址归一（nhentai 双后缀 / 协议相对） ────────────────────────────
+  //
+  // 真实包（12-06 导出的 local_favorite.db + history.db）里 nhentai 的收藏/历史
+  // 封面大量是 `cover.webp.webp` / `cover.jpg.webp`（必然 404），或协议相对
+  // `//t*.nhentai.net/...`（会被当成本地路径 → 占位）。
+  // 归一在**解包层**完成，所以这里断言「落库时就已经干净」，不靠读时兜底
+  // （读时兜底另见 nhentai_cover_url_normalization_test.dart）。
+  test('V15 收藏/历史：nhentai 封面双后缀与协议相对在导入时归一', () async {
+    await _initFavorites(dataPath);
+    final nhentaiHash = 'nhentai'.hashCode;
+
+    final favoriteDb = _buildFavoriteDb(
+      <(String, String, int)>[
+        ('f1', 'webp 双后缀', nhentaiHash),
+        ('f2', 'jpg 双后缀', nhentaiHash),
+        ('f3', '协议相对', nhentaiHash),
+        ('f4', '正常地址', nhentaiHash),
+        ('f5', '其它源', 'wnacg'.hashCode),
+      ],
+      coverPath: (id) => switch (id) {
+        'f1' => 'https://t3.nhentai.net/galleries/3253883/cover.webp.webp',
+        'f2' => 'https://t9.nhentai.net/galleries/3384078/cover.jpg.webp',
+        'f3' => '//t1.nhentai.net/galleries/3469069/cover.webp.webp',
+        'f4' => 'https://t3.nhentai.net/galleries/1/cover.jpg',
+        'f5' => 'https://t4.wnimg1.ru/galleries/1/cover.webp.webp',
+        _ => 'cover/$id.jpg',
+      },
+    );
+
+    final historyDb = _buildHistoryDb(
+      historyRows: <List<Object?>>[
+        <Object?>[
+          'h1',
+          '标题一',
+          '',
+          'https://t3.nhentai.net/galleries/3731454/4t.webp.webp',
+          1700000000,
+          nhentaiHash,
+          1,
+          2,
+          null,
+          10,
+          0,
+        ],
+        <Object?>[
+          'h2',
+          '标题二',
+          '',
+          '//t2.nhentai.net/galleries/1/cover.webp.webp',
+          1700000001,
+          nhentaiHash,
+          1,
+          1,
+          null,
+          5,
+          0,
+        ],
+      ],
+      withImageFavorites: false,
+    );
+
+    final result = await _import(
+      root,
+      'nhentai_cover.venera',
+      _buildVeneraZip(
+        favoriteDb: favoriteDb,
+        historyDb: historyDb,
+        comicSource: <String, Uint8List>{
+          'nhentai.js': Uint8List.fromList(utf8.encode(
+            'class Nhentai extends ComicSource { '
+            'key = "nhentai"; name = "nhentai"; }',
+          )),
+        },
+      ),
+    );
+    expect(result.ok, isTrue, reason: '${result.message} / ${result.warnings}');
+
+    // 1) 收藏：落库的 cover_path 本身已是归一后的值（不是读时才修）。
+    final favoritesDb = sqlite3.open(p.join(dataPath, 'local_favorite.db'));
+    try {
+      final rows = favoritesDb.select(
+        'SELECT * FROM "我的收藏" ORDER BY target',
+      );
+      expect(
+        <String, String>{
+          for (final row in rows)
+            row['target'] as String: row['cover_path'] as String,
+        },
+        <String, String>{
+          'f1': 'https://t3.nhentai.net/galleries/3253883/cover.webp',
+          'f2': 'https://t9.nhentai.net/galleries/3384078/cover.jpg',
+          'f3': 'https://t1.nhentai.net/galleries/3469069/cover.webp',
+          'f4': 'https://t3.nhentai.net/galleries/1/cover.jpg',
+          // 非 nhentai 源即便带 `.webp.webp` 也不能动。
+          'f5': 'https://t4.wnimg1.ru/galleries/1/cover.webp.webp',
+        },
+      );
+      // 导入后由行构造出来的 FavoriteItem 也是归一的。
+      expect(
+        rows.map(FavoriteItem.fromRow).map((item) => item.coverPath).toSet(),
+        <String>{
+          'https://t3.nhentai.net/galleries/3253883/cover.webp',
+          'https://t9.nhentai.net/galleries/3384078/cover.jpg',
+          'https://t1.nhentai.net/galleries/3469069/cover.webp',
+          'https://t3.nhentai.net/galleries/1/cover.jpg',
+          'https://t4.wnimg1.ru/galleries/1/cover.webp.webp',
+        },
+      );
+    } finally {
+      favoritesDb.dispose();
+    }
+
+    // 2) 历史：同理，落库 cover 已归一（含日志里出现过的 `4t.webp.webp` 形态）。
+    final historyRows = HistoryManager()
+        .database
+        .select('SELECT * FROM history ORDER BY target');
+    expect(
+      <String, String>{
+        for (final row in historyRows)
+          row['target'] as String: row['cover'] as String,
+      },
+      <String, String>{
+        'h1': 'https://t3.nhentai.net/galleries/3731454/4t.webp',
+        'h2': 'https://t2.nhentai.net/galleries/1/cover.webp',
+      },
+    );
+    expect(
+      historyRows.map(History.fromRow).map((item) => item.cover).toSet(),
+      <String>{
+        'https://t3.nhentai.net/galleries/3731454/4t.webp',
+        'https://t2.nhentai.net/galleries/1/cover.webp',
+      },
+    );
   });
 
   // ── 自定义源脚本（.js）装载 ──────────────────────────────────────────────

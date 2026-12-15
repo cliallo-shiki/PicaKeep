@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'cover_owner_bindings.dart';
+import 'cover_url_normalizer.dart';
 import 'declarative_identity.dart';
 import 'js_comic_identity.dart';
 import 'package:flutter/foundation.dart';
@@ -193,7 +194,8 @@ class History {
         time = DateTime.fromMillisecondsSinceEpoch(map["time"]),
         title = map["title"],
         subtitle = map["subtitle"],
-        cover = map["cover"],
+        // 与 fromRow 同口径：历史封面也走 nhentai 归一（旧的 JSON 导入路径）。
+        cover = normalizeNhentaiCoverUrl(map["cover"]),
         ep = map["ep"],
         page = map["page"],
         target = map["target"],
@@ -206,7 +208,9 @@ class History {
         time = DateTime.fromMillisecondsSinceEpoch(row["time"]),
         title = row["title"],
         subtitle = row["subtitle"],
-        cover = row["cover"],
+        // 旧数据兜底：venera 导入的 nhentai 历史行里封面也是双后缀（实测 463 条）
+        // 或协议相对（50 条），读出时归一（不改库）。规则见 cover_url_normalizer.dart。
+        cover = normalizeNhentaiCoverUrl(row["cover"]),
         ep = row["ep"],
         page = row["page"],
         target = row["target"],

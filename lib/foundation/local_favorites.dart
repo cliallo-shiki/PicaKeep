@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'cover_owner_bindings.dart';
 import 'cover_local_owners.dart';
+import 'cover_url_normalizer.dart';
 import 'declarative_identity.dart';
 import 'package:picakeep/foundation/download_model.dart';
 import 'package:picakeep/foundation/download_author_resolver.dart';
@@ -242,14 +243,20 @@ class FavoriteItem {
   String coverPath;
   String time = getCurTime();
 
+  /// 构造即归一 [coverPath]（[normalizeNhentaiCoverUrl]）。
+  ///
+  /// 放这里而不是各展示页：venera 导入的旧行仍带着 `cover.webp.webp` /
+  /// `//t1.nhentai.net/...`，而收藏封面在「收藏页 / 本地搜索 / 服务端接口 /
+  /// 转出」多处读取，逐个调用点补必然漏；在模型入口收口一次即可全链路干净，
+  /// 且**不改库**——旧数据下次被重新导入或更新时自然变干净。
   FavoriteItem({
     required this.target,
     required this.name,
-    required this.coverPath,
+    required String coverPath,
     required this.author,
     required this.type,
     required this.tags,
-  });
+  }) : coverPath = normalizeNhentaiCoverUrl(coverPath);
 
   factory FavoriteItem.fromDownloadedItem(
     DownloadedItem comic, {
@@ -409,7 +416,7 @@ class FavoriteItem {
         type = FavoriteType(json["type"]),
         tags = List<String>.from(json["tags"]),
         target = json["target"],
-        coverPath = json["coverPath"],
+        coverPath = normalizeNhentaiCoverUrl(json["coverPath"]),
         time = json["time"];
 
   FavoriteItem.fromRow(Row row)
@@ -418,7 +425,8 @@ class FavoriteItem {
         type = FavoriteType(row["type"]),
         tags = (row["tags"] as String).split(","),
         target = row["target"],
-        coverPath = row["cover_path"],
+        // 旧数据兜底：已入库的行仍是双后缀/协议相对，读出时归一（不改库）。
+        coverPath = normalizeNhentaiCoverUrl(row["cover_path"]),
         time = row["time"] {
     tags.remove("");
   }

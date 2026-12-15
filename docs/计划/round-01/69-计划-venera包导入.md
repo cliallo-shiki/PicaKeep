@@ -1,8 +1,8 @@
-状态: 持续中（§0–§12 已完成；§13「源标识持久化索引与导入不丢数据」2026-12-11 新增，实现中）
+状态: 持续中（§0–§14 已完成；§15「nhentai 导入封面 URL 归一（双后缀 + 协议相对）」2026-12-15 已实现并测试，同日下午真机验证通过：nhentai 封面正常显示，见 §15.5）
 类型: 计划
-涵盖: 设置 → 导入导出新增 `.venera` 包导入通道：收藏夹与作品收藏、阅读历史、图片收藏行展开、Cookie、账号的转换与写入；含 UI 扩展名分派与测试。不含已下载目录扫描、在线反搜匹配、设置导入、桌面端直读。
+涵盖: 设置 → 导入导出新增 `.venera` 包导入通道：收藏夹与作品收藏、阅读历史、图片收藏行展开、Cookie、账号的转换与写入；含 UI 扩展名分派与测试；含导入封面地址的 nhentai 域归一（§15）。不含已下载目录扫描、在线反搜匹配、设置导入、桌面端直读。
 创建时间: 2026-12-05 15:15
-最后修改时间: 2026-12-11 12:52
+最后修改时间: 2026-12-15 19:50
 来源/作者: 主代理兜底（子代理 `plan-venera-package` 连续三次未落盘，按《多代理统筹规范》§13.4 由主代理接手；经三轮独立审查：第一轮 5 条 must-fix、第二轮 3 条新问题、第三轮通过）
 关联计划: `docs/计划/round-01/60-调研-venera导入功能重合对照.md`（事实基线，必读）
 编号说明: 同轮 `round-01` 内已占用 00~68，本计划取 69；不复用断号
@@ -879,3 +879,68 @@ venera 的 `type` 列存的是 `sourceKey.hashCode`（`venera/lib/foundation/com
 - `SourceTypeIndex.clear()` 只提供 API，未接到「清除数据」入口（`lib/pages/settings/**` 属本次禁改边界）。
 - 旧数据（本改动前导入的）不自动修复，重新导入即可（§13.4 已定）。
 - 真机导入 `1796496419.venera` 复验（§13.3 第 7 条）仍未做。
+
+## 15. nhentai 导入封面 URL 归一：双后缀 + 协议相对（2026-12-15）
+
+**性质：修复**（同主题追加章节，不新开编号）。对应待办：[交接待办](../../../交接待办.md) 第 142 条（2026-12-15 真机验证通过后已移出；见 §15.5）。
+
+### 15.1 问题
+
+用户 2026-12-14 真机反馈：「一开始 R18 关的，JS 源能打开，但封面还是不行」「登录后还是这样并且封面也还是那样」；收藏页 nhentai 条目封面大面积显示占位、少数能显示。
+
+用 12-06 导出的真实包（`build\venera_pack_probe`，只读）统计 nhentai（`type=264196719`）封面：
+
+| 形态 | 收藏（共 1402） | 历史（共 883） | 结果 |
+|---|---|---|---|
+| `cover.webp.webp` | 735 | 435 | 必然 404 → 占位 |
+| `cover.jpg.webp` | 38 | 28 | 必然 404 → 占位 |
+| 协议相对 `//t*.nhentai.net/...` | 781（含上两类 510） | 50（含上两类 23） | 被当本地路径 → 占位 |
+| 绝对地址且单扩展名（`cover.jpg` / `cover.webp` / `cover.png`） | 358 | 240 | 正常显示 |
+| 裸文件名（如 `cover.webp`，无 host） | 0 | 154 | 不是可请求 URL，不在本次范围 |
+
+- **双后缀必然 404**：nhentai 真实封面只有 `cover.webp` / `cover.jpg` / `cover.png`（上表 358 + 240 条单扩展名即此形态）。被追加的后缀**恒为 `webp`**：原来 `cover.webp` → `.webp.webp`，原来 `cover.jpg` → `.jpg.webp`。所以 `.jpg.webp` 的还原目标是 `cover.jpg` 而**不是** `cover.webp`（被追加的是常量 webp，前半段才是站点原值）。
+- **协议相对同样是坏的**（原以为正常，实测证伪）：`work_cover_resolver._isOnlineCover` 要求 `scheme` ∈ {http, https}；`//t1.nhentai.net/...` 会被当作**本地文件路径**去 `File.exists()`，失败后回落 → 占位。全仓只有内置 nhentai 解析（`nhentai_main_network.dart`）与 `normalizeEhCoverUrl` 两处补 `https:`，都不经过 venera 导入的收藏/历史。**只去双后缀的话，收藏仍有 781/1402 条占位。**
+
+### 15.2 方案
+
+新增 `lib/foundation/cover_url_normalizer.dart`（本次唯一新文件），两个纯函数：
+
+1. `stripDuplicateImageExtension(value)`：只对字符串末尾做减法；仅当「最后一个扩展名是 `webp`」或「两个扩展名相同」时删掉最后一个；`.png.jpg` / `.webp.jpg` / `.jpg.png` 保守不动（合法转码命名）；不动 host / query / 协议相对前缀，也不补 scheme。
+2. `normalizeNhentaiCoverUrl(url)`：**仅 `nhentai.net` 及其子域**生效；① `//` 开头补 `https:`（用 `Uri.replace(path:)` 只换 path，保留 query / port / userInfo）；② 调 1。非 nhentai 域原样返回（只 trim），连 `//` 也不补 scheme；带 query 的双后缀不猜（实测包内无此形态）。
+
+**为什么只在 nhentai 域**：全包 2372 收藏 + 1796 历史扫过一遍，双后缀只出现在 nhentai、host 全是 `t{1,2,3,4,9}.nhentai.net`（另有 `i3` 单扩展名 1 条）；其它源（wnacg / h-comic / jm / jcomic R2 等）0 条。`.jpg.webp` 在真实 CDN 上是合法的转码命名，通用去重会误伤。
+
+**调用点只放三处（两入口层）**，不散到页面：
+
+| 位置 | 作用 | 改动 |
+|---|---|---|
+| `user_data_transfer_venera.dart` 解包层 | 新导入落库即干净 | `_readFolders` 的 `cover_path`、`_readHistories` 的 `cover` 各调用一次 |
+| `local_favorites.dart` `FavoriteItem` | 旧数据读取兜底 + 全入口收口 | 主构造（`fromDownloadedItem` 经此）、`fromRow`、`fromJson` |
+| `history.dart` `History` | 旧数据读取兜底 + 旧 JSON 路径 | `fromRow`、`fromMap` |
+
+- **不改库**：旧行仍是旧值，读出时归一；重新导入后落库即新值。旧数据**无需重导**即可显示——与 §13.4「旧数据不自动修复」不同，因为这是纯展示映射，不需要数据迁移。
+- **不放在 `resolveWorkCover` / 收藏页**：`resolveWorkCover` 是收藏 / 历史 / 在线详情 / 搜索共用入口，改它会把规则套到实时源 URL 上（在线详情封面由站点当下给出，没有 venera 追加后缀的问题）。模型入口收口后，收藏页 `fallbackCover`、`WorkCoverBuilder.identity`、本地搜索 `LocalSearchCoverResolver`、服务端接口、AI 工具、转出备份都自动拿到干净值，无需逐页打补丁。
+- **`CoverIdentity` 不受影响**：`CoverIdentity.key` = `['source', sourceKey, installationId, workId]`，**不含 coverPath**；封面缓存 / 保留 / 属主 key 全由 `identity.key` 派生。`local_favorites.dart:1365` 的 `(type.key, target, coverPath)` 只是 `WorkCoverBuilder.identity`（重查触发键），归一后新旧值一致，不会造成缓存 key 失配。
+- **转出侧顺带修正**：收藏转出 `favorite_export_adapter._localPathOrEmpty` 之前会把 `//t1.nhentai.net/...` 当「含 `/` 的本地路径」写进「封面路径」列；归一成 `https://` 后按 URL 正确置空（`favorite_export_adapter_test` 增一条断言）。
+- **图片收藏不涉及**：venera `image_favorites` 导入时 `cover` 恒为空串，`other` JSON 只带 `imageKey`，没有封面 URL。
+- **`4t.webp.webp`**（用户日志 23:22:58）：全包全表全列扫描 **0 条**含 `4t`；App 内也无任何追加扩展名的拼装（`parseNhentaiPreviews` 与 venera `nhentai.js` 都原样取 `data-src`）。判定为设备上另一份未纳入探针的数据或站点/上游自带；规则对 `4t.webp.webp → 4t.webp` 同样生效，已写进测试与 V15 导入用例。
+
+### 15.3 验收与实测
+
+- 新增 `test/nhentai_cover_url_normalization_test.dart`：**32 例**全过（纯函数矩阵、协议相对、带 query、非 nhentai 域、大小写 host、旧行 `FavoriteItem.fromRow` / `History.fromRow` / 主构造 / `fromJson` / `fromMap` 兜底）。
+- `test/venera_import_service_test.dart` 增 **V15**（nhentai 收藏 5 行 + 历史 2 行：`cover.webp.webp` / `cover.jpg.webp` / `//t1...` / 正常 / 其它源 / `4t.webp.webp`）：断言**落库 cover 即归一**、`FavoriteItem.fromRow` 与 `History.fromRow` 读出归一；该文件 **23 例**全过。
+- `dart analyze lib`：**0 问题**。
+- 回归：解码层 `user_data_transfer_venera_test` + `venera_type_mapping_test` **39 例**全过；收藏 / 历史 / 封面 12 文件 **138 例**全过。`test/local_search_cover_recovery_test.dart` 仍有 13 个**基线既有失败**（[32 号计划](32-计划-本地搜索标签翻译与中繁反查.md) 已记 `+6 -13`，与本次无关；该文件所有封面输入均为本地路径 / `http://127.0.0.1` / 带 query URL，归一函数对其恒等）。
+- 真机验证（2026-12-15）：用户 13:07 确认「封面确实正常显示了」（旧数据未重导），此前成片占位的 nhentai 条目封面已恢复；详见 §15.5。自动化基线如上。
+
+### 15.4 未做 / 边界
+
+- 历史里 1 条**裸文件名** `cover.webp.webp`（无 host）不归一：没有 host 的串不是可请求 URL，改成 `cover.webp` 同样取不到图，故保持原样（其余 153 条裸 `cover.webp` / `cover.jpg` 也不动）。
+- 带 query 的双后缀（如 `.../cover.webp.webp?x=1`）不猜、保持原样；实测包内无此形态。
+- 未改 `lib/network/nhentai_network/**`（另一子代理在改）与 `lib/pages/favorites/local_favorites.dart`（模型层收口后页面无需改）。
+- 架构页未新增 venera 导入专页（`docs/架构/` 尚无该模块页）；本次的不变量集中在本文 §15 与本文件头注释，待该模块有专页时再迁入。
+
+### 15.5 真机验证（2026-12-15）
+
+- 用户 2026-12-15 13:07 确认「封面确实正常显示了」：此前成片占位的 nhentai 条目封面已正常显示；本次为旧数据直接查看（未重新导入），读取兜底（`FavoriteItem` / `History` 读出归一）在真机生效，对应待办 142 的主项闭环（142 已移出）。
+- 对应原待办 142 的验证项：**①（收藏夹 nhentai 封面恢复）与 ③（老数据不重导即恢复）已由用户确认**；② 历史页 nhentai 条目、④ 重导后库内单扩展名、⑤ 本地搜索封面、⑥ 其它源封面不受影响、⑦ 日志不再请求 `cover.webp.webp` / 站点封面文件排查**未逐一真机核对，保持未验**（自动化基线见 §15.3，不宣称真机通过）。
