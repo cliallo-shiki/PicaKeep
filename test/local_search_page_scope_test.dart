@@ -109,13 +109,18 @@ Future<void> _submit(WidgetTester tester, String query) async {
 /// 与真实表取值一致的测试 fixture（计划 §3.5；不加载 assets 真实表）：
 /// - 简体：`parody:chobits` → 人形电脑天使心、`cosplayer:ai lei jiang` → 少女映画
 /// - 繁体：`cosplayer:ai lei jiang` → 少女映畫
+/// - artist（45 §14 跨字型场景）：`nagase tooru` → `長瀬 徹`（对应 NH 画师）
 const _fixtureCn = <String, Map<String, String>>{
   'parody': {'chobits': '人形电脑天使心'},
   'cosplayer': {'ai lei jiang': '少女映画'},
   'female': {'fox girl': '狐女'},
+  'artist': {'nagase tooru': '長瀬 徹'},
 };
 const _fixtureTw = <String, Map<String, String>>{
   'cosplayer': {'ai lei jiang': '少女映畫'},
+  // 仅 TW 表存在的词（CN 表没有对应译名）：折叠后繁体输入会先命中 CN 表，
+  // 旧用例用「少女映畫→ai lei jiang」已无法证明 TW 表参与；改用它验证 TW 晚到重放。
+  'character': {'sakura miku': '櫻初音'},
 };
 
 /// 已下载搜索结果的最小 [DownloadedItem] fixture（走 `:217` 注入点与真实过滤）。
@@ -480,25 +485,31 @@ void main() {
       expect(find.text('Target work'), findsOneWidget);
     });
 
-    testWidgets('V4 繁体标签名反查：TW 表别名同样命中（setter 注入 tw）', (tester) async {
+    testWidgets('V4 繁体标签名反查：TW 表独有译名命中（setter 注入 tw）', (tester) async {
+      // 45 §14 起繁体输入经折叠可先命中 CN 表（如 少女映畫→少女映画），原用例
+      // 已不能证明 TW 表参与；改用 TW 独有译名 櫻初音→sakura miku。
       resetTagTranslationsForTesting();
       setTagTranslationsForTesting(_fixtureCn, tw: _fixtureTw);
       final source = _FilteringSource(items: [
         _DownloadedFixture(
           id: 'eh-1',
           name: 'Traditional target',
-          tags: const ['cosplayer:ai lei jiang'],
+          tags: const ['character:sakura miku'],
         ),
       ]);
       await _openReady(tester, source);
-      await _submit(tester, '少女映畫');
+      await _submit(tester, '櫻初音');
       await tester.pump();
 
-      expect(source.requests.last.aliases, contains('ai lei jiang'));
+      expect(source.requests.last.aliases, contains('sakura miku'));
       expect(find.text('Traditional target'), findsOneWidget);
     });
 
-    testWidgets('V5 作者建议点击仍显式空别名（不被自动反查吃掉）', (tester) async {
+    testWidgets('V5 作者名不在 artist 表时点击仍为空别名（不被通用标签反查变宽）',
+        (tester) async {
+      // 45 §14 新契约：作者点击由「显式空别名」改为「只做 artist 命名空间反查」。
+      // `少女映画` 只在 cosplayer 表里：通用标签反查能拿到 `ai lei jiang`，但作者
+      // 路径不得借它把搜索放宽，因此仍是空别名。
       final source = _FilteringSource(
         items: [
           _DownloadedFixture(
@@ -519,6 +530,155 @@ void main() {
 
       expect(source.requests.last.keyword, '少女映画');
       expect(source.requests.last.aliases, isEmpty);
+      expect(authorAliasesForName('少女映画'), isEmpty,
+          reason: 'cosplayer 表的词不属于 artist 命名空间');
+      expect(tagAliasesForTag('少女映画'), contains('ai lei jiang'),
+          reason: '对照：通用标签反查能命中，说明不是表里没这个词');
+    });
+
+    testWidgets('V5b 作者名命中 artist 表时点击带出 artist 别名并同时命中 NH/JM',
+        (tester) async {
+      // 45 §14 真机场景：NH Artists=['nagase tooru']，JM author='长濑彻'，
+      // JM 标题混有 `[長瀬彻]` 与 `(長瀬 徹)`。点作者建议后别名应含 artist key，
+      // 且真实过滤结果同时包含 NH 与两类 JM。
+      final nh = NhentaiDownloadedComic(
+        comicID: 'nh1',
+        title: 'Nagase Tooru no Eromanga-teki na Seikatsu',
+        tagList: const <String>[],
+        categorizedTags: const <String, List<String>>{
+          'Artists': <String>['nagase tooru'],
+          'Tags': <String>['single female'],
+        },
+      );
+      final jmBracket = DownloadedJmComic(
+        comicId: 'jm1',
+        name: '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+        author: '长濑彻',
+        downloadedChapters: const <int>[1],
+      );
+      final jmParen = DownloadedJmComic(
+        comicId: 'jm2',
+        name: '[白杨汉化组] (長瀬 徹) 猫耳としっぽ 2',
+        author: '长濑彻',
+        downloadedChapters: const <int>[1],
+      );
+      final source = _FilteringSource(
+        items: <DownloadedItem>[nh, jmBracket, jmParen],
+        chips: const <String>['作者: 长濑彻', '作者: nagase tooru'],
+      );
+      await _openReady(tester, source);
+      await tester.enterText(find.byType(TextField), '長瀬');
+      await tester.pump();
+
+      expect(find.text('作者: 长濑彻'), findsOneWidget);
+      expect(find.text('作者: nagase tooru'), findsOneWidget);
+
+      await tester.tap(find.text('作者: 长濑彻'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(source.requests.last.keyword, '长濑彻');
+      expect(source.requests.last.aliases, contains('nagase tooru'),
+          reason: '作者名命中 artist 表时应带出 artist 别名，而非空别名');
+      expect(find.textContaining('Nagase Tooru'), findsOneWidget,
+          reason: 'NH 条目经 artist 别名命中');
+      expect(find.textContaining('[長瀬彻]'), findsOneWidget);
+      expect(find.textContaining('(長瀬 徹)'), findsOneWidget);
+
+      // 再点英文原文作者（NH 英文模式下画师名）：同样带出 artist 别名并命中两类。
+      await tester.enterText(find.byType(TextField), 'nagase');
+      await tester.pump();
+      expect(find.text('作者: nagase tooru'), findsOneWidget);
+      await tester.tap(find.text('作者: nagase tooru'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(source.requests.last.keyword, 'nagase tooru');
+      expect(source.requests.last.aliases, contains('長瀬 徹'),
+          reason: '英文作者点击应带出 artist value 别名');
+      expect(find.textContaining('Nagase Tooru'), findsOneWidget);
+      expect(find.textContaining('[長瀬彻]'), findsOneWidget);
+      expect(find.textContaining('(長瀬 徹)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('V5c 表未就绪时点作者，表就绪后重放按最新表重算 artist 别名',
+        (tester) async {
+      // 页面打开时标签表为空（mock 空 assets）：作者点击拿不到 artist 别名，
+      // 只能靠标题/作者字面命中 JM；随后注入 fixture + tagTranslationChanges
+      // 广播，页面应按 authorClick 重放 → 重算 authorAliasesForName → 命中 NH+JM。
+      _installEmptyTagAssetsMock();
+      resetTagTranslationsForTesting();
+      var broadcasts = 0;
+      void trackChanges() => broadcasts++;
+      tagTranslationChanges.addListener(trackChanges);
+      addTearDown(() => tagTranslationChanges.removeListener(trackChanges));
+
+      final nh = NhentaiDownloadedComic(
+        comicID: 'nh1',
+        title: 'Nagase Tooru no Eromanga-teki na Seikatsu',
+        tagList: const <String>[],
+        categorizedTags: const <String, List<String>>{
+          'Artists': <String>['nagase tooru'],
+          'Tags': <String>['single female'],
+        },
+      );
+      final jm = DownloadedJmComic(
+        comicId: 'jm1',
+        name: '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+        author: '长濑彻',
+        downloadedChapters: const <int>[1],
+      );
+      final source = _FilteringSource(
+        items: <DownloadedItem>[nh, jm],
+        chips: const <String>['作者: 长濑彻', '作者: nagase tooru'],
+      );
+      await _openReady(tester, source);
+      // 等 CN + TW 的空表（mock assets）都加载完并广播，避免注入后被空表覆盖。
+      for (var i = 0; i < 10 && broadcasts < 3; i++) {
+        await tester.pump();
+      }
+      expect(broadcasts, greaterThanOrEqualTo(3), reason: 'CN+TW 空表加载应完成');
+      expect(tagTranslationsReady, isTrue);
+
+      await tester.enterText(find.byType(TextField), '長瀬');
+      await tester.pump();
+      // 空表下翻译逆查不出 nagase tooru；仅直配命中「作者: 长濑彻」。
+      expect(find.text('作者: 长濑彻'), findsOneWidget);
+      expect(find.text('作者: nagase tooru'), findsNothing);
+
+      await tester.tap(find.text('作者: 长濑彻'));
+      await tester.pump();
+      await tester.pump();
+      expect(source.requests.last.keyword, '长濑彻');
+      expect(source.requests.last.aliases, isEmpty,
+          reason: '表为空时 artist 反查无结果');
+      expect(find.textContaining('Nagase Tooru'), findsNothing);
+      expect(find.textContaining('[長瀬彻]'), findsOneWidget);
+
+      // 注入标签表 + 广播：重放应重算 artist 别名，NH 出现、别名非空。
+      setTagTranslationsForTesting(_fixtureCn, tw: _fixtureTw);
+      tagTranslationChanges.value++;
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+
+      expect(source.requests.length, greaterThanOrEqualTo(2));
+      expect(source.requests.last.keyword, '长濑彻');
+      expect(source.requests.last.aliases, contains('nagase tooru'),
+          reason: '表晚到后重放必须按最新表重算 authorAliasesForName，不能固化空列表');
+      expect(find.textContaining('Nagase Tooru'), findsOneWidget);
+      expect(find.textContaining('[長瀬彻]'), findsOneWidget);
+
+      // 切 scope 仍保留作者模式（按最新表重算 artist 别名，不退化为通用反查/空别名）。
+      await tester.tap(find.byKey(const ValueKey('local-search-scope-all')));
+      await tester.pump();
+      await tester.pump();
+      expect(source.requests.last.keyword, '长濑彻');
+      expect(source.requests.last.aliases, contains('nagase tooru'),
+          reason: '切 scope 应保留作者仅 artist 别名语义');
+      expect(find.textContaining('Nagase Tooru'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('V6 单字输入不产生自动别名（最短 2 字符保护）', (tester) async {
@@ -587,7 +747,7 @@ void main() {
         _DownloadedFixture(
           id: 'eh-1',
           name: 'Late table target',
-          tags: const ['cosplayer:ai lei jiang'],
+          tags: const ['character:sakura miku'],
         ),
       ]);
       await _openReady(tester, source);
@@ -596,8 +756,8 @@ void main() {
       // fixture 之后把 TW 覆盖回空表。
       expect(broadcasts, greaterThanOrEqualTo(1), reason: 'TW 空表加载应已完成并广播');
 
-      // 1) TW 表就绪但无此词：繁体译名反查为空别名，搜索不命中。
-      await _submit(tester, '少女映畫');
+      // 1) TW 表就绪但无此词（櫻初音 仅 TW fixture 有）：反查为空别名，搜索不命中。
+      await _submit(tester, '櫻初音');
       await tester.pump();
       expect(source.requests, hasLength(1));
       expect(source.requests.single.aliases, isEmpty);
@@ -611,8 +771,8 @@ void main() {
 
       expect(source.requests.length, greaterThanOrEqualTo(2),
           reason: '表就绪/替换后应重放上次搜索');
-      expect(source.requests.last.keyword, '少女映畫');
-      expect(source.requests.last.aliases, contains('ai lei jiang'),
+      expect(source.requests.last.keyword, '櫻初音');
+      expect(source.requests.last.aliases, contains('sakura miku'),
           reason: '若 _lastAliases 存了 effective 空值，重放不会重新推导');
       expect(find.text('Late table target'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -633,8 +793,8 @@ void main() {
       await tester.pump();
       expect(broadcasts, greaterThanOrEqualTo(1), reason: 'TW 空表加载应已完成并广播');
 
-      // 1) 提交繁体关键词，首查保持挂起（_hasSearched 仍为 false）。
-      await _submit(tester, '少女映畫');
+      // 1) 提交繁体关键词（TW 独有译名），首查保持挂起（_hasSearched 仍为 false）。
+      await _submit(tester, '櫻初音');
       await tester.pump();
       expect(source.requests, hasLength(1));
       expect(source.requests.single.aliases, isEmpty);
@@ -648,8 +808,8 @@ void main() {
 
       expect(source.requests.length, 2,
           reason: '首查在途时表就绪也必须重放（旧门控含 _hasSearched 会丢弃广播）');
-      expect(source.requests.last.keyword, '少女映畫');
-      expect(source.requests.last.aliases, contains('ai lei jiang'));
+      expect(source.requests.last.keyword, '櫻初音');
+      expect(source.requests.last.aliases, contains('sakura miku'));
 
       // 收尾：完成两个挂起请求（旧请求会因 revision 过期被丢弃）。
       source.requests[0].result.complete(const []);

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:picakeep/tools/tags_translation.dart';
 
+import 'cjk_variant_fold.dart';
 import 'download_model.dart';
 import 'download_author_resolver.dart';
 import 'local_library.dart';
@@ -220,6 +221,29 @@ Iterable<String> localDownloadedItemSearchTerms(DownloadedItem item) sync* {
   }
 }
 
+/// 单字段是否命中单个关键词：原样子串【或】CJK 折叠+去空白后子串（大小写不敏感）。
+///
+/// 供收藏搜索（`local_favorites_query.dart` 的 `_matchesFavoriteKeyword`）等
+/// 「字段 × 关键词」包含判断复用，保证收藏与已下载搜索共用同一套字型折叠语义
+/// （`长濑彻` ≡ `長瀬彻` ≡ `長瀬 徹`）。已下载搜索热路径在
+/// [matchesLocalDownloadedItem] 内预算折叠结果，不逐字段重复调用本函数。
+bool localSearchFieldMatchesKeyword(String field, String keyword) {
+  final normalizedKeyword = keyword.trim().toLowerCase();
+  if (normalizedKeyword.isEmpty) return true;
+  // cjkMatchContains 内含「原样 contains OR 折叠+去空白 contains」。
+  return cjkMatchContains(field.toLowerCase(), normalizedKeyword);
+}
+
+/// 本地已下载条目是否命中关键词。
+///
+/// 语义保持「每个查询词都要在某个 term 里出现」：查询词按空白拆分；每个词先做
+/// 原样 `contains`，未命中再走归一兜底：
+/// - CJK 词：折叠字型 + 去空白（`长濑彻`、`長瀬彻`、`長瀬 徹` 归一后等价）；
+/// - 纯 ASCII 词：只去空白（`nagasetooru` ≡ `nagase tooru`，与
+///   [cjkMatchContains] 的空格变体语义一致；ASCII 无字型可折，不为此折叠全表）。
+/// 别名仍是「拆词后对 terms 匹配」，由调用方传入（通常来自 `tagAliasesForTag`）。
+///
+/// 兜底只在原样比较失败时惰性计算，不为每个条目预分配折叠串。
 bool matchesLocalDownloadedItem(DownloadedItem item, String keyword,
     {List<String> aliases = const []}) {
   final words = normalizeLocalSearchKeyword(keyword)
@@ -233,8 +257,30 @@ bool matchesLocalDownloadedItem(DownloadedItem item, String keyword,
   }
   final terms =
       localDownloadedItemSearchTerms(item).where((e) => e.isNotEmpty).toList();
-  bool matchWords(List<String> ws) =>
-      ws.isNotEmpty && ws.every((w) => terms.any((t) => t.contains(w)));
+  List<String>? foldedTerms;
+  List<String>? compactedTerms;
+  final foldedWordCache = <String, String>{};
+  String foldedWord(String word) =>
+      foldedWordCache[word] ??= foldCjkForMatch(word);
+
+  bool matchWords(List<String> ws) {
+    if (ws.isEmpty) return false;
+    for (final w in ws) {
+      if (terms.any((t) => t.contains(w))) continue;
+      if (_isAsciiOnly(w)) {
+        // ASCII 词没有字型变体，但空格变体仍需等价（cjkMatchContains 同样去空白）；
+        // 只去空白、不折全表，避免英语查询/大量 ASCII 别名时的额外折叠开销。
+        compactedTerms ??= terms.map(compactCjkWhitespace).toList(growable: false);
+        if (!compactedTerms!.any((t) => t.contains(w))) return false;
+        continue;
+      }
+      foldedTerms ??= terms.map(foldCjkForMatch).toList(growable: false);
+      final fw = foldedWord(w);
+      if (!foldedTerms!.any((t) => t.contains(fw))) return false;
+    }
+    return true;
+  }
+
   if (matchWords(words)) return true;
   for (final a in aliases) {
     final aw = a
@@ -246,4 +292,12 @@ bool matchesLocalDownloadedItem(DownloadedItem item, String keyword,
     if (matchWords(aw)) return true;
   }
   return false;
+}
+
+/// 仅含 ASCII 字符（拉丁/数字/标点）；这类词无需 CJK 折叠，只需去空白兜底。
+bool _isAsciiOnly(String value) {
+  for (final rune in value.runes) {
+    if (rune > 0x7F) return false;
+  }
+  return true;
 }

@@ -142,8 +142,9 @@ extension DownloadPageLogicLoading on DownloadPageLogic {
     );
     baseComics = loadedComics;
     _prefetchCoverThumbnails(loadedComics);
-    keyword_ = '__stale__';
-    find();
+    // reload 换了 baseComics：走统一重放收口（作者点击重算 artist 别名 / 普通搜索
+    // 自动别名 / 显式别名复用 / 防抖在途不打断新输入），不能直调通用别名的 find()。
+    replaySearchAfterReload();
     loading = false;
     update();
   }

@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +9,7 @@ import 'package:picakeep/components/local_search/local_search_controller.dart';
 import 'package:picakeep/components/local_search/local_search_field.dart';
 import 'package:picakeep/components/local_search/local_search_suggestion.dart';
 import 'package:picakeep/foundation/download_model.dart';
+import 'package:picakeep/foundation/local_library.dart';
 import 'package:picakeep/foundation/state_controller.dart';
 import 'package:picakeep/pages/download_page.dart';
 import 'package:picakeep/tools/tags_translation.dart';
@@ -15,8 +18,95 @@ import 'package:picakeep/tools/tags_translation.dart';
 ///
 /// 覆盖三件事：
 /// 1. 建议模型/列表的三行结构与作者特殊行；
-/// 2. 控制器的建议过滤、别名推导（含显式空别名与智能匹配）；
-/// 3. `LocalSearchField` 的 submit / debounce 两种触发模式。
+/// 2. 控制器的建议过滤、别名推导（含底层显式空别名契约与智能匹配；页面作者点击
+///    自 45 §14 起改走 artist 别名 `authorAliasesForName`，见文件末尾用例）；
+/// 3. `LocalSearchField` 的 submit / debounce 两种触发模式与已下载页接入。
+
+/// 让 `loadTagTranslations()/loadTagTranslationsTW()` 在测试里读到空表 `{}`，
+/// 用于构造「作者点击时表尚未就绪/为空，表晚到后重放」的确定性时序。
+void _installEmptyTagAssetsMock() {
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMessageHandler('flutter/assets', (message) async {
+    return ByteData.sublistView(Uint8List.fromList(utf8.encode('{}')));
+  });
+  addTearDown(() {
+    messenger.setMockMessageHandler('flutter/assets', null);
+  });
+}
+
+/// 测试用 `LocalLibraryComicItem`（NH）：作者从 `sourceRowJson.categorizedTags`
+/// 的 `Artists` 还原；itemId 用非托管前缀避免 cover 解析触碰 `App.dataPath`。
+LocalLibraryComicItem _localNhItem({
+  required String itemId,
+  required String originalId,
+  required String name,
+  required List<String> artists,
+  required String coverPath,
+}) =>
+    LocalLibraryComicItem(
+      itemId: 'local_library::$itemId',
+      originalId: originalId,
+      type: DownloadType.nhentai,
+      name: name,
+      subTitle: '',
+      tags: const <String>[],
+      sourceDisplayName: 'NHentai',
+      fileSystemPath: '/tmp/$itemId',
+      episodeFiles: const <int, List<String>>{},
+      downloadedEps: const <int>[0],
+      eps: const <String>['第一章'],
+      localCoverPath: coverPath,
+      localStorageExists: true,
+      canDelete: true,
+      aliases: const <String>[],
+      sourceRowJson: jsonEncode(<String, dynamic>{
+        'comicID': originalId.replaceFirst('nhentai', ''),
+        'title': name,
+        'tags': <String>[],
+        'categorizedTags': <String, List<String>>{
+          'Artists': artists,
+          'Tags': <String>['single female'],
+        },
+      }),
+    );
+
+/// 测试用 `LocalLibraryComicItem`（JM）：作者从 `sourceRowJson.comic.author` 还原。
+LocalLibraryComicItem _localJmItem({
+  required String itemId,
+  required String originalId,
+  required String name,
+  required String author,
+  required String coverPath,
+}) =>
+    LocalLibraryComicItem(
+      itemId: 'local_library::$itemId',
+      originalId: originalId,
+      type: DownloadType.jm,
+      name: name,
+      subTitle: '',
+      tags: const <String>[],
+      sourceDisplayName: '禁漫',
+      fileSystemPath: '/tmp/$itemId',
+      episodeFiles: const <int, List<String>>{},
+      downloadedEps: const <int>[1],
+      eps: const <String>['第一章'],
+      localCoverPath: coverPath,
+      localStorageExists: true,
+      canDelete: true,
+      aliases: const <String>[],
+      sourceRowJson: jsonEncode(<String, dynamic>{
+        'comic': <String, dynamic>{
+          'id': originalId.replaceFirst('jm', ''),
+          'name': name,
+          'author': <String>[author],
+          'tags': <String>[],
+        },
+        'downloadedChapters': <int>[1],
+        'epNames': <String>[],
+      }),
+    );
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -75,7 +165,9 @@ void main() {
   });
 
   group('LocalSearchController 搜索', () {
-    test('自动别名走 tagAliasesForTag，显式空别名不被自动反查吃掉', () async {
+    test('底层契约：自动别名走 tagAliasesForTag，显式空别名不被自动反查吃掉', () async {
+      // 控制器不感知调用方是谁：传 `const []` 就抑制自动反查（作者点击在页面层
+      // 已改为传 artist 别名，但该底层契约仍保留，防止将来误删）。
       final controller = LocalSearchController(
         triggerMode: LocalSearchTriggerMode.submit,
       );
@@ -600,6 +692,421 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(logic.comics.map((e) => e.id), <String>[item.id],
           reason: '表晚到后应自动按新表重算别名并重放上次搜索');
+    });
+  });
+
+  group('已下载页作者建议点击（45 §14 新契约）', () {
+    testWidgets('点作者建议带出 artist 别名，NH 与 JM 同时命中', (tester) async {
+      final cover = File(
+          '${Directory.systemTemp.path}/pk45cjk_cover_${DateTime.now().microsecondsSinceEpoch}.png')
+        ..writeAsBytesSync(const <int>[
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+      addTearDown(() {
+        if (cover.existsSync()) cover.deleteSync();
+      });
+      setTagTranslationsForTesting(const <String, Map<String, String>>{
+        'artist': <String, String>{'nagase tooru': '長瀬 徹'},
+      });
+      addTearDown(resetTagTranslationsForTesting);
+      appdata.localSearchSmartMatch = false;
+      addTearDown(() => appdata.localSearchSmartMatch = false);
+
+      // 已下载页真实拿到的类型是 LocalLibraryComicItem：作者/分类桶在
+      // sourceRowJson 里；封面给真实临时文件，避免 coverFor 触碰未初始化的下载根。
+      // itemId 不用 `local_download::` 托管前缀：托管分支的封面解析依赖
+      // `App.dataPath`（widget 测试未初始化 App）；非托管本地条目走
+      // `localCoverPath → FileImage` 快路径，不触达该管线。
+      final nh = LocalLibraryComicItem(
+        itemId: 'local_library::nhentai1',
+        originalId: 'nhentai1',
+        type: DownloadType.nhentai,
+        name: 'Nagase Tooru no Eromanga-teki na Seikatsu',
+        subTitle: '',
+        tags: const <String>[],
+        sourceDisplayName: 'NHentai',
+        fileSystemPath: '/tmp/nh1',
+        episodeFiles: const <int, List<String>>{},
+        downloadedEps: const <int>[0],
+        eps: const <String>['第一章'],
+        localCoverPath: cover.path,
+        localStorageExists: true,
+        canDelete: true,
+        aliases: const <String>[],
+        sourceRowJson: jsonEncode(<String, dynamic>{
+          'comicID': '1',
+          'title': 'Nagase Tooru no Eromanga-teki na Seikatsu',
+          'tags': <String>['single female'],
+          'categorizedTags': <String, List<String>>{
+            'Artists': <String>['nagase tooru'],
+            'Tags': <String>['single female'],
+          },
+        }),
+      );
+      final jm = LocalLibraryComicItem(
+        itemId: 'local_library::jm1466163',
+        originalId: 'jm1466163',
+        type: DownloadType.jm,
+        name: '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+        subTitle: '',
+        tags: const <String>[],
+        sourceDisplayName: '禁漫',
+        fileSystemPath: '/tmp/jm1',
+        episodeFiles: const <int, List<String>>{},
+        downloadedEps: const <int>[1],
+        eps: const <String>['第一章'],
+        localCoverPath: cover.path,
+        localStorageExists: true,
+        canDelete: true,
+        aliases: const <String>[],
+        sourceRowJson: jsonEncode(<String, dynamic>{
+          'comic': <String, dynamic>{
+            'id': '1466163',
+            'name': '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+            'author': <String>['长濑彻'],
+            'tags': <String>[],
+          },
+          'downloadedChapters': <int>[1],
+          'epNames': <String>[],
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: DownloadPage(forceLocal: true)),
+      );
+      await tester.pump();
+      final logic = StateController.find<DownloadPageLogic>();
+      logic.baseComics = <DownloadedItem>[nh, jm];
+      logic.comics = <DownloadedItem>[nh, jm];
+      // 页面卡片按 `logic.selected[index]` 取选中态：手工注入 comics 时同步长度。
+      logic.resetSelected(logic.comics.length);
+      logic.toggleSearchMode();
+      await tester.pump();
+      await tester.pump();
+      logic.ensureSearchTagTranslationsLoaded();
+      await tester.pump();
+
+      await tester.enterText(find.byType(TextField), '長瀬');
+      await tester.pump();
+      expect(find.text('作者: 长濑彻'), findsOneWidget);
+      expect(find.text('作者: nagase tooru'), findsOneWidget);
+
+      await tester.tap(find.text('作者: 长濑彻'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+
+      expect(logic.searchController.lastSubmittedKeyword, '长濑彻');
+      expect(
+        logic.searchController.lastSubmittedAliases,
+        contains('nagase tooru'),
+        reason: '作者名命中 artist 表时应带出 artist 别名，而非空别名',
+      );
+      expect(
+        logic.comics.map((e) => e.id),
+        containsAll(<String>[nh.id, jm.id]),
+        reason: 'NH（经 artist 别名）与 JM（经折叠+别名）应同时命中',
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('表未就绪时点作者，表就绪后重放按最新表重算 artist 别名', (tester) async {
+      _installEmptyTagAssetsMock();
+      resetTagTranslationsForTesting();
+      addTearDown(resetTagTranslationsForTesting);
+      appdata.localSearchSmartMatch = false;
+      addTearDown(() => appdata.localSearchSmartMatch = false);
+
+      final cover = File(
+          '${Directory.systemTemp.path}/pk45cjk_late_cover_${DateTime.now().microsecondsSinceEpoch}.png')
+        ..writeAsBytesSync(const <int>[
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+      addTearDown(() {
+        if (cover.existsSync()) cover.deleteSync();
+      });
+
+      // itemId 不用 `local_download::` 托管前缀，避免 cover 解析触碰
+      // 未初始化的 `App.dataPath`（只影响 widget 测试构造）。
+      final nh = LocalLibraryComicItem(
+        itemId: 'local_library::nhentai1',
+        originalId: 'nhentai1',
+        type: DownloadType.nhentai,
+        name: 'Nagase Tooru no Eromanga-teki na Seikatsu',
+        subTitle: '',
+        tags: const <String>[],
+        sourceDisplayName: 'NHentai',
+        fileSystemPath: '/tmp/nh1',
+        episodeFiles: const <int, List<String>>{},
+        downloadedEps: const <int>[0],
+        eps: const <String>['第一章'],
+        localCoverPath: cover.path,
+        localStorageExists: true,
+        canDelete: true,
+        aliases: const <String>[],
+        sourceRowJson: jsonEncode(<String, dynamic>{
+          'comicID': '1',
+          'title': 'Nagase Tooru no Eromanga-teki na Seikatsu',
+          'tags': <String>['single female'],
+          'categorizedTags': <String, List<String>>{
+            'Artists': <String>['nagase tooru'],
+            'Tags': <String>['single female'],
+          },
+        }),
+      );
+      final jm = LocalLibraryComicItem(
+        itemId: 'local_library::jm1466163',
+        originalId: 'jm1466163',
+        type: DownloadType.jm,
+        name: '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+        subTitle: '',
+        tags: const <String>[],
+        sourceDisplayName: '禁漫',
+        fileSystemPath: '/tmp/jm1',
+        episodeFiles: const <int, List<String>>{},
+        downloadedEps: const <int>[1],
+        eps: const <String>['第一章'],
+        localCoverPath: cover.path,
+        localStorageExists: true,
+        canDelete: true,
+        aliases: const <String>[],
+        sourceRowJson: jsonEncode(<String, dynamic>{
+          'comic': <String, dynamic>{
+            'id': '1466163',
+            'name': '[白杨汉化组] [長瀬彻] 猫耳としっぽ',
+            'author': <String>['长濑彻'],
+            'tags': <String>[],
+          },
+          'downloadedChapters': <int>[1],
+          'epNames': <String>[],
+        }),
+      );
+
+      await tester.pumpWidget(
+        const MaterialApp(home: DownloadPage(forceLocal: true)),
+      );
+      await tester.pump();
+      final logic = StateController.find<DownloadPageLogic>();
+      logic.baseComics = <DownloadedItem>[nh, jm];
+      logic.comics = <DownloadedItem>[nh, jm];
+      logic.resetSelected(logic.comics.length);
+      logic.toggleSearchMode();
+      // 等空表（mock assets）加载完成：此时 artist 反查为空。
+      for (var i = 0;
+          i < 12 && !logic.searchController.tagTranslationsReady;
+          i++) {
+        await tester.pump();
+      }
+      expect(logic.searchController.tagTranslationsReady, isTrue,
+          reason: '空表加载应完成');
+      await tester.pump();
+
+      await tester.enterText(find.byType(TextField), '長瀬');
+      await tester.pump();
+      expect(find.text('作者: 长濑彻'), findsOneWidget);
+      expect(find.text('作者: nagase tooru'), findsNothing,
+          reason: '空表下翻译逆查不出 nagase tooru');
+
+      await tester.tap(find.text('作者: 长濑彻'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(logic.searchController.lastSubmittedAliases, isEmpty);
+      expect(logic.comics.map((e) => e.id), contains(jm.id));
+      expect(logic.comics.map((e) => e.id), isNot(contains(nh.id)),
+          reason: '表为空时 NH 只能靠 artist 别名，此时应未命中');
+
+      // 提供 artist 表 + 广播：页面重放应重算 authorAliasesForName。
+      setTagTranslationsForTesting(const <String, Map<String, String>>{
+        'artist': <String, String>{'nagase tooru': '長瀬 徹'},
+      });
+      tagTranslationChanges.value++;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+
+      expect(
+        logic.searchController.lastSubmittedAliases,
+        contains('nagase tooru'),
+        reason: '表晚到后重放必须重算 artist 别名，不能沿用点击时的空列表',
+      );
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(
+        logic.comics.map((e) => e.id),
+        containsAll(<String>[nh.id, jm.id]),
+        reason: '重放后 NH（经 artist 别名）与 JM 应同时命中',
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    Future<void> runUppercaseAuthorLateTableReplay(
+      WidgetTester tester, {
+      required String author,
+      required String jmAuthor,
+      required Map<String, String> artistTable,
+      required List<String> expectedAliases,
+    }) async {
+      _installEmptyTagAssetsMock();
+      resetTagTranslationsForTesting();
+      addTearDown(resetTagTranslationsForTesting);
+      appdata.localSearchSmartMatch = false;
+      addTearDown(() => appdata.localSearchSmartMatch = false);
+      final cover = File(
+          '${Directory.systemTemp.path}/pk45cjk_upper_${DateTime.now().microsecondsSinceEpoch}.png')
+        ..writeAsBytesSync(const <int>[
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+      addTearDown(() {
+        if (cover.existsSync()) cover.deleteSync();
+      });
+      final nh = _localNhItem(
+        itemId: 'nhentai1',
+        originalId: 'nhentai1',
+        name: 'NH work',
+        artists: <String>[author],
+        coverPath: cover.path,
+      );
+      final jm = _localJmItem(
+        itemId: 'jm1466163',
+        originalId: 'jm1466163',
+        name: '[白杨汉化组] 猫耳としっぽ',
+        author: jmAuthor,
+        coverPath: cover.path,
+      );
+      await tester.pumpWidget(
+        const MaterialApp(home: DownloadPage(forceLocal: true)),
+      );
+      await tester.pump();
+      final logic = StateController.find<DownloadPageLogic>();
+      logic.baseComics = <DownloadedItem>[nh, jm];
+      logic.comics = <DownloadedItem>[nh, jm];
+      logic.resetSelected(logic.comics.length);
+      logic.toggleSearchMode();
+      for (var i = 0;
+          i < 12 && !logic.searchController.tagTranslationsReady;
+          i++) {
+        await tester.pump();
+      }
+      expect(logic.searchController.tagTranslationsReady, isTrue,
+          reason: '空表加载应完成');
+      await tester.pump();
+
+      await tester.enterText(find.byType(TextField), author);
+      await tester.pump();
+      expect(find.text('作者: $author'), findsOneWidget);
+      await tester.tap(find.text('作者: $author'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(logic.searchController.lastSubmittedAliases, isEmpty);
+      expect(logic.comics.map((e) => e.id), contains(nh.id),
+          reason: '空表时仍可按作者字面命中 NH');
+      expect(logic.comics.map((e) => e.id), isNot(contains(jm.id)),
+          reason: '空表时 JM 只能靠 artist 别名，此时应未命中');
+
+      setTagTranslationsForTesting(<String, Map<String, String>>{
+        'artist': artistTable,
+      });
+      tagTranslationChanges.value++;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+
+      expect(
+        logic.searchController.lastSubmittedAliases,
+        containsAll(expectedAliases),
+        reason: '大写作者也应按最新表重算 artist 别名（不能因大小写差异回落通用别名）',
+      );
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(
+        logic.comics.map((e) => e.id),
+        containsAll(<String>[nh.id, jm.id]),
+        reason: '重放后 NH 与 JM（经 artist 别名）应同时命中',
+      );
+      expect(tester.takeException(), isNull);
+    }
+
+    testWidgets('大写作者 URAN：空表点击 → 注入表广播 → 重放含 artist 别名且两本均中',
+        (tester) async {
+      await runUppercaseAuthorLateTableReplay(
+        tester,
+        author: 'URAN',
+        jmAuthor: '雨兰',
+        artistTable: const <String, String>{'uran': 'URAN | 雨兰'},
+        expectedAliases: const <String>['uran', '雨兰'],
+      );
+    });
+
+    testWidgets('大写作者 Nagase Tooru：空表点击 → 注入表广播 → 两本均中',
+        (tester) async {
+      await runUppercaseAuthorLateTableReplay(
+        tester,
+        author: 'Nagase Tooru',
+        jmAuthor: '长濑彻',
+        artistTable: const <String, String>{'nagase tooru': '長瀬 徹'},
+        expectedAliases: const <String>['nagase tooru', '長瀬 徹'],
+      );
+    });
+
+    test('reload 重放收口：作者点击后表/数据换批，replaySearchAfterReload 仍按 artist 别名重过滤',
+        () async {
+      resetTagTranslationsForTesting();
+      setTagTranslationsForTesting(const <String, Map<String, String>>{
+        'artist': <String, String>{'uran': 'URAN'},
+      });
+      addTearDown(resetTagTranslationsForTesting);
+      appdata.localSearchSmartMatch = false;
+      addTearDown(() => appdata.localSearchSmartMatch = false);
+      final logic = DownloadPageLogic();
+      addTearDown(logic.dispose);
+      final nh = _localNhItem(
+        itemId: 'nhentai1',
+        originalId: 'nhentai1',
+        name: 'NH work',
+        artists: const <String>['URAN'],
+        coverPath: '',
+      );
+      final jm = _localJmItem(
+        itemId: 'jm1466163',
+        originalId: 'jm1466163',
+        name: '[白杨汉化组] 猫耳としっぽ',
+        author: '雨兰',
+        coverPath: '',
+      );
+      logic.baseComics = <DownloadedItem>[nh, jm];
+      logic.toggleSearchMode();
+      await logic.searchController.search(keyword: 'URAN', authorClick: true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(
+        logic.searchController.lastSubmittedAliases,
+        containsAll(<String>['uran', 'URAN']),
+      );
+      expect(
+        logic.comics.map((e) => e.id),
+        <String>[nh.id],
+        reason: '初次表只有 URAN：JM（雨兰）不应命中',
+      );
+
+      // 模拟 reload：表已更新（URAN | 雨兰）且 baseComics 换批（这里同批）；
+      // `_reloadContent` 在换完 baseComics 后调用的就是 replaySearchAfterReload。
+      setTagTranslationsForTesting(const <String, Map<String, String>>{
+        'artist': <String, String>{'uran': 'URAN | 雨兰'},
+      });
+      logic.baseComics = <DownloadedItem>[nh, jm];
+      logic.replaySearchAfterReload();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(logic.searchController.lastWasAuthorClick, isTrue);
+      expect(
+        logic.searchController.lastSubmittedAliases,
+        containsAll(<String>['uran', '雨兰']),
+        reason: 'reload 重放必须按最新表重算 artist 别名',
+      );
+      expect(
+        logic.comics.map((e) => e.id),
+        containsAll(<String>[nh.id, jm.id]),
+        reason: '若 reload 回落通用 find(force:true)，URAN | 雨兰 整串别名无法拆词命中 JM',
+      );
     });
   });
 }

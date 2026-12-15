@@ -229,8 +229,11 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
   ///
   /// 为什么必须重放：用户直接回车时别名是「表就绪时现算」的；TW 表晚到后，
   /// 上次算出的别名不含繁体命中，只 setState 会留下「搜不到」的旧结果。
-  /// 为什么用可空的 lastAliases：null 表示上次是自动推导，重放才能按新表重算；
-  /// 显式空别名（作者路径）则保持空，不被自动推导吃掉。
+  /// 重放语义（见 `LocalSearchController.replayLastSearch`）：
+  /// - 普通搜索：null 表示自动推导，重放按当前表重算 `tagAliasesForTag`；
+  /// - 作者点击：保留 authorClick 模式，重放按当前表重算 `authorAliasesForName`
+  ///   （表未就绪时点击算出的空别名不会被固化）；
+  /// - 显式别名入参：保持原始列表（底层契约）。
   ///
   /// 为什么**不**再用 `_hasSearched` 门控：`initialKeyword` 冷启动时首查可能还在
   /// 途（`_hasSearched == false`），此时 CN/TW 大表就绪的广播若被丢弃不会再补发，
@@ -266,9 +269,13 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     if (_scope == scope) return;
     // 与提交时的 lastSubmittedKeyword 对齐：输入框可能仍是带引号的原始串。
     final query = _searchController.normalizedKeyword;
-    final aliases = query == _searchController.lastSubmittedKeyword
+    final sameAsLast = query == _searchController.lastSubmittedKeyword;
+    final aliases = sameAsLast
         ? _searchController.lastSubmittedAliases
         : const <String>[];
+    // 上次是作者点击时，切 scope 也保留「仅 artist 别名」语义（重放按最新表
+    // 重算），不能退化成显式旧列表或通用标签反查。
+    final keepAuthorClick = sameAsLast && _searchController.lastWasAuthorClick;
     ++_searchRevision;
     _covers.cancelPending();
     setState(() {
@@ -283,7 +290,13 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     _searchController.clearChips();
     _loadChips();
     if (query.isNotEmpty) {
-      unawaited(_searchController.search(keyword: query, aliases: aliases));
+      unawaited(
+        _searchController.search(
+          keyword: query,
+          aliases: keepAuthorClick ? null : aliases,
+          authorClick: keepAuthorClick,
+        ),
+      );
     }
   }
 
@@ -304,8 +317,9 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   /// 执行搜索（由 [LocalSearchController] 在关键词/别名确定后回调）。
   ///
-  /// 别名规则（自动反查、显式空别名抑制、智能匹配拆分）已收敛到控制器；
-  /// 这里只负责页面状态机与数据源调用，并用 `_searchRevision` 丢弃过期响应。
+  /// 别名规则（自动反查、作者 artist 别名、智能匹配拆分）已收敛到控制器与
+  /// `tags_translation.dart`；这里只负责页面状态机与数据源调用，并用
+  /// `_searchRevision` 丢弃过期响应。
   Future<void> _performSearch(LocalSearchQuery query) async {
     final normalizedKeyword = query.keyword;
     final revision = ++_searchRevision;
@@ -510,9 +524,12 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   /// 点击建议条目。
   ///
-  /// 作者条目去掉 `作者: ` 前缀后立即搜索；标签条目按设置
-  /// `appdata.localTagClickMode` 决定填入中文译文（默认）还是英文原文，
-  /// 再由控制器按当前语言自动反查另一语言别名，保证跨语言命中。
+  /// 作者条目去掉 `作者: ` 前缀后立即搜索；作者点击只做 artist 命名空间的别名
+  /// 反查（避免中文作者名被当作通用标签反查变宽），由控制器按当前表计算
+  /// （如 `长濑彻` / `長瀬 徹` ↔ `nagase tooru`）；表晚到/替换时重放会按最新表
+  /// 重算，不固化点击瞬间可能为空的别名。
+  /// 标签条目按设置 `appdata.localTagClickMode` 决定填入中文译文（默认）还是英文
+  /// 原文，再由控制器按当前语言自动反查另一语言别名，保证跨语言命中。
   void _applySuggestion(LocalSearchSuggestion suggestion) {
     final prefersRaw = appdata.localTagClickMode == 'raw';
     final query = suggestion.isAuthor
@@ -520,10 +537,11 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
         : (prefersRaw ? suggestion.value : suggestion.preferredText);
     _searchController.setText(query);
     if (suggestion.isAuthor) {
-      // 作者名没有翻译层，显式传空别名抑制自动反查。
-      unawaited(
-        _searchController.search(keyword: query, aliases: const <String>[]),
-      );
+      // 作者点击只做 artist 命名空间的别名反查（避免中文作者名被当作通用标签
+      // 反查变宽）；控制器用 authorClick 模式按当前表计算，并在表晚到时重放
+      // 按最新表重算（不固化点击瞬间可能为空的别名）。
+      // 旧契约「作者名没有翻译层，显式传空别名」已由 45 号 §14 推翻。
+      unawaited(_searchController.search(keyword: query, authorClick: true));
       return;
     }
     // 不显式传 aliases：传 null 才会让控制器按中文输入自动反查英文 key；

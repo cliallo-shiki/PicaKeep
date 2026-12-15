@@ -586,6 +586,11 @@ class DownloadPageLogic extends StateController {
   /// 搜索过滤任务序号：连续输入时旧任务返回后按此丢弃，防止慢查询覆盖新结果。
   /// 与 `LocalSearchPage._search` 的 `_searchRevision` 同一模式。
   int _searchRevision = 0;
+
+  /// 上一次实际提交过滤的别名列表：`find` 的短路必须同时比较关键词与别名，
+  /// 否则「同关键词但别名变化」（如作者点击后表晚到重算 artist 别名）会被
+  /// 丢弃。
+  List<String> _lastAppliedAliases = const <String>[];
   VoidCallback? _localDataListener;
   VoidCallback? _serviceStateListener;
   StreamSubscription<List<FavGroup>>? _favoriteSubscription;
@@ -1553,8 +1558,10 @@ class _DownloadPageState extends State<DownloadPage>
 
   /// 点击已下载页的建议条目：填词并立即按共享控制器规则过滤。
   ///
-  /// 作者条目无翻译层，显式空别名抑制自动反查；标签条目按
-  /// `appdata.localTagClickMode` 决定填译文还是原文，别名由控制器反查。
+  /// 作者条目用 `authorClick` 模式：只做 artist 命名空间的别名反查（避免中文
+  /// 作者名被当作通用标签反查变宽），由控制器按当前表计算；表晚到/替换时按
+  /// 最新表重算并重放（不固化点击瞬间可能为空的别名）。
+  /// 标签条目按 `appdata.localTagClickMode` 决定填译文还是原文，别名由控制器反查。
   void _applyDownloadSearchSuggestion(
     DownloadPageLogic logic,
     LocalSearchSuggestion suggestion,
@@ -1564,12 +1571,13 @@ class _DownloadPageState extends State<DownloadPage>
         ? suggestion.authorName
         : (prefersRaw ? suggestion.value : suggestion.preferredText);
     logic.searchController.setText(query);
-    unawaited(
-      logic.searchController.search(
-        keyword: query,
-        aliases: suggestion.isAuthor ? const <String>[] : null,
-      ),
-    );
+    if (suggestion.isAuthor) {
+      unawaited(
+        logic.searchController.search(keyword: query, authorClick: true),
+      );
+      return;
+    }
+    unawaited(logic.searchController.search(keyword: query));
   }
 
   Widget _buildAppbar(BuildContext context, DownloadPageLogic logic) {

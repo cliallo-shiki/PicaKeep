@@ -78,6 +78,11 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
     }
   }
 
+  /// 单字段是否命中关键词：复用 [localSearchFieldMatchesKeyword]（原样包含，或
+  /// CJK 折叠+去空白后包含：`长濑彻` ≡ `長瀬彻` ≡ `長瀬 徹`）。
+  ///
+  /// 别名不经本函数预拆，仍由 [search] 的 `matchAny` 逐个别名传入；折叠后
+  /// `長瀬 徹` 与 `长濑彻` 也能经去空白互相命中。
   bool _matchesFavoriteKeyword(FavoriteItem comic, String keyword) {
     final normalized = keyword.trim().toLowerCase();
     if (normalized.isEmpty) {
@@ -90,7 +95,9 @@ extension LocalFavoritesManagerQuery on LocalFavoritesManager {
       ...comic.tags,
       ...comic.candidateDownloadIds(),
     ];
-    return fields.any((field) => field.toLowerCase().contains(normalized));
+    return fields.any(
+      (field) => localSearchFieldMatchesKeyword(field, normalized),
+    );
   }
 
   void updateUI() {
