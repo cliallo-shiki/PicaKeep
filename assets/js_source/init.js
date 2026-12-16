@@ -695,10 +695,23 @@ class ComicSource {
   minAppVersion = '0.0.0';
   url = '';
 
-  // 源声明的设置项：{ 键: { title, type, default, ... } }，type 为
-  // input / select / switch / callback。基类只占位、不解析——安装时由 Dart 侧
-  // 读出并保存，loadSetting 的默认值回退也在宿主完成。
-  settings = null;
+  // ⚠️ 这里**不能**写 `settings = null;` 这样的类字段占位。
+  //
+  // 源声明设置项有两种写法：
+  //   * 类字段：`settings = { ... }`（jm / ehentai / picacg 等）
+  //   * getter：`get settings() { return { ... } }`（wnacg.js）
+  //
+  // 类字段定义在**实例自有属性**上；getter 在**子类原型**上。JS 语义下实例自有
+  // 属性优先——若基类在这里写 `settings = null`，它会遮蔽子类的 getter，使
+  // `this.settings` / `globalThis.__jsSource.settings` 永远返回 null，wnacg 的
+  // getter 永远不会被调用。
+  //
+  // 后果（真机 12-16）：wnacg 安装时「设置声明 0 项」→ 设置面板不显示、默认域名
+  // 扫描不到 → 网页登录地址退化成静态扫描的 wn01.link。
+  //
+  // venera 的 ComicSource 基类同样**没有** settings 字段（见其 init.js:1132）。
+  // 没有声明 settings 的源（ccc 等）访问 `this.settings` 得到 undefined，宿主侧
+  // 按「没有设置项」处理（见 sources.dart 的 _settingsDeclarationState）。
 
   // 读取源数据（任意 JSON 值）；没存过时为 null。
   loadData(dataKey) {

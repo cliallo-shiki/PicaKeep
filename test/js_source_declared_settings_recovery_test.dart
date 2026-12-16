@@ -479,15 +479,60 @@ class Broken extends ComicSource {
       expect(result.containsKey('refreshDomainsOnStart'), isTrue);
     });
   });
+
+  // ─────────────────────────────────────────────────────────────────────
+  // 回归：init.js 的 ComicSource 基类**不得**有 `settings` 类字段占位
+  //
+  // ## 真机事故（2026-12-16）
+  //
+  // wnacg（紳士漫畫）的设置项全没了（日志「设置声明 0 项（）」），网页登录地址也
+  // 从 wnacg.com 退化成静态扫描出来的 wn01.link。
+  //
+  // 根因：init.js 基类曾写 `settings = null;`。**类字段是实例自有属性**，会遮蔽
+  // 子类原型上的 `get settings()` —— wnacg 正是用 getter 声明 settings 的源
+  // （`build/venera_backup/comic_source/wnacg.js:762`），于是 `this.settings`
+  // 永远是 null、getter 从未被调用。venera 的 ComicSource 基类没有这个字段。
+  //
+  // 12-12 之前能读到，是因为 `_freezeCurrentSettings` 的 `delete src.settings`
+  // 顺带把基类字段的实例属性删掉、原型 getter 才暴露；而 12-12 加的「看值判
+  // absent」短路让流程根本走不到 freeze。
+  //
+  // 修法：删掉基类占位。本用例读真实 `assets/js_source/init.js`，防止再把占位
+  // 加回去（类字段遮蔽原型 getter 是 JS 语义，不会再显式报错）。
+  // ─────────────────────────────────────────────────────────────────────
+  group('init.js 基类：不得有会遮蔽子类 getter 的 settings 字段', () {
+    test('ComicSource 类体里没有 settings 类字段声明', () async {
+      final text = await File('assets/js_source/init.js').readAsString();
+      final start = text.indexOf('class ComicSource {');
+      expect(start, greaterThanOrEqualTo(0),
+          reason: 'init.js 里应有 ComicSource 基类');
+      final end = text.indexOf('\n}', start);
+      expect(end, greaterThan(start));
+      final body = text.substring(start, end);
+      // 只匹配「行首（去空白后）就是 settings =」的字段声明；注释行以 // 开头不计。
+      final hasField =
+          RegExp(r'^\s*settings\s*=', multiLine: true).hasMatch(body);
+      expect(
+        hasField,
+        isFalse,
+        reason: '基类 settings 类字段会作为实例自有属性遮蔽子类的 get settings() '
+            '（wnacg.js 就中招：设置声明被读成 0 项、网页登录地址推断也退化）。'
+            '源自己声明 settings 即可；没有声明的源读 this.settings 得 undefined。',
+      );
+    });
+  });
 }
 
 /// 只实现 `eval` 的假引擎：按 eval 的 name 分派「探测 settings 状态」与「读 settings」。
 ///
 /// ## 为什么用三态 `settingsState` 而不是布尔
 ///
-/// `assets/js_source/init.js:701` 的 `ComicSource` **基类**有占位 `settings = null`，
-/// 所以「属性存在」对每个源都成立——判据必须看**值**。这里直接模拟宿主真正发的那条
-/// JS 探测脚本的返回值：`absent` / `present` / `broken`。
+/// 判据必须看**值**而不是「属性是否存在」：源声明 settings 有两种形态（类字段 /
+/// getter），而没有声明的源访问 `this.settings` 得到 `undefined`。这里直接模拟
+/// 宿主真正发的那条 JS 探测脚本的返回值：`absent` / `present` / `broken`。
+///
+/// （曾有个 `settings = null` 的基类字段占位导致「属性存在」恒真、还遮蔽了 wnacg
+/// 的 get settings()；那个字段已被移除，见文件末尾的回归用例。）
 ///
 /// 为什么不用真引擎：`flutter_qjs` 的原生库在测试环境不可用（缺 DLL），
 /// 而这里要验证的**完全是宿主侧的判断分支**，与 JS 执行无关。

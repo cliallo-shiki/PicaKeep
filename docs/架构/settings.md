@@ -161,13 +161,20 @@
 
 **触发形态**（真实源都在）：
 - `settings` 是 **getter**（`wnacg.js:762`），每次访问现取现建；
-- 源的类字段初始化顺序：基类 `settings = null` 先跑，子类字段后才覆盖。
+- 源的类字段初始化顺序：基类字段先跑，子类字段后才覆盖。
+- ⚠️ **`init.js` 的 `ComicSource` 基类不得写 `settings = null;` 之类的类字段占位**
+  —— 类字段是**实例自有属性**，会遮蔽子类原型上的 `get settings()`（JS 语义下
+  自有属性优先）。2026-12-16 真机事故：wnacg 的设置声明被读成 0 项、网页登录地址
+  退化成静态扫描的 `wn01.link`，根因就是基类这个占位。venera 的 ComicSource
+  基类没有该字段。防回归守卫：`test/js_source_declared_settings_recovery_test.dart`
+  的「init.js 基类」用例（读真实 `assets/js_source/init.js`）。
 
 **现行约束（防回归）**：
 
 | 约束 | 实现 |
 |---|---|
-| **源没有设置项 → 按空表正常安装**（不要中止） | `sources.dart` 的 `_settingsDeclarationState`：**看值不看属性**——`init.js` 基类有占位 `settings = null`，所以属性对每个源都存在；值是 `null` 即「源没有设置项」 |
+| **源没有设置项 → 按空表正常安装**（不要中止） | `sources.dart` 的 `_settingsDeclarationState`：**看值不看属性**——没声明 settings 的源 `this.settings` 是 `undefined`（基类不再有占位），即「源没有设置项」 |
+| **基类不得写 `settings` 类字段** | 会遮蔽 wnacg 式 `get settings()`；venera 原版无此字段。删掉后 `this.settings` 走原型 getter |
 | 源**声明了** `settings` 但读不出来 → **中止安装**，绝不写空表 | `collectDeclaredSettings` 返回 null → 抛 `JsSourceError` |
 | 声明了 `settings` 但里面没有项（稳定读到 `{}`）→ 按空表安装 | 冻结重读后仍为空对象才接受；首帧空、次帧有项的 getter 不会被误判 |
 | 「完整」判据与 `loadSetting` 同口径 | `normalizeDeclaredSettings` + 同一个 `parseSourceSettings` |
