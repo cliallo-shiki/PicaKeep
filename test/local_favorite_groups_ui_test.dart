@@ -1853,8 +1853,9 @@ void main() {
       for (var i = 0; i < 12; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
-      expect(find.byType(NetworkSourcesReorderList), findsOneWidget,
-          reason: '点按钮后必须出现铺满的网络源列表');
+      final sources = find.byType(NetworkSourcesReorderList);
+      bool expanded() => tester.widget<NetworkSourcesReorderList>(sources).expanded;
+      expect(expanded(), isTrue, reason: '点按钮后必须铺满网络源列表');
       expect(find.byType(FavoritesActionRow), findsOneWidget);
       expect(find.byType(FavoriteGroupTabStrip), findsOneWidget);
 
@@ -1862,6 +1863,11 @@ void main() {
         of: find.byType(FavoriteGroupTabStrip),
         matching: find.text(targetName),
       );
+      // 130：只有操作区整行接收上滑，不能把分组页签也算进去。
+      await tester.drag(tab, const Offset(0, -160));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(expanded(), isTrue, reason: '在页签上滑不应收起网络源');
       expect(tab.hitTestable(), findsOneWidget, reason: '展开时目标组页签必须可点');
       await tester.tap(tab);
       await tester.pump();
@@ -1871,8 +1877,7 @@ void main() {
       // 目标组是空组 ⇒ 空态出现，说明真的切过去了（顶栏组名也会变）。
       expect(find.byType(FavoriteGroupEmptyState), findsOneWidget,
           reason: '点 chip 必须真的切到目标组（空组显示空态）');
-      expect(find.byType(NetworkSourcesReorderList), findsNothing,
-          reason: '切组后必须同时收起来源区');
+      expect(expanded(), isFalse, reason: '切组后必须同时收起来源区');
       expect(tester.takeException(), isNull);
     });
 
