@@ -431,6 +431,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
   // 拖动时只改变几何进度，松手才写会话，取消或反向拖回不改变状态。
   late final AnimationController _panel;
   static const _travel = 164.0;
+  // 下拉 60dp 即可展开，完整行程仍为三行。上滑收起保持原来的半程判定。
+  static const _pullToOpen = 60.0;
   double? _dragOrigin;
 
   void _alignDrawer() {
@@ -474,10 +476,11 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
     if (_dragOrigin == null) return;
     final velocity = details?.primaryVelocity ?? 0;
     final fraction = _panel.value;
+    final threshold = _networkSourcesExpanded ? 0.5 : _pullToOpen / _travel;
     final target = details == null
         ? _networkSourcesExpanded
         : fraction == 0 || fraction == 1 || velocity.abs() < 700
-            ? fraction >= 0.5
+            ? fraction >= threshold
             : velocity > 0;
     setState(() => _setNetworkSourcesExpanded(target,
         milliseconds: velocity.abs() >= 700 ? 160 : 210));
@@ -489,6 +492,9 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
 
   Widget _dragRegion(String name, Widget child, {bool collapse = false}) {
     final enabled = _canExpandSources && _networkSourcesExpanded == collapse;
+    // RawGestureDetector 不会自动给自定义识别器传入设备阈值。与外层
+    // Scrollable 使用同一设置，避免小步下拉先被整页滚动接走。
+    final settings = MediaQuery.maybeGestureSettingsOf(context);
     return RawGestureDetector(
       key: ValueKey('network-sources-$name'),
       behavior: HitTestBehavior.opaque,
@@ -498,6 +504,9 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
             () => _PanelDrag(collapse),
             (drag) {
               drag
+                ..gestureSettings = settings
+                // 顶栏可能只有这一个识别器，轻触时不要直接触发回顶。
+                ..onlyAcceptDragOnThreshold = true
                 ..dragStartBehavior = DragStartBehavior.down
                 ..onStart = _startPanelDrag
                 ..onUpdate = _updatePanelDrag

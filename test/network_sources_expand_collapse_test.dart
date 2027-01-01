@@ -15,7 +15,7 @@
 /// 的 `分组 chip 点击收起网络源展开态并同时切组` 用例覆盖（那里有真实组库）。
 library;
 
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:ui' show GestureSettings, PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -390,6 +390,101 @@ void main() {
   group('130：收藏页网络源交互', () {
     final header = find.byKey(const ValueKey('network-sources-pull-header'));
     final hint = find.text('长按网络源可拖动排序');
+
+    // 触摸阈值是物理像素，DPR 3 的 24px 对应 Android 上的 8dp。
+    // 无组库时下方只有加载占位，父级限高保证外层真的可以滚动，
+    // 让真实 Scrollable 与网络区竞争手势（长收藏夹列表走同一条路径）。
+    Future<ScrollableState> pumpAndroid(WidgetTester tester) async {
+      installSources(30);
+      _size(tester, const Size(360, 720), dpr: 3);
+      tester.view.gestureSettings =
+          const GestureSettings(physicalTouchSlop: 24);
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: const Scaffold(
+          body: SizedBox(height: 390, child: MainFavoritesPage()),
+        ),
+      ));
+      await settlePanel(tester);
+      expect(
+          MediaQuery.gestureSettingsOf(tester.element(section)).touchSlop, 8);
+      final outer = tester.state<ScrollableState>(
+          find.ancestor(of: section, matching: find.byType(Scrollable)).first);
+      expect(outer.position.maxScrollExtent, greaterThan(16));
+      return outer;
+    }
+
+    // tester.drag 的首步可能同时越过 8dp 和 Flutter 默认的 18dp，
+    // 无法暴露外层先认领触摸。逐帧移动 4dp，12dp 时应已跟手。
+    Future<double> slide(WidgetTester tester, Offset start, int dy,
+        {bool movesPanel = true}) async {
+      final touch =
+          await tester.startGesture(start, kind: PointerDeviceKind.touch);
+      const frame = Duration(milliseconds: 10);
+      final frames = dy.abs() ~/ 4;
+      final before = sectionHeight(tester);
+      for (var i = 1; i <= frames; i++) {
+        await touch.moveBy(Offset(0, dy.sign * 4.0), timeStamp: frame * i);
+        await tester.pump(frame);
+        if (i == 3 && movesPanel) {
+          expect((sectionHeight(tester) - before) * dy.sign, greaterThan(0),
+              reason: '越过设备阈值后，手指松开前面板高度就应随动');
+        }
+      }
+      final moving = sectionHeight(tester);
+      await touch.up(timeStamp: frame * (frames + 1));
+      await settlePanel(tester);
+      return moving;
+    }
+
+    for (final origin in [
+      '顶栏',
+      '网络',
+      '标题留白',
+      '列间隙',
+      for (var i = 0; i < 6; i++) '测试源$i',
+    ]) {
+      testWidgets('Android 8dp：从「$origin」逐帧下拉，松手展开再上滑收起', (tester) async {
+        final outer = await pumpAndroid(tester);
+        final low = sectionHeight(tester);
+        if (origin.startsWith('测试源')) {
+          outer.position.jumpTo(16);
+          await tester.pump();
+        }
+        final start = switch (origin) {
+          '顶栏' => tester.getCenter(header),
+          '标题留白' => Offset(300, tester.getCenter(find.text('网络')).dy),
+          '列间隙' => tester.getCenter(section),
+          _ => tester.getCenter(find.text(origin).hitTestable()),
+        };
+        // 普通短滑 64dp / 160ms，低于快速甩动速度；部分起点走长下拉。
+        final opening = await slide(tester, start, origin == '测试源3' ? 104 : 64);
+        final high = sectionHeight(tester);
+        expect(opening, inExclusiveRange(low, high));
+        expect(expandedList, findsOneWidget);
+        expect(outer.position.pixels, outer.position.minScrollExtent);
+        expect(find.text('测试源6').hitTestable(), findsOneWidget);
+        final closing =
+            await slide(tester, tester.getCenter(action('排序')), -104);
+        expect(closing, inExclusiveRange(low, high));
+        expect(sectionHeight(tester), low);
+        expect(expandedList, findsNothing);
+        expect(action('新建'), findsOneWidget);
+        expect(hint, findsNothing);
+        expect(savedOrders, isEmpty);
+      });
+    }
+
+    testWidgets('Android 8dp：收起态从网络源上滑仍滚动外层收藏夹', (tester) async {
+      final outer = await pumpAndroid(tester);
+      final low = sectionHeight(tester);
+      final moving = await slide(tester, tester.getCenter(find.text('测试源4')), -40,
+          movesPanel: false);
+      expect(moving, low);
+      expect(sectionHeight(tester), low);
+      expect(expandedList, findsNothing);
+      expect(outer.position.pixels, greaterThan(0));
+    });
 
     testWidgets('无网络源时没有展开入口，保留新建收藏夹', (tester) async {
       installSources(0);
