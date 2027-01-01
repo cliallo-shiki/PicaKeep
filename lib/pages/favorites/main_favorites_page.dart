@@ -431,8 +431,8 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
   // 拖动时只改变几何进度，松手才写会话，取消或反向拖回不改变状态。
   late final AnimationController _panel;
   static const _travel = 164.0;
-  // 下拉 60dp 即可展开，完整行程仍为三行。上滑收起保持原来的半程判定。
-  static const _pullToOpen = 60.0;
+  // 网络区上滑 60dp 展开，完整行程仍为三行。操作行上滑收起保持半程判定。
+  static const _openDistance = 60.0;
   double? _dragOrigin;
 
   void _alignDrawer() {
@@ -458,25 +458,29 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
     );
   }
 
+  // 两处都向上起手。网络区上滑增加展开进度，操作行上滑减少进度。
+  // 拖动结束才切换开合状态，反向拖回及松手甩速始终沿用起手时的方向。
+  double _panelAxis(double dy) => _networkSourcesExpanded ? dy : -dy;
+
   void _startPanelDrag(DragStartDetails details) {
     _alignDrawer();
     _panel.stop();
     setState(() {
-      _dragOrigin = details.globalPosition.dy - _panel.value * _travel;
+      _dragOrigin = _panelAxis(details.globalPosition.dy) - _panel.value * _travel;
     });
   }
 
   void _updatePanelDrag(DragUpdateDetails details) {
     final origin = _dragOrigin;
     if (origin == null) return;
-    _panel.value = (details.globalPosition.dy - origin) / _travel;
+    _panel.value = (_panelAxis(details.globalPosition.dy) - origin) / _travel;
   }
 
   void _finishPanelDrag([DragEndDetails? details]) {
     if (_dragOrigin == null) return;
-    final velocity = details?.primaryVelocity ?? 0;
+    final velocity = _panelAxis(details?.primaryVelocity ?? 0);
     final fraction = _panel.value;
-    final threshold = _networkSourcesExpanded ? 0.5 : _pullToOpen / _travel;
+    final threshold = _networkSourcesExpanded ? 0.5 : _openDistance / _travel;
     final target = details == null
         ? _networkSourcesExpanded
         : fraction == 0 || fraction == 1 || velocity.abs() < 700
@@ -493,7 +497,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
   Widget _dragRegion(String name, Widget child, {bool collapse = false}) {
     final enabled = _canExpandSources && _networkSourcesExpanded == collapse;
     // RawGestureDetector 不会自动给自定义识别器传入设备阈值。与外层
-    // Scrollable 使用同一设置，避免小步下拉先被整页滚动接走。
+    // Scrollable 使用同一设置，避免小步上滑先被整页滚动接走。
     final settings = MediaQuery.maybeGestureSettingsOf(context);
     return RawGestureDetector(
       key: ValueKey('network-sources-$name'),
@@ -501,7 +505,7 @@ class _MainFavoritesPageState extends State<MainFavoritesPage> with SingleTicker
       gestures: {
         if (enabled)
           _PanelDrag: GestureRecognizerFactoryWithHandlers<_PanelDrag>(
-            () => _PanelDrag(collapse),
+            _PanelDrag.new,
             (drag) {
               drag
                 ..gestureSettings = settings
@@ -4286,16 +4290,13 @@ class _FavoriteGroupsReorderPageState
   }
 }
 
-/// 只在指定方向竞争手势。收起态向上滑时，让外层收藏夹列表照常滚动。
+/// 仅在启用的区域接管上滑。向下起手时，外层收藏夹列表仍可滚回顶部。
 /// 一旦已接手，反向滑动仍更新进度，不把手势交回外层。
 class _PanelDrag extends VerticalDragGestureRecognizer {
-  _PanelDrag(this.collapse);
-  final bool collapse;
   @override
   bool hasSufficientGlobalDistanceToAccept(
       PointerDeviceKind kind, double? touchSlop) {
-    return (collapse ? -globalDistanceMoved : globalDistanceMoved) >
-        computeHitSlop(kind, gestureSettings);
+    return -globalDistanceMoved > computeHitSlop(kind, gestureSettings);
   }
 }
 

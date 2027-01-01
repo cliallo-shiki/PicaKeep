@@ -128,11 +128,14 @@ void main() {
 
   /// 渲染真页面。
   Future<void> pumpPage(WidgetTester tester,
-      {Size size = const Size(420, 780)}) async {
+      {Size size = const Size(420, 780), bool withAppBar = false}) async {
     _size(tester, size);
     await tester.pumpWidget(MaterialApp(
       theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
-      home: const Scaffold(body: MainFavoritesPage()),
+      home: Scaffold(
+        appBar: withAppBar ? AppBar() : null,
+        body: const MainFavoritesPage(),
+      ),
     ));
     await settlePanel(tester);
   }
@@ -401,8 +404,10 @@ void main() {
           const GestureSettings(physicalTouchSlop: 24);
       await tester.pumpWidget(MaterialApp(
         theme: ThemeData(platform: TargetPlatform.android),
-        home: const Scaffold(
-          body: SizedBox(height: 390, child: MainFavoritesPage()),
+        home: Scaffold(
+          // 顶栏中心距屏幕顶边 80dp，可完整上滑 64dp。
+          appBar: AppBar(),
+          body: const SizedBox(height: 390, child: MainFavoritesPage()),
         ),
       ));
       await settlePanel(tester);
@@ -418,6 +423,8 @@ void main() {
     // 无法暴露外层先认领触摸。逐帧移动 4dp，12dp 时应已跟手。
     Future<double> slide(WidgetTester tester, Offset start, int dy,
         {bool movesPanel = true}) async {
+      expect(start.dy + dy, greaterThan(0), reason: '整段触摸要留在屏幕内');
+      final closing = expandedList.evaluate().isNotEmpty;
       final touch =
           await tester.startGesture(start, kind: PointerDeviceKind.touch);
       const frame = Duration(milliseconds: 10);
@@ -426,9 +433,14 @@ void main() {
       for (var i = 1; i <= frames; i++) {
         await touch.moveBy(Offset(0, dy.sign * 4.0), timeStamp: frame * i);
         await tester.pump(frame);
-        if (i == 3 && movesPanel) {
-          expect((sectionHeight(tester) - before) * dy.sign, greaterThan(0),
-              reason: '越过设备阈值后，手指松开前面板高度就应随动');
+        if (i == 3) {
+          final expected = !movesPanel
+              ? equals(before)
+              : closing
+                  ? lessThan(before)
+                  : greaterThan(before);
+          expect(sectionHeight(tester), expected,
+              reason: '越过设备阈值时就应判定手势归属，松手前检查高度');
         }
       }
       final moving = sectionHeight(tester);
@@ -444,7 +456,7 @@ void main() {
       '列间隙',
       for (var i = 0; i < 6; i++) '测试源$i',
     ]) {
-      testWidgets('Android 8dp：从「$origin」逐帧下拉，松手展开再上滑收起', (tester) async {
+      testWidgets('Android 8dp：从「$origin」逐帧上滑，松手展开再从操作行上滑收起', (tester) async {
         final outer = await pumpAndroid(tester);
         final low = sectionHeight(tester);
         if (origin.startsWith('测试源')) {
@@ -457,8 +469,8 @@ void main() {
           '列间隙' => tester.getCenter(section),
           _ => tester.getCenter(find.text(origin).hitTestable()),
         };
-        // 普通短滑 64dp / 160ms，低于快速甩动速度；部分起点走长下拉。
-        final opening = await slide(tester, start, origin == '测试源3' ? 104 : 64);
+        // 普通短滑 64dp / 160ms，低于快速甩动速度；部分起点走长上滑。
+        final opening = await slide(tester, start, origin == '测试源3' ? -104 : -64);
         final high = sectionHeight(tester);
         expect(opening, inExclusiveRange(low, high));
         expect(expandedList, findsOneWidget);
@@ -475,31 +487,52 @@ void main() {
       });
     }
 
-    testWidgets('Android 8dp：收起态从网络源上滑仍滚动外层收藏夹', (tester) async {
+    testWidgets('Android 8dp：收起态操作区上滑滚动外层，网络源下滑回顶均不展开',
+        (tester) async {
       final outer = await pumpAndroid(tester);
       final low = sectionHeight(tester);
-      final moving = await slide(tester, tester.getCenter(find.text('测试源4')), -40,
+      final up = await slide(tester, tester.getCenter(action('新建')), -64,
           movesPanel: false);
-      expect(moving, low);
-      expect(sectionHeight(tester), low);
+      expect(up, low);
       expect(expandedList, findsNothing);
       expect(outer.position.pixels, greaterThan(0));
+
+      outer.position.jumpTo(16);
+      await tester.pump();
+      final down = await slide(tester, tester.getCenter(find.text('测试源4')), 96,
+          movesPanel: false);
+      expect(down, low);
+      expect(sectionHeight(tester), low);
+      expect(expandedList, findsNothing);
+      expect(outer.position.pixels, outer.position.minScrollExtent);
+    });
+
+    testWidgets('Android 8dp：顶栏和网络标题下滑不展开', (tester) async {
+      await pumpAndroid(tester);
+      final low = sectionHeight(tester);
+      for (final origin in [header, find.text('网络')]) {
+        final moving = await slide(tester, tester.getCenter(origin), 96,
+            movesPanel: false);
+        expect(moving, low);
+        expect(sectionHeight(tester), low);
+        expect(expandedList, findsNothing);
+      }
     });
 
     testWidgets('无网络源时没有展开入口，保留新建收藏夹', (tester) async {
       installSources(0);
-      await pumpPage(tester);
+      await pumpPage(tester, withAppBar: true);
       expect(sourceList, findsNothing);
       expect(fab, findsNothing);
-      await tester.drag(header, const Offset(0, 160));
+      await tester.drag(header, const Offset(0, -64));
       await settlePanel(tester);
       expect(action('新建'), findsOneWidget);
       expect(action('收起'), findsNothing);
     });
 
-    testWidgets('顶栏、标题、各行源都能下拉，操作行整排均可上滑', (tester) async {
+    testWidgets('顶栏、标题、各行源都能上滑展开，操作行整排均可上滑收起', (tester) async {
       installSources(8);
-      await pumpPage(tester);
+      await pumpPage(tester, withAppBar: true);
       final starts = [
         header,
         find.text('网络'),
@@ -509,9 +542,9 @@ void main() {
       ];
       const labels = ['收起', '搜索', '排序', '更新信息', '档位'];
       for (var i = 0; i < starts.length; i++) {
-        await tester.drag(starts[i], const Offset(0, 130));
+        await tester.drag(starts[i], const Offset(0, -64));
         await settlePanel(tester);
-        expect(expandedList, findsOneWidget, reason: '从起点 $i 下拉应展开');
+        expect(expandedList, findsOneWidget, reason: '从起点 $i 上滑应展开');
         expect(find.text('测试源7').hitTestable(), findsOneWidget);
         final row = tester.widget<FavoritesActionRow>(actions);
         expect(row.actions.map((a) => a.label), labels);
@@ -527,10 +560,10 @@ void main() {
       expect(savedOrders, isEmpty);
     });
 
-    testWidgets('收起态操作行不能下拉，展开后按钮间的空隙也能上滑', (tester) async {
+    testWidgets('收起态操作行上滑不展开，展开后按钮间的空隙也能上滑收起', (tester) async {
       installSources();
       await pumpPage(tester);
-      await tester.drag(action('新建'), const Offset(0, 140));
+      await tester.drag(action('新建'), const Offset(0, -140));
       await settlePanel(tester);
       expect(expandedList, findsNothing);
       await toggle(tester);
@@ -544,24 +577,24 @@ void main() {
       expect(action('新建'), findsOneWidget);
     });
 
-    testWidgets('跟手按比例放大，停在中间保持不动，反向拖回起点不切换', (tester) async {
+    testWidgets('网络源上滑跟手按比例放大，停在中间保持不动，下拉回起点不切换', (tester) async {
       installSources(8);
       await pumpPage(tester);
       final low = sectionHeight(tester);
       await toggle(tester);
       final high = sectionHeight(tester);
       await toggle(tester);
-      final drag = await tester.startGesture(tester.getCenter(find.text('测试源0')));
-      await drag.moveBy(const Offset(0, 55));
+      final drag = await tester.startGesture(tester.getCenter(find.text('测试源4')));
+      await drag.moveBy(const Offset(0, -55));
       await tester.pump();
       final mid = sectionHeight(tester);
       expect(mid, closeTo(low + (high - low) / 3, 8));
       await tester.pump(const Duration(milliseconds: 600));
       expect(sectionHeight(tester), mid);
-      await drag.moveBy(const Offset(0, 70));
+      await drag.moveBy(const Offset(0, -70));
       await tester.pump();
       expect(sectionHeight(tester), greaterThan((high + low) / 2));
-      await drag.moveBy(const Offset(0, -125));
+      await drag.moveBy(const Offset(0, 125));
       await tester.pump();
       expect(sectionHeight(tester), closeTo(low, 1));
       await drag.up();
@@ -571,14 +604,14 @@ void main() {
       expect(savedOrders, isEmpty);
     });
 
-    testWidgets('短拖回弹，快速短甩吸附；展开态上滑也跟手', (tester) async {
+    testWidgets('同样上滑 48dp：慢拖回弹、快速上甩展开，操作行上滑也跟手', (tester) async {
       installSources();
-      await pumpPage(tester);
+      await pumpPage(tester, withAppBar: true);
       final low = sectionHeight(tester);
-      await tester.drag(header, const Offset(0, 48));
+      await tester.drag(header, const Offset(0, -48));
       await settlePanel(tester);
       expect(sectionHeight(tester), low);
-      await tester.fling(header, const Offset(0, 60), 1400);
+      await tester.fling(header, const Offset(0, -48), 1400);
       await settlePanel(tester);
       expect(expandedList, findsOneWidget);
       final high = sectionHeight(tester);
@@ -589,17 +622,17 @@ void main() {
       await drag.up();
       await settlePanel(tester);
       expect(sectionHeight(tester), high, reason: '上滑未到一半也没有速度，应弹回');
-      await tester.fling(action('排序'), const Offset(0, -60), 1400);
+      await tester.fling(action('排序'), const Offset(0, -48), 1400);
       await settlePanel(tester);
       expect(sectionHeight(tester), low);
       expect(hint, findsNothing);
     });
 
-    testWidgets('只有三个源时，桌面鼠标仍可下拉展开、上滑收起', (tester) async {
+    testWidgets('只有三个源时，桌面鼠标仍可上滑展开、从操作行上滑收起', (tester) async {
       installSources(3);
       await pumpPage(tester);
       final low = sectionHeight(tester);
-      await tester.drag(find.text('测试源2'), const Offset(0, 130),
+      await tester.drag(find.text('测试源2'), const Offset(0, -104),
           kind: PointerDeviceKind.mouse);
       await settlePanel(tester);
       expect(sectionHeight(tester), greaterThan(low));
@@ -1076,12 +1109,15 @@ void main() {
       expect(gridPhysics(tester), isA<NeverScrollableScrollPhysics>(),
           reason: '收起态三行不许滚（只有展开态才滚）');
 
-      // 滚动一下也不该有任何位移（不只是配置对，行为也得对）。
+      // 轻微上滑会带动面板，但不应滚动内部网格，松手后面板回弹。
       final before = tester.getRect(find.text('测试源0'));
-      await tester.drag(
-          section,
-          const Offset(0, -200));
-      await tester.pump();
+      await tester.drag(section, const Offset(0, -32));
+      await settlePanel(tester);
+      expect(expandedList, findsNothing);
+      expect(sectionHeight(tester), expectedCollapsedHeight(3));
+      final grid = tester.widget<GridView>(
+          find.descendant(of: section, matching: find.byType(GridView)));
+      expect(grid.controller!.offset, 0);
       expect(tester.getRect(find.text('测试源0')), before,
           reason: '收起态拖动不得滚动内容');
       expect(tester.takeException(), isNull);
