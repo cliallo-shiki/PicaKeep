@@ -30,10 +30,13 @@ import 'package:picakeep/foundation/cover_motion/cover_motion_entrance.dart';
 
 import 'package:picakeep/tools/tags_translation.dart';
 import 'package:picakeep/tools/translations.dart';
+import 'search_location.dart' show SearchLocationLauncher;
 import 'favorites/favorite_export_adapter.dart';
 import 'favorites/local_favorites.dart';
 import 'local_comic_detail_page.dart';
 import 'favorites/local_folder_copy_sheet.dart';
+import 'package:picakeep/pages/share_plaza/plaza_destination.dart';
+import 'package:picakeep/pages/share_plaza/plaza_entry.dart';
 
 export 'package:picakeep/foundation/local_search_data_source.dart'
     show LocalSearchType;
@@ -258,7 +261,11 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
       recomputeSuggestions: _editing,
     );
     setState(() {});
-    if (_editing || _searchController.lastSubmittedKeyword == null) return;
+    // 定位页可能盖在搜索结果上。别名表晚到时仍更新提示，但不重排已勾选
+    // 的结果；下一次提交查询会按新表重新匹配。
+    if (_selecting || _editing || _searchController.lastSubmittedKeyword == null) {
+      return;
+    }
     unawaited(_searchController.replayLastSearch());
   }
 
@@ -696,6 +703,11 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (actions.selected.isNotEmpty && !_isDeleting)
+          SearchLocationLauncher(
+            results: actions.selected,
+            favoriteFolder: widget.favoriteFolder,
+          ),
         FloatingActionButton(
           key: const ValueKey('local-search-favorite-fab'),
           heroTag: 'local-search-favorite-fab',
@@ -790,7 +802,8 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
 
   /// 添加至本地收藏：只处理下载结果（纯收藏 / 混合时的收藏子集不参与）。
   Future<void> _addSelectedToLocalFavorites() async {
-    final targets = _selectionActions.downloadsForFavorite;
+    final selection = _selectionActions;
+    final targets = selection.downloadsForFavorite;
     if (targets.isEmpty) {
       _showMessage('仅已下载的漫画可以添加到本地收藏'.tl);
       return;
@@ -820,6 +833,13 @@ class _LocalSearchPageState extends State<LocalSearchPage> {
         multiSelect: true,
         allowCreateFolder: true,
         title: '添加到本地收藏',
+        plaza: PlazaDestination([
+          for (final result in selection.selected)
+            if (result.favoriteItem != null)
+              plazaEntryFromFavorite(result.favoriteItem!.comic)
+            else if (result.downloadItem != null)
+              plazaEntryFromDownload(result.downloadItem!),
+        ]),
       );
     } catch (e) {
       if (mounted) _showMessage('无法添加到收藏：$e');
