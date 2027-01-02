@@ -16,6 +16,7 @@ library;
 
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
+import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,7 +27,11 @@ import 'package:picakeep/foundation/local_data_source.dart';
 import 'package:picakeep/foundation/local_favorite_group_service.dart';
 import 'package:picakeep/foundation/local_favorites.dart';
 import 'package:picakeep/pages/favorites/local_folder_copy_sheet.dart';
+import 'package:picakeep/pages/share_plaza/plaza_destination.dart';
+import 'package:picakeep/pages/share_plaza/plaza_entry.dart';
+import 'package:picakeep/pages/share_plaza/plaza_store.dart';
 import 'package:sqlite3/open.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import 'support/cover_lifecycle_fixture.dart';
 
@@ -118,6 +123,8 @@ void main() {
     String verb = '复制',
     bool multiSelect = true,
     bool allowCreateFolder = false,
+    PlazaDestination? plaza,
+    bool initialSharing = false,
   }) async {
     tester.view.physicalSize = const Size(410, 900);
     tester.view.devicePixelRatio = 1;
@@ -136,6 +143,8 @@ void main() {
                   verb: verb,
                   multiSelect: multiSelect,
                   allowCreateFolder: allowCreateFolder,
+                  plaza: plaza,
+                  initialSharing: initialSharing,
                 );
               },
               child: const Text('open'),
@@ -158,6 +167,125 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final confirm in [false, true]) {
+    testWidgets('两档保留选择，分享确认=$confirm 只影响独立的草稿库', (tester) async {
+      await tester.runAsync(() => manager.createFolder('A'));
+      final db = sqlite3.openInMemory();
+      addTearDown(db.dispose);
+      final store = PlazaStore(database: db);
+      final draft = emptyDraft()..['title'] = '周末清单';
+      store.save(draft);
+      final item = _item('42');
+      final calls = <String?>[];
+      final outcome = await openSheet(tester,
+        verb: '添加', comics: [item], allowCreateFolder: true,
+        plaza: PlazaDestination([plazaEntryFromFavorite(item)], store: store,
+          onConfirm: (_, id, entries) async {
+            calls.add(id);
+            final updated = store.read(id!)!;
+            addPlazaEntries(updated, entries);
+            store.save(updated);
+          },
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('copy-target-A')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '还没建的夹');
+      await tester.tap(find.byKey(const ValueKey('destination-plaza')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('周末清单'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('destination-local')));
+      await tester.pumpAndSettle();
+      expect(find.text('添加到 1 个收藏夹'), findsOneWidget);
+      expect(find.text('还没建的夹'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('destination-plaza')));
+      await tester.pumpAndSettle();
+      expect(find.text('本地分享清单草稿'), findsOneWidget);
+      expect(find.text('共 1 份 · 单选'), findsOneWidget);
+      final draftSemantics = tester.getSemantics(
+        find.byKey(ValueKey('plaza-destination-${draft['localId']}')),
+      );
+      expect(draftSemantics.flagsCollection.isSelected, Tristate.isTrue);
+      expect(calls, isEmpty);
+      expect((await store.drafts()).single['items'], isEmpty);
+      if (confirm) {
+        await tester.tap(find.byKey(const ValueKey('plaza-draft-save-button')));
+      } else {
+        await tester.binding.handlePopRoute();
+      }
+      await tester.pumpAndSettle();
+      expect(calls, confirm ? [draft['localId']] : isEmpty);
+      final items = plazaRows((await store.drafts()).single['items']);
+      expect(items.length, confirm ? 1 : 0);
+      expect(outcome(), isNull, reason: '分享路径不允许触发本地收藏回写或后台补全');
+      expect(manager.getAllComics('A'), isEmpty);
+      expect(manager.folderNames, isNot(contains('还没建的夹')));
+    });
+  }
+
+  testWidgets('128：草稿选择器支持搜索、行内新建、取消不写库与直接保存', (tester) async {
+    await tester.runAsync(() => manager.createFolder('A'));
+    final db = sqlite3.openInMemory();
+    addTearDown(db.dispose);
+    final store = PlazaStore(database: db);
+    store.save(emptyDraft()..['title'] = '旧书单');
+    final item = _item('77');
+
+    // 先测试取消新建草稿不落盘。
+    await openSheet(
+      tester,
+      sourceFolder: 'A',
+      verb: '复制',
+      comics: [item],
+      multiSelect: true,
+      allowCreateFolder: true,
+      initialSharing: true,
+      plaza: PlazaDestination([plazaEntryFromFavorite(item)], store: store),
+    );
+    expect(find.text('本地分享清单草稿'), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('plaza-draft-search')), '不存在');
+    await tester.pumpAndSettle();
+    expect(find.text('没有找到匹配的草稿'), findsOneWidget);
+    await tester.tap(find.byTooltip('清空搜索'));
+    await tester.pumpAndSettle();
+    expect(find.text('旧书单'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('plaza-new-draft-button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('plaza-new-draft-input')), '周末新单');
+    await tester.tap(find.byKey(const ValueKey('plaza-new-draft-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.text('周末新单'), findsOneWidget);
+    expect(find.text('将新建 · 保存后创建'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect((await store.drafts()).map((d) => d['title']), ['旧书单']);
+
+    // 再确认保存：直接写入新草稿而不跳编辑器。
+    await openSheet(
+      tester,
+      sourceFolder: 'A',
+      verb: '复制',
+      comics: [item],
+      multiSelect: true,
+      allowCreateFolder: true,
+      initialSharing: true,
+      plaza: PlazaDestination([plazaEntryFromFavorite(item)], store: store),
+    );
+    await tester.tap(find.byKey(const ValueKey('plaza-new-draft-button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('plaza-new-draft-input')), '周末新单');
+    await tester.tap(find.byKey(const ValueKey('plaza-new-draft-confirm')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plaza-draft-save-button')));
+    await tester.pumpAndSettle();
+    final drafts = await store.drafts();
+    expect(drafts.length, 2);
+    final created = drafts.firstWhere((d) => d['title'] == '周末新单');
+    expect(plazaRows(created['items']).length, 1);
+  });
+
   testWidgets('既有复制（整夹多目标）：源夹禁用并标「来源」，只写目标夹、allCompleted',
       (tester) async {
     await tester.runAsync(() async {
@@ -169,6 +297,7 @@ void main() {
     final readOutcome = await openSheet(tester,
         sourceFolder: 'A', multiSelect: true, verb: '复制');
     // 默认 allowCreateFolder=false：既有复制面板没有新建区（零回归）。
+    expect(find.text('分享到广场'), findsNothing);
     expect(find.text('新收藏夹名称'), findsNothing);
     expect(find.text('新建并选中'), findsNothing);
     // 来源夹禁用并标「来源」；目标夹可点。

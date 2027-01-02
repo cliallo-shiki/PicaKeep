@@ -61,6 +61,8 @@ import 'package:picakeep/foundation/download_export/download_export_page.dart';
 import 'package:picakeep/foundation/download_export/download_export_preferences.dart';
 import 'package:picakeep/pages/favorites/favorite_export_adapter.dart';
 import 'package:picakeep/pages/favorites/local_folder_copy_sheet.dart';
+import 'package:picakeep/pages/share_plaza/plaza_destination.dart';
+import 'package:picakeep/pages/share_plaza/plaza_entry.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart'
     show translateOnlineTag;
 import 'package:picakeep/tools/tags_translation.dart';
@@ -599,8 +601,8 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     final items = built.items;
     final skippedReasons = [...missingReasons, ...built.skipReasons];
     if (!mounted) return;
-    if (items.isEmpty) {
-      // 全部不能写：没有弹框可弹，直接提示（不写库、不退出选择态）。
+    if (items.isEmpty && !comics.any((item) => item.id.trim().isNotEmpty)) {
+      // 声明式源可能不支持写本地收藏，但仍可按来源身份加入草稿。
       _showBatchMessage(
         skippedReasons.isEmpty
             ? '请先选择要收藏的作品'
@@ -619,6 +621,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
     // 不被误判过期（见 [_isBatchRequestCurrent]）。`finally` 保证关闭/异常/
     // 提前 return 都会复位。
     _localFavoriteOverlayOpen = true;
+    final plaza = PlazaDestination([
+      for (final comic in comics) plazaEntryFromOnline(sourceAtSubmit, comic),
+    ]);
     try {
       outcome = await showLocalFolderCopySheet(
         context,
@@ -628,6 +633,7 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         multiSelect: true,
         allowCreateFolder: true,
         title: '添加到本地收藏',
+        plaza: plaza,
       );
     } catch (_) {
       if (mounted) {
@@ -656,9 +662,9 @@ class _NetworkFavoriteWidgetState extends State<NetworkFavoriteWidget> {
         ? null
         : '未收藏 ${skippedReasons.length} 条：${skippedReasons.toSet().join('；')}';
     if (outcome == null) {
-      // 取消（点遮罩 / 返回键 / 下拖）：面板未写库、不改选择态；只有存在被跳过的
-      // 条目时才提示原因（无跳过保持静默）。
-      if (skippedText != null) {
+      // 取消（点遮罩 / 返回键 / 下拖）：面板未写库、不改选择态；转入广场分享
+      // 时并非取消收藏，不弹「已取消收藏」。
+      if (!plaza.confirmed && skippedText != null) {
         _showBatchMessage('已取消收藏；$skippedText',
             status: OperationFeedbackStatus.partial);
       }

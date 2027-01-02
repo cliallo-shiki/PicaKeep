@@ -35,6 +35,7 @@ import 'package:picakeep/base.dart';
 import 'package:picakeep/comic_source/comic_source.dart';
 import 'package:picakeep/components/comic_selection_frame.dart';
 import 'package:picakeep/components/library_view_selector.dart';
+import 'package:picakeep/components/operation_queue_feedback/operation_queue_feedback.dart';
 import 'package:picakeep/foundation/app.dart';
 import 'package:picakeep/foundation/batch_download_session.dart';
 import 'package:picakeep/foundation/comic_tile_display_config.dart';
@@ -49,6 +50,9 @@ import 'package:picakeep/foundation/online_download_manager.dart';
 import 'package:picakeep/foundation/pixiv_download_naming.dart';
 import 'package:picakeep/network/picacg_network/picacg_network.dart';
 import 'package:picakeep/pages/favorites/local_favorites.dart';
+import 'package:picakeep/pages/search_location.dart';
+import 'package:picakeep/pages/share_plaza/plaza_picker.dart';
+import 'package:picakeep/pages/share_plaza/plaza_store.dart';
 import 'package:picakeep/pages/online_comic/chapter_download_selection.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqlite3/open.dart';
@@ -641,6 +645,146 @@ void main() {
       <String>[otherTarget],
       reason: '删除的必须是原选中的条目，不能是重排后占了原位置的那条',
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('128：添加作品使用本机收藏分组，清单回传不改收藏库', (tester) async {
+    List<PlazaJson>? selected;
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(builder: (context) => Scaffold(
+        body: TextButton(
+          onPressed: () async => selected = await pickPlazaItems(context),
+          child: const Text('进入选择页'),
+        ),
+      )),
+    ));
+    await tester.tap(find.text('进入选择页'));
+    await _flush(tester, 30);
+    await tester.tap(find.byIcon(Icons.download_outlined).last);
+    await _flush(tester, 22);
+    await tester.tap(find.byIcon(Icons.bookmark_outline));
+    await _until(tester, () => find.text('t').hitTestable().evaluate().isNotEmpty,
+        '应显示真实分组下的 t 收藏夹');
+    await _flush(tester, 20);
+    await tester.tap(find.text('t'));
+    const title = '收藏条目 1472970';
+    await _until(tester, () => find.text(title).hitTestable().evaluate().isNotEmpty,
+        '夹内应可选取数据库中的条目');
+    await tester.tap(find.text(title));
+    await _flush(tester, 10);
+    await tester.tap(find.text('添加 1 部作品'));
+    await _until(tester, () => selected != null, '确认后返回编辑器');
+    expect(selected!.single['title'], title);
+    expect(selected!.single['sourceComicId'], '1472970');
+    expect(manager.count('t'), 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('129：独立夹按排序定位屏外目标，跳过失效项，重建不重播', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      localFavoritesSortPrefKey: LocalFavoritesSort.nameAsc.name,
+    });
+    await tester.runAsync(() async {
+      await manager.addComicsToFolders(
+        ['t'],
+        [for (var i = 0; i < 28; i++) _item((1000000 + i).toString())],
+      );
+    });
+    final session = SearchLocationSession(const [
+      SearchLocationTarget.favorite('t', 2, '1472970'),
+      // 同一 target 的另一来源不存在，不能把上一条误算成第二个定位目标。
+      SearchLocationTarget.favorite('t', 3, '1472970'),
+      SearchLocationTarget.favorite('t', 2, '1000000'),
+    ])..step(1);
+    addTearDown(session.dispose);
+    var missing = 0;
+    session.onMissing = () => missing++;
+    await tester.pumpWidget(MaterialApp(
+      home: ListenableBuilder(
+        listenable: session,
+        builder: (context, _) =>
+            LocalFavoritesFolder(folderName: 't', location: session),
+      ),
+    ));
+    await _until(tester, () => !session.busy, '定位应等排序就绪并滚到最后一行');
+    await _flush(tester, 5);
+    final highlight = find.byType(OperationQueueItemHighlight);
+    final controller =
+        tester.widget<OperationQueueItemHighlight>(highlight).controller;
+    expect(controller.token, 1);
+    expect(find.text('收藏条目 1472970').hitTestable(), findsOneWidget);
+    expect(find.text('1/3'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.checklist));
+    await _flush(tester, 5);
+    expect(find.byType(SearchLocationNavigation), findsNothing);
+    await tester.tap(find.byIcon(Icons.close).last);
+    await _flush(tester, 5);
+    expect(find.text('1/3'), findsOneWidget);
+    expect(controller.token, 1, reason: '进出多选导致重建，已完成定位不能重播');
+
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down));
+    await _until(tester, () => !session.busy, '跳过错误来源，回顶定位第一行');
+    await _flush(tester, 5);
+    expect(missing, 1);
+    expect(find.text('2/2'), findsOneWidget);
+    expect(find.text('收藏条目 1000000').hitTestable(), findsOneWidget);
+    expect(controller.token, 2);
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down));
+    await _until(tester, () => !session.busy, '同夹再次循环到最后一行');
+    await _flush(tester, 5);
+    expect(find.text('1/2'), findsOneWidget);
+    expect(find.text('收藏条目 1472970').hitTestable(), findsOneWidget);
+    expect(controller.token, 3);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('129：夹页单条定位支持延迟闪烁、问号重闪与多选打断不卡死', (tester) async {
+    final session = SearchLocationSession(const [
+      SearchLocationTarget.favorite('t', 2, '1472970'),
+    ])
+      ..step(1);
+    addTearDown(session.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: LocalFavoritesFolder(folderName: 't', location: session),
+    ));
+    await _until(
+      tester,
+      () => find.byKey(const Key('2_1472970')).hitTestable().evaluate().isNotEmpty,
+      '夹页应滚到目标条目',
+    );
+    // 滚动到位后立刻检查：尚未到 250ms，不应该提前闪烁。
+    final controller = tester
+        .widget<OperationQueueItemHighlight>(
+            find.byType(OperationQueueItemHighlight))
+        .controller;
+    expect(controller.token, 0);
+    await _until(tester, () => !session.busy, '延迟 250ms 后完成闪烁并结束 busy');
+    expect(controller.token, 1);
+
+    final relocateFab =
+        find.byKey(const ValueKey('search-location-relocate-fab'));
+    expect(relocateFab, findsOneWidget);
+    final scroll =
+        tester.state<ScrollableState>(find.byType(Scrollable).first).position;
+    scroll.jumpTo(0);
+    await _flush(tester, 5);
+
+    await tester.tap(relocateFab);
+    await _until(tester, () => !session.busy, '点击问号后重新滚动并闪烁');
+    expect(controller.token, greaterThan(1));
+    expect(find.text('收藏条目 1472970').hitTestable(), findsOneWidget);
+
+    // 延迟中途进入多选：必须取消闪烁并结束 session.busy（不卡死）。
+    await tester.tap(relocateFab);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byIcon(Icons.checklist));
+    await _flush(tester, 5);
+    expect(relocateFab, findsNothing);
+    expect(session.busy, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
     expect(tester.takeException(), isNull);
   });
 
